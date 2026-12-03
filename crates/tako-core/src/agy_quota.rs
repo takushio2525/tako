@@ -202,27 +202,34 @@ fn read_window(after: &[String]) -> Option<AgyQuotaWindow> {
 /// 行末の `NN.NN%` を読む（バーの後ろの数値）
 fn trailing_percent(line: &str) -> Option<f64> {
     let body = line.trim().strip_suffix('%')?;
+    // 数字の直前はバーの `░` など多バイト文字のことがあるので、文字の長さぶん進めて切る
+    // （1 バイト進めると文字の途中で切って panic する）
     let start = body
-        .rfind(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .map_or(0, |i| i + 1);
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !(c.is_ascii_digit() || c == '.'))
+        .map_or(0, |(i, c)| i + c.len_utf8());
     let value: f64 = body[start..].parse().ok()?;
     (0.0..=100.0).contains(&value).then_some(value)
 }
 
-/// `6d 11h 41m` / `2h 24m` / `45m` / `30s` を時間へ直す。知らない単位が混ざれば None
+/// `6d 11h 41m` / `2h 24m` / `45m` / `30s` を時間へ直す。知らない単位が混ざれば None。
+/// 秒で表せないほど大きい（u64 を溢れる）値も読めない扱いにする
 fn parse_duration(text: &str) -> Option<Duration> {
     let mut secs: u64 = 0;
     let mut any = false;
     for token in text.split_whitespace() {
         let unit = token.chars().last()?;
+        // 切り出し安全: unit は token の最後の文字なので、その長さを引いた位置は文字境界
         let n: u64 = token[..token.len() - unit.len_utf8()].parse().ok()?;
-        secs += n * match unit {
+        let scale: u64 = match unit {
             'd' => 86_400,
             'h' => 3_600,
             'm' => 60,
             's' => 1,
             _ => return None,
         };
+        secs = secs.checked_add(n.checked_mul(scale)?)?;
         any = true;
     }
     any.then(|| Duration::from_secs(secs))
@@ -258,13 +265,16 @@ pub struct AgyLimitsMemory {
 }
 
 impl AgyLimitsMemory {
-    /// いま使っている系統の (5h, 7d) の使用率。リセットを過ぎた枠は None
+    /// いま使っている系統の (5h, 7d) の使用率。リセットを過ぎた枠は None。
+    /// リセット時刻が `Instant` で表せないほど先なら、まだリセット前として値を出す
+    /// （`Instant + Duration` は溢れると panic するので checked で足す）
     pub fn current(&self, now: Instant) -> (Option<u32>, Option<u32>) {
         let group = self.usage.active_group();
         let alive = |w: Option<AgyQuotaWindow>| {
             let w = w?;
-            match w.resets_in {
-                Some(d) if now >= self.observed_at + d => None,
+            let reset_at = w.resets_in.and_then(|d| self.observed_at.checked_add(d));
+            match reset_at {
+                Some(at) if now >= at => None,
                 _ => Some(w.used_percent),
             }
         };
@@ -439,5 +449,54 @@ CLAUDE AND GPT MODELS
         // 5h 枠のリセット（2h24m）を過ぎたら 5h だけ消える
         let later = t0 + Duration::from_secs(3 * 3600);
         assert_eq!(mem.current(later), (None, Some(9)));
+    }
+
+    // ここから下は「画面に出た文字で GUI が落ちない」ことの確かめ。読む口は agy のペインに
+    // 限らずどのペインの画面末尾でも走る（`cat` したファイルの中身でも届く）ので、
+    // 変な値は読めない扱いにして panic しない
+
+    #[test]
+    fn 数字の直前が多バイト文字でも落ちずに読む() {
+        // バーと数字の間に空白が無い表示（`░` は 3 バイト）
+        assert_eq!(trailing_percent("    [████░░░░]12.50%"), Some(12.5));
+        assert_eq!(trailing_percent("░░░87%"), Some(87.0));
+        assert_eq!(trailing_percent("残り%"), None);
+        let screen = USAGE_SCREEN.replace("] 81.92%", "]81.92%");
+        let u = parse_usage_screen(&lines(&screen)).expect("読める");
+        assert_eq!(u.gemini.five_hour.map(|w| w.used_percent), Some(18));
+    }
+
+    #[test]
+    fn 溢れる時間は読めない扱いにする() {
+        assert_eq!(parse_duration("99999999999999999d"), None);
+        assert_eq!(parse_duration("18446744073709551615s 1s"), None);
+        assert_eq!(
+            parse_duration("18446744073709551615s"),
+            Some(Duration::from_secs(u64::MAX))
+        );
+        let screen = USAGE_SCREEN.replace("Refreshes in 2h 24m", "Refreshes in 99999999999999999d");
+        let u = parse_usage_screen(&lines(&screen)).expect("読める");
+        assert_eq!(
+            u.gemini.five_hour,
+            Some(AgyQuotaWindow {
+                used_percent: 18,
+                resets_in: None,
+            })
+        );
+    }
+
+    #[test]
+    fn リセットが極端に先でも落ちずに値を出す() {
+        let mut u = parse_usage_screen(&lines(USAGE_SCREEN)).expect("読める");
+        u.gemini.five_hour = Some(AgyQuotaWindow {
+            used_percent: 18,
+            resets_in: Some(Duration::from_secs(u64::MAX)),
+        });
+        let t0 = Instant::now();
+        let mem = AgyLimitsMemory {
+            observed_at: t0,
+            usage: u,
+        };
+        assert_eq!(mem.current(t0), (Some(18), Some(9)));
     }
 }
