@@ -4,13 +4,14 @@
 > 過去ログは `progress.md`、フェーズ計画は `roadmap.md` を見ること。
 > 予算は **80 行以内**（`tako context-budget`）。過去ターンの実装詳細はここに書かない。
 
-## 現在の対象（2026-11-17 夕）
+## 現在の対象（2026-12-04 未明）
 
-- main = `53ef625`（PR #2974 まで）。前回のまとめ（PR #2957）の後に 9 本（PR #2955〜#2974）着地（1 件ずつ progress.md・古い分は archive）。/Applications は 11/17 13:20 に `a33cbc4`（PR #2971 まで）を install 済み。**未 install: PR #2974**。#2518 以後、install 後は GUI を再起動するだけで remote daemon も新版へ入れ替わる（手で stop / start しない）
-- **11/11〜11/17 に閉じた Issue は 55 件**（JST の日付・完了のみ。ほか not planned 1 件）。**本番確認待ちで開けてある**（本番 perf.log の `専有: <タグ>` を install 時刻の前後で数える）: #1555（RemoteStart・1 日 1 回程度なので数日見る）・#2639（OrchestratorRespond）・#2657（dispatch:Close・11/02 14:02 の install 以後）・#2663（dispatch:Mod / offload_prepare:Mod・11/02 17:46 の install 以後）・#2666（段 1 = 画面再構成の計装。11/02 23:31 の install 以後、perf.log に「画面構成の変更」の行が溜まってから段 2 を判断）。#2533 は記録の改善（PR #2540）で Refs のまま = 次に起きたら audit.log の `daemon_stop_requested` / `requester` で要求元を名指す
+- main = `8fecdf5`（PR #2990 まで）。前回のまとめ（PR #2975）の後に 6 本（PR #2977〜#2983・#2990）着地（1 件ずつ progress.md）。夜間リリースは v0.8.41（11/18）・v0.8.42（11/19）が出た。/Applications は 11/19 05:06 に v0.8.42 を入れた（#2983 まで）。**未反映: PR #2990**（12/04 5:00 の夜間リリースで v0.8.43 の見込み）。#2518 以後、install 後は GUI を再起動するだけで remote daemon も新版へ入れ替わる（手で stop / start しない）
+- **12/03 から master / worker とも個人アカウント（personal）だけで動く**（大学アカウント univ は一切起動しない）。11/18〜12/03 は univ の停止で開発が止まっていた
+- **本番確認待ちで開けてある**（本番 perf.log の `専有: <タグ>` を install 時刻の前後で数える）: #1555（RemoteStart・1 日 1 回程度なので数日見る）・#2639（OrchestratorRespond）・#2657（dispatch:Close・11/02 14:02 の install 以後）・#2663（dispatch:Mod / offload_prepare:Mod・11/02 17:46 の install 以後）・#2666（段 1 = 画面再構成の計装。11/02 23:31 の install 以後、perf.log に「画面構成の変更」の行が溜まってから段 2 を判断）。#2533 は記録の改善（PR #2540）で Refs のまま = 次に起きたら audit.log の `daemon_stop_requested` / `requester` で要求元を名指す
 - **今のレーン（11/08 の利用者の依頼）**: Windows 版の準備（#1538 の表のスライス・エピック #467）・セットアップの品質を Mac 版レベルに・その他のバグを消す・リモート対応。#1538 の S1〜S6（#2856〜#2861）は着地済み（S6 の Windows の腕 #2921 も。#1538 本体は開いたまま）
-- **対応中（worker あり）**: #2967 / #2973（外部 CLI・ssh / sftp の待ちに上限）・#2969（ssh 検知の着地が UI スレッドでログインシェルを待つ）・win 待ちの #2959 / #2939 / #2948（Refs で merge 済み・実機の確認だけ残る）と #2954（PR #2960 は器（psmux）の全ペインの起動の形を変えるのに本物の psmux で未通過 = merge せず保留）。未着手: #2949（Windows のセルフテストが項目 71 の手前で止まる・要実機）・#2941・#2912・#2875・#2745。**11/05 に WIP で止めたもの**（worktree は残してある）: #2716（全節実行。次は tree-multiselect ⑦・`test/2716-full-run-tree`）・#2365 の次のスライス（`ServeRefusal`・`fix/2365-remote-serve-preflight-lang`）。#1902 は 3 回目まで着地（既知リスト 73）で開けてある
-- **Windows（エピック #467）**: 実機（ssh の `win`）は **11/17 0 時ごろから offline**（tailscale の last seen が古い・人待ちは `tako todo`）。11/16 のバッチ A〜C と修正 + 実機で 18 件を閉じた（C = #2929 / #2931 / #2935 / #2940。記録は各 Issue の閉じたときのコメント）。前からの実機待ち: #2433（UAC の同意・人待ち）・#1886（win の claude が古い・人待ち）・#937・#842。CI は両 OS で緑が既定
+- **開いている PR**: #2984（#2912・tako が起こす claude に tako の MCP を起動の行で渡す）・draft #2987（#2969 の実経路スクリプトの直し・蓋を開けて通す）・#2960（#2954・器（psmux）の全ペインの起動の形を変えるのに本物の psmux で未通過 = merge せず保留）。win 待ち: #2959 / #2939 / #2948（Refs で merge 済み・実機の確認だけ残る）。未着手: #2949（Windows のセルフテストが項目 71 の手前で止まる・要実機）・#2941・#2875・#2745・#2989（`tako master --tab` の新しいタブがプロファイルの cwd を使わない）。**11/05 に WIP で止めたもの**（worktree は残してある）: #2716（全節実行。次は tree-multiselect ⑦・`test/2716-full-run-tree`）・#2365 の次のスライス（`ServeRefusal`・`fix/2365-remote-serve-preflight-lang`）。#1902 は 3 回目まで着地（既知リスト 73）で開けてある
+- **Windows（エピック #467）**: 実機（ssh の `win`）は **11/17 0 時ごろから offline**（12/04 も tailscale の last seen 17 日前・人待ちは `tako todo`）。11/16 のバッチ A〜C と修正 + 実機で 18 件を閉じた（C = #2929 / #2931 / #2935 / #2940。記録は各 Issue の閉じたときのコメント）。前からの実機待ち: #2433（UAC の同意・人待ち）・#1886（win の claude が古い・人待ち）・#937・#842。CI は両 OS で緑が既定
 - **人待ちの正本は `tako todo`**。ここにも引き継ぎにも**列挙しない**（#1450 B4）
 - **検証用 GUI は常設の仮想ディスプレイ `tako-vd` へ出す**（#1141 / #1150 / #1160。ユーザーのメイン画面に窓を出さない）。検証スクリプトからは `. scripts/lib/isolated-gui.sh` の 1 実装で立てる（#1490）。窓の位置・寸法は `TAKO_WINDOW_BOUNDS` / `tako window move|resize`（**AX 禁止** = #1442）。後片付けの `stop_isolated_gui` はペインのプロセスの終了まで待って返すので、呼び手は直後に一時 dir を消してよい（待ちや rm の打ち直しを自前で足さない = #2588・番犬 `issue2588_stop_waits_pane_exit`）。ペインの zsh は既定で砂場の ZDOTDIR = 利用者の rc を読まない（#2627。読ませるのは `TAKO_ISO_USER_RC=1` + `# tako:user-rc-ok <理由>`・A/B `TAKO_2627_LEGACY=1`・理由の無い opt-in は番犬 `verification_isolation_watchdog`）
 - **ビルドした CLI は `env -u TAKO_SOCKET -u TAKO_PANE_ID TAKO_ISOLATED=1 TAKO_DATA_DIR=<短い一時 dir>` で叩く**（作業シェルは本番 GUI の socket を継承している）。status 読みは `/Applications/tako.app/Contents/MacOS/tako`（PATH 先頭の `target` が stale なことがある）
@@ -61,8 +62,8 @@
 
 ## 次の一手
 
-- 対応中と未着手は上の「現在の対象」のとおり。win が戻ったら #2959 / #2939 / #2948 の実機の確認・#2954（PR #2960 を本物の psmux で通す）・#2949。PR #2974 の install。蓋が開いて tako-vd が描けるとき: #2716 の再開・#1902（回数の窓の既知リストの残り）。CI の間欠: #2392 は再発待ち（11/17 時点で開いたまま）。**本番確認待ち**の 5 本は上の「現在の対象」の数え方で閉じる
-- **最後の夜間リリースは 11/07 の v0.8.40**（11/08 に安定版へ昇格 = PR #2777・それ以後は出ていない。安定版は `scripts/release.sh --promote <tag>` で昇格する。2 台構成 = リリースは旧 Mac・手元の Mac は `--role check` = #2252）。人待ちは `tako todo`
+- 開いている PR と未着手は上の「現在の対象」のとおり。v0.8.43 が出たら `scripts/release.sh --check-assets` で両 OS を確かめる。win が戻ったら #2959 / #2939 / #2948 の実機の確認・#2954（PR #2960 を本物の psmux で通す）・#2949。蓋が開いて tako-vd が描けるとき: PR #2987（#2969 の実経路）・#2990 の実経路（ペインに agy の `/usage` の画面を出してステータスバーの agy 欄を読む）・#2716 の再開・#1902（回数の窓の既知リストの残り）。CI の間欠: #2392 は再発待ち（12/04 時点で開いたまま）。**本番確認待ち**の 5 本は上の「現在の対象」の数え方で閉じる
+- **安定版は v0.8.40 のまま**（11/08 に昇格 = PR #2777。その後の v0.8.41 / v0.8.42 はテスト版。安定版は `scripts/release.sh --promote <tag>` で昇格する。2 台構成 = リリースは旧 Mac・手元の Mac は `--role check` = #2252）。人待ちは `tako todo`
 - 相談リスト（[提案]・自動実装しない）: #2019 / #2022 / #2307 / #2640 / #2664 / #2893 ほか。判断の正本は Issue と `tako todo`
 
 ## 現フェーズで Read すべき設計書
