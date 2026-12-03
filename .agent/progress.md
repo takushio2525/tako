@@ -20,27 +20,6 @@
 
 ---
 
-## 2026-11-16（#2930: PWA の依存から使っていない `geist`（Next.js 用のフォントローダー・peer に next）を外した。Node 24 の npm 11.9 以降は next の任意依存が lock に無いことを EUSAGE で断り、build.rs の自動ビルドごと cargo build が止まっていた。フォントは public/fonts/ に同梱済み・dist は全ファイル一致・node_modules 247 → 60 MB）
-- npm 10.9.9 / 10.9.2 / 11.6 / 11.9 / 11.21 で npm ci + build が通る・build.rs の A/B（npm 11.9）は exit 101 → 0・e2e 124 passed は前後同じ・CI の macOS ジョブへ npm 11.21.1 の `ci --dry-run`。範囲外は #2943。PR #2944
-
-## 2026-11-16（#2936: GUI の出力マクロを #1758 / #1805 の差し替えへ載せ、main の 2 文目で GUI の規則（書き込みの失敗を種類によらず捨てる）を採る。書けない標準エラー（閉じたパイプ・読み取り専用のハンドル = Windows の ERROR_ACCESS_DENIED）で落ちない・書けた出力は新旧で同じ・A/B `TAKO_2936_LEGACY=1`・番犬 `issue2936_gui_stdio_watchdog`）
-- 隔離 GUI の実経路: 旧は close の記録と終了処理の最初の行で panic（器が孤児で残る）→ 新は走り切る。副産物で #2937（`tako web open` の wry の abort）を起票。PR #2945
-
-## 2026-11-16（#2454 / #2462 / #1886 / #937: バッチ B2 の Windows 実機確認）
-- #2454・#2462 を実機の A/B で確かめて閉じた。#1886 は claude 2.1.263 が mod の下限未満で GUI の通しが止まり開けたまま。#937 の未実測 5 件を判定し直した（未実測 0）。起票 #2939〜#2942。PR #2946
-
-## 2026-11-16（#2935: Windows の器（psmux）へ再 attach したペインの dev サーバーのポートを検知しなかった → 器のペインはキーの根を器の中のシェル（`pane_facts` の `#{pane_pid}` を端末へ写す・器への問い合わせは増やさない）に）
-- 判定は純関数 `procinfo::pid_tree_root`・A/B `TAKO_2935_LEGACY=1`・番犬 `issue2935_container_port_root_watchdog`。PR #2947
-
-## 2026-11-16（#2484: psmux の器の conf に能力で `warm off`・conf の正本を 1 つに・再適用は器ごとの `-t` + 待機サーバーの片付け・クライアントは backend の解決・素のペインのシェルは `--` で包みの pwsh を挟まない。A/B `TAKO_2484_LEGACY=1`）
-- 実機（器 2 本）: pwsh 8 → 2 本・private 294 → 78 MB・修正前の器への再 attach で 8 → 4 本。起票 #2954（器のペインの PATH はレジストリ）。PR #2950
-
-## 2026-11-16（#2940: Windows の検証起動の GUI が本番の固定パイプ名を取っていた → 検証プロセスは data dir ごとの名前 `\\.\pipe\tako-<ユーザー>.<16 桁>`）
-- 決め方は `ipc_socket::plan_pipe_name` の純関数・A/B `TAKO_2940_LEGACY=1`・番犬 `issue2940_verification_pipe_name_watchdog`・実経路 `issue2940_isolated_pipe_name` を Windows CI で名指し。PR #2952
-
-## 2026-11-16（#2937: `tako web open 'javascript:…'` が正規化で `https://javascript:…` になり wry の NSURL の unwrap で GUI ごと abort → 検査を `tako_control::web_url` の 1 実装（形・scheme の表・境界 B38 = macOS は wry と同じ NSURL を先に呼ぶ）へ寄せ、全入口が wry へ渡す 2 か所の直前で通る）
-- dock / アドレスバーは理由をその場に出す。A/B `TAKO_2937_LEGACY=1`・番犬 `issue2937_webview_url_guard_watchdog`。PR #2953
-
 ## 2026-11-16（#2942: `tako setup bootstrap status` / `status-all`・MCP `tako_setup_bootstrap`・`tako setup` の検出と導入の段の認証確認を環境診断と同じ上限つき（`auth_state_bounded`）にし、打ち切りを `auth_unconfirmed` と「認証: 不明（N 秒で応答なし）」で知らせる。門番 `agent_probe::output_within` は `probe::output_with_timeout_grouped` で孫まで止める）
 - A/B `TAKO_2942_LEGACY=1`・番犬 `issue2942_bootstrap_auth_probe_watchdog`。実経路 `scripts/test-bootstrap-auth-timeout-2942.sh` で修正前 30 秒無言 → 修正後 上限の秒数で理由つき・孫 0 件（PASS 75）・カタログ +0 B。起票 #2951 / #2956。PR #2955
 
@@ -76,3 +55,21 @@
 
 ## 2026-11-17（#2961 の 4 + #2966: MCP `tako_sleep_guard` の蓋閉じの準備・片付け・電池の設定を `OffloadJob::SleepGuardOs`（設定の書き込みは着地）へ、tako-app の `apply_stale_binary_scan` の版の読みを背景の走査へ。状態の照会は今の claude の版を覚えから使う（#2966）。番犬の `KNOWN` は空・tako-app の着地は `TAKO_APP_UI_LANDINGS` が本文で見る）
 - 実経路で修正前は `dispatch:SleepGuard` 約 6060ms・着地 `periodic_land:stale_binary` 3014ms・#2966 の照会 6.1 秒 → 修正後 専有なし・照会 3.1 秒（sleep PASS 20・stale PASS 11）・カタログ +0 B。#2970 / #2972 も含めて squash merge。PR #2974
+
+## 2026-11-17（#2967 / #2973: setup-mcp の claude / codex / agy の CLI を門番 `agent_probe::command_with_timeout`、remote_fs の ssh / sftp を `probe::wait_with_timeout`（30 秒・`ssh -O` 5 秒・転送は大きさから）で待ち、打ち切りは `ClaudeMcpTimedOut` / `AgentMcpError::TimedOut` / `RemoteErrorKind::NoResponse` で理由と次の一手）
+- A/B `TAKO_2967_LEGACY=1` / `TAKO_2973_LEGACY=1`・番犬 `issue2967_unbounded_cli_wait_watchdog`。修正前 8 秒返らない → 上限 3 秒の注入で 3.1 秒・孫 0（PASS 96）・カタログ +0 B。PR #2977
+
+## 2026-11-17（#2969: ssh の検知の着地が引き取りの 1 行を組む ssh の実体を、走査（background）が引き取るペインを見つけた tick だけ引いて運ぶ（`ssh_folders::adopt_ssh_bin`・着地は `remote_ssh_argv_with`・区間 `periodic_land:ssh_scan`））
+- A/B `TAKO_2969_LEGACY=1`・番犬は #2956 の `TAKO_APP_UI_LANDINGS`（注入 2 通りで file:line を名指し）・隔離 GUI の実経路は蓋閉じで未実測（スクリプトの直しは draft PR #2987）。PR #2978
+
+## 2026-11-18（#2976: リモートフォルダの自動復帰の見張りの生死の判定（`ssh -O check`）を背景の段へ出し、UI は結果だけを受けて復帰待ちを進める（判断は 1 実装 `advance_recovery`・同じホストは重ねない））
+- A/B `TAKO_2976_LEGACY=1`。修正前 `tako list` 3.0 秒・専有 3020ms → 修正後 0.04 秒・専有なし・復帰の秒数は同じ（PASS 24）。起票 #2979 / #2980。PR #2981
+
+## 2026-11-18（#2979: GUI の背景の段から起こした待つ子が TERM / INT / HUP をブロックしたまま動き、#2633 の打ち切りの TERM が届かなかった → `probe::spawn_for_wait` が境界 B5 の `spawn_with_default_sigmask` で既定のマスクで起こす（posix_spawn のまま））
+- A/B `TAKO_2979_LEGACY=1`・番犬 `issue2979_child_sigmask_watchdog`。PR #2982
+
+## 2026-11-18（#2980: リモートフォルダを出している間、2 秒 tick ごと・ホストごとにログインシェルで ssh の実体を引き直していた → `remote_fs::ssh_bin` / `sftp_bin` が覚えを通す（600 秒で引き直し・見つからないは 60 秒・打ち切りは覚えない））
+- 隔離 GUI の実経路の約 25 秒の窓で聞いた回数 18 → 1。A/B `TAKO_2980_LEGACY=1`・番犬 `issue2980_ssh_bin_memo_watchdog`。PR #2983（v0.8.41 / v0.8.42 は夜間リリースで出た）
+
+## 2026-12-03（#2988: 外部 PR の「ステータスバーの agy の 5h / 7d を `/usage` の画面から読む」を取り込み、画面の文字で GUI が panic しうる 3 か所（多バイト文字の途中で切る・時間の掛け算の溢れ・`Instant` の溢れ）と番犬 #1790 の注記を続く PR で直した）
+- 相手の head `7a4ba35` を SHA のまま merge commit で入れ #2988 は Merged・単体テスト 3 本（直す前は 3 本とも panic）・CI 8/8。隔離 GUI の実経路は蓋閉じで未実測。PR #2990
