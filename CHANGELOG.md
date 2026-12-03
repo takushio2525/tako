@@ -10,6 +10,16 @@ change-type tag. Entries without a platform tag apply to every platform.
 
 ## [Unreleased]
 
+## [0.8.43] - 2026-12-04
+
+Nightly patch release (automated). Changes since v0.8.42:
+夜間パッチリリース（自動）。v0.8.42 以降の変更:
+
+- [ドキュメント] 作業ログのまとめ（PR #2977〜#2983・#2990）と現在状態の更新 (#2991)
+- [機能追加] ステータスバーで agy の 5h / 7d を出す（外部 PR #2988 の取り込み + panic の直し） (#2990)
+- [修正] agy の /usage の読みが画面の文字で panic しないようにする (#2988)
+- [機能追加] ステータスバーの利用制限表示で agy の 5h / 7d を出す（unsupported を置き換え）
+
 ## [0.8.42] - 2026-11-19
 
 Nightly patch release (automated). Changes since v0.8.41:
