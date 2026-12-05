@@ -5668,6 +5668,17 @@ fn orchestrator_master(arg: Option<&str>, use_tab: bool) -> Result<(), String> {
     // 役割名（`master` / `master-<名前>`）を手動名で付けると、master 自身の
     // `tako_rename_tab(source: "auto")` が全部弾かれてタブ名が固定される
     let tab_naming = orchestrator::master_launch::tab_naming(suffix.unwrap_or("default"), &profile);
+    // #2989: 新しいタブで立てるときはプロファイルの cwd で開く（solo と同じ 1 実装。起動の行に
+    // `cd` は入らないので、開かないとアプリの既定のフォルダで立ち、cwd = プロジェクトという
+    // system prompt の前提とずれる）。cwd の無いプロファイルはアプリの既定のまま。
+    // A/B の旧挙動（`TAKO_2989_LEGACY=1`）では cwd があってもアプリの既定
+    let master_dir = std::env::current_dir().ok();
+    let new_tab_cwd = orchestrator::master_launch::new_tab_cwd(
+        orchestrator::ProfileKind::Master,
+        resolved_cwd.as_deref(),
+        master_dir.as_deref(),
+    )
+    .filter(|_| !orchestrator::master_launch::legacy_master_new_tab_cwd());
 
     let role = match suffix {
         Some(s) => format!("orchestrator-master:{s}"),
@@ -5694,7 +5705,7 @@ fn orchestrator_master(arg: Option<&str>, use_tab: bool) -> Result<(), String> {
     // --tab 指定時 / 呼び出し元ペインが解決できないとき（#567）: 新タブ起動
     let target = resolve_launch_target(
         tab_naming.as_ref(),
-        None,
+        new_tab_cwd.as_deref(),
         use_tab,
         &master_cmd_hint(profile_name),
         lang,
@@ -5896,10 +5907,14 @@ fn orchestrator_solo(arg: Option<&str>, use_tab: bool) -> Result<(), String> {
     let solo_dir = std::env::current_dir().ok();
     let tab_naming = orchestrator::master_launch::solo_tab_naming(suffix, solo_dir.as_deref());
     // 新しいタブで立てるときはそのフォルダで開く（開かないとアプリの起動フォルダで立ち、
-    // タブ名と solo の作業場所が食い違う）。A/B の旧挙動では従来どおりアプリの既定
-    let new_tab_cwd = solo_dir
-        .as_deref()
-        .filter(|_| !tako_core::master_tab::legacy());
+    // タブ名と solo の作業場所が食い違う）。決め方は master と同じ 1 実装（#2989）。
+    // A/B の旧挙動（`TAKO_2120_LEGACY=1`）では従来どおりアプリの既定
+    let new_tab_cwd = orchestrator::master_launch::new_tab_cwd(
+        orchestrator::ProfileKind::Solo,
+        resolved_cwd.as_deref(),
+        solo_dir.as_deref(),
+    )
+    .filter(|_| !tako_core::master_tab::legacy());
 
     let role = match suffix {
         Some(s) => format!("solo:{s}"),
@@ -5921,7 +5936,7 @@ fn orchestrator_solo(arg: Option<&str>, use_tab: bool) -> Result<(), String> {
     // --tab 指定時 / 呼び出し元ペインが解決できないとき（#567）は新タブ起動
     let target = resolve_launch_target(
         tab_naming.as_ref(),
-        new_tab_cwd,
+        new_tab_cwd.as_deref(),
         use_tab,
         &solo_cmd_hint(profile_name),
         lang,
@@ -10190,8 +10205,9 @@ fn profile_cmd_hint(base: &str, profile_name: &str) -> String {
 ///
 /// タブ名は `naming` のとおりに付ける（`None` = 触らない）。master は管轄プロジェクトの
 /// 自動名（#2120）、solo は作業フォルダのリポジトリの自動名（#2127）。
-/// 新しいタブを作るときは `new_tab_cwd` で開く（`None` = アプリの既定。solo はタブ名を
-/// 付けたフォルダで開かないと、名前と作業場所が食い違う）
+/// 新しいタブを作るときは `new_tab_cwd` で開く（`None` = アプリの既定）。値は master / solo とも
+/// `master_launch::new_tab_cwd` の 1 実装で決める（#2989。プロファイルの cwd があればそこ。
+/// 渡し方のずれは番犬 `tests/issue2989_master_tab_cwd.rs` が名指す）
 fn resolve_launch_target(
     naming: Option<&tako_control::orchestrator::master_launch::TabNaming>,
     new_tab_cwd: Option<&std::path::Path>,
