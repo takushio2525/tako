@@ -17,8 +17,11 @@
 #      `.nvmrc` と `.node-version` が両方 → `.nvmrc` / `.ts` も同じ版（`npx tsx` の PATH）
 #   ⑥ 本物の fnm（この PC にあれば。**読み取りだけ**）: `.node-version` の版を fnm の置き場から選び、
 #      その node で走る
-#   ⑦ A/B: 修正前のバイナリ（既定は `/Applications/tako.app` = main から入れたもの。`OLD_APP_BIN` /
-#      `OLD_TAKO_BIN` で差し替え）では ① の候補に node が出ず、① の判定が FAILED・④ で保存した toolchain も届かない
+#   ⑦ A/B: 修正前のバイナリ（既定は `/Applications/tako.app`。`OLD_APP_BIN` / `OLD_TAKO_BIN` で差し替え）では
+#      ① の候補に node が出ず、① の判定が FAILED・④ で保存した toolchain も届かない。製品に #1735 の A/B の env は
+#      無いので、版の門（`scripts/lib/before-arm.sh`）で #1735 の入った v0.8.36 より前の版のときだけ測り、それ以降
+#      （今の配布物）は「対照にならない」と理由つきの未実測にする（修正が配布物に入ると ⑦ が落ちていた = #2999）。
+#      門は GUI を起こす前に見る（面が無くて途中で止まる機でも理由が出る）
 #
 # を実測する。
 #
@@ -37,9 +40,11 @@ unset TAKO_SOCKET TAKO_TOKEN TAKO_PANE_ID TAKO_TAB_ID TAKO_ORCHESTRATOR_ROLE
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PASS=0
 FAIL=0
+UNMEASURED=0
 
 pass() { PASS=$((PASS + 1)); echo "  [OK] $1"; }
 fail() { FAIL=$((FAIL + 1)); echo "  [NG] $1"; }
+unmeasured() { UNMEASURED=$((UNMEASURED + 1)); echo "  [未実測] $1"; }
 check_eq() {
   if [ "$2" = "$3" ]; then pass "$1"; else fail "$1（期待 '${2}' / 実際 '${3}'）"; fi
 }
@@ -65,6 +70,13 @@ NEW_APP_BIN="$APP_BIN"
 NEW_TAKO_BIN="$TAKO_BIN"
 OLD_APP_BIN="${OLD_APP_BIN:-/Applications/tako.app/Contents/MacOS/tako-app}"
 OLD_TAKO_BIN="${OLD_TAKO_BIN:-/Applications/tako.app/Contents/MacOS/tako}"
+# ⑦ の修正前の本体は #1735 の入った版より前のときだけ対照になる（#2999）
+# shellcheck source=lib/before-arm.sh
+. "$REPO_ROOT/scripts/lib/before-arm.sh"
+OLD_OK=0
+before_arm_gate "$OLD_TAKO_BIN" 0.8.36 1735 && OLD_OK=1
+OLD_REASON="$BEFORE_ARM_REASON"
+echo "== 前提: ⑦ の修正前の本体: ${OLD_REASON}"
 
 # 本物の fnm の置き場（HOME を差し替える前に見る。読み取りだけ）
 REAL_FNM_DIR="${FNM_DIR:-$HOME/.local/share/fnm}"
@@ -403,17 +415,17 @@ if [ -n "$REAL_FNM_VER" ]; then
   echo "  実行: $SF / $(kv version "$OUTF")"
   check_eq "⑥ 本物の node（fnm の版）で走る" "$REAL_FNM_VER" "$(kv version "$OUTF")"
 else
-  echo "  (この PC に fnm の版が無いので未実測)"
+  unmeasured "⑥: この PC に fnm の版が無い"
 fi
 
 echo
 echo "== ⑦ A/B: 修正前のバイナリで立て直す =="
 stop_isolated_gui "$APP_PID"
 APP_PID=""
-if [ -x "$OLD_APP_BIN" ] && [ -x "$OLD_TAKO_BIN" ]; then
+if [ "$OLD_OK" = 1 ] && [ -x "$OLD_APP_BIN" ]; then
   APP_BIN="$OLD_APP_BIN"
   TAKO_BIN="$OLD_TAKO_BIN"
-  echo "  修正前: $("$TAKO_BIN" --version 2>&1 | head -1)"
+  echo "  修正前: ${OLD_REASON}"
   start_gui "$TMP/app-old.log" ${REAL_FNM_VER:+"FNM_DIR=$REAL_FNM_DIR"} || exit 1
   LO="$(list "$FIX/nvmproj/src/a.js")"
   echo "  修正前の list: manager=$(field manager "$LO") ids='$(field ids "$LO")'"
@@ -426,10 +438,12 @@ if [ -x "$OLD_APP_BIN" ] && [ -x "$OLD_TAKO_BIN" ]; then
     "$(kv toolchain "$FIX/cargoproj/cargo.out")"
   APP_BIN="$NEW_APP_BIN"
   TAKO_BIN="$NEW_TAKO_BIN"
+elif [ "$OLD_OK" = 1 ]; then
+  unmeasured "⑦: 修正前の GUI 本体が無い（${OLD_APP_BIN}）"
 else
-  echo "  (修正前のバイナリが無いので A/B は未実測: $OLD_APP_BIN)"
+  unmeasured "⑦: ${OLD_REASON}（修正前の本体は OLD_TAKO_BIN / OLD_APP_BIN で渡す）"
 fi
 
 echo
-echo "== 結果: ${PASS} PASS / ${FAIL} FAIL =="
+echo "== 結果: ${PASS} PASS / ${FAIL} FAIL / 未実測 ${UNMEASURED} =="
 [ "$FAIL" -eq 0 ]

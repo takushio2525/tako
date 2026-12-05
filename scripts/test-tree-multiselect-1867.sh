@@ -413,17 +413,6 @@ stop_isolated_gui "$APP_PID"
 APP_PID=""
 
 echo
-echo "== before（配布中の版 = この変更の前）の観測 =="
-OLD="/Applications/tako.app/Contents/MacOS/tako"
-if [ -x "$OLD" ]; then
-  OLD_HELP="$(env -u TAKO_SOCKET "$OLD" file progress 2>&1 | head -1)"
-  echo "  観測: 配布中の tako file progress → ${OLD_HELP}"
-  case "$OLD_HELP" in *unrecognized*|*unexpected*|*error*) pass "before: 配布中の CLI には file progress が無い" ;; *) fail "before: 配布中の CLI に file progress がある？" ;; esac
-else
-  echo "  未実測: 配布中の tako が無い"
-fi
-
-echo
 echo "結果: PASS=$PASS FAIL=$FAIL"
 if [ "$FAIL" -eq 0 ]; then
   tako_exit 0

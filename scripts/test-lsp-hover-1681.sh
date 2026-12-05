@@ -236,12 +236,6 @@ case "$MID" in *"境界"*) pass "文字の途中の桁は丸めずに拒否" ;; 
 HUMAN="$("$TAKO_BIN" lsp hover --pane "$SRC" --line 2 --column 10 2>/dev/null | head -2 | tr '\n' '|')"
 check_eq "人向けの体裁（見出し + 本文をそのまま）" "found kind=markdown range=2:8-2:13|# total|" "$HUMAN"
 
-echo
-echo "== 参考: main の CLI（/Applications の tako）には hover が無い =="
-if [ -x /Applications/tako.app/Contents/MacOS/tako ]; then
-  /Applications/tako.app/Contents/MacOS/tako lsp hover --line 1 --column 0 2>&1 | head -2 | sed 's/^/    /'
-fi
-
 stop_isolated_gui "$APP_PID"; APP_PID=""
 echo
 echo "PASS=$PASS FAIL=$FAIL"
