@@ -84,10 +84,18 @@ struct Route {
 const ROUTES: &[Route] = &[
     Route {
         file: DISPATCH,
-        name: "orchestrator self",
-        open: "fn dispatch_orchestrator_self(",
+        name: "orchestrator self（UI スレッドの写し。#3017 で材料の写し `self_seed` へ移った）",
+        open: "fn self_seed(",
         close: "}",
-        lookup: &["claude_mod::lookup_pane("],
+        lookup: &["ModSnapshot::capture("],
+        resolve: &["ModSnapshot::capture("],
+    },
+    Route {
+        file: DISPATCH,
+        name: "orchestrator self（応答を組む段 `SelfSeed::finish`。#3017）",
+        open: "impl SelfSeed {",
+        close: "}",
+        lookup: &["mod_state.view()"],
         resolve: &["claude_ctx::resolve("],
     },
     Route {
@@ -384,8 +392,8 @@ fn 逆戻りを名指しできる() {
     let found = mutate(&|s| {
         let d = s.get_mut(DISPATCH);
         *d = d.replacen(
-            "crate::claude_mod::lookup_pane(host, pane_id, now)",
-            "Err(tako_core::claude_mod::ModUnavailable::Absent)",
+            "let mod_state = crate::claude_mod::ModSnapshot::capture(host, pane_id);",
+            "let mod_state = crate::claude_mod::ModSnapshot::empty();",
             1,
         );
     });

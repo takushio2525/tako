@@ -203,8 +203,17 @@ pub fn memo_warning(profile: &str, content: &str) -> Option<crate::ReplyNote> {
 /// 旧形式（プロファイル単位の混在ファイル）を検出したら、プロジェクトへ割り当てられる
 /// 断片を `handoff/projects/<key>.md` へ移し、割り当てられなかった断片は運用メモへ残す。
 /// 移行前のファイルは `handoff/archive/` へ退避してから書き換える。
-/// 移す材料が無ければ**ファイルに触らない**（2 回目以降は no-op）
+/// 移す材料が無ければ**ファイルに触らない**（2 回目以降は no-op）。
+///
+/// **プロセスの中では 1 本ずつ**（#3017）: `orchestrator self` は background で答えるので、master の self が
+/// 重なると読み → 退避 → 追記が並ぶ（修正前は UI スレッドで直列だった）。並ぶと同じ断片をプロジェクトの
+/// 引き継ぎへ二重に追記するので、読みから書き終わりまでを錠の内側に置く（2 本目は書き終わった運用メモを
+/// 読んで安い前判定で抜ける）
 pub fn ensure_migrated(profile: &str) -> MigrationOutcome {
+    static MIGRATE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _serial = MIGRATE_SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut out = MigrationOutcome {
         profile: profile.to_string(),
         ..Default::default()
