@@ -8174,8 +8174,8 @@ pub fn prepare_offload(
             .remote_status_job()
             .map(|job| Ok(OffloadJob::RemoteStatus(job))),
         // #3018: アプリ内更新の状態（brew の子 2 本 × 判別）と確認（`gh auth token` + GitHub API）を UI スレッドで
-        // 待たない。適用（apply / apply-zip / repair）と画面・通知カードの操作は同期の腕のまま（#3018 の範囲外 =
-        // 別 Issue）。仕事を渡さない host（テスト等）と A/B の `TAKO_3018_LEGACY=1` は同期の腕
+        // 待たない。適用（apply / apply-zip / repair）と画面・通知カードの操作は同期の腕のまま（適用系は
+        // #3023）。仕事を渡さない host（テスト等）と A/B の `TAKO_3018_LEGACY=1` は同期の腕
         Request::Update { action, channel }
             if !issue3018_legacy()
                 && matches!(action.as_deref().unwrap_or("status"), "status" | "check") =>

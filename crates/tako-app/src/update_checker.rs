@@ -727,7 +727,7 @@ fn update_cli(name: &str) -> Option<String> {
 
 /// 適用・修復が起こす `brew`（#3018 / #2513）。起こすたびにこのプロセスの PATH で引いた絶対パス
 /// （PATH に無ければ素の名前 = 起こせずに `BrewNotRun` の断り = 修正前と同じ答え）。待ちは上限なしのまま
-/// （ダウンロードを含み、利用者が終わりを待つ操作。適用系を UI スレッドの外へ出すのは別 Issue）
+/// （ダウンロードを含み、利用者が終わりを待つ操作。適用系を UI スレッドの外へ出すのは #3023）
 fn brew_for_apply() -> String {
     if tako_control::dispatch::issue3018_legacy() {
         return "brew".to_string();
@@ -762,7 +762,7 @@ impl UpdateProbeTimeout {
             ) => format!(
                 "`{command}` が {waited_secs} 秒以内に応答しなかったので打ち切りました。配布系統は zip として答え、\
                  brew の台帳との食い違い（broken-brew）は確かめていません。`brew doctor` で brew を確かめてから \
-                 `tako update` をもう一度実行してください"
+                 `tako update status` をもう一度実行してください"
             ),
             (
                 Self::Brew {
@@ -773,7 +773,7 @@ impl UpdateProbeTimeout {
             ) => format!(
                 "`{command}` did not answer within {waited_secs} s and was stopped. The install method is reported \
                  as zip and the brew cask record (broken-brew) was not checked. Check brew with `brew doctor`, \
-                 then run `tako update` again"
+                 then run `tako update status` again"
             ),
             (
                 Self::Gh {

@@ -448,7 +448,7 @@ phase_gui() {
 
   # (1) status: 偽の brew が 1 秒ずつ眠る（判別 = --version + list）
   set_flags brew-delay=1
-  case_start gui-status -- update
+  case_start gui-status -- update status
   list_during "修正後・status（brew 1 秒 × 2）" fast 10
   case_wait 30
   echo "    tako update（status）: ${ELAPSED} 秒・RC=${RC}"
@@ -461,7 +461,7 @@ phase_gui() {
 
   # (1') status: 台帳に無い（broken-brew）
   set_flags cask-missing
-  run_case gui-status-broken 30 -- update
+  run_case gui-status-broken 30 -- update status
   check_eq "status: 台帳に無ければ broken-brew" "broken-brew/true" \
     "$(jf install_method < "$TMP/out/gui-status-broken.out")/$(jf broken_brew/brew_available < "$TMP/out/gui-status-broken.out")"
   check_eq "status（broken-brew）: brew は 2 本だけ（判別をやり直さない）" "2" \
@@ -501,9 +501,9 @@ phase_gui() {
 
   # (4) 境界: 同時に 2 回叩く（どちらも返り、その間も GUI は答える）
   set_flags brew-delay=1
-  case_start gui-twice-a -- update
+  case_start gui-twice-a -- update status
   local pid_a="$CASE_PID" t0_a="$CASE_T0"
-  case_start gui-twice-b -- update
+  case_start gui-twice-b -- update status
   local pid_b="$CASE_PID" t0_b="$CASE_T0"
   list_during "修正後・status を同時に 2 回" fast 10
   case_wait 30 "$pid_a" "$t0_a"
@@ -527,7 +527,7 @@ phase_gui() {
 
   # (6) 打ち切り: brew が答えない → 上限 3 秒で理由つき・孫が残らない
   set_flags hang-brew
-  case_start gui-hang-brew -- update
+  case_start gui-hang-brew -- update status
   list_during "修正後・答えない brew" fast 10
   case_wait 30
   echo "    答えない brew の tako update: ${ELAPSED} 秒（上限 3 秒）"
@@ -588,14 +588,14 @@ phase_legacy() {
 
   set_flags brew-delay=1
   : > "$FAKE_DIR/calls.log"
-  case_start legacy-status -- update
+  case_start legacy-status -- update status
   list_during "修正前・status（brew 1 秒 × 2 × 2 回の判別）" blocked 10
   case_wait 30
   echo "    tako update（status）: ${ELAPSED} 秒"
   check_eq "修正前の status: brew を判別 2 回ぶん（4 本）起こす" "4" \
     "$(brew_calls)"
   set_flags cask-missing
-  run_case legacy-status-broken 30 -- update
+  run_case legacy-status-broken 30 -- update status
 
   set_flags gh-delay=1 http-delay=1
   case_start legacy-check -- update check
@@ -620,7 +620,7 @@ phase_legacy() {
 
   # 修正前は答えない brew を上限なしで待つ（6 秒で見切り、偽物を落として GUI を戻す）
   set_flags hang-brew
-  case_start legacy-hang-brew -- update
+  case_start legacy-hang-brew -- update status
   list_during "修正前・答えない brew" blocked 4
   case_wait 6
   check_eq "修正前・答えない brew: 6 秒待っても返らない" "1" "$HUNG"
