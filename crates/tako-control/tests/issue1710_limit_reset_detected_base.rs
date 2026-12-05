@@ -102,6 +102,7 @@ fn decide_after(
         attempts: 0,
         last_attempt: None,
         user_draft: false,
+        agent_busy: false,
     })
 }
 

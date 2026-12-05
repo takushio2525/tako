@@ -11735,7 +11735,10 @@ fn dispatch_inner(
                     target.as_u64()
                 ));
             }
-            Ok(limit_resume_entry(host, target))
+            let mut v = limit_resume_entry(host, target);
+            // #2928: 見回り（2 秒 tick の段）の生死。ペインの状態だけでは「動いていない」に気付けない
+            v["patrol"] = json!(host.limit_resume_patrol());
+            Ok(v)
         }
 
         // #1857: 判断（器の生死・他のクライアント）と PTY の張り替えは端末を持つ host の
@@ -13527,6 +13530,8 @@ fn dispatch_inner(
             auto_resume_dead,
             max_retries,
             lines,
+            // #2928: 上限の自動復帰の見回りの生死（`mode: auto` だけでは動いているか分からなかった）
+            host.limit_resume_patrol(),
         ),
 
         Request::OrchestratorLedger {
@@ -26351,6 +26356,7 @@ fn limit_resume_list(host: &dyn ControlHost) -> Value {
         v["summary"] = limit_resume_summary(host).to_json();
     }
     v["network"] = network_resume_json(host);
+    v["patrol"] = json!(host.limit_resume_patrol());
     v
 }
 
@@ -31225,6 +31231,7 @@ fn dispatch_orchestrator_supervisor(
     auto_resume_dead: Option<bool>,
     max_retries: Option<u32>,
     lines: Option<usize>,
+    patrol: Option<Value>,
 ) -> Result<Value, DispatchError> {
     use crate::orchestrator::supervisor;
 
@@ -31246,6 +31253,7 @@ fn dispatch_orchestrator_supervisor(
                 "auto_resume_dead": auto_dead,
                 "max_retries": retries,
                 "audit_log": log,
+                "limit_resume_patrol": patrol,
             });
             if let Some(note) = profile_note {
                 v["warnings"] = json!([note.to_string()]);

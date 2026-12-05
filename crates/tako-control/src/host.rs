@@ -767,6 +767,12 @@ pub trait UiStateHost {
     fn limit_resume_state(&self, _pane: PaneId) -> Option<serde_json::Value> {
         None
     }
+    /// 利用上限後の自動復帰の**見回り**（GUI の 2 秒 tick の段。#2928）の生死:
+    /// 最後に走った時刻・止まっていると読むか・再開予定を過ぎても 1 回も試していないペイン。
+    /// 見回りを持たないホストは None（応答では null）
+    fn limit_resume_patrol(&self) -> Option<serde_json::Value> {
+        None
+    }
     /// ネット復帰の即時再開（FR-2.27.17 / Issue #2112）の全体の設定（既定 ON）
     fn network_resume_enabled(&self) -> bool {
         tako_core::net_resume::DEFAULT_ENABLED
