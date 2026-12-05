@@ -5148,7 +5148,7 @@ mod pane_died_tests {
                     "pty は閉じたが終了状態が届いていない（SIGCHLD が未処理 = pane-died はまだ出ない）"
                 }
                 Self::EventNotFired => {
-                    "終了状態は届いたが pane-died を出していない（remain-on-exit が効いていない疑い）"
+                    "終了状態は届いたが pane-died を出していない（remain-on-exit が off ならペインごと消えるので、tmux の想定外の状態）"
                 }
                 Self::HookMissing => "pane-died は出たがフックが立っていない",
                 Self::HookNotRun => {
@@ -5180,7 +5180,7 @@ mod pane_died_tests {
         pid_state: PidState,
         /// `pane_dead`（tmux が pty を閉じた）
         dead: bool,
-        /// `pane_dead_status` が在る（tmux が終了状態を受け取った）
+        /// 終了状態（`pane_dead_status` か `pane_dead_signal`）が在る（tmux が終了状態を受け取った）
         status_ready: bool,
         /// `pane_dead_time` が在る（tmux が pane-died を出した。3.6b / 3.8 とも
         /// pane-died を出す直前に立つ印 `PANE_STATUSDRAWN` を読む書式）
@@ -5243,10 +5243,12 @@ mod pane_died_tests {
         }
     }
 
-    /// [`stall_facts`] が `list-panes` に渡す書式（タブ区切り）
+    /// [`stall_facts`] が `list-panes` に渡す書式（タブ区切り）。4 欄目は終了状態
+    /// （`pane_dead_status` は正常終了・`pane_dead_signal` はシグナルでの終了のときだけ出る。
+    /// どちらも tmux が終了状態を受け取った印 `PANE_STATUSREADY` を読む）
     #[cfg(unix)]
-    const STALL_PANE_FORMAT: &str =
-        "#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{pane_dead_status}\t#{pane_dead_time}";
+    const STALL_PANE_FORMAT: &str = "#{pane_id}\t#{pane_pid}\t#{pane_dead}\t\
+         #{pane_dead_status}#{pane_dead_signal}\t#{pane_dead_time}";
 
     /// [`STALL_PANE_FORMAT`] の 1 行を読む（純関数）。中のプロセスの状態は呼び手が埋める
     #[cfg(unix)]
@@ -5445,6 +5447,15 @@ mod pane_died_tests {
                 status_ready: true,
                 died_event: true,
             })
+        );
+        // シグナルで死んだペインは pane_dead_status が空で pane_dead_signal が出る（終了状態は在る）
+        assert_eq!(
+            classify_stall(&facts(
+                pane("%1\t100\t1\tTERM\t1796470900", PidState::Gone),
+                false,
+                Some(true)
+            )),
+            Stall::HookNotRun
         );
         assert_eq!(parse_stall_pane("%1\t1\t0"), None, "欄が足りない");
         assert_eq!(parse_ps_stat(""), PidState::Gone);
