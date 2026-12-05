@@ -5867,6 +5867,128 @@ mod pane_died_tests {
         assert_eq!(parse_ps_stat("S+"), PidState::Alive);
     }
 
+    /// #2985 の歯止め: テストが回収を通すのは「HookNotRun（フック=有）かつフックが別の器で
+    /// 書き出しまで走った跡がある」ときだけ。フックを外した・中身が何もしない・kill-pane が
+    /// 効かない等のフックの退行は、回収を許す待ちでも落ちる
+    #[test]
+    #[cfg(unix)]
+    fn テストが回収を通すのはtmuxがpane_diedを捨てた段で別の器のフックが走った跡があるときだけ() {
+        let died = "%1\t100\t1\t0\t1796470900";
+        let facts = |line: &str, pid_state, dump, hook_set, last: &str| StallFacts {
+            panes: vec![StallPane {
+                pid_state,
+                ..parse_stall_pane(line).expect("書式どおりの行")
+            }],
+            dump,
+            hook_set,
+            last_hook_name: last.into(),
+            ..StallFacts::default()
+        };
+        let other = "tako-m1.281.10000.42040.0";
+        // 通す: tmux が pane-died を捨てた（フック=有・pane-died=有・書き出し=無）+ 別の器のフックが走った
+        assert_eq!(
+            reap_permitted(
+                &facts(died, PidState::Gone, false, Some(true), other),
+                "tako-m2"
+            ),
+            Ok(())
+        );
+        // 12/05 の main の CI（tmux 3.8）で実際に捨てられた回の材料（pid は読めなかった）
+        let ci = facts(
+            "%2\t\t1\t0\t1796470900",
+            PidState::Unknown,
+            false,
+            Some(true),
+            "tako-split.281.10000.42040.0",
+        );
+        assert_eq!(classify_stall(&ci), Stall::HookNotRun, "{}", ci.summary());
+        assert_eq!(reap_permitted(&ci, "tako-instant"), Ok(()));
+        // 名前の前方一致で取り違えない（tako-m2x は別の器）
+        assert_eq!(
+            reap_permitted(
+                &facts(
+                    died,
+                    PidState::Gone,
+                    false,
+                    Some(true),
+                    "tako-m2x.0.10000.0.0"
+                ),
+                "tako-m2"
+            ),
+            Ok(())
+        );
+        // 段が HookNotRun でなければ通さない（フックを外した = HookMissing ほか）
+        let other_stages = [
+            (
+                facts(died, PidState::Gone, false, Some(false), other),
+                Stall::HookMissing,
+            ),
+            (
+                facts(died, PidState::Gone, true, Some(true), other),
+                Stall::KillNotEffective,
+            ),
+            (
+                facts("%1\t100\t1\t0\t", PidState::Gone, false, Some(true), other),
+                Stall::EventNotFired,
+            ),
+            (
+                facts("%1\t100\t1\t\t", PidState::Zombie, false, Some(true), other),
+                Stall::StatusNotReady,
+            ),
+            (
+                facts("%1\t100\t0\t\t", PidState::Alive, false, Some(true), other),
+                Stall::ProcessAlive,
+            ),
+            (
+                StallFacts {
+                    last_hook_name: other.into(),
+                    hook_set: Some(true),
+                    ..StallFacts::default()
+                },
+                Stall::Unreadable,
+            ),
+            (
+                StallFacts {
+                    gone: true,
+                    last_hook_name: other.into(),
+                    ..StallFacts::default()
+                },
+                Stall::GoneAtReport,
+            ),
+        ];
+        for (f, want) in &other_stages {
+            assert_eq!(classify_stall(f), *want, "{}", f.summary());
+            let why = reap_permitted(f, "tako-m2").expect_err("HookNotRun でない段は通さない");
+            assert!(why.contains("HookNotRun でない"), "{want:?}: {why}");
+        }
+        // HookNotRun でも通さない: フックが立っていると確かめられない・どの器でもフックが走っていない
+        // （中身が何もしないフックへの退行）・最後に書いたのがこの器自身（フックは走った）
+        for (f, needle) in [
+            (
+                facts(died, PidState::Gone, false, None, other),
+                "確かめられない",
+            ),
+            (
+                facts(died, PidState::Gone, false, Some(true), ""),
+                "走っていない",
+            ),
+            (
+                facts(
+                    died,
+                    PidState::Gone,
+                    false,
+                    Some(true),
+                    "tako-m2.0.10000.0.0",
+                ),
+                "この器のもの",
+            ),
+        ] {
+            assert_eq!(classify_stall(&f), Stall::HookNotRun, "{}", f.summary());
+            let why = reap_permitted(&f, "tako-m2").expect_err(needle);
+            assert!(why.contains(needle), "{why}");
+        }
+    }
+
     /// 器が消えたと確かめてから、その死の書き出しを読む（#2357）。無ければ名指しで落とす。
     ///
     /// tmux は `pane-died` フックの中で `save-buffer`（fopen → fwrite → fclose。書き終わるまで
@@ -5908,6 +6030,106 @@ mod pane_died_tests {
             }
             panic!("{session} の書き出しが壊れている（履歴の行数に足りない）: {named:?}")
         })
+    }
+
+    /// 取りこぼし（#2985）が起こりうる器のテストの待ち: フックで消えなければ、tmux が
+    /// pane-died を捨てた段（歯止めは [`reap_permitted`]）でだけ製品の回収を 1 回通して待ち直す。
+    ///
+    /// 取りこぼしは「別の器のフックの `save-buffer` の待ちが明けた直後に死んだ器」にだけ起きる
+    /// （tmux 本体の不具合）。製品はその器を tako の回収（[`reap_missed_pane_died`]）で閉じるので、
+    /// テストも同じ経路を通す（待ちを延ばして隠さない）。**器が 1 つのテストでは使わない**
+    /// （取りこぼしが起こりえない = 回収がフックの退行を隠すだけ）。呼んでよいテストは番犬
+    /// `issue2985_reap_missed_pane_died_watchdog` の許可表が縛る
+    #[cfg(unix)]
+    #[track_caller]
+    fn assert_gone_or_reap(socket: &str, dump_dir: &Path, name: &str, what: &str) {
+        if let Err(stall) =
+            wait_gone(socket, dump_dir, name).or_else(|_| reap_dropped(socket, dump_dir, name))
+        {
+            panic!(
+                "{what}: 止まった段={stall:?} = {}。材料は TAKO_2985_STAGE / TAKO_2985_NO_REAP の行",
+                stall.describe()
+            );
+        }
+    }
+
+    /// [`wait_dump`] の取りこぼしを拾う版（歯止めは [`assert_gone_or_reap`] と同じ）。
+    /// 回収で閉じた器の書き出しも、呼び手は今と同じ assert で中身を確かめる
+    #[cfg(unix)]
+    fn wait_dump_or_reap(socket: &str, dir: &Path, session: &str) -> PaneDiedDump {
+        assert_gone_or_reap(
+            socket,
+            dir,
+            session,
+            &format!("{session} の書き出しが無い: 器が消えない"),
+        );
+        take_dump_after_gone(dir, session)
+    }
+
+    /// テストが回収を通してよいか（純関数・#2985 の歯止め）。通すのは次の 2 つが揃うときだけ:
+    ///
+    /// - 段が [`Stall::HookNotRun`] で、フックが立っていると確かめられた（フック=有・pane-died=有・
+    ///   書き出し=無）。フックが無い・conf が当たっていない・`kill-pane` が効かない等の別の段は落とす
+    /// - フックが**別の器で**書き出しまで走った跡がある（最後にフックが書いた名前
+    ///   `@tako-pane-died-name` が別の器のもの）。取りこぼしは別の器のフックの `save-buffer` の
+    ///   待ちの直後に起きるので、どの器でもフックが走っていない HookNotRun は、フックの中身が
+    ///   何もしない形への退行として落とす。この器自身の名前なら、フックは走った（取りこぼしではない）
+    #[cfg(unix)]
+    fn reap_permitted(facts: &StallFacts, name: &str) -> Result<(), String> {
+        let stall = classify_stall(facts);
+        if stall != Stall::HookNotRun {
+            return Err(format!("段が HookNotRun でない（{stall:?}）"));
+        }
+        if facts.hook_set != Some(true) {
+            return Err("pane-died のフックが立っていると確かめられない".into());
+        }
+        let last = facts.last_hook_name.as_str();
+        if last.is_empty() {
+            return Err(
+                "どの器でもフックが書き出しまで走っていない（フックの中身が何もしない形への退行）"
+                    .into(),
+            );
+        }
+        if last == name || last.starts_with(&format!("{name}.")) {
+            return Err(format!(
+                "最後にフックが書いた名前がこの器のもの（{last}）= フックは走った"
+            ));
+        }
+        Ok(())
+    }
+
+    /// フックで消えなかった器を、歯止め（[`reap_permitted`]）を通ったときだけ製品の回収で閉じて
+    /// 待ち直す（#2985）。経路は製品と同じ: 器の一覧（ペインログの取り込みの `list-panes -a`）で
+    /// 死んだペインを覚え → 猶予を過ぎたものを [`reap_missed_pane_died_at`] が書き出してから閉じる。
+    ///
+    /// 回収を通した回は `TAKO_2985_REAP_IN_TEST:` の 1 行を標準エラーへ**直に**書く。cargo test は
+    /// 通ったテストの `eprintln!` を捨てるので、ハンドルへ書かないと CI のログで頻度を数えられない
+    #[cfg(unix)]
+    fn reap_dropped(socket: &str, dump_dir: &Path, name: &str) -> Result<(), Stall> {
+        let facts = stall_facts(socket, dump_dir, name);
+        if let Err(why) = reap_permitted(&facts, name) {
+            eprintln!(
+                "TAKO_2985_NO_REAP: 器 {name} は回収しない: {why} / {}",
+                facts.summary()
+            );
+            return Err(classify_stall(&facts));
+        }
+        let _ = crate::tmux::pane_log_probe_batch(Some(socket));
+        let reaped = reap_missed_pane_died_at(socket, now_unix(), MISSED_PANE_DIED_GRACE, false);
+        let line = format!(
+            "TAKO_2985_REAP_IN_TEST: {} の器 {name}: tmux が pane-died を捨てた（{}）→ 製品の回収 {:?}\n",
+            std::thread::current().name().unwrap_or("?"),
+            facts.summary(),
+            reaped
+                .iter()
+                .map(|r| (r.pane.session.as_str(), &r.outcome))
+                .collect::<Vec<_>>()
+        );
+        {
+            use std::io::Write;
+            let _ = std::io::stderr().lock().write_all(line.as_bytes());
+        }
+        wait_gone(socket, dump_dir, name)
     }
 
     /// 番号つきの行の並び（`<接頭辞><番号>` の行だけを拾う）
@@ -6644,6 +6866,102 @@ mod pane_died_tests {
         assert!(due_dead_panes(&socket, now_unix() + 3600, grace).is_empty());
     }
 
+    /// #2985 の歯止め（実 tmux）: フックを外す注入・フックの中身が何もしない形にする注入では、
+    /// 器が複数でもテストの回収（[`reap_dropped`]）は製品の回収を呼ばずに段を返す = 回収を許す待ち
+    /// （[`assert_gone_or_reap`]）でも、回収を通さない待ち（[`assert_gone`]）でも落ちる。
+    /// フックの退行を回収で隠さない
+    #[test]
+    #[cfg(unix)]
+    fn 実tmux_フックを外す注入は回収を許す待ちでも落ちる() {
+        if !crate::tmux_test_gate::container() {
+            return;
+        }
+        let caps = tmux_caps();
+        let cases: [(&str, fn(String) -> String, Stall); 2] = [
+            // フックを外す（remain-on-exit は set-hook と同じ行で立ったまま = 死んだペインが残る）
+            (
+                "unhook",
+                |conf| conf + "set-hook -gu pane-died\n",
+                Stall::HookMissing,
+            ),
+            // フックは走るが何もしない（書き出しの条件も kill-pane の門も知らない書式 = 空 = 偽）
+            (
+                "noop",
+                |conf| conf.replace("#{pane_dead}", "#{pane_dead_off}"),
+                Stall::HookNotRun,
+            ),
+        ];
+        for (tag, inject, want) in cases {
+            let socket = format!("tako-coretest-{}-2985guard-{tag}", std::process::id());
+            let _cleanup = TmuxTestGuard::new(vec![socket.clone()]);
+            let tmp = TempDir::new(&format!("2985guard-{tag}"));
+            let product = pane_died_conf(&caps, Some(&tmp.0), false, false);
+            let injected = inject(product.clone());
+            assert_ne!(injected, product, "{tag}: 注入が当たっていない");
+            let conf = tmp.0.join("tmux.conf");
+            std::fs::write(&conf, backend_conf(&caps) + &injected).unwrap();
+            start_server(&socket, &conf);
+            let names = ["tako-g1", "tako-g2"];
+            for name in names {
+                new_vessel(&socket, &conf, name, "seq -f 'G-%g' 1 5");
+            }
+            let tmux =
+                |args: &[&str]| crate::tmux::run_tmux(Some(&socket), args).unwrap_or_default();
+            let pane_of = |name: &str| {
+                tmux(&[
+                    "list-panes",
+                    "-t",
+                    &crate::tmux::exact_target(name),
+                    "-F",
+                    STALL_PANE_FORMAT,
+                ])
+                .lines()
+                .find_map(parse_stall_pane)
+            };
+            for name in names {
+                super::tests::wait_for_state(
+                    &format!("{tag}: {name} が死んで pane-died を出す"),
+                    VESSEL_WAIT,
+                    std::time::Duration::from_millis(100),
+                    || pane_of(name).filter(|p| p.dead && p.died_event),
+                )
+                .unwrap_or_else(|e| panic!("{}", e.observed(tmux(&["list-panes", "-a"]))));
+            }
+            for name in names {
+                // 回収を通さない待ちが見る段（消えていない = assert_gone は落ちる）
+                let facts = stall_facts(&socket, &tmp.0, name);
+                assert_eq!(
+                    classify_stall(&facts),
+                    want,
+                    "{tag}: {name}: {}",
+                    facts.summary()
+                );
+                assert!(
+                    reap_permitted(&facts, name).is_err(),
+                    "{tag}: {name}: 歯止めがフックの退行を通した: {}",
+                    facts.summary()
+                );
+                // 回収を許す待ちの続き（reap_dropped）も段を返す = assert_gone_or_reap は落ちる
+                assert_eq!(
+                    reap_dropped(&socket, &tmp.0, name),
+                    Err(want),
+                    "{tag}: {name}"
+                );
+            }
+            // 製品の回収を呼んでいない = 死んだまま残り、書き出しも無い
+            for name in names {
+                assert!(
+                    pane_of(name).is_some_and(|p| p.dead),
+                    "{tag}: {name} が回収された（フックの退行を回収で隠した）"
+                );
+                assert!(
+                    take_pane_died_dump(&tmp.0, name).is_none(),
+                    "{tag}: {name} の書き出しがある"
+                );
+            }
+        }
+    }
+
     /// 書き出しが失敗しても `kill-pane` は走る = ペインは閉じる。
     ///
     /// その場で失敗するコマンド（存在しないバッファの `save-buffer`）は同じリストの後ろを
@@ -6692,7 +7010,10 @@ mod pane_died_tests {
     }
 
     /// 同時に死んだ器でも、書き出しの名前（セッション名・行数）と中身が食い違わない。
-    /// `save-buffer` のパスへ書式を直接書くと、別のペインの文脈で展開された（実測）
+    /// `save-buffer` のパスへ書式を直接書くと、別のペインの文脈で展開された（実測）。
+    ///
+    /// 器が複数で同時に死ぬので、tmux が pane-died を捨てる取りこぼし（#2985）が起こりうる。
+    /// その段（HookNotRun）でだけ製品の回収を通し（[`wait_dump_or_reap`]）、回収の書き出しも同じ assert で見る
     #[test]
     #[cfg(unix)]
     fn 実tmux_同時に死んでも名前と中身が食い違わない() {
@@ -6715,9 +7036,9 @@ mod pane_died_tests {
         // 器の外のセッション（`tako-` で始まらない）は書き出さない（kill-pane だけ）
         new_vessel(&socket, &conf, "other", "seq 1 5");
         let dumps: Vec<PaneDiedDump> = (1..=5)
-            .map(|i| wait_dump(&socket, &tmp.0, &format!("tako-m{i}")))
+            .map(|i| wait_dump_or_reap(&socket, &tmp.0, &format!("tako-m{i}")))
             .collect();
-        assert_gone(&socket, &tmp.0, "other", "器の外のセッションが残る");
+        assert_gone_or_reap(&socket, &tmp.0, "other", "器の外のセッションが残る");
         for (i, dump) in (1..=5).zip(dumps) {
             let mut all = dump.history.clone();
             all.extend(dump.screen.iter().cloned());
@@ -6746,7 +7067,11 @@ mod pane_died_tests {
     /// 途中まで）は外から見える。ここでは `tako-split` の書き出しを「履歴の最後の 1 行の
     /// 手前まで → 1 秒あけて → 残りを追記」に分けて、その窓を広げる。書き出しの出現を
     /// 合図に読む修正前の待ち方は書きかけを壊れた書き出しとして消し、追記は末尾だけの
-    /// 新しいファイルになってそれも消し、「書き出しが無い」で落ちた
+    /// 新しいファイルになってそれも消し、「書き出しが無い」で落ちた。
+    ///
+    /// `tako-instant` は `tako-split` のフックの `save-buffer` の待ちの直後に死にうるので、tmux が
+    /// pane-died を捨てる取りこぼし（#2985。12/05 の main の CI で `HookNotRun`）が起こりうる。
+    /// その段でだけ製品の回収を通し（[`wait_dump_or_reap`]）、回収の書き出しも同じ assert で見る
     #[test]
     #[cfg(unix)]
     fn 実tmux_書き出しが分割されて遅れても器が即座に死んでも書き終わってから読む() {
@@ -6789,7 +7114,7 @@ mod pane_died_tests {
         start_server(&socket, &conf);
         new_vessel(&socket, &conf, "tako-split", "seq -f 'S-%g' 1 300");
         new_vessel(&socket, &conf, "tako-instant", "echo I-1");
-        let dump = wait_dump(&socket, &tmp.0, "tako-split");
+        let dump = wait_dump_or_reap(&socket, &tmp.0, "tako-split");
         let mut all = dump.history.clone();
         all.extend(dump.screen.iter().cloned());
         assert_eq!(
@@ -6798,7 +7123,7 @@ mod pane_died_tests {
             "分割された書き出しの全体"
         );
         assert_eq!(dump.history.len(), 300 + 1 - 20, "tako-split の行数");
-        let instant = wait_dump(&socket, &tmp.0, "tako-instant");
+        let instant = wait_dump_or_reap(&socket, &tmp.0, "tako-instant");
         assert_eq!(instant.probe.history, 0, "{:?}", instant.probe);
         assert_eq!(
             numbers(&instant.screen, "I-"),

@@ -27,12 +27,22 @@
 //!    `reap_missed_pane_died(` を persist.log（`diag::persist_log`）を渡して呼ぶ
 //! 5. A/B のゲート（`TAKO_2985_LEGACY`）を読むのは製品コードに 1 か所
 //! 6. 上の検査が、外した注入（各 1 通り以上）を file:line で名指すこと
+//! 7. 実 tmux のテストの側（`mod pane_died_tests`）: 取りこぼしの段で製品の回収を通す待ち
+//!    （`assert_gone_or_reap(` / `wait_dump_or_reap(`）を呼べるのは、器が複数で取りこぼしが起こりうる
+//!    テスト（許可表 [`REAP_IN_TEST_ALLOWED`]）だけ。器が 1 つのテストで呼ぶと、フックの退行を回収で
+//!    隠す。続きの `fn reap_dropped` は製品の回収（`reap_missed_pane_died_at(`）より前に歯止め
+//!    `reap_permitted(` を通し、歯止めは段 `Stall::HookNotRun` とフックが別の器で走った跡
+//!    （`last_hook_name`）を見る。回収を通した回の `TAKO_2985_REAP_IN_TEST:` の行は標準エラーへ直に書く
+//!    （`eprintln!` は通ったテストでは cargo test が捨て、CI のログで頻度を数えられない）
 //!
 //! ## 相方
 //!
 //! 実 tmux の注入 D（`tmux_backend::pane_died_tests::実tmux_pane_diedが捨てられた器はtakoが猶予の後に書き出してから閉じる`）
 //! が、A/B では死んだまま残り・修正後は猶予 + tick の内に書き出してから閉じ・生きている器と猶予の内の器は
 //! 閉じないことを見る。門の字面の番犬は #3002 の `issue3002_pane_died_gate_watchdog.rs`。
+//! 7 の歯止めの中身（段ごと・跡の有無）は単体テスト
+//! `テストが回収を通すのはtmuxがpane_diedを捨てた段で別の器のフックが走った跡があるときだけ` と、
+//! 実 tmux の注入 `実tmux_フックを外す注入は回収を許す待ちでも落ちる`（フックを外す・中身が何もしない）が見る。
 
 use std::path::{Path, PathBuf};
 
@@ -232,6 +242,103 @@ fn tick_offenders(raw: &str) -> Vec<String> {
     out
 }
 
+/// 7 の許可表: 実 tmux のテストのうち、器が複数で同時に死ぬ = 別の器のフックの `save-buffer` の
+/// 待ちの直後に死ぬ器があり、tmux が pane-died を捨てる取りこぼし（#2985）が起こりうるテスト。
+/// 器が 1 つのテストはここへ足さない（フックで消えることを要求する）
+const REAP_IN_TEST_ALLOWED: &[&str] = &[
+    "実tmux_同時に死んでも名前と中身が食い違わない",
+    "実tmux_書き出しが分割されて遅れても器が即座に死んでも書き終わってから読む",
+];
+
+/// 回収を許す待ちの補助（自分の中で呼んでよい）
+const REAP_IN_TEST_HELPERS: &[&str] = &["wait_dump_or_reap"];
+
+/// 7 の本体（tmux_backend.rs のテスト領域）
+fn test_wait_offenders(raw: &str) -> Vec<String> {
+    let src = production_range::code_view::without_comments(&production_range::tests_only(raw));
+    let mut out = Vec::new();
+    // 呼び手: 回収を許す待ちを呼ぶテストは許可表だけ
+    for (at, _) in src.match_indices("_or_reap(") {
+        let line_start = src[..at].rfind('\n').map_or(0, |i| i + 1);
+        if src[line_start..at].contains("fn ") {
+            continue; // 定義の行
+        }
+        let caller = src[..at].rfind("\n    fn ").map(|i| {
+            let name = &src[i + "\n    fn ".len()..];
+            &name[..name.find('(').unwrap_or(0)]
+        });
+        match caller {
+            Some(name)
+                if REAP_IN_TEST_ALLOWED.contains(&name) || REAP_IN_TEST_HELPERS.contains(&name) => {}
+            other => out.push(format!(
+                "{TMUX_BACKEND}:{}（fn {}）: 取りこぼしの段で回収を通す待ち `…_or_reap(` を許可表の外のテストで呼んでいる = 取りこぼしの起こりえない器で、フックの退行を回収で隠す（#2985。器が複数で取りこぼしが起こりうるなら番犬の許可表へ足す）",
+                line_at(&src, at),
+                other.unwrap_or("?")
+            )),
+        }
+    }
+    for name in REAP_IN_TEST_ALLOWED {
+        if !src.contains(&format!("    fn {name}(")) {
+            out.push(format!(
+                "{TMUX_BACKEND}: 許可表のテスト `{name}` が無い（消した / 改名したなら番犬の許可表も追うこと）"
+            ));
+        }
+    }
+    // 続き: 製品の回収より前に歯止めを通す・頻度の行は標準エラーへ直に書く
+    match fn_body(&src, "    fn reap_dropped(") {
+        None => out.push(format!(
+            "{TMUX_BACKEND}: テストの `fn reap_dropped(` が無い（改名したなら番犬も追うこと）"
+        )),
+        Some((s, e)) => {
+            let body = &src[s..e];
+            match (
+                body.find("reap_permitted("),
+                body.find("reap_missed_pane_died_at("),
+            ) {
+                (Some(p), Some(r)) if p < r => {}
+                _ => out.push(format!(
+                    "{TMUX_BACKEND}:{}（fn reap_dropped）: 製品の回収 `reap_missed_pane_died_at(` より前に歯止め `reap_permitted(` を通していない = フックの退行を回収で隠す（#2985）",
+                    line_at(&src, s)
+                )),
+            }
+            let tag = body.find("TAKO_2985_REAP_IN_TEST:");
+            let direct = body.find("std::io::stderr()");
+            if !matches!((tag, direct), (Some(t), Some(d)) if t < d) {
+                out.push(format!(
+                    "{TMUX_BACKEND}:{}（fn reap_dropped）: 回収を通した回の `TAKO_2985_REAP_IN_TEST:` の行を標準エラーへ直に（`std::io::stderr()`）書いていない = 通ったテストでは cargo test が捨て、CI のログで頻度を数えられない",
+                    line_at(&src, s)
+                ));
+            }
+        }
+    }
+    match fn_body(&src, "    fn reap_permitted(") {
+        None => out.push(format!(
+            "{TMUX_BACKEND}: テストの `fn reap_permitted(` が無い（改名したなら番犬も追うこと）"
+        )),
+        Some((s, e)) => {
+            let body = &src[s..e];
+            for (needle, why) in [
+                (
+                    "Stall::HookNotRun",
+                    "段が HookNotRun（tmux が pane-died を捨てた）かを見ていない",
+                ),
+                (
+                    "last_hook_name",
+                    "フックが別の器で走った跡を見ていない = 中身が何もしないフックへの退行を通す",
+                ),
+            ] {
+                if !body.contains(needle) {
+                    out.push(format!(
+                        "{TMUX_BACKEND}:{}（fn reap_permitted）: {why}（#2985 の歯止め）",
+                        line_at(&src, s)
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
 fn product_files() -> Vec<(String, String)> {
     production_range::product_sources()
         .into_iter()
@@ -248,6 +355,12 @@ fn 取りこぼした器の回収は門の直後でだけ閉じ器の一覧に�
     let mut hits = backend_offenders(&read_raw(TMUX_BACKEND));
     hits.extend(listing_offenders(&read_raw(TMUX)));
     hits.extend(tick_offenders(&read_raw(MAIN)));
+    assert!(hits.is_empty(), "{}", hits.join("\n"));
+}
+
+#[test]
+fn テストの回収は取りこぼしの起こりうる器のテストでだけ歯止めの後に通す() {
+    let hits = test_wait_offenders(&read_raw(TMUX_BACKEND));
     assert!(hits.is_empty(), "{}", hits.join("\n"));
 }
 
@@ -359,9 +472,59 @@ fn 外した注入を名指す() {
         "drop(",
         tick_offenders,
     );
+    // 7. 器が 1 つのテストで回収を許す待ちを呼ぶ（名指す行はその呼び出しの行）
+    {
+        let from = "        assert_gone(\n            &socket,\n            &tmp.0,\n            \"tako-alt\",";
+        let to = "        assert_gone_or_reap(\n            &socket,\n            &tmp.0,\n            \"tako-alt\",";
+        assert_named(
+            TMUX_BACKEND,
+            &backend,
+            "器が 1 つのテストで回収を許す待ちを呼ぶ",
+            from,
+            to,
+            test_wait_offenders,
+        );
+        let injected = backend.replacen(from, to, 1);
+        let call_line = injected[..injected.find(to).expect("注入した行")]
+            .matches('\n')
+            .count()
+            + 1;
+        let hits = test_wait_offenders(&injected);
+        assert!(
+            hits.iter().any(|h| h.starts_with(&format!(
+                "{TMUX_BACKEND}:{call_line}（fn 実tmux_altscreenのまま死んでも書き出して閉じる）"
+            ))),
+            "器が 1 つのテストの呼び出しの行（{call_line}）を名指せない: {hits:?}"
+        );
+    }
+    assert_named(
+        TMUX_BACKEND,
+        &backend,
+        "テストの回収の前の歯止めを外す",
+        "        if let Err(why) = reap_permitted(&facts, name) {",
+        "        if let Err(why) = Ok::<(), String>(()) {",
+        test_wait_offenders,
+    );
+    assert_named(
+        TMUX_BACKEND,
+        &backend,
+        "歯止めがフックが別の器で走った跡を見ない",
+        "        let last = facts.last_hook_name.as_str();",
+        "        let last = \"\";",
+        test_wait_offenders,
+    );
+    assert_named(
+        TMUX_BACKEND,
+        &backend,
+        "頻度の行を eprintln（通ったテストでは捨てられる）で書く",
+        "            let _ = std::io::stderr().lock().write_all(line.as_bytes());",
+        "            eprint!(\"{line}\");",
+        test_wait_offenders,
+    );
     // 今の形は名指さない
     let mut hits = backend_offenders(&backend);
     hits.extend(listing_offenders(&tmux));
     hits.extend(tick_offenders(&main));
+    hits.extend(test_wait_offenders(&backend));
     assert!(hits.is_empty(), "今の形を名指した: {hits:?}");
 }
