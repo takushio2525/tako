@@ -44,6 +44,19 @@ pub const MAX_ATTEMPTS: u32 = 3;
 /// 「生成中ではない」ことを文言ではなく**画面が動いていないこと**で確かめる
 pub const STABLE_SECS: i64 = 10;
 
+/// 再開予定を過ぎてから、画面の静止を待つ上限（#2928）。
+///
+/// 画面の指紋は可視行の全部から取るので、上限で止まって入力を待っているだけのペインでも
+/// 時計・残り時間・背景のタスクの経過秒のように**毎 tick 変わる行**が 1 つあれば静止しない。
+/// 待ちに上限が無いと、リセットを過ぎても何時間でも「画面が動いている」のまま止まる
+/// （#2928 の 11/16 の型）。この秒数を過ぎたら、生成中の強いシグナル（中断の案内 =
+/// [`ResumeInput::agent_busy`]）が出ていないことを条件に静止を待たずに動く
+pub const UNSTABLE_TOLERANCE_SECS: i64 = 120;
+
+/// 見回り（GUI の 2 秒 tick の自動復帰の段）が止まっていると読むまでの秒数（#2928）。
+/// tick は 2 秒ごとなので、この長さ走っていなければ止まっている（スリープ・UI の専有・ループの停止）
+pub const PATROL_STALE_SECS: i64 = 30;
+
 /// **日付を持たない**時刻表記から解決したリセット時刻として受け入れる最大の待ち時間。
 /// これを超える値は誤パースとみなして「不明」に落とす（時刻表記は 24 時間で 1 周する）。
 /// 日付つきの表記は別の上限（[`MAX_DATED_WAIT_SECS`]）で受ける（#1096）
@@ -104,6 +117,9 @@ pub struct ResumeInput<'a> {
     pub last_attempt: Option<i64>,
     /// 入力欄に人間の下書きがあるか（`input_status` が user / mixed）
     pub user_draft: bool,
+    /// 生成中の強いシグナル（中断の案内）が画面に出ているか（#2928）。
+    /// 再開予定を過ぎてからだけ見る（それより前は上限の直前の締めのターンが動いていてよい）
+    pub agent_busy: bool,
 }
 
 /// 実際に行う復帰動作
@@ -132,6 +148,11 @@ pub enum HoldReason {
     RetryBackoff,
     /// 試行上限に達した
     AttemptsExhausted,
+    /// 再開予定を過ぎたが、生成中の強いシグナル（中断の案内）が出ている（#2928）
+    AgentBusy,
+    /// 告知が画面から消えたエピソードで、エージェントの入力欄が見えない（#2928。
+    /// シェルへ戻っている・別の画面が出ている = 送ると別のものへ打ち込む）
+    NoInputBox,
 }
 
 impl HoldReason {
@@ -144,7 +165,18 @@ impl HoldReason {
             Self::WaitingForReset => "waiting_for_reset",
             Self::RetryBackoff => "retry_backoff",
             Self::AttemptsExhausted => "attempts_exhausted",
+            Self::AgentBusy => "agent_busy",
+            Self::NoInputBox => "no_input_box",
         }
+    }
+
+    /// 再開予定を過ぎてもこの理由で見送ったら記録に残すか（#2928）。
+    /// リセット待ち・試行の間隔待ちは予定どおりの通過点なので残さない
+    pub fn worth_recording(self) -> bool {
+        !matches!(
+            self,
+            Self::WaitingForReset | Self::RetryBackoff | Self::Disabled | Self::NotLimited
+        )
     }
 }
 
@@ -335,6 +367,71 @@ pub fn legacy_detected_base() -> bool {
 /// 判定順は「安いもの・確実に止めるものから」。無効なペインでは最初の 1 行で抜けるので、
 /// 2 秒 tick に画面走査がぶら下がらない
 pub fn decide(input: &ResumeInput) -> ResumeDecision {
+    decide_in(input, legacy_2928())
+}
+
+/// `TAKO_2928_LEGACY=1` で #2928 前へ戻す（A/B 用）。判断は静止を先に見て上限なく待ち
+/// （[`decide_in`]）、告知が画面から消えた tick でエピソードを記録なしで捨て、見送りを記録しない
+/// （GUI の駆動 `tako-app::limit_autoresume` が同じ値を引く）
+pub fn legacy_2928() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| std::env::var_os("TAKO_2928_LEGACY").is_some())
+}
+
+/// [`decide`] の本体（`legacy` = #2928 前。テストは env に触らない）。
+///
+/// #2928 で変えた順序:
+///
+/// - **再開予定より前はリセット待ちを答える**（旧: 静止を先に見ていたので、上限の直後の
+///   状態照会は `screen_unstable` と読め、待っている理由が分からなかった）
+/// - 再開予定を過ぎて**中断の案内が出ていれば**生成中として待つ（`agent_busy`）
+/// - 静止の待ちは**再開予定 + [`UNSTABLE_TOLERANCE_SECS`] まで**。過ぎたら静止を待たない
+///   （毎 tick 変わる行が 1 つあるだけで永久に待っていた）
+pub fn decide_in(input: &ResumeInput, legacy: bool) -> ResumeDecision {
+    if legacy {
+        return decide_legacy(input);
+    }
+    if !input.enabled {
+        return ResumeDecision::hold(HoldReason::Disabled);
+    }
+    let Some(stop) = input.stop else {
+        return ResumeDecision::hold(HoldReason::NotLimited);
+    };
+    if input.user_draft {
+        return ResumeDecision::hold(HoldReason::UserDraft);
+    }
+    if input.attempts >= MAX_ATTEMPTS {
+        return ResumeDecision::hold(HoldReason::AttemptsExhausted);
+    }
+    let due = resume_due(stop, input.first_seen, input.tracked_since);
+    if input.now < due {
+        return ResumeDecision::wait(HoldReason::WaitingForReset, due - input.now);
+    }
+    if input.agent_busy {
+        return ResumeDecision::hold(HoldReason::AgentBusy);
+    }
+    let stable_for = input.stable_since.map(|since| input.now - since);
+    let settled = stable_for.is_some_and(|s| s >= STABLE_SECS);
+    let tolerance_over = input.now >= due + UNSTABLE_TOLERANCE_SECS;
+    if !settled && !tolerance_over {
+        let left_stable = STABLE_SECS - stable_for.unwrap_or(0);
+        let left_tolerance = due + UNSTABLE_TOLERANCE_SECS - input.now;
+        return ResumeDecision::wait(HoldReason::ScreenUnstable, left_stable.min(left_tolerance));
+    }
+    if let Some(last) = input.last_attempt {
+        let since = input.now - last;
+        if since < RETRY_INTERVAL_SECS {
+            return ResumeDecision::wait(HoldReason::RetryBackoff, RETRY_INTERVAL_SECS - since);
+        }
+    }
+    ResumeDecision::Act(match stop.kind {
+        LimitStopKind::Dialog => ResumeAction::RespondDialog,
+        LimitStopKind::Idle => ResumeAction::Nudge,
+    })
+}
+
+/// #2928 前の判断（A/B の旧アーム。**中身は修正前の `decide` と同じ**）
+fn decide_legacy(input: &ResumeInput) -> ResumeDecision {
     if !input.enabled {
         return ResumeDecision::hold(HoldReason::Disabled);
     }
@@ -1271,6 +1368,13 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+/// 見回りが生きているか（#2928）。最後に走った時刻から [`PATROL_STALE_SECS`] 以内なら生きている。
+/// 一度も走っていない（`None`）は止まっている扱い = 「`mode: auto` と出るのに動いていない」を
+/// 状態照会で読めるようにする
+pub fn patrol_alive(last_run_at: Option<i64>, now: i64) -> bool {
+    last_run_at.is_some_and(|at| now - at <= PATROL_STALE_SECS)
+}
+
 // --- 継続ナッジの文面 ---
 
 /// idle 型（ダイアログ無し）で送る継続ナッジ。
@@ -1316,6 +1420,7 @@ mod tests {
             attempts: 0,
             last_attempt: None,
             user_draft: false,
+            agent_busy: false,
         }
     }
 
@@ -1398,27 +1503,136 @@ mod tests {
 
     #[test]
     fn 画面が動いている間は発動しない() {
+        // 再開予定（リセット 0 + マージン 120）を過ぎて、静止の待ちの上限（#2928）の内側
+        let now = SAFETY_MARGIN_SECS + 10;
         let s = stop(LimitStopKind::Dialog, Some(0));
-        let mut i = input(true, Some(&s), 100_000);
+        let mut i = input(true, Some(&s), now);
         i.stable_since = None;
         assert!(matches!(
-            decide(&i),
+            decide_in(&i, false),
             ResumeDecision::Hold {
                 reason: HoldReason::ScreenUnstable,
                 ..
             }
         ));
         // 静止して間もないときも待つ
-        i.stable_since = Some(100_000 - (STABLE_SECS - 1));
+        i.stable_since = Some(now - (STABLE_SECS - 1));
         assert!(matches!(
-            decide(&i),
+            decide_in(&i, false),
             ResumeDecision::Hold {
                 reason: HoldReason::ScreenUnstable,
                 remaining_secs: 1,
             }
         ));
-        i.stable_since = Some(100_000 - STABLE_SECS);
-        assert!(decide(&i).action().is_some());
+        i.stable_since = Some(now - STABLE_SECS);
+        assert!(decide_in(&i, false).action().is_some());
+    }
+
+    /// #2928: 再開予定より前は「リセット待ち」を答える（旧: 静止を先に見ていたので、上限の直後の
+    /// 状態照会が `screen_unstable` と読め、何を待っているのか分からなかった）
+    #[test]
+    fn issue2928_再開予定より前はリセット待ちを答える() {
+        let s = stop(LimitStopKind::Idle, Some(10_000));
+        let mut i = input(true, Some(&s), 1_000);
+        i.stable_since = Some(1_000);
+        assert!(matches!(
+            decide_in(&i, false),
+            ResumeDecision::Hold {
+                reason: HoldReason::WaitingForReset,
+                ..
+            }
+        ));
+        // 修正前は静止の待ちが先 = 11/16 の状態照会と同じ `screen_unstable`
+        assert!(matches!(
+            decide_in(&i, true),
+            ResumeDecision::Hold {
+                reason: HoldReason::ScreenUnstable,
+                ..
+            }
+        ));
+    }
+
+    /// #2928 の 11/16 の型: リセット後も画面の 1 行が毎 tick 変わり続ける（時計・残り時間・
+    /// 背景のタスクの経過秒）。2 秒 tick を 10 時間ぶん回して、修正後は再開予定 + 猶予で 1 回動き、
+    /// 修正前は 1 回も動かないことを固定する
+    #[test]
+    fn issue2928_画面が動き続けても再開予定と猶予を過ぎたら動く() {
+        let reset = 7_200;
+        let s = stop(LimitStopKind::Idle, Some(reset));
+        let due = reset + SAFETY_MARGIN_SECS;
+        let first_act = |legacy: bool| -> Option<i64> {
+            let mut now = 0;
+            while now <= reset + 10 * 3600 {
+                let mut i = input(true, Some(&s), now);
+                // 毎 tick 指紋が変わる = 静止し始めた時刻が常に「いま」
+                i.stable_since = Some(now);
+                if decide_in(&i, legacy).action().is_some() {
+                    return Some(now);
+                }
+                now += 2;
+            }
+            None
+        };
+        let fixed = first_act(false).expect("修正後は再開予定 + 猶予を過ぎたら動く");
+        assert!(
+            (due + UNSTABLE_TOLERANCE_SECS..due + UNSTABLE_TOLERANCE_SECS + 2).contains(&fixed),
+            "再開予定 {due} + 猶予 {UNSTABLE_TOLERANCE_SECS} の直後に動く: {fixed}"
+        );
+        assert_eq!(
+            first_act(true),
+            None,
+            "修正前（TAKO_2928_LEGACY）は 10 時間たっても screen_unstable のまま 1 回も動かない"
+        );
+    }
+
+    /// #2928: 静止の待ちを打ち切るのは中断の案内が出ていないときだけ（生成中へは打ち込まない）
+    #[test]
+    fn issue2928_中断の案内が出ている間は再開予定を過ぎても動かない() {
+        let s = stop(LimitStopKind::Idle, Some(0));
+        let mut i = input(true, Some(&s), 100_000);
+        i.stable_since = Some(100_000);
+        i.agent_busy = true;
+        assert_eq!(
+            decide_in(&i, false),
+            ResumeDecision::Hold {
+                reason: HoldReason::AgentBusy,
+                remaining_secs: 0,
+            }
+        );
+        i.agent_busy = false;
+        assert_eq!(decide_in(&i, false).action(), Some(ResumeAction::Nudge));
+        // 再開予定より前は busy でもリセット待ち（上限の直前の締めのターンは動いていてよい）
+        let mut early = input(true, Some(&s), 10);
+        early.agent_busy = true;
+        assert!(matches!(
+            decide_in(&early, false),
+            ResumeDecision::Hold {
+                reason: HoldReason::WaitingForReset,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn issue2928_見回りは最後に走ってから一定秒数で止まっていると読む() {
+        assert!(!patrol_alive(None, 1_000), "一度も走っていなければ止まっている");
+        assert!(patrol_alive(Some(1_000 - PATROL_STALE_SECS), 1_000));
+        assert!(!patrol_alive(Some(1_000 - PATROL_STALE_SECS - 1), 1_000));
+    }
+
+    #[test]
+    fn issue2928_予定どおりの待ちは記録しない() {
+        assert!(!HoldReason::WaitingForReset.worth_recording());
+        assert!(!HoldReason::RetryBackoff.worth_recording());
+        for r in [
+            HoldReason::ScreenUnstable,
+            HoldReason::UserDraft,
+            HoldReason::AttemptsExhausted,
+            HoldReason::AgentBusy,
+            HoldReason::NoInputBox,
+        ] {
+            assert!(r.worth_recording(), "{} は記録する", r.as_str());
+        }
     }
 
     #[test]

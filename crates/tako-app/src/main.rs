@@ -2967,6 +2967,8 @@ struct TakoApp {
     limit_resume: limit_autoresume::LimitResumeTrackers,
     /// 上限の告知が画面から消えたのを最初に見た時刻（#1710。ペインの記憶を捨てる猶予）
     limit_seen_absent: limit_autoresume::LimitSeenAbsence,
+    /// 自動復帰の見回りの生死（#2928。最後に段が走った時刻。`supervisor status` / `limit-resume` が読む）
+    limit_patrol: limit_autoresume::LimitPatrol,
     /// 自動復帰の全体の既定（Issue #1945。settings.json の `limit_resume_all`）。
     /// 以後にエージェントになったペインが最初に採る値で、一括ボタンが書く
     limit_resume_all: bool,
@@ -5597,6 +5599,7 @@ impl TakoApp {
             handoff_policy_cache: HashMap::new(),
             limit_resume: HashMap::new(),
             limit_seen_absent: HashMap::new(),
+            limit_patrol: Default::default(),
             limit_resume_all: tako_control::settings::load().limit_resume_all,
             limit_resume_summary: Default::default(),
             pane_resident: HashMap::new(),
@@ -27704,6 +27707,10 @@ impl UiStateHost for TakoApp {
     /// 利用上限後の自動復帰の実行状態（#813）
     fn limit_resume_state(&self, pane: PaneId) -> Option<serde_json::Value> {
         self.limit_resume_state_json(pane)
+    }
+
+    fn limit_resume_patrol(&self) -> Option<serde_json::Value> {
+        Some(self.limit_resume_patrol_json())
     }
 
     fn limit_resume_default(&self) -> bool {
