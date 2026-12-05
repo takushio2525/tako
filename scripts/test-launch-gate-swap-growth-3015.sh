@@ -282,7 +282,8 @@ check "$(case "$BAND" in (*"MB 増加"*) echo 1 ;; (*) echo 0 ;; esac)" "① 帯
 LINE="$(grep "\[launch-gate\] 待ち pane=${P1} " "$TAKO_DATA_DIR/persist.log" 2>/dev/null | tail -1)"
 echo "    persist.log: ${LINE#*] }"
 case "$LINE" in
-  *"理由=swap_growth"*"詳細=swap が"*"秒で 3072 MB 増えた"*) pass "① persist.log の待ちの行に理由のコードと増えた量・秒数" ;;
+  # 2 本目は 1 本目の後ろなので、詳細は「前に並んでいる起動の後（止めている理由）」の形
+  *"理由=swap_growth"*"詳細="*"swap が "*"秒で 3072 MB 増えた"*) pass "① persist.log の待ちの行に理由のコードと増えた量・秒数" ;;
   *) fail "① persist.log の待ちの行に増えた量が無い: $LINE" ;;
 esac
 
@@ -301,7 +302,8 @@ sleep 1
 spawn_json "$R/s3.json" plateau
 P3="$(J get "$R/s3.json" pane_id)"
 check_eq "③ 高止まり（13 GB・平ら）の spawn は待ちにならない" starting "$(J get "$R/s3.json" launch_gate.state)"
-n="$(wait_launches 3 10)"
+# 起こすと決めた後はペインのシェルの立ち上がりと起動コマンドの送達を待つ（判断そのものは上の starting）
+n="$(wait_launches 3 30)"
 check_eq "③ 待たずに起きる" 3 "$n"
 echo "    spawn から起きるまで: $(perl -MTime::HiRes=time -e "printf('%.1fs', time - $T_UP)")"
 "$TAKO_BIN" queue limits --json > "$R/limits.json" 2>/dev/null
