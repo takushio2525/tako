@@ -24,8 +24,8 @@
 #   5. check-health のアカウントごとの項目（mcp.claude.account.acct-a / acct-b）
 #
 # 前提の注意:
-#   - claude 2.1 系は既定で MCP のツールを遅延読み込み（tool search）にし、要求の tools に載せない。偽 API は
-#     tools から tako_show_command を探すので、GUI へ `ENABLE_TOOL_SEARCH=false` を渡して載せる
+#   - claude 2.1 系の既定の MCP ツールの遅延読み込み（tool search）は偽 API の側で吸収する（#2986。本番と同じ
+#     既定の経路のまま測る）。偽 API が claude の形を読めなかった要求は判定の節の fake_api_card_shape_ok で FAIL
 #   - `tako master --tab` の新しいタブは GUI の既定のフォルダ（砂場の HOME）で開く（プロファイルの cwd を渡さない =
 #     #2912 の範囲外）。信頼の確認が出たままだと MCP が起きないので、砂場の HOME も信頼済みにしておく
 #
@@ -41,6 +41,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$REPO_ROOT/scripts/lib/isolated-gui.sh"
 # shellcheck source=lib/tmux-socket.sh
 . "$REPO_ROOT/scripts/lib/tmux-socket.sh"
+# shellcheck source=lib/fake-messages-api.sh
+. "$REPO_ROOT/scripts/lib/fake-messages-api.sh"
 ARMS="${ARMS:-new legacy}"
 SETTLE="${SETTLE:-12}"
 
@@ -290,7 +292,8 @@ measure_master() {
   pane=""
   for i in $(seq 1 40); do
     after="$(cli list | jq -r '[.tabs[].panes[].id | tostring] | sort | .[]')"
-    pane="$(printf '%s\n' "$after" | while read -r p; do case " $before " in *" $p "*) ;; *) echo "$p" ;; esac; done | head -1)"
+    # 前に無かった最初のペイン（bash 3.2 は `$( … )` の中の case の `)` を読み違えるので awk で拾う = #2996）
+    pane="$(printf '%s\n' "$after" | awk -v before=" $before " '!found && $0 != "" && index(before, " " $0 " ") == 0 { print; found = 1 }')"
     [ -n "$pane" ] && break
     sleep 0.5
   done
@@ -334,7 +337,7 @@ run_arm() {
   launch_isolated_gui "$TMP/app.log" "HOME=$GHOME" "CLAUDE_CONFIG_DIR=$CCD0" \
     "ANTHROPIC_BASE_URL=http://127.0.0.1:$API_PORT" "ANTHROPIC_API_KEY=$API_KEY" \
     "DISABLE_AUTOUPDATER=1" "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1" \
-    "ENABLE_TOOL_SEARCH=false" "MCP_LOG=$TMP/mcp.log" "TAKO_PERSIST=0" "SHELL=/bin/zsh" "ISOLATED_GUI_NONE=1" \
+    "MCP_LOG=$TMP/mcp.log" "TAKO_PERSIST=0" "SHELL=/bin/zsh" "ISOLATED_GUI_NONE=1" \
     ${ARM_ENV:+"$ARM_ENV"} "PATH=$CLAUDE_DIR:$(dirname "$NODE"):/opt/homebrew/bin:/usr/bin:/bin" || exit $?
   if ! wait_isolated_gui "$TMP/app.log"; then
     stop_isolated_gui "$ISOLATED_GUI_PID"
@@ -400,6 +403,8 @@ if [[ " $ARMS " == *" new "* && " $ARMS " == *" legacy "* ]]; then
   check "$([ "$(cat "$API_TMP/bridges-new-acct-b.txt")" != "$TAKO_BIN" ] && [ "$(cat "$API_TMP/bridges-legacy-acct-b.txt")" = "$TAKO_BIN" ] && echo 1 || echo 0)" \
     "登録済みのアカウント: 修正後は起動の行の側・修正前は登録の側（この木の tako）のブリッジが起きる"
 fi
+# 「呼べない」が偽 API の読み違い（claude の形の変化）ではないこと（#2986）
+if msg="$(fake_api_card_shape_ok "$API_TMP/fake.log")"; then pass "$msg"; else bad "$msg"; fi
 echo
 echo "PASS=${PASS} FAIL=${FAIL}"
 [ "$FAIL" = 0 ]

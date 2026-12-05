@@ -13,7 +13,9 @@
 # 測るもの（腕ごとに worker を 1 本ずつ spawn し、測り終えたら閉じる = 同時に立つ claude は 1 本）:
 #   - worker の claude の子孫（コマンド名と RSS の合計）
 #   - どの MCP が起動したか（偽 MCP は起動を MCP_LOG へ書く。実物は子孫のコマンド行で見る）
-#   - tako の MCP が使えるか（偽 API が `…tako_show_command` を呼ぶ → 結果が返って CARD-DONE）
+#   - tako の MCP が使えるか（偽 API が `…tako_show_command` を呼ぶ → 結果が返って CARD-DONE）。claude の
+#     既定の遅延読み込み（tool search）は偽 API が吸収し、形を読めなかった要求は最後の
+#     fake_api_card_shape_ok で FAIL にする（#2986）
 #
 # user scope の MCP:
 #   既定        … 起動を記録するだけの偽 MCP（node）を 6 つ。オフラインで決定的
@@ -34,6 +36,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$REPO_ROOT/scripts/lib/isolated-gui.sh"
 # shellcheck source=lib/tmux-socket.sh
 . "$REPO_ROOT/scripts/lib/tmux-socket.sh"
+# shellcheck source=lib/fake-messages-api.sh
+. "$REPO_ROOT/scripts/lib/fake-messages-api.sh"
 ARMS="${ARMS:-before new}"
 REAL_MCP="${REAL_MCP:-}"
 BEFORE_APP="${BEFORE_APP:-/Applications/tako.app/Contents/MacOS}"
@@ -443,5 +447,7 @@ echo
 echo "=== 1 本あたりの常駐（claude と子孫の RSS 合計）==="
 [ -f "$API_TMP/summary.txt" ] && sed 's/^/  /' "$API_TMP/summary.txt"
 echo
+# 「呼べた / 呼べない」が偽 API の読み違い（claude の形の変化）ではないこと（#2986）
+if msg="$(fake_api_card_shape_ok "$API_TMP/fake.log")"; then pass "$msg"; else bad "$msg"; fi
 echo "PASS=${PASS} FAIL=${FAIL}"
 [ "$FAIL" = 0 ]

@@ -4929,6 +4929,36 @@ CI の macOS ランナー（image `macos-26-arm64`）には tmux が無く、実
   ②env の効き目（自分を子の役で起こし直し、必須の env + tmux 無しで落ちる / env 無しなら
   skip で通る / 台帳に名前が載る）③ci.yml の段の順と env・報告スクリプトの 0 件で落ちる形
 
+## 偽 Messages API のカードの判定は claude の遅延読み込みの既定のまま測る（Issue #2986）
+
+実物の claude を偽の Messages API（`scripts/lib/fake-messages-api.mjs`）へ向けて「tako の MCP が使えるか」を
+測る実経路スクリプトは、「Show this card: {JSON}」→ 偽 API が `…tako_show_command` を呼ぶ → `CARD-DONE` で
+判定する。claude 2.1 系（2.1.323 で実測）は**既定で MCP のツールを遅延読み込み（tool search）にし、要求の
+`tools` に載せない**。#2986 の前の偽 API は `tools` だけを見ていたので、tako の MCP が繋がっていても
+「呼べない」と判定し、修正後の腕は偽の赤・修正前の腕（呼べないはず）は偽の緑になっていた。
+
+- **偽 API の側で吸収する**（本番の既定の経路のまま測る）。実測した形（`claude -p`・tako を名乗る偽 MCP 1 本）:
+  1 回目の `tools` は `ToolSearch` と `DeferredToolPlaceholder`（`defer_loading: true`）だけで、MCP のツール名は
+  role `system` の発話の「The following deferred tools are now available via ToolSearch.」に続く 1 行 1 名の
+  一覧にだけ出る → 偽 API は一覧にだけ在れば `ToolSearch` を `select:<名前>` で呼ぶ → claude は
+  `tool_result` に `tool_reference` を返し、次の要求の `tools` にそのツール（`defer_loading: true`）が載る →
+  偽 API が呼ぶ → `CARD-DONE`。`ENABLE_TOOL_SEARCH=false` の claude は 1 回目から `tools` に載る（同じ判定で通る）
+- **スクリプトで `ENABLE_TOOL_SEARCH` を切らない**（#2912 の個別の回避は寄せた）。切ると「一覧に載るか・
+  ToolSearch で読み込めるか・読み込んだツールに権限の許可が効くか」という本番の経路を測れない
+- **形を読めなかったら「呼べない」と分ける**: 偽 API は claude の形が変わった要求（遅延読み込みが効いているのに
+  一覧の見出しか `ToolSearch` が無い・読み込ませても `tools` に載らない）の FAKE_LOG の `card_route` を
+  `shape_unknown` にして `CARD-SHAPE-UNKNOWN` と答える。画面の上では「呼べない」と見分けがつかないので、
+  カードを判定に使うスクリプトは `scripts/lib/fake-messages-api.sh` を source し、判定の節で
+  `if msg="$(fake_api_card_shape_ok "$FAKE_LOG")"; then pass "$msg"; else fail "$msg"; fi` を通す
+  （経路の内訳 `direct / search / tool_search / unavailable / shape_unknown` も 1 行で出る）
+- **claude を上げたらまず `bash scripts/test-fake-api-tool-search-2986.sh` を回す**（GUI も tako も要らない・数秒。
+  既定 / `ENABLE_TOOL_SEARCH=false` × tako の MCP あり / なしの 4 腕で経路と `CARD-DONE` を見る）
+- codex の偽 Responses API（`fake-responses-api.mjs`）は別物（codex 0.154.0 は MCP のツールを `tools` の
+  namespace で直に渡す = 遅延読み込みが無い）
+- 番犬は `crates/tako-control/tests/issue2986_fake_api_tool_search_watchdog.rs`: ①実測の形の要求を偽 API へ直に
+  送って経路を固定（既定 / 切った形 / MCP なし / 形の変化 4 通り）②共通の口の振る舞い ③カードを判定に使うのに
+  `fake_api_card_shape_ok` を通らない `.sh` と、`ENABLE_TOOL_SEARCH` を書いた `.sh` を `file:line` で名指す
+
 ## 新しい worktree は PWA のビルドから始まる（Issue #1309 / #574）
 
 `git worktree add` 直後のツリーには `web/tako-remote/dist/` が無い（`.gitignore` 対象）。

@@ -44,6 +44,8 @@ export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$REPO_ROOT/scripts/lib/queue.sh" # run_heavy = 重い処理を順番待ちへ（#1994）
+# shellcheck source=lib/fake-messages-api.sh
+. "$REPO_ROOT/scripts/lib/fake-messages-api.sh" # fake_api_card_shape_ok = カードの判定の前提（#2986）
 ONLY="${ONLY:-}"
 PASS=0
 FAIL=0
@@ -663,6 +665,8 @@ if want show || want keys || want mainscreen || want stop || want place || want 
 fi
 want visual && phase_visual
 
+# 「カードが出ない」が偽 API の読み違い（claude の MCP ツールの読み込みの形の変化）ではないこと（#2986）
+if msg="$(fake_api_card_shape_ok "$FAKE_LOG")"; then pass "$msg"; else fail "$msg"; fi
 REAL_AFTER="$(snap_real)"
 check_eq "本物の ~/.claude*/skills・plugins は前後で同じ（${REAL_BEFORE}）" "$REAL_BEFORE" "$REAL_AFTER"
 check_eq "本物のクリップボードは前後で同じ（中身は読まずハッシュだけ）" "$CLIP_BEFORE" "$(snap_clipboard)"
