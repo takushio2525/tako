@@ -30259,6 +30259,10 @@ impl SystemHost for TakoApp {
     fn update_status(&self) -> serde_json::Value {
         update_checker::update_status_json()
     }
+    /// #3018: IPC / MCP の status は background で答える（brew の子を UI スレッドで待たない。同期の腕と 1 実装）
+    fn update_status_job(&self) -> Option<tako_control::UpdateQueryJob> {
+        Some(Box::new(update_checker::update_status_json))
+    }
     fn open_update_window(&mut self) {
         self.pending_update_open = true;
     }
@@ -30295,61 +30299,14 @@ impl SystemHost for TakoApp {
         };
     }
     fn update_check(&self, channel: Option<&str>) -> serde_json::Value {
-        let ch = channel.and_then(|s| s.parse::<update_checker::Channel>().ok());
-        let format_info = |info: &update_checker::UpdateInfo| {
-            serde_json::json!({
-                "version": info.version,
-                "channel": info.channel.label(),
-                "download_url": info.download_url,
-                // 自分の環境向けにどの配布物を掴んだか（#595）
-                "asset_name": info.asset_name,
-            })
-        };
-        match ch {
-            Some(specific) => match update_checker::check_channel(specific) {
-                Ok(Some(info)) => {
-                    let mut j = format_info(&info);
-                    j["available"] = serde_json::json!(true);
-                    j
-                }
-                Ok(None) => serde_json::json!({ "available": false, "channel": specific.label() }),
-                Err(e) => {
-                    // `error` と `error_message` は同じ表示言語で組む（読むのは 1 回。#608 / #2365）
-                    let lang = tako_core::i18n::lang();
-                    let mut json = serde_json::json!({
-                        "available": false,
-                        "channel": specific.label(),
-                        "error": e.to_json_in(lang),
-                    });
-                    json["error_message"] = serde_json::Value::String(e.text_in(lang));
-                    json
-                }
-            },
-            None => match update_checker::check_all_channels() {
-                Ok(updates) => {
-                    let mut json = serde_json::json!({ "available": updates.stable.is_some() || updates.test.is_some() });
-                    if let Some(ref s) = updates.stable {
-                        json["stable"] = format_info(s);
-                    }
-                    if let Some(ref t) = updates.test {
-                        json["test"] = format_info(t);
-                    }
-                    if let Some(ref note) = updates.rate_limit_note {
-                        json["rate_limit_note"] = serde_json::Value::String(note.clone());
-                    }
-                    json
-                }
-                Err(e) => {
-                    let lang = tako_core::i18n::lang();
-                    let mut json = serde_json::json!({
-                        "available": false,
-                        "error": e.to_json_in(lang),
-                    });
-                    json["error_message"] = serde_json::Value::String(e.text_in(lang));
-                    json
-                }
-            },
-        }
+        update_checker::update_check_json(channel)
+    }
+    /// #3018: IPC / MCP の check は background で答える（`gh auth token` と GitHub API を UI スレッドで待たない）
+    fn update_check_job(&self, channel: Option<&str>) -> Option<tako_control::UpdateQueryJob> {
+        let channel = channel.map(str::to_string);
+        Some(Box::new(move || {
+            update_checker::update_check_json(channel.as_deref())
+        }))
     }
     fn update_apply(&mut self, channel: Option<&str>) -> Result<serde_json::Value, String> {
         // 断り（チャンネル・確認の失敗・新しい版が無い）は枠と中身を同じ表示言語で組む（#2365）

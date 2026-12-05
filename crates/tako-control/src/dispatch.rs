@@ -7066,6 +7066,17 @@ pub enum OffloadJob {
     /// リモートの daemon の状態（#2630。host が渡した [`crate::host::RemoteStatusJob`]）。稼働中は 2 系統の同居の
     /// 調査で tailscale の CLI を最大 3 本起こすので、UI スレッドで待たない。workspace に触らないので background から応答する
     RemoteStatus(crate::host::RemoteStatusJob),
+    /// アプリ内更新の状態（`tako update` の既定 = status。#3018。host が渡した [`crate::host::UpdateQueryJob`]）。
+    /// 配布系統の判別が Caskroom の外の install なら `brew --version` / `brew list --cask` を待つので、UI スレッドで
+    /// 待たない（本番の `dispatch:Update` 581〜903ms）。`window_open`（更新画面が開いているか）は UI の状態なので
+    /// 準備の段で写す。workspace に触らないので background から応答する
+    UpdateStatus {
+        job: crate::host::UpdateQueryJob,
+        window_open: bool,
+    },
+    /// 更新の確認（`tako update check`。#3018）。`gh auth token` と GitHub API の GET を UI スレッドで待たない。
+    /// workspace に触らないので background から応答する
+    UpdateCheck(crate::host::UpdateQueryJob),
     /// 選択肢ダイアログへの応答（#2639）。届き方（[`crate::reach::DialogAccess`]）は UI スレッドで解決し、
     /// 応答の手順（[`respond_via`]）は番号キー / Enter の後に 400ms ずつの固定の待ちを挟むので background で回す
     /// （本番の `dispatch:OrchestratorRespond` 401〜414ms）。画面のグリッドは PTY の I/O スレッドが更新するので
@@ -8162,6 +8173,25 @@ pub fn prepare_offload(
         Request::RemoteStatus if !crate::remote::stop_status_offload_legacy() => host
             .remote_status_job()
             .map(|job| Ok(OffloadJob::RemoteStatus(job))),
+        // #3018: アプリ内更新の状態（brew の子 2 本 × 判別）と確認（`gh auth token` + GitHub API）を UI スレッドで
+        // 待たない。適用（apply / apply-zip / repair）と画面・通知カードの操作は同期の腕のまま（適用系は
+        // #3023）。仕事を渡さない host（テスト等）と A/B の `TAKO_3018_LEGACY=1` は同期の腕
+        Request::Update { action, channel }
+            if !issue3018_legacy()
+                && matches!(action.as_deref().unwrap_or("status"), "status" | "check") =>
+        {
+            if action.as_deref() == Some("check") {
+                host.update_check_job(channel.as_deref())
+                    .map(|job| Ok(OffloadJob::UpdateCheck(job)))
+            } else {
+                host.update_status_job().map(|job| {
+                    Ok(OffloadJob::UpdateStatus {
+                        job,
+                        window_open: host.update_window_open(),
+                    })
+                })
+            }
+        }
         // #2639: ダイアログへの応答は番号キー / Enter の後に 400ms ずつ待つので、UI スレッドでは届き方の
         // 解決（同期の腕と同じ `respond_access`。届かない断りもここで同じ形に返る）だけを行い、応答の手順は
         // background で回す。A/B の `TAKO_2639_LEGACY=1` は同期の腕
@@ -8362,6 +8392,26 @@ fn setup_deps_reply(request: &Request) -> Result<Value, DispatchError> {
         }
         .invalid()),
     }
+}
+
+/// #3018 の A/B の env（`1` = 修正前と同じく `tako update`（status / check）を UI スレッドの同期の腕で答え、
+/// GUI の更新確認が `brew` / `gh` を素の名前・上限なしで待ち、GitHub API の GET も上限なしで待つ）
+pub const ISSUE3018_LEGACY_ENV: &str = "TAKO_3018_LEGACY";
+
+/// #3018 の A/B が立っているか（**門はここ 1 か所**。tako-app の更新確認の上限と絶対パスもここを見る）。
+/// 要求のたびに読む（テストが `run_alone!` の子で切り替えられるよう、値を覚えない）
+pub fn issue3018_legacy() -> bool {
+    matches!(
+        std::env::var(ISSUE3018_LEGACY_ENV).ok().as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// `tako update`（status）の応答（同期の腕と background の腕 = [`OffloadJob::UpdateStatus`] が通る 1 実装。#3018）。
+/// `window_open` は専用画面が開いているか（#616。設定画面の status と同じ役割）
+fn update_status_reply(mut status: Value, window_open: bool) -> Value {
+    status["window_open"] = json!(window_open);
+    status
 }
 
 /// #2956 の A/B の env（`1` = 修正前と同じく `SetupBootstrap` / `SetupModels` を UI スレッドの同期の腕で答える）
@@ -8988,6 +9038,11 @@ impl OffloadJob {
             }
             .map_err(DispatchError::Operation),
             OffloadJob::RemoteStatus(job) => Ok(job()),
+            // #3018: 同期の腕（`Request::Update` の status / check）と同じ応答
+            OffloadJob::UpdateStatus { job, window_open } => {
+                Ok(update_status_reply(job(), window_open))
+            }
+            OffloadJob::UpdateCheck(job) => Ok(job()),
             // #2639: 同期の腕（`dispatch_orchestrator_respond`）と同じ手順・同じ応答・同じ監査記録。
             // UI スレッドで 1 本ずつ走っていた順序を錠で保つ（同じダイアログへ重なった 2 本の応答で
             // キーが混ざらない。後の 1 本は解消した画面を読み直して断る）
@@ -13787,11 +13842,11 @@ fn dispatch_inner(
             let action = action.as_deref().unwrap_or("status");
             let ch = channel.as_deref();
             match action {
+                // #3018: ここへ来るのは仕事を渡さない host・`TAKO_OFFLOAD=0`・A/B の `TAKO_3018_LEGACY=1`
+                // （GUI の IPC の受け口は `prepare_offload` → `OffloadJob::UpdateStatus` / `UpdateCheck`）
                 "status" => {
-                    let mut json = host.update_status();
-                    // #616: 専用画面が開いているか（設定画面の status と同じ役割）
-                    json["window_open"] = json!(host.update_window_open());
-                    Ok(json)
+                    let status = host.update_status();
+                    Ok(update_status_reply(status, host.update_window_open()))
                 }
                 "check" => Ok(host.update_check(ch)),
                 "apply" => host.update_apply(ch).map_err(DispatchError::Operation),
@@ -32340,6 +32395,13 @@ mod tests {
         remote_status_reply: Option<Value>,
         /// #2630: 同期の腕（`remote_status`）が呼ばれた回数
         remote_status_sync_calls: std::cell::Cell<usize>,
+        /// #3018: `update_status_job` / `update_check_job` が渡す仕事の答え（既定 None = 仕事を渡さない host =
+        /// 同期の腕）。同期の腕（`update_status` / `update_check`）も同じ答えを返す（check は `channel` を足す）
+        update_reply: Option<Value>,
+        /// #3018: 同期の腕（`update_status` / `update_check`）が呼ばれた回数
+        update_sync_calls: std::cell::Cell<usize>,
+        /// #3018: 更新画面が開いているか（`window_open`）
+        update_window_open: bool,
     }
 
     /// #1908: ファイルツリーの代役（見えている行・選択・開閉の記録）
@@ -32462,6 +32524,9 @@ mod tests {
                 remote_stop_sync_calls: 0,
                 remote_status_reply: None,
                 remote_status_sync_calls: std::cell::Cell::new(0),
+                update_reply: None,
+                update_sync_calls: std::cell::Cell::new(0),
+                update_window_open: false,
             }
         }
 
@@ -33611,7 +33676,41 @@ mod tests {
             Some(Box::new(move || reply))
         }
     }
+    /// #3018: 確認の答え（チャンネルを足す = 仕事と同期の腕に同じチャンネルが渡ったかを見る）
+    fn issue3018_check_reply(reply: Value, channel: Option<&str>) -> Value {
+        let mut reply = reply;
+        reply["checked_channel"] = json!(channel);
+        reply
+    }
     impl SystemHost for MockHost {
+        fn update_status(&self) -> Value {
+            self.update_sync_calls.set(self.update_sync_calls.get() + 1);
+            self.update_reply
+                .clone()
+                .unwrap_or_else(|| json!({ "current_version": "unknown" }))
+        }
+        fn update_status_job(&self) -> Option<crate::host::UpdateQueryJob> {
+            let reply = self.update_reply.clone()?;
+            Some(Box::new(move || reply))
+        }
+        fn update_check(&self, channel: Option<&str>) -> Value {
+            self.update_sync_calls.set(self.update_sync_calls.get() + 1);
+            let reply = self
+                .update_reply
+                .clone()
+                .unwrap_or_else(|| json!({ "available": false }));
+            issue3018_check_reply(reply, channel)
+        }
+        fn update_check_job(&self, channel: Option<&str>) -> Option<crate::host::UpdateQueryJob> {
+            let reply = self.update_reply.clone()?;
+            let channel = channel.map(str::to_string);
+            Some(Box::new(move || {
+                issue3018_check_reply(reply, channel.as_deref())
+            }))
+        }
+        fn update_window_open(&self) -> bool {
+            self.update_window_open
+        }
         fn resolve_stale_pane(&self, stale: PaneId) -> Option<PaneId> {
             self.stale_pane_map.get(&stale).copied()
         }
@@ -60866,6 +60965,118 @@ tako | pane 2 [ compact ]       [-]
             host.remote_stop_sync_calls, 0,
             "force が host の停止を通った"
         );
+    }
+
+    /// #3018: `tako update` の status / check は host が仕事を渡せば background へ出し、応答は同期の腕と同じ
+    /// （`window_open` は準備の段で写した UI の状態）。適用・画面の操作と、仕事を渡さない host は同期の腕のまま
+    #[test]
+    fn issue3018_updateのstatusとcheckは仕事を渡すhostだけbackgroundへ出る() {
+        let update = |action: Option<&str>, channel: Option<&str>| Request::Update {
+            action: action.map(str::to_string),
+            channel: channel.map(str::to_string),
+        };
+        let reply_of = |job: OffloadJob| match job.run_staged() {
+            OffloadOutcome::Reply(r) => r.unwrap(),
+            OffloadOutcome::OnUi(_) => panic!("Update の続きを UI スレッドへ戻している"),
+        };
+
+        // 仕事を渡さない host: ジョブにしない = 同期の腕
+        let mut host = MockHost::new();
+        for (action, channel) in [(None, None), (Some("status"), None), (Some("check"), None)] {
+            assert!(prepare_offload(&mut host, &update(action, channel)).is_none());
+        }
+
+        // 仕事を渡す host
+        host.update_reply = Some(json!({ "current_version": "0.8.43", "install_method": "zip" }));
+        host.update_window_open = true;
+        for action in [None, Some("status")] {
+            let job = match prepare_offload(&mut host, &update(action, None)) {
+                Some(Ok(job @ OffloadJob::UpdateStatus { .. })) => job,
+                _ => panic!("status（{action:?}）が background のジョブにならない"),
+            };
+            assert_eq!(host.update_sync_calls.get(), 0, "準備で照会しない");
+            let offloaded = reply_of(job);
+            assert_eq!(
+                offloaded,
+                json!({ "current_version": "0.8.43", "install_method": "zip", "window_open": true })
+            );
+            // 同期の腕と同じ応答
+            assert_eq!(
+                dispatch(&mut host, update(action, None), PaneOrigin::Cli).unwrap(),
+                offloaded
+            );
+            host.update_sync_calls.set(0);
+        }
+        for channel in [None, Some("stable"), Some("test")] {
+            let job = match prepare_offload(&mut host, &update(Some("check"), channel)) {
+                Some(Ok(job @ OffloadJob::UpdateCheck(_))) => job,
+                _ => panic!("check（{channel:?}）が background のジョブにならない"),
+            };
+            assert_eq!(host.update_sync_calls.get(), 0, "準備で確認しない");
+            let offloaded = reply_of(job);
+            assert_eq!(offloaded["checked_channel"], json!(channel));
+            assert_eq!(
+                dispatch(&mut host, update(Some("check"), channel), PaneOrigin::Cli).unwrap(),
+                offloaded
+            );
+            host.update_sync_calls.set(0);
+        }
+        // 適用・修復・画面と通知カードの操作は出さない（#3018 の範囲外 = 同期の腕のまま）
+        for action in [
+            "apply",
+            "apply-zip",
+            "repair",
+            "open",
+            "card",
+            "card-dismiss",
+            "card-show",
+            "no-such",
+        ] {
+            assert!(
+                prepare_offload(&mut host, &update(Some(action), None)).is_none(),
+                "{action} を background へ出している"
+            );
+        }
+    }
+
+    /// #3018 の A/B: `TAKO_3018_LEGACY=1` は修正前と同じく同期の腕（UI スレッドで待つ）
+    #[test]
+    fn issue3018_legacyはupdateを同期の腕で答える() {
+        // env を書き換えるので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(issue3018_legacyはupdateを同期の腕で答える) {
+            return;
+        }
+        let mut host = MockHost::new();
+        host.update_reply = Some(json!({ "available": false }));
+        let check = Request::Update {
+            action: Some("check".into()),
+            channel: None,
+        };
+        let status = Request::Update {
+            action: None,
+            channel: None,
+        };
+        assert!(prepare_offload(&mut host, &check).is_some());
+        assert!(prepare_offload(&mut host, &status).is_some());
+        std::env::set_var(ISSUE3018_LEGACY_ENV, "1");
+        assert!(issue3018_legacy());
+        assert!(
+            prepare_offload(&mut host, &check).is_none(),
+            "A/B なのに check を background へ出している"
+        );
+        assert!(
+            prepare_offload(&mut host, &status).is_none(),
+            "A/B なのに status を background へ出している"
+        );
+        assert_eq!(
+            dispatch(&mut host, check, PaneOrigin::Cli).unwrap(),
+            json!({ "available": false, "checked_channel": null })
+        );
+        assert_eq!(
+            dispatch(&mut host, status, PaneOrigin::Cli).unwrap(),
+            json!({ "available": false, "window_open": false })
+        );
+        assert_eq!(host.update_sync_calls.get(), 2);
     }
 
     /// #2630 の A/B: `TAKO_2630_LEGACY=1` は修正前と同じく同期の腕（UI スレッドで待つ）。
