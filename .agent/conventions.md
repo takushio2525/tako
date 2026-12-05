@@ -1445,8 +1445,12 @@ AppleSystemPolicy が読めずに 1 本ずつ拒否する。記録されるパ�
     素の名前のまま試すのは引けないことが「PATH に無い」を意味しないとき（Windows・A/B）だけ
     （`tailscale::try_unresolved_bare`）。起こさなかった素の名前も、動く候補が無ければ最後にログインシェルで
     引き直す（#1816 の段は変わらない）。PATH の相対エントリ・空エントリにだけ在る CLI は試さない
-  - 縛らない口: ユーザー操作で 1 回（`open` / `osascript` / Code Runner / LSP の起動）・1 日 1 回
-    （アプリ内更新の `brew`）・オプトインの送信（telemetry の `hostname` 等）・macOS で届かない落ち先
+  - **アプリ内更新の `brew` / `gh`**（#3018）: 1 日 1 回と見ていたが、本番では 6 時間おきに `tako update` が
+    叩かれていた。いまは `update_checker::update_cli` が `find_in_process_path` で引いた絶対パスを
+    上限つきの門番（`agent_probe::output_within`・10 秒）で待ち（PATH に無ければ起こさない）、適用・修復の
+    `brew` も `resolve_for_spawn` で起こす。素の名前は A/B（`TAKO_3018_LEGACY=1`）の腕（`*_legacy`）だけ
+    （番犬 `crates/tako-control/tests/issue3018_update_offload_watchdog.rs`）
+  - 縛らない口: ユーザー操作で 1 回（`open` / `osascript` / Code Runner / LSP の起動）・オプトインの送信（telemetry の `hostname` 等）・macOS で届かない落ち先
     （`agents` の `ps` は libproc が先に答える）・既に絶対パスかログインシェルで引く口（claude・ssh・
     ffmpeg・`/bin/ps`・`/usr/bin/ditto`）。ログインシェルで引く口を周期の経路から呼ぶなら、答え（絶対パス）を
     覚えて毎回ログインシェルを起こさない（claude = #1968 の `stale_binary::WHICH_MEMO`・ssh / sftp = #2980 の
@@ -5597,7 +5601,7 @@ OS で分岐すると「macOS だけ通る道」が増えて、この等価性�
   `HISTFILE=${ZDOTDIR:-$HOME}/.zsh_history` を**無条件で代入**する。rc の後に必ず走る
   precmd で当て直す（`shell-integration/zshenv.zsh` の `TAKO_VERIFY_HISTFILE`）
 - **テストプロセスから外部コマンドを起こさない**（#944 の `claude agents --json` と同型）。
-  `update_checker::detect_install_method_full()` の `brew` は空 HOME の実測で
+  `update_checker::detect_install_method_full()`（本体は #3018 から `detect_install_method_probed`）の `brew` は空 HOME の実測で
   `~/Library/Caches/Homebrew` に 698 ファイル作っていた
 - **器を直に起こす e2e は検証用の env を自分で持ち込む**（`tmux -L … new-session` を
   `Command::new` で叩く形）。tako の spawn 経路を通らないので自動では届かない

@@ -45,13 +45,10 @@ const ALLOWED_LAUNCH: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/tako-app/src/update_checker.rs",
-        "is_brew_available",
-        "tako 自身が cask で入っているかの判定（#50）。依存ツールの導入ではない",
-    ),
-    (
-        "crates/tako-app/src/update_checker.rs",
-        "is_brew_cask_registered",
-        "同上（台帳に tako の cask が載っているかの判定）",
+        "brew_answer_legacy",
+        "tako 自身が cask で入っているか・台帳に載っているかの判定（#50）の修正前の形。\
+         #3018 の A/B（`TAKO_3018_LEGACY=1`）の腕だけが呼ぶ（既定の経路は PATH で引いた絶対パスを\
+         上限つきで問い合わせる）。依存ツールの導入ではない",
     ),
     (
         "crates/tako-app/src/update_checker.rs",

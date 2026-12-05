@@ -1535,6 +1535,9 @@ pub trait RemoteHost {
 // SystemHost — 更新 / 診断 / ペインログ（11 メソッド）
 // ---------------------------------------------------------------------------
 
+/// `tako update`（status / check）の本体を UI スレッドの外で走らせる 1 回きりの仕事（#3018）
+pub type UpdateQueryJob = Box<dyn FnOnce() -> Value + Send>;
+
 pub trait SystemHost {
     /// セカンダリモード（Issue #113: 多重起動の後発。復元・layout 書き込み・persist 切替が
     /// 無効化されている）か。診断用に `tako persist` / MCP の応答へ含める
@@ -1586,10 +1589,25 @@ pub trait SystemHost {
             "duplicate_cli": [],
         })
     }
+    /// `update_status` と同じ照会を background で走らせるための仕事（#3018）。
+    ///
+    /// 配布系統の判別は Caskroom の外の install なら `brew --version` / `brew list --cask` を起こして待つ。
+    /// UI スレッドで待つとその間 GUI が止まる（本番の `dispatch:Update` 581〜903ms）。IPC の受け口は
+    /// `prepare_offload` でこれを background へ出す。`None`（既定）= 同期の腕（`update_status`）で答える
+    fn update_status_job(&self) -> Option<UpdateQueryJob> {
+        None
+    }
     /// 更新チェック（#403）。channel で指定したチャンネルの最新版の有無を返す。
     /// None なら全チャンネル同時チェック
     fn update_check(&self, _channel: Option<&str>) -> Value {
         serde_json::json!({ "available": false })
+    }
+    /// `update_check` と同じ照会を background で走らせるための仕事（#3018）。
+    ///
+    /// `gh auth token` と GitHub API の GET を待つ。扱いは [`Self::update_status_job`] と同じ
+    /// （`None` = 同期の腕 `update_check` で答える）
+    fn update_check_job(&self, _channel: Option<&str>) -> Option<UpdateQueryJob> {
+        None
     }
     /// 更新の実行（#403）。channel で対象チャンネルを指定（既定 stable）。
     /// UI 層は更新完了後に自動再起動する（dispatch は再起動しない）

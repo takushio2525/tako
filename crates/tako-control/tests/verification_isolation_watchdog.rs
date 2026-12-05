@@ -118,9 +118,11 @@ fn 設定の書き先は実行時判定で隔離される() {
 fn 配布系統の判別はテストプロセスで外部コマンドを起こさない() {
     let rel = "crates/tako-app/src/update_checker.rs";
     let text = read_code(rel);
-    let body = fn_body(&text, "detect_install_method_full").expect("判別関数が見つからない");
+    // 判別の本体は #3018 で `detect_install_method_probed`（brew の打ち切りの理由も返す）へ移った。
+    // `detect_install_method_full` はその答えの `method` を返すだけ
+    let body = fn_body(&text, "detect_install_method_probed").expect("判別関数が見つからない");
     let guard = body.find("is_test_process").unwrap_or_else(|| {
-        panic!("{rel}: detect_install_method_full にテストプロセスの門番が無い（#1253）")
+        panic!("{rel}: detect_install_method_probed にテストプロセスの門番が無い（#1253）")
     });
     let probe = body.find("is_brew_available").unwrap_or_else(|| {
         panic!("{rel}: brew の実行が見当たらない（実装が変わったら番犬も直す）")
