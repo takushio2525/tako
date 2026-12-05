@@ -285,30 +285,37 @@ fn macosの実体はnsworkspaceで子のopen_rはabの腕だけ() {
     );
 }
 
-/// ⑤ `finder_reveal` は Finder へ前面を譲ってから NSWorkspace を呼び、記録の口は AppKit を呼ぶ前に戻る
+/// ⑤ `finder_reveal` は Finder へ前面を譲ってから NSWorkspace を呼び、記録の口は AppKit を呼ぶ前に戻る。
+/// AppKit を呼ぶ段は #3014 で `reveal` から `perform`（main queue へ後送りされる段）へ移った。
+/// #3014 の注入の偽物（`fake_activate`）も記録の口と同じく AppKit の前に戻る
 #[test]
 fn nsworkspaceの前に前面を譲り記録の口はappkitを呼ばない() {
     let src = code_only(&read("crates/tako-control/src/platform/finder_reveal.rs"));
     // 最上位の関数なので本体は次の桁 0 の `}` まで
     let body = src
-        .split_once("pub(crate) fn reveal(")
+        .split_once("\nfn perform(")
         .map(|(_, rest)| &rest[..rest.find("\n}\n").unwrap_or(rest.len())])
-        .expect("`finder_reveal::reveal` が見つからない（#2247。名前を変えたらこの番犬も直す）");
+        .expect("`finder_reveal::perform` が見つからない（#2247 / #3014。名前を変えたらこの番犬も直す）");
     let at = |needle: &str| {
         body.find(needle).unwrap_or_else(|| {
-            panic!("`finder_reveal::reveal` に {needle} が無い（#2247）:\n{body}")
+            panic!("`finder_reveal::perform` に {needle} が無い（#2247）:\n{body}")
         })
     };
+    let fake = at("fake_activate(");
     let record = at("write_record(");
     let yielded = at("c\"yieldActivationToApplicationWithBundleIdentifier:\",\n");
     let activate = at("c\"activateFileViewerSelectingURLs:\"");
     assert!(
-        record < yielded && yielded < activate,
-        "順番が「記録の口で戻る → Finder へ前面を譲る → NSWorkspace」になっていない（#2247）。\
-         記録の口より後で AppKit を呼ぶと検証で本物の Finder が出る・譲る前に頼むと前に出られない:\n{body}"
+        fake < yielded && record < yielded && yielded < activate,
+        "順番が「記録の口・偽物で戻る → Finder へ前面を譲る → NSWorkspace」になっていない（#2247 / #3014）。\
+         記録の口・偽物より後で AppKit を呼ぶと検証で本物の Finder が出る・譲る前に頼むと前に出られない:\n{body}"
     );
     assert!(
         body[..record].trim_end().ends_with("return"),
         "記録の口が戻らずに先へ進む（#2247。検証で本物の Finder が出る）:\n{body}"
+    );
+    assert!(
+        body[..fake].trim_end().ends_with("return"),
+        "#3014 の偽物が戻らずに先へ進む（検証で本物の Finder が出る）:\n{body}"
     );
 }
