@@ -53,6 +53,8 @@ use serde_json::{json, Value};
 use tako_core::test_residue::ScratchDir;
 
 const API_REL: &str = "scripts/lib/fake-messages-api.mjs";
+/// 共通の口（bash で走らせる 5 だけが使う = unix 限定）
+#[cfg(unix)]
 const LIB_REL: &str = "scripts/lib/fake-messages-api.sh";
 
 /// claude 2.1.323 の遅延読み込みの一覧の見出し（実測の全文。偽 API が探すのは先頭の 1 文）
