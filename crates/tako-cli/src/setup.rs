@@ -4172,8 +4172,12 @@ fn now_iso8601() -> String {
             if s.len() >= 24 && !s.contains('+') {
                 s
             } else if s.len() >= 24 {
-                let (head, tail) = s.split_at(s.len() - 2);
-                format!("{head}:{tail}")
+                // 外のコマンドの出力（lossy で読んだ）なので、末尾 2 バイトが文字の途中なら
+                // 手を付けずに返す（境界を確かめずに切ると panic する。#3031）
+                match s.split_at_checked(s.len() - 2) {
+                    Some((head, tail)) => format!("{head}:{tail}"),
+                    None => s,
+                }
             } else {
                 s
             }

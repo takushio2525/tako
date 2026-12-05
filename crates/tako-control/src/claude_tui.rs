@@ -1927,6 +1927,66 @@ mod tests {
         assert_eq!(claude_project_key("/work/proj"), "/work/proj");
     }
 
+    /// #3031 の c: ドライブ直下のフォルダ名が多バイト文字の作業 dir でも信頼の鍵の計算が落ちない
+    /// （修正前は verbatim の判定が 8 バイト目 = 「発」の途中で `split_at` して panic した）
+    #[test]
+    fn issue3031_ドライブ直下が日本語の作業dirでも信頼の鍵を作れる() {
+        let cases: &[(&str, &str)] = &[
+            (r"D:\開発\app", "D:/開発/app"),
+            (r"\\?\D:\開発\app", "D:/開発/app"),
+            // 最初に見つけたファズの入力（8 バイト目が「❯」の途中）
+            ("size:~/❯-p 22", "size:~/❯-p 22"),
+        ];
+        for (cwd, want) in cases {
+            let got = std::panic::catch_unwind(|| claude_project_key_in(cwd, true, false));
+            assert_eq!(got.as_deref().ok(), Some(*want), "{cwd:?}");
+            let keys = std::panic::catch_unwind(|| claude_project_keys_in(cwd, cwd, true));
+            assert_eq!(keys.ok(), Some(vec![want.to_string()]), "{cwd:?}");
+        }
+    }
+
+    /// `TAKO_3031_LEGACY` を立てて、panic しても必ず戻す（#2400 の作法）
+    struct Legacy3031Env;
+
+    impl Legacy3031Env {
+        fn set() -> Self {
+            tako_core::test_child::assert_alone("Legacy3031Env::set");
+            // SAFETY: 子のプロセスにはこのテストしか居ない（上の assert_alone）
+            unsafe { std::env::set_var("TAKO_3031_LEGACY", "1") };
+            Self
+        }
+    }
+
+    impl Drop for Legacy3031Env {
+        fn drop(&mut self) {
+            // tako:env-write-ok 戻すだけ（作る側の set が assert_alone で子の中を確かめている）
+            // SAFETY: 同上
+            unsafe { std::env::remove_var("TAKO_3031_LEGACY") };
+        }
+    }
+
+    /// #3031 の c の A/B: `TAKO_3031_LEGACY=1`（修正前の `split_at`）では同じ作業 dir の鍵の計算が
+    /// panic する = 上のテストの入力は修正前を実際に落とす。ASCII だけの作業 dir は旧アームでも同じ鍵
+    #[test]
+    fn issue3031_legacy_envでは信頼の鍵の計算が文字の途中で落ちる() {
+        // env を書き換えるので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(issue3031_legacy_envでは信頼の鍵の計算が文字の途中で落ちる)
+        {
+            return;
+        }
+        let ascii = r"\\?\C:\Users\winuser\work";
+        let now = claude_project_key_in(ascii, true, false);
+        let _legacy = Legacy3031Env::set();
+        for cwd in [r"D:\開発\app", "size:~/❯-p 22"] {
+            let got = std::panic::catch_unwind(|| claude_project_key_in(cwd, true, false));
+            assert!(
+                got.is_err(),
+                "旧アームで {cwd:?} が panic しない（注入が効いていない）"
+            );
+        }
+        assert_eq!(claude_project_key_in(ascii, true, false), now);
+    }
+
     /// #2843: 短い形を長い形へ戻す段（境界 B34）を足しても、`~` を含まない作業 dir の鍵は #1886 の答えのまま。
     /// unix は `~` を含んでも変えない（短い形が実機で長い形の鍵になることは
     /// `tests/issue2843_short_path_trust_windows.rs` が Windows で確かめる）
