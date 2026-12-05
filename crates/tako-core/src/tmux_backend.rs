@@ -5052,12 +5052,14 @@ mod pane_died_tests {
     #[cfg(unix)]
     const VESSEL_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
-    /// 器が消えたと**確かめられる**まで待つ（#2357）。上限で偽 + 診断を stderr へ。
+    /// 器が消えたと**確かめられる**まで待つ（#2357）。消えなければ診断を stderr へ出し、
+    /// 器の後始末のどの段で止まったか（#2985 の [`Stall`]）を返す。
     ///
     /// 消えたの判定は製品の `backend_reattach::probe_session`（セッションが無い・
-    /// サーバーごと無い）。`has_session` の偽は打ち切り・起動失敗でも偽なので使わない
+    /// サーバーごと無い）。`has_session` の偽は打ち切り・起動失敗でも偽なので使わない。
+    /// `dump_dir` は器の死の書き出しの置き場（フックが書き出しまで走ったかを見る）
     #[cfg(unix)]
-    fn wait_gone(socket: &str, name: &str) -> bool {
+    fn wait_gone(socket: &str, dump_dir: &Path, name: &str) -> Result<(), Stall> {
         use crate::backend_reattach::{probe_session, SessionProbe};
         let mut last = SessionProbe::Unknown;
         super::tests::wait_for_state(
@@ -5073,9 +5075,381 @@ mod pane_died_tests {
             eprintln!(
                 "{}",
                 e.observed(format!("{last:?}")).tagged("TAKO_2357_WAIT")
-            )
+            );
+            let facts = stall_facts(socket, dump_dir, name);
+            let stall = classify_stall(&facts);
+            eprintln!(
+                "TAKO_2985_STAGE: 器 {name} の止まった段={stall:?}（{}） / {}",
+                stall.describe(),
+                facts.summary()
+            );
+            stall
         })
-        .is_ok()
+    }
+
+    /// 器が消えるのを確かめる。消えなければ止まった段を名指して落とす（#2985）
+    #[cfg(unix)]
+    #[track_caller]
+    fn assert_gone(socket: &str, dump_dir: &Path, name: &str, what: &str) {
+        if let Err(stall) = wait_gone(socket, dump_dir, name) {
+            panic!(
+                "{what}: 止まった段={stall:?}（{}）。材料は TAKO_2985_STAGE の行",
+                stall.describe()
+            );
+        }
+    }
+
+    /// 器が消えないとき、器の後始末のどの段で止まったか（#2985）。
+    ///
+    /// 後始末は「中のプロセスが終わる → tmux が刈り取って終了状態を受け取る（SIGCHLD）・
+    /// pty を閉じる（`pane_dead`）→ pane-died を出す（`pane_dead_time` が立つ）→ フックが
+    /// 書き出す → フックの `kill-pane` で器が消える」と進む。待ちの失敗文
+    /// （`TAKO_2357_WAIT` の `Alive { clients: [] }`）は**どの段で止まっても同じ**なので
+    /// （#2985 の CI の 1 回目はここで切り分けられなかった）、段を材料から名指す
+    #[cfg(unix)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Stall {
+        /// 診断の時点では消えていた（上限の直後に消えた = 遅れ）
+        GoneAtReport,
+        /// 器のペインを読めない
+        Unreadable,
+        /// 中のプロセスが生きている
+        ProcessAlive,
+        /// 中のプロセスは終わったが tmux が刈り取っていない（ゾンビ）
+        NotReaped,
+        /// tmux は刈り取ったがペインを死なせていない
+        ReapedNotDead,
+        /// pty は閉じたが終了状態が届いていない
+        StatusNotReady,
+        /// 終了状態は届いたが pane-died を出していない
+        EventNotFired,
+        /// pane-died は出たがフックが立っていない
+        HookMissing,
+        /// pane-died は出たがこの器のフックが走っていない
+        HookNotRun,
+        /// フックは書き出しまで走ったが `kill-pane` が効いていない
+        KillNotEffective,
+    }
+
+    #[cfg(unix)]
+    impl Stall {
+        fn describe(self) -> &'static str {
+            match self {
+                Self::GoneAtReport => "診断の時点では消えていた = 上限の直後に消えた遅れ",
+                Self::Unreadable => "器のペインを読めない（list-panes の失敗）",
+                Self::ProcessAlive => "中のプロセスが生きている = ペインが死なない",
+                Self::NotReaped => {
+                    "中のプロセスは終わったが tmux が刈り取っていない（ゾンビ = SIGCHLD が未処理）"
+                }
+                Self::ReapedNotDead => {
+                    "tmux は刈り取ったがペインを死なせていない（pane_dead=0。tmux 3.7 以降は pty に読み残しがあると待つ）"
+                }
+                Self::StatusNotReady => {
+                    "pty は閉じたが終了状態が届いていない（SIGCHLD が未処理 = pane-died はまだ出ない）"
+                }
+                Self::EventNotFired => {
+                    "終了状態は届いたが pane-died を出していない（remain-on-exit が効いていない疑い）"
+                }
+                Self::HookMissing => "pane-died は出たがフックが立っていない",
+                Self::HookNotRun => {
+                    "pane-died は出たがこの器のフックが走っていない（書き出しも kill-pane も無い。別の器のフックの実行中として tmux がイベントを捨てた疑い）"
+                }
+                Self::KillNotEffective => "フックは書き出しまで走ったが kill-pane が効いていない",
+            }
+        }
+    }
+
+    /// 器のペインの中のプロセスの状態（`ps -o stat=`。#2985）
+    #[cfg(unix)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PidState {
+        Alive,
+        /// 終わったが親（tmux サーバー）が刈り取っていない
+        Zombie,
+        /// 刈り取られた（もう居ない）
+        Gone,
+        Unknown,
+    }
+
+    /// 器のペインの 1 行（#2985）
+    #[cfg(unix)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct StallPane {
+        id: String,
+        pid: Option<u32>,
+        pid_state: PidState,
+        /// `pane_dead`（tmux が pty を閉じた）
+        dead: bool,
+        /// `pane_dead_status` が在る（tmux が終了状態を受け取った）
+        status_ready: bool,
+        /// `pane_dead_time` が在る（tmux が pane-died を出した。3.6b / 3.8 とも
+        /// pane-died を出す直前に立つ印 `PANE_STATUSDRAWN` を読む書式）
+        died_event: bool,
+    }
+
+    /// 器が消えないときに集める材料（#2985）
+    #[cfg(unix)]
+    #[derive(Debug, Clone, Default)]
+    struct StallFacts {
+        /// 診断の時点で器が消えていた
+        gone: bool,
+        panes: Vec<StallPane>,
+        list_error: Option<String>,
+        /// pane-died のフックが立っているか（`None` = 尋ねられなかった）
+        hook_set: Option<bool>,
+        /// この器の死の書き出しが置き場に在る（フックが書き出しまで走った）
+        dump: bool,
+        /// フックが最後に書き出した名前（`@tako-pane-died-name`）
+        last_hook_name: String,
+        tmux: String,
+    }
+
+    #[cfg(unix)]
+    impl StallFacts {
+        fn summary(&self) -> String {
+            if self.gone {
+                return format!("診断の時点で消えていた / {}", self.tmux);
+            }
+            let panes = if let Some(err) = &self.list_error {
+                format!("読めない: {err}")
+            } else {
+                self.panes
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "{} pid={}({:?}) dead={} 終了状態={} pane-died={}",
+                            p.id,
+                            p.pid.map_or("?".to_string(), |pid| pid.to_string()),
+                            p.pid_state,
+                            u8::from(p.dead),
+                            if p.status_ready { "有" } else { "無" },
+                            if p.died_event { "有" } else { "無" },
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            format!(
+                "ペイン=[{panes}] / フック={} / 書き出し={} / 最後にフックが書いた名前={:?} / {}",
+                match self.hook_set {
+                    Some(true) => "有",
+                    Some(false) => "無",
+                    None => "?",
+                },
+                if self.dump { "有" } else { "無" },
+                self.last_hook_name,
+                self.tmux,
+            )
+        }
+    }
+
+    /// [`stall_facts`] が `list-panes` に渡す書式（タブ区切り）
+    #[cfg(unix)]
+    const STALL_PANE_FORMAT: &str =
+        "#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{pane_dead_status}\t#{pane_dead_time}";
+
+    /// [`STALL_PANE_FORMAT`] の 1 行を読む（純関数）。中のプロセスの状態は呼び手が埋める
+    #[cfg(unix)]
+    fn parse_stall_pane(line: &str) -> Option<StallPane> {
+        let mut f = line.split('\t');
+        Some(StallPane {
+            id: f.next()?.to_string(),
+            pid: f.next()?.parse().ok(),
+            pid_state: PidState::Unknown,
+            dead: f.next()? == "1",
+            status_ready: !f.next()?.is_empty(),
+            died_event: !f.next()?.is_empty(),
+        })
+    }
+
+    /// `ps -o stat=` の結果を読む（純関数）。居ないプロセスは何も出さずに失敗する
+    #[cfg(unix)]
+    fn parse_ps_stat(stdout: &str) -> PidState {
+        match stdout.trim() {
+            "" => PidState::Gone,
+            stat if stat.starts_with('Z') => PidState::Zombie,
+            _ => PidState::Alive,
+        }
+    }
+
+    /// 材料から止まった段を決める（純関数。#2985）
+    #[cfg(unix)]
+    fn classify_stall(facts: &StallFacts) -> Stall {
+        if facts.gone {
+            return Stall::GoneAtReport;
+        }
+        let Some(pane) = facts.panes.first() else {
+            return Stall::Unreadable;
+        };
+        match pane.pid_state {
+            PidState::Alive => return Stall::ProcessAlive,
+            PidState::Zombie if !pane.dead => return Stall::NotReaped,
+            _ => {}
+        }
+        if !pane.dead {
+            return Stall::ReapedNotDead;
+        }
+        if !pane.status_ready {
+            return Stall::StatusNotReady;
+        }
+        if !pane.died_event {
+            return Stall::EventNotFired;
+        }
+        match (facts.dump, facts.hook_set) {
+            (true, _) => Stall::KillNotEffective,
+            (false, Some(false)) => Stall::HookMissing,
+            (false, _) => Stall::HookNotRun,
+        }
+    }
+
+    /// 器が消えないときの材料を集める（#2985。失敗の経路でだけ呼ぶ = 通る回の所要は変えない）
+    #[cfg(unix)]
+    fn stall_facts(socket: &str, dump_dir: &Path, name: &str) -> StallFacts {
+        use crate::backend_reattach::{probe_session, SessionProbe};
+        let mut facts = StallFacts {
+            tmux: crate::tmux::version_announcement()
+                .unwrap_or("tmux ?")
+                .to_string(),
+            ..StallFacts::default()
+        };
+        if matches!(
+            probe_session(socket, name),
+            SessionProbe::SessionGone | SessionProbe::ServerGone
+        ) {
+            facts.gone = true;
+            return facts;
+        }
+        let target = crate::tmux::exact_target(name);
+        let tmux = |args: &[&str]| crate::tmux::run_tmux(Some(socket), args);
+        match tmux(&["list-panes", "-s", "-t", &target, "-F", STALL_PANE_FORMAT]) {
+            Ok(out) => {
+                facts.panes = out
+                    .lines()
+                    .filter_map(parse_stall_pane)
+                    .map(|mut pane| {
+                        pane.pid_state = pane.pid.map_or(PidState::Unknown, ps_state);
+                        pane
+                    })
+                    .collect();
+            }
+            Err(err) => facts.list_error = Some(err),
+        }
+        facts.hook_set = tmux(&["show-hooks", "-g", "pane-died"])
+            .ok()
+            .map(|out| out.lines().any(|l| l.starts_with("pane-died[")));
+        facts.last_hook_name = tmux(&["show-options", "-gqv", "@tako-pane-died-name"])
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        facts.dump = std::fs::read_dir(dump_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| parse_pane_died_name(n, name).is_some())
+            });
+        facts
+    }
+
+    /// 中のプロセスの状態を `ps` で尋ねる（#2985）
+    #[cfg(unix)]
+    fn ps_state(pid: u32) -> PidState {
+        let pid = pid.to_string();
+        match crate::probe::output_with_timeout(
+            "/bin/ps",
+            &["-o", "stat=", "-p", &pid],
+            std::time::Duration::from_secs(5),
+        ) {
+            crate::probe::Outcome::Done { stdout, .. } => {
+                parse_ps_stat(&String::from_utf8_lossy(&stdout))
+            }
+            _ => PidState::Unknown,
+        }
+    }
+
+    /// 止まった段の名指し（#2985）: 材料ごとに段が 1 つに決まり、段どうしが見分けられる
+    #[test]
+    #[cfg(unix)]
+    fn 器が消えないときは止まった段を材料から名指す() {
+        let pane = |line: &str, pid_state| StallPane {
+            pid_state,
+            ..parse_stall_pane(line).expect("書式どおりの行")
+        };
+        let facts = |pane: StallPane, dump: bool, hook_set: Option<bool>| StallFacts {
+            panes: vec![pane],
+            dump,
+            hook_set,
+            ..StallFacts::default()
+        };
+        let alive = "%1\t100\t0\t\t";
+        let died = "%1\t100\t1\t0\t1796470900";
+        let cases = [
+            (
+                facts(pane(alive, PidState::Alive), false, Some(true)),
+                Stall::ProcessAlive,
+            ),
+            (
+                facts(pane(alive, PidState::Zombie), false, Some(true)),
+                Stall::NotReaped,
+            ),
+            (
+                facts(pane(alive, PidState::Gone), false, Some(true)),
+                Stall::ReapedNotDead,
+            ),
+            (
+                facts(pane("%1\t100\t1\t\t", PidState::Zombie), false, Some(true)),
+                Stall::StatusNotReady,
+            ),
+            (
+                facts(pane("%1\t100\t1\t0\t", PidState::Gone), false, Some(true)),
+                Stall::EventNotFired,
+            ),
+            (
+                facts(pane(died, PidState::Gone), false, Some(false)),
+                Stall::HookMissing,
+            ),
+            (
+                facts(pane(died, PidState::Gone), false, Some(true)),
+                Stall::HookNotRun,
+            ),
+            (
+                facts(pane(died, PidState::Gone), true, Some(true)),
+                Stall::KillNotEffective,
+            ),
+            (StallFacts::default(), Stall::Unreadable),
+            (
+                StallFacts {
+                    gone: true,
+                    ..StallFacts::default()
+                },
+                Stall::GoneAtReport,
+            ),
+        ];
+        for (facts, want) in &cases {
+            assert_eq!(classify_stall(facts), *want, "{}", facts.summary());
+        }
+        let mut names: Vec<&str> = cases.iter().map(|(_, s)| s.describe()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), cases.len(), "段の説明が重なっている");
+        // 3.6b の実測の行（死んで pane-died を出したペイン）
+        assert_eq!(
+            parse_stall_pane("%1\t77304\t1\t0\t1796470900"),
+            Some(StallPane {
+                id: "%1".into(),
+                pid: Some(77304),
+                pid_state: PidState::Unknown,
+                dead: true,
+                status_ready: true,
+                died_event: true,
+            })
+        );
+        assert_eq!(parse_stall_pane("%1\t1\t0"), None, "欄が足りない");
+        assert_eq!(parse_ps_stat(""), PidState::Gone);
+        assert_eq!(parse_ps_stat("Z   \n"), PidState::Zombie);
+        assert_eq!(parse_ps_stat("S+"), PidState::Alive);
     }
 
     /// 器が消えたと確かめてから、その死の書き出しを読む（#2357）。無ければ名指しで落とす。
@@ -5094,9 +5468,11 @@ mod pane_died_tests {
     /// `TerminalSession::spawn` の器は非同期に起きるので、先に attach クライアントの終わりを待つ
     #[cfg(unix)]
     fn wait_dump(socket: &str, dir: &Path, session: &str) -> PaneDiedDump {
-        assert!(
-            wait_gone(socket, session),
-            "{session} の書き出しが無い: 器が消えない（死なない・死んだペインが残っている）"
+        assert_gone(
+            socket,
+            dir,
+            session,
+            &format!("{session} の書き出しが無い: 器が消えない"),
         );
         take_dump_after_gone(dir, session)
     }
@@ -5176,9 +5552,9 @@ mod pane_died_tests {
             let screen = client.visible_lines().join("\n");
             panic!("{}", e.observed(screen).tagged("TAKO_2357_WAIT"))
         });
-        assert!(wait_gone(&socket, session), "書き出した後に器が消えない");
-        drop(client);
         let dir = pane_died_dir().expect("テストのデータディレクトリ");
+        assert_gone(&socket, &dir, session, "書き出した後に器が消えない");
+        drop(client);
         let dump = take_dump_after_gone(&dir, session);
         let mut all = dump.history.clone();
         all.extend(dump.screen.iter().cloned());
@@ -5235,9 +5611,11 @@ mod pane_died_tests {
             "tako-alt",
             "printf '\\033[?1049h'; seq 1 30",
         );
-        assert!(
-            wait_gone(&socket, "tako-alt"),
-            "alt screen のまま死んだペインが残る"
+        assert_gone(
+            &socket,
+            &tmp.0,
+            "tako-alt",
+            "alt screen のまま死んだペインが残る",
         );
         let dump = take_dump_after_gone(&tmp.0, "tako-alt");
         assert!(dump.probe.alternate, "alt screen の印: {:?}", dump.probe);
@@ -5267,7 +5645,7 @@ mod pane_died_tests {
         new_vessel(&socket, &conf, "tako-live", "seq 1 50; sleep 300");
         std::thread::sleep(std::time::Duration::from_millis(300));
         kill_session(&socket, "tako-live");
-        assert!(wait_gone(&socket, "tako-live"));
+        assert_gone(&socket, &tmp.0, "tako-live", "明示の kill の後に器が残る");
         assert!(take_pane_died_dump(&tmp.0, "tako-live").is_none());
     }
 
@@ -5296,9 +5674,11 @@ mod pane_died_tests {
         std::fs::write(&conf, backend_conf(&caps) + &failing).unwrap();
         start_server(&socket, &conf);
         new_vessel(&socket, &conf, "tako-fail", "seq 1 50");
-        assert!(
-            wait_gone(&socket, "tako-fail"),
-            "書き出しの失敗で kill-pane まで捨てられた（死んだペインが残っている）"
+        assert_gone(
+            &socket,
+            &tmp.0,
+            "tako-fail",
+            "書き出しの失敗で kill-pane まで捨てられた（死んだペインが残っている）",
         );
         // 置き場が無い（書き込みが後から失敗する）
         let missing_dir = write_conf(&tmp, &tmp.0.join("no-such-dir"));
@@ -5308,9 +5688,11 @@ mod pane_died_tests {
             .output()
             .expect("tmux source-file");
         new_vessel(&socket, &missing_dir, "tako-fail2", "seq 1 50");
-        assert!(
-            wait_gone(&socket, "tako-fail2"),
-            "置き場が無いと死んだペインが残る"
+        assert_gone(
+            &socket,
+            &tmp.0,
+            "tako-fail2",
+            "置き場が無いと死んだペインが残る",
         );
     }
 
@@ -5340,7 +5722,7 @@ mod pane_died_tests {
         let dumps: Vec<PaneDiedDump> = (1..=5)
             .map(|i| wait_dump(&socket, &tmp.0, &format!("tako-m{i}")))
             .collect();
-        assert!(wait_gone(&socket, "other"));
+        assert_gone(&socket, &tmp.0, "other", "器の外のセッションが残る");
         for (i, dump) in (1..=5).zip(dumps) {
             let mut all = dump.history.clone();
             all.extend(dump.screen.iter().cloned());
@@ -5458,7 +5840,7 @@ mod pane_died_tests {
             "remain-on-exit off"
         );
         new_vessel(&socket, &conf, "tako-nohook", "seq 1 5");
-        assert!(wait_gone(&socket, "tako-nohook"));
+        assert_gone(&socket, &tmp.0, "tako-nohook", "フックの立たない器が残る");
     }
 }
 
