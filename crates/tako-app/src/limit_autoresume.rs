@@ -117,6 +117,13 @@ pub(crate) struct LimitResumeTracker {
     logged_hold: Option<(HoldReason, i64)>,
     /// 追跡を作った時刻（#2928。この後に届いた送達 = 人や master が送った = 進んだ印）
     created: std::time::Instant,
+    /// 直近の自分の試行の後に中断の案内（生成中）を見たか（#2928。告知が元から消えていた
+    /// エピソードは、送っただけ・届いただけでは戻ったと読まず、これを見てから閉じる）
+    worked_since_attempt: bool,
+    /// 直近の自分の試行の単調時刻（#2928。送達の決着がこの試行のものかを比べる）
+    attempt_instant: Option<std::time::Instant>,
+    /// 「試行が戻さなかった」を記録した試行の番号（#2928。1 試行に 1 行）
+    unresumed_noted: u32,
 }
 
 /// バックグラウンドで実行する復帰動作（UI スレッドでは組み立てるだけ）
@@ -524,6 +531,9 @@ impl LimitResumeTracker {
             notice_lost_since: None,
             logged_hold: None,
             created: std::time::Instant::now(),
+            worked_since_attempt: false,
+            attempt_instant: None,
+            unresumed_noted: 0,
         }
     }
 
@@ -577,6 +587,15 @@ impl LimitResumeTracker {
         if now < due || !reason.worth_recording() {
             return None;
         }
+        // 諦めは最後の試行が効くのを待ってから残す（送った直後に書くと、その後に戻ったとき
+        // 「諦めた → 戻った」の順に並ぶ。告知が消えていた型では最後の試行の理由の行の後になる）
+        if reason == HoldReason::AttemptsExhausted
+            && self
+                .last_attempt
+                .is_some_and(|at| now - at < UNRESUMED_RECORD_AFTER_SECS)
+        {
+            return None;
+        }
         let changed = self.logged_hold.map(|(r, _)| r) != Some(reason);
         let repeat = reason != HoldReason::AttemptsExhausted
             && self
@@ -628,6 +647,8 @@ impl LimitResumeTracker {
         self.attempts += 1;
         self.last_attempt = Some(now);
         self.last_outcome = Some(outcome.to_string());
+        self.worked_since_attempt = false;
+        self.attempt_instant = Some(std::time::Instant::now());
     }
 
     fn note_hold(&mut self, decision: ResumeDecision) {
@@ -665,6 +686,11 @@ impl LimitResumeTracker {
 
 /// 再開予定の後の同じ理由の見送りを、もう一度記録へ残すまでの間隔（#2928）
 const HOLD_RECORD_REPEAT_SECS: i64 = limit_resume::RETRY_INTERVAL_SECS;
+
+/// 試行から何秒たったら「この試行は戻さなかった」（告知が消えていた型）・試行の尽き（gave up）を
+/// 残すか（#2928。送達の直後の 1 tick はまだ生成中が出ていないことがある。送り直しは
+/// `RETRY_INTERVAL_SECS` の後なので、この秒数の後に動き出しても 2 回目は送らない）
+const UNRESUMED_RECORD_AFTER_SECS: i64 = 30;
 
 /// 見回りの間隔がこれ以上あいたら、追跡中のエピソードへ「止まっていた」と残す（#2928）
 const PATROL_GAP_RECORD_SECS: i64 = 60;
@@ -841,7 +867,9 @@ fn settle(
 ///
 /// ここでは**進んだ印**（中断の案内 = 生成中・このペインへの送達）が見えたときだけ
 /// エピソードを閉じ、見えなければ追跡を保って再開予定に継続のナッジを送る
-/// （ダイアログは画面に無いのでナッジ。送る直前に入力欄が見えることと下書きが無いことを確かめる）
+/// （ダイアログは画面に無いのでナッジ。送る直前に入力欄が見えることと下書きが無いことを確かめる）。
+/// 試行の後も、自分の送達が終わるまでに生成中が見えなければ（送達の失敗・届いたのに入力欄で
+/// 止まったまま）閉じずに理由を 1 行残し、間隔を空けて `max_attempts` まで送り直す
 fn step_notice_absent(
     trackers: &mut LimitResumeTrackers,
     pane: PaneId,
@@ -854,12 +882,21 @@ fn step_notice_absent(
     let Some(tracker) = trackers.get_mut(&pane) else {
         return step;
     };
+    // 告知が元から消えていたエピソードの試行の後（11/16 の型①）。告知が見えないのは試行の前から
+    // なので「上限を抜けた」印にならない。自分の試行の後に中断の案内（生成中）を見たときだけ閉じ、
+    // 送っただけ・届いただけ（入力欄で止まったまま）なら間隔を空けて送り直す（`max_attempts` まで）。
+    // 生成中は送達の途中にも出るので、送達を待つ前に拾っておく
+    let lost_episode = !legacy && tracker.attempts > 0 && tracker.notice_lost_since.is_some();
+    if lost_episode && obs.busy {
+        tracker.worked_since_attempt = true;
+    }
     // 自分の試行の後: 送達・応答が走っている間は待つ（#2928 前は走っていても閉じていた）
     if tracker.attempts > 0 && !legacy && (obs.delivering || tracker.in_flight) {
         return step;
     }
-    if legacy || tracker.attempts > 0 {
-        // 上限ではなくなった = エピソード終了。次に止まったら 1 からやり直す
+    if legacy || (tracker.attempts > 0 && !lost_episode) {
+        // 告知が見えていた試行の後で告知が消えた = 上限ではなくなった = エピソード終了。
+        // 次に止まったら 1 からやり直す
         let prev = trackers.remove(&pane).expect("直前に引けた");
         if prev.attempts > 0 {
             step.audits.push(format!(
@@ -868,6 +905,21 @@ fn step_notice_absent(
             ));
         }
         return step;
+    }
+    if lost_episode {
+        if tracker.worked_since_attempt {
+            let prev = trackers.remove(&pane).expect("直前に引けた");
+            step.audits.push(format!(
+                "recovered: the agent started working after {} attempt(s) (resume_at={})",
+                prev.attempts,
+                prev.due_at()
+            ));
+            return step;
+        }
+        if let Some(line) = unresumed_record(tracker, obs, now) {
+            step.audits.push(line);
+        }
+        return step_notice_lost(tracker, now, obs, input, step);
     }
     let progressed = if obs.busy {
         Some("the agent is working again (interrupt hint on screen)")
@@ -893,7 +945,18 @@ fn step_notice_absent(
             tracker.due_at()
         ));
     }
-    // 上限のダイアログは画面にもう無い = 入力欄へナッジを送る型に寄せる
+    step_notice_lost(tracker, now, obs, input, step)
+}
+
+/// 告知が消えたまま保っているエピソードの判断（#2928）。上限のダイアログは画面にもう無いので
+/// 入力欄へナッジを送る型に寄せ、動く直前にだけ入力欄を問う
+fn step_notice_lost(
+    tracker: &mut LimitResumeTracker,
+    now: i64,
+    obs: &PaneObs,
+    input: &mut dyn FnMut() -> Option<bool>,
+    mut step: PaneStep,
+) -> PaneStep {
     tracker.kind = LimitStopKind::Idle;
     tracker.note_fingerprint(now, obs.fingerprint);
     let effective = tracker.effective_stop();
@@ -928,6 +991,40 @@ fn step_notice_absent(
     step.audits.append(&mut settled.audits);
     step.action = settled.action;
     step
+}
+
+/// 告知が消えていたエピソードで、自分の試行の送達が終わり試行から [`UNRESUMED_RECORD_AFTER_SECS`]
+/// たっても生成中が見えなかったときの 1 行（#2928）。1 試行に 1 度だけ。送達が `Delivered` で
+/// 決着したか（届いたのに動かない）と、決着を確かめられなかったか（送達の失敗・未確認）を分けて残す
+fn unresumed_record(tracker: &mut LimitResumeTracker, obs: &PaneObs, now: i64) -> Option<String> {
+    let since = now - tracker.last_attempt.unwrap_or(now);
+    if tracker.unresumed_noted >= tracker.attempts || since < UNRESUMED_RECORD_AFTER_SECS {
+        return None;
+    }
+    tracker.unresumed_noted = tracker.attempts;
+    let delivered = obs
+        .delivered_at
+        .zip(tracker.attempt_instant)
+        .is_some_and(|(at, attempt)| at >= attempt);
+    let how = if delivered {
+        "was delivered but the agent did not start working"
+    } else {
+        "was not confirmed as delivered"
+    };
+    let next = if tracker.attempts < limit_resume::MAX_ATTEMPTS {
+        format!(
+            "next attempt in {}s",
+            (limit_resume::RETRY_INTERVAL_SECS - since).max(0)
+        )
+    } else {
+        "no attempts left".to_string()
+    };
+    Some(format!(
+        "attempt {}/{} did not bring the pane back: the nudge {how}; {next} (resume_at={})",
+        tracker.attempts,
+        limit_resume::MAX_ATTEMPTS,
+        tracker.due_at()
+    ))
 }
 
 /// バックグラウンドで実行する本体（UI スレッドから呼ばないこと）。
@@ -1342,12 +1439,48 @@ mod tests {
         audits: Vec<(i64, String)>,
     }
 
-    /// `start..=end` を 2 秒ずつ回す。動いたら呼び手と同じく `note_attempt` する
+    /// 1 tick の観測（画面 + このペインへの送達）
+    struct Tick {
+        observed: Option<ObservedLimit>,
+        fingerprint: u64,
+        busy: bool,
+        delivering: bool,
+        delivered_at: Option<std::time::Instant>,
+    }
+
+    /// `start..=end` を 2 秒ずつ回す（送達は無い）
     fn sim(
         legacy: bool,
         start: i64,
         end: i64,
         mut screen: impl FnMut(i64) -> Screen,
+        input_answer: Option<bool>,
+    ) -> Sim {
+        sim_with(
+            legacy,
+            start,
+            end,
+            |now: i64, _: &[i64]| {
+                let (observed, fingerprint, busy) = screen(now);
+                Tick {
+                    observed,
+                    fingerprint,
+                    busy,
+                    delivering: false,
+                    delivered_at: None,
+                }
+            },
+            input_answer,
+        )
+    }
+
+    /// `start..=end` を 2 秒ずつ回す。`tick` は時刻とそれまでに動いた時刻から、その tick の観測を返す。
+    /// 動いたら呼び手と同じく `note_attempt` する
+    fn sim_with(
+        legacy: bool,
+        start: i64,
+        end: i64,
+        mut tick: impl FnMut(i64, &[i64]) -> Tick,
         input_answer: Option<bool>,
     ) -> Sim {
         let pane = PaneId::from_raw(PANE_2928);
@@ -1358,13 +1491,13 @@ mod tests {
         };
         let mut now = start;
         while now <= end {
-            let (observed, fingerprint, busy) = screen(now);
+            let t = tick(now, &s.acted);
             let obs = PaneObs {
-                observed: observed.as_ref(),
-                fingerprint,
-                busy,
-                delivering: false,
-                delivered_at: None,
+                observed: t.observed.as_ref(),
+                fingerprint: t.fingerprint,
+                busy: t.busy,
+                delivering: t.delivering,
+                delivered_at: t.delivered_at,
             };
             let mut input = || input_answer;
             let step = step_pane(&mut s.trackers, pane, now, &obs, &mut input, legacy);
@@ -1389,22 +1522,68 @@ mod tests {
         RESET_2928 + limit_resume::SAFETY_MARGIN_SECS
     }
 
+    /// 送達フローが走る秒数（試行の tick から）
+    const DELIVERY_SECS: i64 = 4;
+
+    /// 11/16 の型①（告知は T0+20 分で消え、入力欄で待つ）に、試行ごとの送達と動き出しを重ねた観測。
+    /// 送達フローは試行から [`DELIVERY_SECS`] 走る。`delivered` = `Delivered` で決着するか（しなければ、
+    /// 決着した送達は追跡より前の古い 1 件だけ）。`works(n, secs)` = n 回目（1 始まり）の試行の
+    /// secs 秒後に中断の案内（生成中）が出ているか
+    fn type1(
+        delivered: bool,
+        works: impl Fn(usize, i64) -> bool,
+    ) -> impl FnMut(i64, &[i64]) -> Tick {
+        let vanish = T0 + 20 * 60;
+        let before = std::time::Instant::now();
+        let mut settled: Vec<std::time::Instant> = Vec::new();
+        move |now: i64, acted: &[i64]| -> Tick {
+            if now < vanish {
+                return Tick {
+                    observed: Some(notice()),
+                    fingerprint: 1,
+                    busy: false,
+                    delivering: false,
+                    delivered_at: None,
+                };
+            }
+            let last = acted.last().copied();
+            if last.is_some_and(|a| now >= a + DELIVERY_SECS) && settled.len() < acted.len() {
+                settled.push(std::time::Instant::now());
+            }
+            let delivered_at = if delivered {
+                settled.last().copied().or(Some(before))
+            } else {
+                Some(before)
+            };
+            Tick {
+                observed: None,
+                fingerprint: 2,
+                busy: last.is_some_and(|a| works(acted.len(), now - a)),
+                delivering: last.is_some_and(|a| now < a + DELIVERY_SECS),
+                delivered_at,
+            }
+        }
+    }
+
+    /// 動いた時刻が `n` 回目（0 始まり）の試行の予定（再開予定 + 間隔 × n）の直後か
+    fn acted_on_schedule(acted: &[i64]) -> bool {
+        acted.iter().enumerate().all(|(n, at)| {
+            let planned = due_2928() + limit_resume::RETRY_INTERVAL_SECS * n as i64;
+            (planned..planned + 2).contains(at)
+        })
+    }
+
     /// 11/16 の型 ①: 上限の告知は検知の後しばらく見えていたが、再開予定より前に画面から消え、
     /// その後は入力欄で待ったまま何も起きない（claude 2.1.323 は上限でターンを普通に締める =
     /// 告知は表示にしか出ない）。修正前は告知が消えた tick で追跡を捨て（試行 0 回なので記録も無い）、
-    /// 10 時間たっても 1 回も再開しない。修正後は再開予定でナッジを 1 回送り、消えたことも残る
+    /// 10 時間たっても 1 回も再開しない。修正後は再開予定でナッジを 1 回送り、消えたことも残る。
+    /// ナッジが届いてエージェントが動き出したら、そこで閉じて 2 回目は送らない
     #[test]
     fn issue2928_告知が再開予定より前に消えても再開予定でナッジする() {
         let vanish = T0 + 20 * 60;
-        let screen = |now: i64| -> Screen {
-            if now < vanish {
-                (Some(notice()), 1, false)
-            } else {
-                (None, 2, false)
-            }
-        };
         let end = T0 + 11 * 3600;
-        let fixed = sim(false, T0, end, screen, Some(false));
+        let works_after_first = |n: usize, secs: i64| n == 1 && (2..60).contains(&secs);
+        let fixed = sim_with(false, T0, end, type1(true, works_after_first), Some(false));
         assert_eq!(
             fixed.acted.len(),
             1,
@@ -1426,7 +1605,17 @@ mod tests {
             "告知が消えたことが記録に残る: {:?}",
             fixed.audits
         );
-        let legacy = sim(true, T0, end, screen, Some(false));
+        assert!(
+            fixed
+                .audits
+                .iter()
+                .any(|(_, a)| a
+                    .starts_with("recovered: the agent started working after 1 attempt(s)")),
+            "動き出したら閉じたことが残る: {:?}",
+            fixed.audits
+        );
+        assert!(fixed.trackers.is_empty(), "動き出したらエピソードを閉じる");
+        let legacy = sim_with(true, T0, end, type1(true, works_after_first), Some(false));
         assert!(
             legacy.acted.is_empty(),
             "修正前（TAKO_2928_LEGACY）は 1 回も再開しない: {:?}",
@@ -1437,6 +1626,138 @@ mod tests {
             legacy.trackers.is_empty(),
             "修正前は追跡ごと消える = 12:00 の状態照会が空"
         );
+    }
+
+    /// 型①で、ナッジの送達が決着しない（失敗・未確認）場合も、届いたのに入力欄で止まったままの場合も、
+    /// `recovered` で閉じずに試行ごとの理由を残し、間隔を空けて送り直して 3 回で諦めを 1 行残す
+    #[test]
+    fn issue2928_告知が消えた型で動き出さなければ送り直して3回で諦める() {
+        let end = T0 + 11 * 3600;
+        let max = limit_resume::MAX_ATTEMPTS;
+        for (delivered, how) in [
+            (false, "the nudge was not confirmed as delivered"),
+            (
+                true,
+                "the nudge was delivered but the agent did not start working",
+            ),
+        ] {
+            let s = sim_with(false, T0, end, type1(delivered, |_, _| false), Some(false));
+            assert_eq!(
+                s.acted.len() as u32,
+                max,
+                "送達の決着 {delivered}: {max} 回送る: {:?} / 記録 {:?}",
+                s.acted,
+                s.audits
+            );
+            assert!(
+                acted_on_schedule(&s.acted),
+                "送達の決着 {delivered}: 再開予定から間隔を空けて送る: {:?}",
+                s.acted
+            );
+            for n in 1..=max {
+                let head = format!("attempt {n}/{max} did not bring the pane back: {how}");
+                assert_eq!(
+                    s.audits
+                        .iter()
+                        .filter(|(_, a)| a.starts_with(&head))
+                        .count(),
+                    1,
+                    "送達の決着 {delivered}: {n} 回目の理由が 1 行: {:?}",
+                    s.audits
+                );
+            }
+            assert!(
+                !s.audits.iter().any(|(_, a)| a.starts_with("recovered")),
+                "送達の決着 {delivered}: 戻ったと読まない: {:?}",
+                s.audits
+            );
+            assert_eq!(
+                s.audits
+                    .iter()
+                    .filter(|(_, a)| a.starts_with(&format!("gave up: {max} attempt(s)")))
+                    .count(),
+                1,
+                "送達の決着 {delivered}: 諦めは 1 行: {:?}",
+                s.audits
+            );
+            let pos = |prefix: &str| s.audits.iter().position(|(_, a)| a.starts_with(prefix));
+            let last_reason = pos(&format!("attempt {max}/{max} did not bring the pane back"));
+            let gave_up = pos("gave up:");
+            assert!(
+                last_reason.is_some() && gave_up > last_reason,
+                "送達の決着 {delivered}: 諦めは最後の試行の理由の後: {:?}",
+                s.audits
+            );
+            let t = s
+                .trackers
+                .get(&PaneId::from_raw(PANE_2928))
+                .expect("諦めた後も追跡は残る（状態照会で見える）");
+            assert_eq!(t.last_outcome.as_deref(), Some("attempts_exhausted"));
+        }
+    }
+
+    /// 型①で、自分のナッジの後に生成中（中断の案内）が見えたら `recovered` で閉じ、次を送らない。
+    /// 生成中が送達の途中にしか見えない短いターンも、1 回目は届かず 2 回目で動き出した場合も同じ
+    #[test]
+    fn issue2928_告知が消えた型で動き出したら閉じて送り直さない() {
+        let end = T0 + 11 * 3600;
+        let cases: [(&str, bool, fn(usize, i64) -> bool, usize); 3] = [
+            (
+                "送達の後に動き出す",
+                true,
+                |n, secs| n == 1 && (6..60).contains(&secs),
+                1,
+            ),
+            (
+                "送達の途中だけ生成中が見える短いターン",
+                true,
+                |n, secs| n == 1 && secs == 2,
+                1,
+            ),
+            (
+                "1 回目は届かず 2 回目で動き出す",
+                false,
+                |n, secs| n == 2 && (2..60).contains(&secs),
+                2,
+            ),
+        ];
+        for (label, delivered, works, attempts) in cases {
+            let s = sim_with(false, T0, end, type1(delivered, works), Some(false));
+            assert_eq!(
+                s.acted.len(),
+                attempts,
+                "{label}: {attempts} 回で止める: {:?} / 記録 {:?}",
+                s.acted,
+                s.audits
+            );
+            assert!(acted_on_schedule(&s.acted), "{label}: {:?}", s.acted);
+            let recovered =
+                format!("recovered: the agent started working after {attempts} attempt(s)");
+            assert_eq!(
+                s.audits
+                    .iter()
+                    .filter(|(_, a)| a.starts_with(&recovered))
+                    .count(),
+                1,
+                "{label}: 閉じた記録が 1 行: {:?}",
+                s.audits
+            );
+            assert_eq!(
+                s.audits
+                    .iter()
+                    .filter(|(_, a)| a.contains("did not bring the pane back"))
+                    .count(),
+                attempts - 1,
+                "{label}: 戻さなかった試行だけ理由が残る: {:?}",
+                s.audits
+            );
+            assert!(
+                !s.audits.iter().any(|(_, a)| a.starts_with("gave up")),
+                "{label}: {:?}",
+                s.audits
+            );
+            assert!(s.trackers.is_empty(), "{label}: エピソードを閉じる");
+        }
     }
 
     /// 11/16 の型 ②: 告知は見えたまま、画面の 1 行が毎 tick 変わる（時計・残り時間・経過秒）。
