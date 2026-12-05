@@ -39,12 +39,8 @@ const CALL: &str = "orchestrator projects mcp";
 const SANDBOX_VARS: &[&str] = &["HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
 
 /// 既知の残り（scripts からの相対パス, 理由）。**増やすときは Issue を立てて理由を書く**
-const KNOWN: &[(&str, &str)] = &[(
-    "scripts/test-account-mcp-2912.sh",
-    "#3005: cli() は HOME と CLAUDE_CONFIG_DIR を砂場へ向けるが CODEX_HOME を付けない。\
-     HOME が砂場なので既定の ~/.codex も砂場だが、呼び出し元が CODEX_HOME を export していると\
-     本物の config.toml を読む",
-)];
+/// （`scripts/test-account-mcp-2912.sh` は #3005 で `cli()` が CODEX_HOME も砂場へ向けるようになり外した）
+const KNOWN: &[(&str, &str)] = &[];
 
 /// 2412 のスクリプト（錨）と、そこで使う砂場の関数
 const ANCHOR: &str = "scripts/test-worker-mcp-scope-2412.sh";
