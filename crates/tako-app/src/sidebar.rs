@@ -4930,7 +4930,10 @@ impl TakoApp {
         self.preview_reload_generations
             .retain(|path, _| keep.contains(path));
         if let Some(watcher) = self.preview_file_watcher.as_mut() {
-            if watcher.sync_paths(paths).is_err() {
+            // #3016: 張れない dir はその dir だけ外し、残りは監視する。記録は新しく張れなかった
+            // 回だけ・理由の種類と件数だけ（パスは書かない。どのファイルかは `tako preview-reload`）。
+            // 同じ dir は親が戻るか開き直すまで試さないので、同期のたびに同じ行を積まない
+            if let Some(class) = watcher.sync_paths(paths).log_class() {
                 // #1399: `eprintln!` は GUI では誰も読めないので persist.log へ。
                 // **通知欄には出さない**（ユーザーの操作が無い背景の保守処理で、
                 // バナーを出すと押していない操作の失敗が画面に居座る）。
@@ -4939,7 +4942,7 @@ impl TakoApp {
                     NoticeArea::Tree,
                     NoticeArm::Issue1399,
                     "preview-watch-sync",
-                    "watcher_sync",
+                    &class,
                 );
             }
         }

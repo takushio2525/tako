@@ -12077,7 +12077,13 @@ fn dispatch_inner(
             if let Some(enabled) = enabled {
                 host.set_preview_reload(enabled);
             }
-            Ok(json!({ "enabled": host.preview_reload_enabled() }))
+            // #3016: 監視の状態（監視できないファイルと理由の種類）も同じ応答で返す
+            let watch = host.preview_watch_status();
+            Ok(json!({
+                "enabled": host.preview_reload_enabled(),
+                "watched": watch.watched,
+                "unwatched": preview_unwatched_json(&watch),
+            }))
         }
         Request::PreviewCache { max_mb } => {
             if let Some(max_mb) = max_mb {
@@ -16861,6 +16867,22 @@ fn read_file_head(path: &Path) -> Result<String, DispatchError> {
 /// プレビュー画像キャッシュの状態ペイロード（#258 → #2009。取得 / 上限変更で共通）。
 /// 既存の 3 キー（max_mb / used_bytes / entries）はそのままに、実効上限と
 /// 見えている / 見えていないぶん・ペインごとの持ち分を足す
+/// #3016: 監視できていない表示中ファイルの並び（`{"path", "reason"}`。パスの昇順）
+fn preview_unwatched_json(watch: &tako_core::PreviewWatchStatus) -> Value {
+    Value::Array(
+        watch
+            .unwatched
+            .iter()
+            .map(|(path, reason)| {
+                json!({
+                    "path": path.to_string_lossy(),
+                    "reason": reason.tag(),
+                })
+            })
+            .collect(),
+    )
+}
+
 fn preview_cache_json(stats: &tako_core::PreviewCacheStats) -> Value {
     let panes: Vec<Value> = stats
         .panes
@@ -32394,6 +32416,7 @@ mod tests {
         /// #1945: 手起動のエージェントを検出済みのペイン（GUI の会話検出の代役）
         agents_detected: std::collections::HashSet<u64>,
         preview_reload: tako_core::PreviewReloadState,
+        preview_watch: tako_core::PreviewWatchStatus,
         preview_cache: tako_core::PreviewCacheStats,
         /// #818: スクロールバック上限（適用先のペインは `scrollback_applied` が数える）
         scrollback: tako_core::scrollback::ScrollbackStatus,
@@ -32570,6 +32593,7 @@ mod tests {
                 network_resume: tako_core::net_resume::DEFAULT_ENABLED,
                 agents_detected: std::collections::HashSet::new(),
                 preview_reload: tako_core::PreviewReloadState::default(),
+                preview_watch: tako_core::PreviewWatchStatus::default(),
                 preview_cache: tako_core::PreviewCacheStats {
                     used_bytes: 32 * 1024 * 1024,
                     entries: 2,
@@ -33139,6 +33163,9 @@ mod tests {
         }
         fn set_preview_reload(&mut self, enabled: bool) {
             self.preview_reload.set_enabled(enabled);
+        }
+        fn preview_watch_status(&self) -> tako_core::PreviewWatchStatus {
+            self.preview_watch.clone()
         }
         fn preview_cache_stats(&self) -> tako_core::PreviewCacheStats {
             self.preview_cache.clone()
@@ -39391,6 +39418,33 @@ mod tests {
         .unwrap();
         assert_eq!(changed["enabled"], false);
         assert!(!host.preview_reload.enabled());
+        // 監視の状態の欄は常にある（OS 監視を持たないホストは空）
+        assert_eq!(changed["watched"], 0);
+        assert_eq!(changed["unwatched"], json!([]));
+    }
+
+    /// #3016: 監視できないファイルはパスと理由の種類のタグで返す
+    #[test]
+    fn preview_reloadは監視できないファイルと理由を返す() {
+        let mut host = MockHost::new();
+        host.preview_watch = tako_core::PreviewWatchStatus {
+            watched: 2,
+            unwatched: vec![(
+                std::path::PathBuf::from("/work/gone/three.md"),
+                tako_core::PreviewWatchFailure::PathNotFound,
+            )],
+        };
+        let status = dispatch(
+            &mut host,
+            Request::PreviewReload { enabled: None },
+            PaneOrigin::Mcp,
+        )
+        .unwrap();
+        assert_eq!(status["watched"], 2);
+        assert_eq!(
+            status["unwatched"],
+            json!([{ "path": "/work/gone/three.md", "reason": "path_not_found" }])
+        );
     }
 
     /// #600: 入力予測は既定 ON で、取得と切替が往復する

@@ -1948,7 +1948,8 @@ lid-guard.json が使う）:
   確認して差し替え（後勝ち）。コード / MD / 画像は従来どおり同期（軽量）
 - **ライブリロード経路のスパン（#233）**: `preview_watch_sync` / `preview_watch_event` /
   `preview_reload_apply` は、それぞれ監視集合の同期、イベント受理 + デバウンス予約、
-  完成状態の差し替えだけを測る。ファイル I/O / パース / PDF 処理はこれらの UI
+  完成状態の差し替えだけを測る。監視集合の同期は張れない dir だけを外す（#3016。まだ無い親は
+  OS の監視 API を叩かずに外す = FSEvents はパスを足すたびにストリームを作り直すため）。ファイル I/O / パース / PDF 処理はこれらの UI
   スパン外の background にあり、アイドル時は event / apply 自体が 0 回となる
 
 ストール診断（恒久・`tako-control::diag`）:

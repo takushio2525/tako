@@ -1077,7 +1077,13 @@ pub trait PreviewHost {
         true
     }
     /// ライブリロードの ON/OFF 切替。監視登録と永続化は実装側の責務。
+    /// 既に ON のときの ON は監視の同期をやり直す（#3016。無かった親が戻った dir を付け直す口）
     fn set_preview_reload(&mut self, _enabled: bool) {}
+    /// ライブリロードの監視の状態（#3016）。監視が効いているファイルの数と、
+    /// 監視できていないファイル・理由の種類。OS 監視を持たないホストは空
+    fn preview_watch_status(&self) -> tako_core::PreviewWatchStatus {
+        tako_core::PreviewWatchStatus::default()
+    }
     /// デコード済みプレビュー画像キャッシュの上限と現在使用量（Issue #258）。
     /// #2009: 実効上限・見えている / 見えていないぶん・ペインごとの持ち分も返す。
     fn preview_cache_stats(&self) -> tako_core::PreviewCacheStats {
