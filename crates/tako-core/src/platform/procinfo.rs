@@ -3458,7 +3458,8 @@ mod issue3010_tests {
     fn connect_from_child() -> Connected {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
         let local_port = listener.local_addr().expect("listen addr").port();
-        let child = std::process::Command::new("/usr/bin/curl")
+        let mut curl = std::process::Command::new("/usr/bin/curl");
+        let child = crate::platform::process::no_console_window(&mut curl)
             .args(["-s", "--max-time", "30"])
             .arg(format!("http://127.0.0.1:{local_port}/"))
             .stdin(std::process::Stdio::null())
