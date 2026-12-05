@@ -14,7 +14,10 @@
 #   ③ 基板なし: 起こさず unconfigured・理由と選ぶコマンド（setup_command）。tako のペインでそのコマンドを
 #      打つと（シェル統合の合図）起きる。合図が来ない形なら「もう一度確かめる」と同じ restart で起きる
 #   ④ ALS なし（注入 TAKO_1951_INJECT_NO_BUNDLE=1 = Arduino IDE の無い PC と同じ解決）: 未導入へ落ち、
-#      理由（同梱も探した）と導入コマンド（brew install --cask arduino-ide）が読め、編集は続けられる
+#      理由（同梱も探した）と導入コマンド（brew install --cask arduino-ide）が読め、編集は続けられる。
+#      ④ は編集を打つので ④ 専用の写し（NoIde）で開く。編集の自動保存（#973）が止めるまでに走ると
+#      ファイルへ書かれ、同じ素材を読む ① / ② / ⑤ が 1 行ずれていた（#3006）。共有の素材（Blink）の
+#      sha256 が ④ の前後と最後で同じことも判定する
 #   ⑤ A/B: 修正前の本体では .ino に言語サーバが付かない
 #
 # ⓪' と ⑤ の「修正前」は入れてある本体（既定は /Applications/tako.app。`OLD_TAKO_BIN` / `OLD_APP_BIN` で
@@ -192,6 +195,16 @@ cp "$S/Blink/helper.h" "$S/NoBoardVt/helper.h"
 S0="$TMP/sketches0"
 mkdir -p "$S0/.git"
 cp -R "$S/Blink" "$S/NoBoard" "$S0/"
+# ④ 専用の写し（基板・helper.h も同じ = 違うのはフォルダ名だけ）。④ は編集を打ち、自動保存（#973）で
+# ファイルへ書かれうるので、① / ② / ⑤ が読む Blink とは分ける（#3006）
+NOIDE_DIR="$S/NoIde"
+NOIDE_INO="$NOIDE_DIR/NoIde.ino"
+mkdir -p "$NOIDE_DIR"
+cp "$S/Blink/Blink.ino" "$NOIDE_INO"
+cp "$S/Blink/helper.h" "$S/Blink/sketch.yaml" "$NOIDE_DIR/"
+# 共有の素材（① / ② / ⑤ が読む Blink）の sha256。段の前後で比べる
+material_sum() { (cd "$S/Blink" && shasum -a 256 Blink.ino helper.h sketch.yaml) | shasum -a 256 | cut -c1-16; }
+BLINK_SUM="$(material_sum)"
 
 start_gui() { # start_gui <data> <ログ> [VAR=VAL…]
   local data="$1" log="$2"
@@ -298,22 +311,23 @@ elif [ "$gui_rc" -ne 0 ]; then
   exit "$gui_rc"
 else
   start_gui "$TMP/data-noide" "$TMP/gui-noide.log" TAKO_1951_INJECT_NO_BUNDLE=1
-  pane="$(open_edit "$S/Blink/Blink.ino")" || { fail "開けない"; exit 1; }
-  if wait_state "$S/Blink" not_installed 30; then
+  pane="$(open_edit "$NOIDE_INO")" || { fail "開けない"; exit 1; }
+  if wait_state "$NOIDE_DIR" not_installed 30; then
     pass "未導入へ落ちる"
   else
-    fail "未導入に届かない（$(server_field "$S/Blink" '.get("state")')）"
+    fail "未導入に届かない（$(server_field "$NOIDE_DIR" '.get("state")')）"
   fi
-  reason="$(server_field "$S/Blink" '["reason"]')"
+  reason="$(server_field "$NOIDE_DIR" '["reason"]')"
   echo "    理由: $reason"
-  echo "    次の一手: $(server_field "$S/Blink" '["next_step"]')"
+  echo "    次の一手: $(server_field "$NOIDE_DIR" '["next_step"]')"
   check_has "理由は同梱も探したことを名指す" "Arduino IDE" "$reason"
-  check_eq "導入コマンドは IDE ごと（言語サーバまで揃う方）" "brew install --cask arduino-ide" "$(server_field "$S/Blink" '["install_command"]')"
+  check_eq "導入コマンドは IDE ごと（言語サーバまで揃う方）" "brew install --cask arduino-ide" "$(server_field "$NOIDE_DIR" '["install_command"]')"
   "$TAKO_BIN" edit replace-range 1:0 1:0 "// x
 " --pane "$pane" >/dev/null 2>&1
   check_eq "編集はそのまま続けられる（editing・dirty）" "(True, True)" \
     "$("$TAKO_BIN" edit status --pane "$pane" 2>/dev/null | json '(d["editing"], d["dirty"])')"
   stop_gui
+  check_eq "① / ② / ⑤ の素材（Blink）の sha256 が ④ の前後で同じ" "$BLINK_SUM" "$(material_sum)"
 fi
 
 if [ "$GUI_OK" = 1 ] && [ "$HAVE_IDE" = 1 ] && [ "$HAVE_CORE" = 1 ]; then
@@ -440,8 +454,9 @@ fi
 fi # GUI_OK
 
 echo
-echo "== 本物の Arduino の data dir に触れていない =="
+echo "== 本物の Arduino の data dir と共有の素材に触れていない =="
 check_eq "inventory.yaml / package_index.json / library_index.json の mtime が前後で同じ" "$STAMP_BEFORE" "$(stamp)"
+check_eq "① / ② / ⑤ の素材（Blink）の sha256 が全段の後も同じ" "$BLINK_SUM" "$(material_sum)"
 
 echo
 echo "結果: OK $PASS / NG $FAIL / 未実測 $UNMEASURED"
