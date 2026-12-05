@@ -10,6 +10,28 @@ change-type tag. Entries without a platform tag apply to every platform.
 
 ## [Unreleased]
 
+## [0.8.44] - 2026-12-06
+
+Nightly patch release (automated). Changes since v0.8.43:
+夜間パッチリリース（自動）。v0.8.43 以降の変更:
+
+- [修正] macOS 27 で serve 経由の接続が全部 peer_unresolved になる件を、nettop で接続元を引く落とし先で直す (#3010) (#3019)
+- [修正] tmux が pane-died を捨てて死んだまま残った器を、tako が猶予の後に書き出してから閉じる (#2985) (#3013)
+- [修正] 「Finder で表示」の AppKit の呼び出しを gpui の App の借用の外（main queue）で行う (#3014) (#3020)
+- [修正] 器の pane-died フックの書き出しと kill-pane を、文脈のペインが死んでいるときだけ走る形にする (#3002) (#3009)
+- [修正] test-lsp-arduino-1951.sh の ④ を専用の写しで開き、① / ② / ⑤ の素材を自動保存で書き換えないようにする (#3006) (#3012)
+- [修正] test-account-mcp-2912.sh の cli() と GUI を砂場の CODEX_HOME で起こし、projects mcp の一覧の名前が砂場の定義だけかを確かめる (#3005) (#3011)
+- [修正] 修正前の対照に /Applications の本体を既定で使う検証 5 本を、入れた本体の版に左右されない形にする (#2999) (#3008)
+- [修正] test-worker-mcp-scope-2412.sh の projects mcp を砂場の HOME・CLAUDE_CONFIG_DIR・CODEX_HOME で呼び、一覧の名前が砂場の定義だけかを確かめる (#3000) (#3007)
+- [改善] 実 tmux の器のテストで器が消えないとき、後始末のどの段で止まったかを名指す (#2985) (#3004)
+- [修正] bash 3.2 が $( … ) の中の case の腕の ) で置換を閉じる形を検証スクリプト 3 本 14 か所で ( で開く形へ直し、番犬と実の 3.2 との突き合わせを足す (#2996) (#3003)
+- [修正] test-worker-mcp-scope-2412.sh の before の腕をこの木のビルド + TAKO_2412_LEGACY=1 で起こす (#2997) (#3001)
+- [修正] 利用上限の自動復帰がリセット後に黙って止まらないようにし、見送りの理由と見回りの生死を残す (#2928) (#2994)
+- [修正] 偽 Messages API の「Show this card」が claude の MCP ツールの遅延読み込み（tool search）を ToolSearch の往復で吸収し、形を読めなければ shape_unknown で名指す (#2986) (#2998)
+- [修正] `tako master --tab` の新しいタブをプロファイルの cwd で開く (#2989) (#2993)
+- [修正] solo のプロファイルの [1m] 警告の見出しを profiles show でも solo にし、起動の警告と同じ 1 実装から語を取る (#2925) (#2992)
+- [改善] tako が起こす claude に tako の MCP を起動の行で渡し、診断はアカウントごとの設定 dir の状態を出す (#2912) (#2984)
+
 ## [0.8.43] - 2026-12-04
 
 Nightly patch release (automated). Changes since v0.8.42:
