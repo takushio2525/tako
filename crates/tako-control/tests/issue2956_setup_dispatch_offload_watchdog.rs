@@ -99,8 +99,9 @@ const PARTIAL: &[(&str, &str)] = &[
     ("TreeFolder", "git の状態（`action` = git-status）だけ"),
     (
         "Update",
-        "状態と確認（`action` = status / check。A/B の門つき）だけ。適用と画面・通知カードの操作は \
-         UI スレッドのまま（#3018。適用系は #3023）",
+        "状態と確認（`action` = status / check = #3018）と適用系（apply / apply-zip / repair = #3023。\
+         Windows の apply のインストーラーへの引き渡しだけ UI の着地）。それぞれ A/B の門つき。画面・通知カードの\
+         操作は UI スレッドのまま",
     ),
     ("UserTask", "`user_task_offloads` が出すと決めた action だけ"),
     (
