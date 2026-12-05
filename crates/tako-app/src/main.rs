@@ -6527,6 +6527,8 @@ impl TakoApp {
         // WebView2 の AcceleratorKeyPressed から届く。macOS は #326 の monitor が AppKit の
         // イベントをそのまま gpui へ通すので、このタスクには何も届かない）
         Self::spawn_webview_shortcut_relay(cx);
+        // #3014: 「Finder で表示」の入れ子のイベントループの注入の受け口（検証プロセスだけ）
+        Self::install_reveal_reentry_probe(cx);
 
         // IPC リクエストを UI スレッドで dispatch するループ。
         // 操作セマンティクスは tako-control::dispatch に一元化されている（設計原則 5）
@@ -24284,6 +24286,40 @@ impl TakoApp {
         wake_tx
     }
 
+    /// #3014 の注入の受け口（検証プロセスで `TAKO_3014_INJECT_NESTED_LOOP=task|timer` のときだけ繋ぐ。
+    /// 門は `os_integration::reveal_inject_nested_loop` の 1 実装 = 本番の GUI では何も繋がない）。
+    ///
+    /// 偽の `activateFileViewerSelectingURLs:`（`platform::finder_reveal`）が入れ子のイベントループの
+    /// 中から gpui へ再入する口を、この GUI の App へ繋ぐ。`Task` は前景タスクを 1 本積み（本番の
+    /// .ips と同じ形）、`Timer` は run loop のタイマーの callout から同期で App を借りる（窓の
+    /// コールバック等の再入と同じ形）。どちらも `AsyncApp::update_entity` の `borrow_mut()` を通るので、
+    /// AppKit を App の借用の内側で呼ぶ形（`TAKO_3014_LEGACY=1`）なら本番と同じ
+    /// `RefCell already borrowed` で落ち、借用の外なら借りられた（`ok=1`）と記録の口へ書く
+    fn install_reveal_reentry_probe(cx: &mut Context<Self>) {
+        use tako_control::platform::os_integration::{self as os, RevealReentry};
+        if os::reveal_inject_nested_loop().is_none() {
+            return;
+        }
+        let weak = cx.entity().downgrade();
+        let async_cx = cx.to_async();
+        os::set_reveal_reentry_probe(Box::new(move |kind| match kind {
+            RevealReentry::Task => {
+                let weak = weak.clone();
+                async_cx
+                    .spawn(async move |cx| {
+                        let ok = weak.update(cx, |_, _| ()).is_ok();
+                        os::note_reveal_reentry(RevealReentry::Task, ok);
+                    })
+                    .detach();
+            }
+            RevealReentry::Timer => {
+                let mut cx = async_cx.clone();
+                let ok = weak.update(&mut cx, |_, _| ()).is_ok();
+                os::note_reveal_reentry(RevealReentry::Timer, ok);
+            }
+        }));
+    }
+
     /// Web ビューのページが先取りした tako の打鍵を配る常駐タスク（#2948）。
     ///
     /// Windows の WebView2 は、ページがキー入力の宛先のあいだの打鍵を `AcceleratorKeyPressed` で
@@ -34344,6 +34380,12 @@ mod self_test {
     mod preview_reveal_2247;
     #[cfg(feature = "visual-test")]
     use preview_reveal_2247::preview_reveal_visual;
+    /// #3014: 「Finder で表示」をクリックのハンドラと同じ段から押し、AppKit の入れ子のイベントループで
+    /// gpui の前景タスクが走っても落ちないか（visual-test `reveal-nested-3014`）
+    #[cfg(feature = "visual-test")]
+    mod reveal_nested_3014;
+    #[cfg(feature = "visual-test")]
+    use reveal_nested_3014::reveal_nested_visual;
     /// #1956: 検出表の第 2 波を実のサーバで起こし、波線とホバーのカードを撮る（visual-test `lsp-servers`）
     #[cfg(feature = "visual-test")]
     mod lsp_servers_1956;
@@ -50869,6 +50911,11 @@ mod self_test {
                     preview_reveal_visual(any, window, cx).await;
                     visual_exit(0);
                 }
+                // #3014: クリックのハンドラと同じ段から押しても AppKit の入れ子のループで落ちないか（注入）
+                "reveal-nested-3014" => {
+                    reveal_nested_visual(any, window, cx).await;
+                    visual_exit(0);
+                }
                 // #1684: 実の rust-analyzer で右クリック → 項目 → 定義へ移動（無ければ SKIPPED）
                 "lsp-context-menu-real" => {
                     lsp_context_menu_real_visual(any, window, cx).await;
@@ -51117,7 +51164,8 @@ mod self_test {
                          syntax-alias / extra-syntax / net-resume / setup-deps-2433 / \
                          background-drawer / show-command-caller / tasks-input / preview-memory / \
                          workspace-search-1694 / workspace-replace-2045 / paste-guard / bracket-match / enter-1759 / \
-                         changelog-offload / changelog-expand / tasks-launch-2182 / palette-alias / preview-reveal-2247）"
+                         changelog-offload / changelog-expand / tasks-launch-2182 / palette-alias / preview-reveal-2247 / \
+                         reveal-nested-3014）"
                     );
                     // 窓とペインはもう開いている = 成功の出口と同じ後片付けを通す（#2491）
                     visual_exit(1);

@@ -417,7 +417,13 @@ pub fn file_manager() -> FileManager {
 /// `FileOpKind::Reveal` からここへ来る（#2247）。macOS は**このプロセス（tako の GUI）から**
 /// NSWorkspace で Finder を前面へ出す（子の `open -R` では Finder が前に出てこなかった = #2247）。
 /// CLI は GUI へ頼むだけで、自分のプロセスからは呼ばない（GUI が居なければ他の操作と同じく
-/// 「繋がらない」で断る）
+/// 「繋がらない」で断る）。
+///
+/// macOS の GUI では AppKit の呼び出しを main queue へ後送りし、呼び手（クリックのハンドラ・
+/// IPC の dispatch = gpui の App を借用中）の内側では呼ばない（#3014。AppKit が回す入れ子の
+/// イベントループで gpui の前景タスクが二重借用の panic を起こし、GUI ごと落ちていた）。
+/// 失敗しうる準備（URL の組み立て・AppKit の有無）は同期で済ませるので、`Err` はこれまでどおり
+/// 呼び手へ返る。`Ok` の意味は「Finder へ頼んだ」（もともと AppKit は開けたかどうかを返さない）
 pub fn reveal(path: &Path) -> Result<(), String> {
     reveal_typed(path).map_err(OsIntegrationError::into_ja)
 }
@@ -433,18 +439,126 @@ pub fn reveal_legacy_2247() -> bool {
     *LEGACY.get_or_init(|| std::env::var("TAKO_2247_LEGACY").is_ok_and(|v| v == "1"))
 }
 
+/// 「Finder で表示」の AppKit の呼び出しを修正前の形（呼び手 = gpui の App を借用中の文脈で同期に
+/// 呼ぶ）へ戻す A/B（#3014。`TAKO_3014_LEGACY=1`）。`TAKO_2247_LEGACY=1`（子の `open -R`）とは別の口
+pub fn reveal_legacy_3014() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| std::env::var("TAKO_3014_LEGACY").is_ok_and(|v| v == "1"))
+}
+
 /// [`reveal`] の検証の記録の 1 行の頭（`scripts/test-preview-reveal-2247.sh` と visual-test が数える目印）
 pub const REVEAL_RECORD_MARK: &str = "activateFileViewerSelectingURLs:";
+
+/// #3014 の注入の偽物が呼ばれた記録の 1 行の頭
+/// （`<印>\t<パス>\tyield=<0|1>\t<task|timer>`。`scripts/test-reveal-nested-3014.sh` と visual-test が数える）
+pub const REVEAL_FAKE_MARK: &str = "fake:activateFileViewerSelectingURLs:";
+
+/// #3014 の注入で gpui へ再入した結果の記録の 1 行の頭
+/// （`<印>\t<task|timer>\tnested=<0|1>\tok=<0|1>`。ok = App を借りられた）
+pub const REVEAL_REENTRY_MARK: &str = "reentry";
 
 /// 検証の口（#2247）: `TAKO_REVEAL_RECORD=<ファイル>` があれば、macOS の [`reveal`] は
 /// NSWorkspace へ渡す直前の URL を 1 行書くだけで Finder を開かない
 /// （本物の Finder の窓をユーザーの画面に出さずに、入口ごとの到達を数える）
 // macOS の実装だけが使う
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn reveal_record() -> Option<std::path::PathBuf> {
+pub(crate) fn reveal_record() -> Option<std::path::PathBuf> {
     std::env::var_os("TAKO_REVEAL_RECORD")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
+}
+
+/// #3014 の注入で、偽の `activateFileViewerSelectingURLs:` が入れ子のイベントループの中から
+/// gpui へ再入する口の種類
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevealReentry {
+    /// gpui の前景タスクを 1 本積む（本番の .ips と同じ形。入れ子のループが main queue を
+    /// drain したときだけ走る = 呼び手が main queue の callout の外のとき）
+    Task,
+    /// run loop のタイマーの callout から同期で App を借りる（窓のコールバック等の再入と同じ形）
+    Timer,
+}
+
+impl RevealReentry {
+    /// 記録・env の値の名前
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RevealReentry::Task => "task",
+            RevealReentry::Timer => "timer",
+        }
+    }
+}
+
+/// #3014 の注入の判断（純関数）: 門（macOS の検証プロセス）が開いているときだけ env の値を読む
+pub fn reveal_inject_decision(gate: bool, value: Option<&str>) -> Option<RevealReentry> {
+    if !gate {
+        return None;
+    }
+    match value? {
+        "task" => Some(RevealReentry::Task),
+        "timer" => Some(RevealReentry::Timer),
+        _ => None,
+    }
+}
+
+/// #3014 の注入（`TAKO_3014_INJECT_NESTED_LOOP=task|timer`）。**検証プロセスの門の内側だけ**で効く
+/// （`tako_core::paths::is_verification_process()`。本番の GUI では env があっても `None`）。
+///
+/// 効いているあいだ、macOS の [`reveal`] は `activateFileViewerSelectingURLs:` の代わりに偽物を呼ぶ
+/// （gpui へ再入する口を 1 つ用意してから `nextEventMatchingMask:` の入れ子のループを短く回す。
+/// 本物の Finder は開かない）。AppKit を App の借用の内側で呼ぶ形（`TAKO_3014_LEGACY=1`）なら、
+/// 本番と同じ `RefCell already borrowed` で落ちる
+pub fn reveal_inject_nested_loop() -> Option<RevealReentry> {
+    static V: std::sync::OnceLock<Option<RevealReentry>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let gate = cfg!(target_os = "macos") && tako_core::paths::is_verification_process();
+        let value = if gate {
+            std::env::var("TAKO_3014_INJECT_NESTED_LOOP").ok()
+        } else {
+            None
+        };
+        reveal_inject_decision(gate, value.as_deref())
+    })
+}
+
+/// #3014 の注入の受け口を繋ぐ（GUI が起動時に、[`reveal_inject_nested_loop`] が効いているときだけ呼ぶ）。
+/// 受け口は偽物から `Task` / `Timer` で呼ばれ、gpui の App を借りて [`note_reveal_reentry`] で結果を書く。
+/// UI スレッドから呼ぶ（macOS 以外では何もしない）
+pub fn set_reveal_reentry_probe(probe: Box<dyn Fn(RevealReentry)>) {
+    #[cfg(target_os = "macos")]
+    crate::platform::finder_reveal::set_reentry_probe(probe);
+    #[cfg(not(target_os = "macos"))]
+    drop(probe);
+}
+
+/// #3014 の注入で gpui へ再入した結果を記録の口（`TAKO_REVEAL_RECORD`）へ 1 行書く
+/// （偽物の入れ子のループの最中かも添える。macOS 以外では何もしない）
+pub fn note_reveal_reentry(kind: RevealReentry, ok: bool) {
+    #[cfg(target_os = "macos")]
+    crate::platform::finder_reveal::note_reentry(kind, ok);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (kind, ok);
+}
+
+/// #3014 の検証（visual-test）: run loop の素の文脈（main queue の callout の外 = クリックの
+/// ハンドラと同じ段）から `job` を走らせる。注入（[`reveal_inject_nested_loop`]）が効いている
+/// ときだけ積み、積めなければ偽（macOS 以外も偽）。UI スレッドから呼ぶ
+pub fn reveal_inject_run_from_event_loop(job: Box<dyn FnOnce()>) -> bool {
+    if reveal_inject_nested_loop().is_none() {
+        return false;
+    }
+    run_from_event_loop(job)
+}
+
+#[cfg(target_os = "macos")]
+fn run_from_event_loop(job: Box<dyn FnOnce()>) -> bool {
+    crate::platform::finder_reveal::run_from_event_loop(job)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn run_from_event_loop(job: Box<dyn FnOnce()>) -> bool {
+    drop(job);
+    false
 }
 
 /// 既定アプリで開く
@@ -1134,6 +1248,30 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3014 の注入は門（macOS の検証プロセス）が閉じていれば env の値を問わず効かない
+    /// （本番の GUI では `TAKO_3014_INJECT_NESTED_LOOP` があっても偽物を呼ばない）
+    #[test]
+    fn issue3014_注入は検証プロセスの門の内側だけで効く() {
+        for value in [Some("task"), Some("timer"), Some(""), Some("x"), None] {
+            assert_eq!(reveal_inject_decision(false, value), None, "{value:?}");
+        }
+        assert_eq!(
+            reveal_inject_decision(true, Some("task")),
+            Some(RevealReentry::Task)
+        );
+        assert_eq!(
+            reveal_inject_decision(true, Some("timer")),
+            Some(RevealReentry::Timer)
+        );
+        // 知らない値・空・未設定は効かない（誤記で本物の Finder を呼ぶ側へ倒れるが、検証は
+        // 記録の口を安全網として並べ、偽物の印が出ることを確かめてから判定する）
+        for value in [Some(""), Some("Task"), Some("1"), None] {
+            assert_eq!(reveal_inject_decision(true, value), None, "{value:?}");
+        }
+        assert_eq!(RevealReentry::Task.as_str(), "task");
+        assert_eq!(RevealReentry::Timer.as_str(), "timer");
+    }
 
     /// ゴミ箱操作は「存在しないパス」を渡しても panic せずエラーで返る
     /// （dispatch 側は事前に存在チェックしているが、境界単体でも安全であること）
