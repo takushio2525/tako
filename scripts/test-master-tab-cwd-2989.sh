@@ -21,6 +21,8 @@ set -u
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=lib/isolated-gui.sh
 . "$REPO_ROOT/scripts/lib/isolated-gui.sh"
+# shellcheck source=lib/fake-exec.sh
+. "$REPO_ROOT/scripts/lib/fake-exec.sh"
 
 PASS=0
 FAIL=0
@@ -69,7 +71,7 @@ cat >"$BIN/claude" <<SH
 printf '%s %s\n' "\$TAKO_ORCHESTRATOR_ROLE" "\$(pwd -P)" >> "$TMP/claude-cwd.log"
 exit 0
 SH
-chmod 755 "$BIN/claude"
+fake_exec_warm "$BIN/claude" || exit 1
 PANE_PATH="$BIN:/usr/bin:/bin:/usr/sbin:/sbin"
 
 # プロファイル（master / solo とも、cwd あり / なし / 無いフォルダ）
@@ -99,7 +101,8 @@ if [ "$(cli list | jq '.tabs | length')" != "1" ]; then
   exit 1
 fi
 
-# 起動して、作った新しいタブのペイン（最後のタブ）の cwd を返す。偽 claude が起きるまで待つ
+# launch = CLI を砂場の HOME から叩く / newest_pane_cwd = 最後のタブ（作った新しいタブ）のペインの cwd /
+# wait_claude_lines = 偽 claude の記録が N 行になるまで待つ（起動の行は作りたてのシェルの準備を待って届く = #2826）
 LAUNCHED=0
 launch() {
   local label="$1"
@@ -141,6 +144,8 @@ OLD_CWD="$(newest_pane_cwd)"
 wait_claude_lines "$LAUNCHED" || bad "偽 claude が起きない（2）"
 OLD_PWD="$(sed -n "${LAUNCHED}p" "$TMP/claude-cwd.log" | cut -d' ' -f2-)"
 echo "  tako list の新しいタブのペインの cwd: $OLD_CWD / 偽 claude の PWD: $OLD_PWD"
+check "$([ "$OLD_CWD" != "$PROJ" ] && [ "$OLD_CWD" != null ] && echo 1 || echo 0)" \
+  "修正前は新しいタブのペインの cwd がプロファイルの cwd ではない（${OLD_CWD}）"
 check "$([ "$OLD_PWD" != "$PROJ" ] && [ -n "$OLD_PWD" ] && echo 1 || echo 0)" \
   "修正前はプロファイルの cwd で起きない（アプリの既定 = ${OLD_PWD}）"
 
@@ -151,7 +156,8 @@ NONE_CWD="$(newest_pane_cwd)"
 wait_claude_lines "$LAUNCHED" || bad "偽 claude が起きない（3）"
 NONE_PWD="$(sed -n "${LAUNCHED}p" "$TMP/claude-cwd.log" | cut -d' ' -f2-)"
 echo "  tako list の新しいタブのペインの cwd: $NONE_CWD / 偽 claude の PWD: $NONE_PWD"
-check "$([ "$NONE_PWD" = "$OLD_PWD" ] && echo 1 || echo 0)" "cwd の無いプロファイルは今と同じアプリの既定"
+check "$([ "$NONE_CWD" = "$OLD_CWD" ] && [ "$NONE_PWD" = "$OLD_PWD" ] && echo 1 || echo 0)" \
+  "cwd の無いプロファイルは今と同じアプリの既定（タブも master も）"
 
 echo "== 4. solo -p2989 --tab"
 launch solo solo -p2989 --tab
@@ -160,7 +166,8 @@ SOLO_CWD="$(newest_pane_cwd)"
 wait_claude_lines "$LAUNCHED" || bad "偽 claude が起きない（4）"
 SOLO_PWD="$(sed -n "${LAUNCHED}p" "$TMP/claude-cwd.log" | cut -d' ' -f2-)"
 echo "  tako list の新しいタブのペインの cwd: $SOLO_CWD / 偽 claude の PWD: $SOLO_PWD"
-check "$([ "$SOLO_PWD" = "$PROJ" ] && echo 1 || echo 0)" "solo もプロファイルの cwd（master と揃った）"
+check "$([ "$SOLO_CWD" = "$PROJ" ] && [ "$SOLO_PWD" = "$PROJ" ] && echo 1 || echo 0)" \
+  "solo もプロファイルの cwd（タブも solo も。master と揃った）"
 
 echo "== 5. 無いフォルダを cwd に持つプロファイル（master / solo）"
 before="$(tab_count)"
