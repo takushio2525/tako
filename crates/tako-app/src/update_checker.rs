@@ -51,7 +51,8 @@ pub const CURRENT_VERSION: &str = env!("TAKO_FULL_VERSION");
 
 /// macOS で `.app` が入る正本の置き場。**Dock のピンが指しているのはこのパス**なので、
 /// 更新の途中でここが空になってはいけない（#1042。差し替えは
-/// `tako_core::platform::bundle_install::replace_bundle_in_place` を通す）
+/// `tako_core::platform::bundle_install::replace_bundle_in_place` を通す）。
+/// 使う側は [`app_install_path`] を通す（検証プロセスだけが差し替え先を一時 dir へ向けられる = #3023）
 pub const APP_INSTALL_PATH: &str = "/Applications/tako.app";
 
 /// 更新判定と画面表示に使う「いま入っている版数」。
@@ -578,9 +579,9 @@ fn detect_install_method_inner(app_in_caskroom: bool, exe_in_caskroom: bool) -> 
     }
 }
 
-/// `/Applications/tako.app` が存在するか（シンボリックリンクでも実体でも OK）
+/// `/Applications/tako.app`（[`app_install_path`]）が存在するか（シンボリックリンクでも実体でも OK）
 fn applications_tako_app_exists() -> bool {
-    Path::new(APP_INSTALL_PATH).exists()
+    app_install_path().exists()
 }
 
 /// brew コマンドが使えるか
@@ -653,7 +654,7 @@ pub fn diagnose_broken_brew() -> Option<BrokenBrewDiagnosis> {
 /// 判別済みの配布系統から broken-brew の診断を組む（#3018: status は判別を 1 回だけ行い、その答えから組む）
 fn broken_brew_diagnosis(method: InstallMethod) -> Option<BrokenBrewDiagnosis> {
     (method == InstallMethod::BrokenBrew).then(|| BrokenBrewDiagnosis {
-        app_path: APP_INSTALL_PATH.into(),
+        app_path: app_install_path().display().to_string(),
         brew_available: true,
         cask_registered: false,
         repair_command: "brew install --cask takushio2525/tako/tako --force".into(),
@@ -682,10 +683,26 @@ const RELEASES_URL_OVERRIDE_ENV: &str = "TAKO_3018_RELEASES_URL";
 
 /// 検証専用の env を読む。検証プロセス（`TAKO_ISOLATED` / セルフテスト / テスト）でなければ読まない
 fn verification_env(name: &str) -> Option<String> {
-    if !tako_core::paths::is_verification_process() {
+    verification_env_in(tako_core::paths::is_verification_process(), name)
+}
+
+/// [`verification_env`] の本体（門の答えを受ける。本番の GUI = 偽で上書きを読まないことをテストが直に確かめる）
+fn verification_env_in(verification: bool, name: &str) -> Option<String> {
+    if !verification {
         return None;
     }
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// 検証専用: zip の差し替え先（[`APP_INSTALL_PATH`]）を上書きする（#3023。[`verification_env`] の門の内側でだけ
+/// 読む = 本番の GUI では効かない。隔離 GUI の実経路で一時 dir の偽の tako.app を差し替えるため）
+const APP_INSTALL_PATH_OVERRIDE_ENV: &str = "TAKO_3023_APP_INSTALL_PATH";
+
+/// zip の差し替え先・broken-brew の判別と診断が見る `.app` の置き場（#3023: 正本はここ 1 か所）。
+/// 本番は [`APP_INSTALL_PATH`]。検証プロセスだけ [`APP_INSTALL_PATH_OVERRIDE_ENV`] で上書きできる
+fn app_install_path() -> PathBuf {
+    verification_env(APP_INSTALL_PATH_OVERRIDE_ENV)
+        .map_or_else(|| PathBuf::from(APP_INSTALL_PATH), PathBuf::from)
 }
 
 /// 外部 CLI 1 本の待ちの上限（#3018）
@@ -798,6 +815,20 @@ impl UpdateProbeTimeout {
         }
     }
 
+    /// 打ち切った問い合わせ（実行ファイル名と引数）と待った秒数（#3023: repair の断りが引く）
+    pub fn command_and_secs(&self) -> (&str, u64) {
+        match self {
+            Self::Brew {
+                command,
+                waited_secs,
+            }
+            | Self::Gh {
+                command,
+                waited_secs,
+            } => (command, *waited_secs),
+        }
+    }
+
     /// 応答の `probe_timeout`（`message` は [`Self::text_in`] と同じ言語）
     pub fn to_json_in(&self, lang: Lang) -> serde_json::Value {
         let (probe, command, waited_secs) = match self {
@@ -828,7 +859,7 @@ pub struct BrokenBrewDiagnosis {
     pub repair_command: String,
 }
 
-/// broken-brew の修復: `brew install --cask --force` で台帳を再締結する。
+/// broken-brew の修復: `brew install --cask --force` で台帳を再締結する（GUI の更新画面の口）。
 /// 文は組んだその場の表示言語（#2365。型で受けるなら [`repair_brew_typed`]）
 pub fn repair_brew() -> Result<String, String> {
     repair_brew_typed()
@@ -836,9 +867,27 @@ pub fn repair_brew() -> Result<String, String> {
         .map_err(String::from)
 }
 
-/// [`repair_brew`] の型の口
+/// [`repair_brew`] の型の口（#3023: 適用・修復は 1 本ずつ = 札を取ってから本体へ）
 pub fn repair_brew_typed() -> Result<UpdateNote, UpdateRefusal> {
-    let method = detect_install_method_full();
+    let _slot = ApplySlot::claim()?;
+    repair_brew_unlocked()
+}
+
+/// 修復の本体（札 = [`ApplySlot`] は呼び手が持つ）。
+///
+/// #3023: 判別の brew を上限で打ち切ったら、配布系統は確かめられていない。修正前はそれを zip と読んで
+/// 「修復は不要」と断っていた（broken-brew かもしれないのに）。いまは理由と次の一手つきで
+/// [`UpdateRefusal::RepairUnconfirmed`] で断る。A/B（`TAKO_3023_LEGACY=1`）は修正前の形
+fn repair_brew_unlocked() -> Result<UpdateNote, UpdateRefusal> {
+    let method = if tako_control::dispatch::issue3023_legacy() {
+        detect_install_method_full()
+    } else {
+        let probed = detect_install_method_probed();
+        if let Some(timeout) = probed.timeout {
+            return Err(UpdateRefusal::RepairUnconfirmed(timeout));
+        }
+        probed.method
+    };
     if method != InstallMethod::BrokenBrew {
         return Err(UpdateRefusal::RepairNotNeeded(method));
     }
@@ -1455,6 +1504,18 @@ pub enum UpdateRefusal {
     Installer(installer_update::InstallerError),
     /// `<InstallerError>。今の版のまま使えます`（インストーラーを起こせない）
     InstallerNotLaunched(installer_update::InstallerError),
+    /// `別の更新（apply / apply-zip / repair）が進行中です。…`（#3023: 適用・修復は 1 本ずつ = [`ApplySlot`]）
+    ApplyInProgress,
+    /// `ダウンロードを打ち切りました: 配布元へ <n> 秒以内に接続できなかった。…`（#3023: 接続の上限）
+    DownloadConnectTimedOut { waited_secs: u64 },
+    /// `ダウンロードを打ち切りました: <n> 秒のあいだ 1 バイトも届かなかった…`（#3023: 無通信の上限）
+    DownloadStalled { waited_secs: u64 },
+    /// `配布系統を確かめられなかったので修復していません（…）。…`（#3023: 判別の brew の打ち切り。
+    /// 修正前は「修復は不要」と断っていた）
+    RepairUnconfirmed(UpdateProbeTimeout),
+    /// `インストーラーへの引き渡しの中身を読めない（内部の食い違い）。…`（#3023。適用の仕事と着地は同じ GUI が
+    /// 組むので起きない想定 = 起きても何も上書きしていない）
+    HandOverLost,
 }
 
 /// `brew upgrade` が失敗して zip へ切り替えられるときに添える行の印（#50。GUI と AI が読む目印 =
@@ -1617,6 +1678,52 @@ impl UpdateRefusal {
             (Self::InstallerNotLaunched(error), En) => {
                 format!("{}. The current version keeps working", error.text_in(lang))
             }
+            (Self::ApplyInProgress, Ja) => {
+                "別の更新（apply / apply-zip / repair）が進行中です。終わってからもう一度実行してください".into()
+            }
+            (Self::ApplyInProgress, En) => {
+                "another update (apply / apply-zip / repair) is in progress; run it again after it finishes"
+                    .into()
+            }
+            (Self::DownloadConnectTimedOut { waited_secs }, Ja) => format!(
+                "ダウンロードを打ち切りました: 配布元へ {waited_secs} 秒以内に接続できなかった。\
+                 回線を確かめてから、もう一度実行してください"
+            ),
+            (Self::DownloadConnectTimedOut { waited_secs }, En) => format!(
+                "the download was stopped: could not connect to the release server within {waited_secs} s. \
+                 Check the network, then run it again"
+            ),
+            (Self::DownloadStalled { waited_secs }, Ja) => format!(
+                "ダウンロードを打ち切りました: {waited_secs} 秒のあいだ 1 バイトも届かなかった\
+                 （途中のファイルは消しました）。回線を確かめてから、もう一度実行してください"
+            ),
+            (Self::DownloadStalled { waited_secs }, En) => format!(
+                "the download was stopped: no data arrived for {waited_secs} s (the partial file was removed). \
+                 Check the network, then run it again"
+            ),
+            (Self::RepairUnconfirmed(timeout), Ja) => {
+                let (command, waited_secs) = timeout.command_and_secs();
+                format!(
+                    "配布系統を確かめられなかったので修復していません（`{command}` が {waited_secs} 秒以内に\
+                     応答しなかった）。`brew doctor` で brew を確かめてから `tako update repair` をもう一度実行してください"
+                )
+            }
+            (Self::RepairUnconfirmed(timeout), En) => {
+                let (command, waited_secs) = timeout.command_and_secs();
+                format!(
+                    "did not repair because the install method could not be confirmed (`{command}` did not answer \
+                     within {waited_secs} s). Check brew with `brew doctor`, then run `tako update repair` again"
+                )
+            }
+            (Self::HandOverLost, Ja) => {
+                "インストーラーへの引き渡しの中身を読めない（内部の食い違い）。何も上書きしていないので今の版のまま使えます"
+                    .into()
+            }
+            (Self::HandOverLost, En) => {
+                "cannot read what was handed over to the installer (an internal mismatch). Nothing was \
+                 overwritten, so the current version keeps working"
+                    .into()
+            }
         }
     }
 }
@@ -1757,15 +1864,149 @@ fn zip_route(method: InstallMethod) -> ApplyRoute {
     }
 }
 
-/// 更新を実行する（ブロッキング。background executor で呼ぶ）。
-/// broken-brew 状態では zip フォールバックを使う。文は組んだその場の表示言語（#2365）
+/// 更新を実行する（ブロッキング。GUI の更新画面が background executor で呼ぶ）。
+/// broken-brew 状態では zip フォールバックを使う。文は組んだその場の表示言語（#2365）。
+/// #3023: 適用・修復は 1 本ずつ（CLI / MCP の適用と重ねない = [`ApplySlot`]）
 pub fn perform_update(info: &UpdateInfo) -> Result<Applied, String> {
-    run_route(apply_route(detect_install_method_full()), info).map_err(String::from)
+    let _slot = ApplySlot::claim()?;
+    perform_update_unlocked(info).map_err(String::from)
 }
 
 /// zip 強制更新（brew 失敗時のフォールバック用。macOS では配布系統を問わず zip で更新する）
 pub fn perform_update_zip(info: &UpdateInfo) -> Result<Applied, String> {
-    run_route(zip_route(detect_install_method_full()), info).map_err(String::from)
+    let _slot = ApplySlot::claim()?;
+    perform_update_zip_unlocked(info).map_err(String::from)
+}
+
+/// [`perform_update`] の本体（札は呼び手が持つ）
+fn perform_update_unlocked(info: &UpdateInfo) -> Result<Applied, UpdateRefusal> {
+    run_route(apply_route(detect_install_method_full()), info)
+}
+
+/// [`perform_update_zip`] の本体（札は呼び手が持つ）
+fn perform_update_zip_unlocked(info: &UpdateInfo) -> Result<Applied, UpdateRefusal> {
+    run_route(zip_route(detect_install_method_full()), info)
+}
+
+// ---------------------------------------------------------------------------
+// CLI / MCP の適用系（#3023）
+// ---------------------------------------------------------------------------
+
+/// 適用・修復を 1 本ずつにする札（#3023）。
+///
+/// 修正前は CLI / MCP の適用が UI スレッドで 1 本ずつ走っていたので重ならなかった（GUI の更新画面とは重なりえた）。
+/// background へ出すと 2 本目が同時に走り、同じ一時 dir（`tako-update`）を消し合い、同じ `.app` を差し替え合う。
+/// 2 本目は待たせずに [`UpdateRefusal::ApplyInProgress`] で断る（終わった後に同じ更新をもう一度当てない）。
+/// 札は落とした（drop）ときに返る。Windows の `apply` は着地（インストーラーの起動）が済むまで持ち越す
+#[derive(Debug)]
+pub struct ApplySlot(());
+
+/// 札が出ているか（プロセスで 1 つ）
+static APPLY_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl ApplySlot {
+    /// 札を取る。出ていれば断る
+    pub fn claim() -> Result<Self, UpdateRefusal> {
+        use std::sync::atomic::Ordering;
+        APPLY_BUSY
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ApplySlot(()))
+            .map_err(|_| UpdateRefusal::ApplyInProgress)
+    }
+}
+
+impl Drop for ApplySlot {
+    fn drop(&mut self) {
+        APPLY_BUSY.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Windows の `apply` の着地へ運ぶもの（#3023。[`tako_control::UpdateHandOver::payload`] の中身）。
+/// 着地（GUI の `hand_over_to_installer`）がインストーラーを起こすまで札を持つ
+pub struct PendingHandOver {
+    pub restart: Restart,
+    /// 適用を 1 本ずつにする札（着地が済んだら落とす）
+    pub slot: ApplySlot,
+}
+
+/// CLI / MCP の `tako update apply` / `apply-zip` / `repair` の本体（#3023）。
+///
+/// **同期の腕（GUI の `update_apply` ほか = A/B の `TAKO_3023_LEGACY=1`・`TAKO_OFFLOAD=0`）と background の仕事
+/// （`ControlHost::update_apply_job` → `OffloadJob::UpdateApply`）の 1 実装**。確認（`gh auth token` + GitHub API）・
+/// 判別（brew の子 2 本）・適用の本体（ダウンロードと展開・`brew upgrade` / `brew install --force`）をここで待つ。
+/// 応答の欄と値は修正前（GUI の host が組んでいた形）と同じ。Windows の `apply` だけ、インストーラーへの引き渡し
+/// （layout の保存・起動・終了の予約）を UI スレッドの着地へ回す（[`tako_control::UpdateApplied::HandOver`]）
+pub fn apply_job(
+    kind: tako_control::UpdateApplyKind,
+    channel: Option<&str>,
+) -> tako_control::UpdateApplied {
+    use tako_control::UpdateApplied;
+    let slot = match ApplySlot::claim() {
+        Ok(slot) => slot,
+        Err(refusal) => return UpdateApplied::Done(Err(refusal.into())),
+    };
+    match kind {
+        tako_control::UpdateApplyKind::Apply => apply_reply(channel, slot),
+        tako_control::UpdateApplyKind::ApplyZip => UpdateApplied::Done(apply_zip_reply(channel)),
+        tako_control::UpdateApplyKind::Repair => UpdateApplied::Done(repair_reply()),
+    }
+}
+
+/// `apply` の応答（修正前の GUI の host の `update_apply` と同じ欄・同じ値）
+fn apply_reply(channel: Option<&str>, slot: ApplySlot) -> tako_control::UpdateApplied {
+    use tako_control::UpdateApplied;
+    // 断り（チャンネル・確認の失敗・新しい版が無い）は枠と中身を同じ表示言語で組む（#2365）
+    let info = match update_target(channel) {
+        Ok(info) => info,
+        Err(refusal) => return UpdateApplied::Done(Err(refusal.into())),
+    };
+    // 差し替えの手段（#1042）や brew の結果は message に載る。dispatch が捨てると
+    // CLI / MCP からは「何が起きたか」が一切見えないので通す
+    let applied = match perform_update_unlocked(&info) {
+        Ok(applied) => applied,
+        Err(refusal) => return UpdateApplied::Done(Err(refusal.into())),
+    };
+    let reply = serde_json::json!({
+        "updated": true,
+        "version": info.version,
+        "channel": info.channel.label(),
+        "install_method": detect_install_method().label(),
+        "message": applied.message,
+    });
+    match applied.restart {
+        // macOS（`.app` は差し替え済み）: CLI / MCP からは起動し直さない（修正前と同じ）
+        Restart::OpenBundle => UpdateApplied::Done(Ok(reply)),
+        // Windows（#2434）: 検査済みのインストーラーへの引き渡しは UI スレッドの着地で
+        restart @ Restart::RunInstaller(_) => {
+            UpdateApplied::HandOver(tako_control::UpdateHandOver {
+                reply,
+                payload: Box::new(PendingHandOver { restart, slot }),
+            })
+        }
+    }
+}
+
+/// `apply-zip` の応答（修正前の GUI の host の `update_apply_zip` と同じ欄・同じ値）
+fn apply_zip_reply(channel: Option<&str>) -> Result<serde_json::Value, String> {
+    let info = update_target(channel)?;
+    let applied = perform_update_zip_unlocked(&info)?;
+    Ok(serde_json::json!({
+        "updated": true,
+        "version": info.version,
+        "channel": info.channel.label(),
+        "install_method": "zip (fallback)",
+        "message": applied.message,
+    }))
+}
+
+/// `repair` の応答（修正前の GUI の host の `update_repair` と同じ欄・同じ値）
+fn repair_reply() -> Result<serde_json::Value, String> {
+    let note = repair_brew_unlocked()?;
+    Ok(serde_json::json!({
+        "repaired": true,
+        "message": note.to_string(),
+        "install_method": detect_install_method_full().label(),
+    }))
 }
 
 fn run_route(route: ApplyRoute, info: &UpdateInfo) -> Result<Applied, UpdateRefusal> {
@@ -1861,18 +2102,12 @@ fn update_via_zip(info: &UpdateInfo) -> Result<UpdateNote, UpdateRefusal> {
     let tmp_dir = std::env::temp_dir().join("tako-update");
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).map_err(|e| UpdateRefusal::TempDirFailed(e.to_string()))?;
+    // #3023: 断った・打ち切ったときも、取得した zip と展開したものを残さない（修正前は成功のときだけ消していた）
+    let _staging = StagingDir::new(&tmp_dir);
     let zip_path = tmp_dir.join("tako.zip");
 
-    let mut body = ureq::get(url)
-        .header("User-Agent", &format!("tako/{CURRENT_VERSION}"))
-        .call()
-        .map_err(|e| UpdateRefusal::DownloadFailed(e.to_string()))?
-        .into_body();
-    let mut file = std::fs::File::create(&zip_path)
-        .map_err(|e| UpdateRefusal::ZipCreateFailed(e.to_string()))?;
-    std::io::copy(&mut body.as_reader(), &mut file)
-        .map_err(|e| UpdateRefusal::DownloadWriteFailed(e.to_string()))?;
-    drop(file);
+    // #3023: 接続と無通信の上限つき（全体の時間では切らない）
+    download_zip(url, &zip_path)?;
 
     let output = std::process::Command::new("ditto")
         .args([
@@ -1893,14 +2128,17 @@ fn update_via_zip(info: &UpdateInfo) -> Result<UpdateNote, UpdateRefusal> {
     // 置き場のパスを一度も空けずに差し替える（#1042）。
     // 「退避 → 新規コピー → 退避先を削除」にすると、Dock のピン（.app への file URL
     // ブックマーク）が退避先へ追従したところでその実体を消してしまい、ピンが外れる
-    let dest = Path::new(APP_INSTALL_PATH);
+    // #3023: 差し替え先は `app_install_path()` の 1 か所（検証プロセスだけが一時 dir へ向けられる）
+    let dest = app_install_path();
     let strategy =
-        tako_core::platform::bundle_install::replace_bundle_in_place(dest, &extracted_app)
+        tako_core::platform::bundle_install::replace_bundle_in_place(&dest, &extracted_app)
             .map_err(UpdateRefusal::BundleReplace)?;
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
-    // 旧実装が残した退避（更新の途中で落ちた世代）が在れば片付ける
-    let _ = std::fs::remove_dir_all(Path::new("/Applications/tako.app.bak"));
+    // 旧実装が残した退避（更新の途中で落ちた世代 = `/Applications/tako.app.bak`）が在れば片付ける
+    let mut backup = dest.into_os_string();
+    backup.push(".bak");
+    let _ = std::fs::remove_dir_all(PathBuf::from(backup));
 
     // 手段の語（contents-swap / swap / fresh / move-aside）を必ず載せる。
     // dispatch の `message` からそのまま読めるので、CLI / MCP でも何が起きたか分かる（#1042）。
@@ -1909,6 +2147,225 @@ fn update_via_zip(info: &UpdateInfo) -> Result<UpdateNote, UpdateRefusal> {
         strategy: strategy.label(),
         pin_may_drop: !strategy.keeps_path_occupied(),
     })
+}
+
+/// zip の取得と展開の作業 dir（#3023）。落としたとき（断り・打ち切りの途中を含む）に消す。
+/// A/B（`TAKO_3023_LEGACY=1`）は修正前と同じく、途中で断ったら残す
+struct StagingDir<'a> {
+    path: &'a Path,
+    keep: bool,
+}
+
+impl<'a> StagingDir<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self {
+            path,
+            keep: tako_control::dispatch::issue3023_legacy(),
+        }
+    }
+}
+
+impl Drop for StagingDir<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_dir_all(self.path);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 配布物（macOS の zip）のダウンロードの上限（#3023）
+// ---------------------------------------------------------------------------
+
+/// 配布元への接続の上限（#3023）: 名前の解決・TCP の接続（と TLS の握手）のそれぞれ。Windows のインストーラーの
+/// 取得（`installer_update::CONNECT_TIMEOUT`）と同じ 30 秒
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 無通信の上限（#3023）: 接続の後、受け取りの 1 回の待ちで 1 バイトも届かない時間がこれを超えたら打ち切る
+/// （応答の頭と本文のどちらも）。**全体の時間では切らない** = 大きな配布物・遅い回線でも、届き続けている限り待つ。
+/// 60 秒は TCP の再送の間隔が 1 → 2 → 4 → … 32 秒と延びて 6 回目までに積む約 63 秒に合わせた（それより長く
+/// 何も届かない接続は、相手か経路が落ちている）。Wi-Fi の切り替えや数秒の詰まりは十分に待つ
+const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 検証専用: ダウンロードの 2 つの上限（接続・無通信）を秒で上書きする（[`verification_env`] の門の内側でだけ読む =
+/// 本番の GUI では効かない。止まった取得の打ち切りを実経路で短い上限で確かめるため）
+const DOWNLOAD_TIMEOUT_OVERRIDE_ENV: &str = "TAKO_3023_DOWNLOAD_TIMEOUT_SECS";
+
+/// ダウンロードの上限（#3023）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DownloadLimits {
+    /// 接続の上限（[`DOWNLOAD_CONNECT_TIMEOUT`]）
+    connect: Duration,
+    /// 無通信の上限（[`DOWNLOAD_IDLE_TIMEOUT`]）
+    idle: Duration,
+}
+
+fn download_limits() -> DownloadLimits {
+    let raw = verification_env(DOWNLOAD_TIMEOUT_OVERRIDE_ENV);
+    DownloadLimits {
+        connect: tako_core::probe::parse_timeout_secs(raw.as_deref(), DOWNLOAD_CONNECT_TIMEOUT),
+        idle: tako_core::probe::parse_timeout_secs(raw.as_deref(), DOWNLOAD_IDLE_TIMEOUT),
+    }
+}
+
+/// 受け取りの待ちに無通信の上限を被せる transport（#3023）。
+///
+/// ureq の上限はどれも段の期限（応答の頭の上限を付けると、本文の受け取りも頭を受け取った時刻からの期限で
+/// 切られる）で、「届いている限り待つ」を表せない。TCP の上に被せ、受け取りの 1 回の待ちを `idle` までに縮める
+/// （期限が無い・`idle` より遠いときだけ）。縮めた待ちが切れたら ureq は `Timeout::RecvBody` を返す
+/// （本文の上限 `timeout_recv_body` は設定しないので、この理由で切れるのは無通信だけ）。
+/// ureq の `unversioned::transport`（semver の約束の外）を使う。Cargo.lock の版で固定し、形が変わればビルドが落ちる
+#[derive(Debug)]
+struct IdleCap {
+    idle: Duration,
+}
+
+impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Connector<In>
+    for IdleCap
+{
+    type Out = IdleCapTransport<In>;
+
+    fn connect(
+        &self,
+        _details: &ureq::unversioned::transport::ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        Ok(chained.map(|inner| IdleCapTransport {
+            inner,
+            idle: self.idle,
+        }))
+    }
+}
+
+/// [`IdleCap`] が被せた transport
+#[derive(Debug)]
+struct IdleCapTransport<T> {
+    inner: T,
+    idle: Duration,
+}
+
+/// 受け取りの 1 回の待ちを `idle` までに縮める（期限が無い・`idle` より遠いときだけ）
+fn cap_idle(
+    timeout: ureq::unversioned::transport::NextTimeout,
+    idle: Duration,
+) -> ureq::unversioned::transport::NextTimeout {
+    if timeout.after.is_not_happening() || *timeout.after > idle {
+        ureq::unversioned::transport::NextTimeout {
+            after: ureq::unversioned::transport::time::Duration::Exact(idle),
+            reason: ureq::Timeout::RecvBody,
+        }
+    } else {
+        timeout
+    }
+}
+
+impl<T: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Transport
+    for IdleCapTransport<T>
+{
+    fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(
+        &mut self,
+        amount: usize,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<(), ureq::Error> {
+        self.inner.transmit_output(amount, timeout)
+    }
+
+    fn await_input(
+        &mut self,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<bool, ureq::Error> {
+        self.inner.await_input(cap_idle(timeout, self.idle))
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.inner.is_open()
+    }
+}
+
+/// 配布物を `dest` へ取る（#3023: 接続の上限と無通信の上限つき。全体の時間では切らない）。
+/// 打ち切りは理由と次の一手つきの断り（[`UpdateRefusal::DownloadConnectTimedOut`] /
+/// [`UpdateRefusal::DownloadStalled`]）。A/B（`TAKO_3023_LEGACY=1`）は修正前と同じく上限なし
+fn download_zip(url: &str, dest: &Path) -> Result<(), UpdateRefusal> {
+    use ureq::unversioned::transport::{
+        ConnectProxyConnector, Connector as _, RustlsConnector, TcpConnector,
+    };
+    if tako_control::dispatch::issue3023_legacy() {
+        return download_zip_legacy(url, dest);
+    }
+    let limits = download_limits();
+    // 既定の繋ぎ（CONNECT プロキシ → TCP → TLS）の TCP の上に無通信の上限を被せる
+    let connector =
+        ().chain(ConnectProxyConnector::default())
+            .chain(TcpConnector::default())
+            .chain(IdleCap { idle: limits.idle })
+            .chain(RustlsConnector::default());
+    let config = ureq::Agent::config_builder()
+        .timeout_resolve(Some(limits.connect))
+        .timeout_connect(Some(limits.connect))
+        .build();
+    let agent = ureq::Agent::with_parts(
+        config,
+        connector,
+        ureq::unversioned::resolver::DefaultResolver::default(),
+    );
+    let mut body = agent
+        .get(url)
+        .header("User-Agent", &format!("tako/{CURRENT_VERSION}"))
+        .call()
+        .map_err(|e| download_refusal(e, limits))?
+        .into_body();
+    let mut file =
+        std::fs::File::create(dest).map_err(|e| UpdateRefusal::ZipCreateFailed(e.to_string()))?;
+    std::io::copy(&mut body.as_reader(), &mut file).map_err(|e| {
+        // 本文の読みの失敗は ureq の Error を io::Error に包んで返る（打ち切りは中身で見分ける）
+        match e
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<ureq::Error>())
+        {
+            Some(ureq::Error::Timeout(timeout)) => timeout_refusal(*timeout, limits),
+            _ => UpdateRefusal::DownloadWriteFailed(e.to_string()),
+        }
+    })?;
+    Ok(())
+}
+
+/// 取得の開始（接続・要求・応答の頭）の失敗の断り（#3023）
+fn download_refusal(error: ureq::Error, limits: DownloadLimits) -> UpdateRefusal {
+    match error {
+        ureq::Error::Timeout(timeout) => timeout_refusal(timeout, limits),
+        other => UpdateRefusal::DownloadFailed(other.to_string()),
+    }
+}
+
+/// ureq の打ち切りの理由から断りを組む（#3023）。無通信（[`IdleCap`] が縮めた待ち = `RecvBody`）と、それ以外
+/// （名前の解決・接続の期限）を分ける
+fn timeout_refusal(timeout: ureq::Timeout, limits: DownloadLimits) -> UpdateRefusal {
+    match timeout {
+        ureq::Timeout::RecvBody => UpdateRefusal::DownloadStalled {
+            waited_secs: limits.idle.as_secs(),
+        },
+        _ => UpdateRefusal::DownloadConnectTimedOut {
+            waited_secs: limits.connect.as_secs(),
+        },
+    }
+}
+
+/// 修正前の取得（#3023 の A/B の腕だけが呼ぶ）: 既定の agent・上限なし
+fn download_zip_legacy(url: &str, dest: &Path) -> Result<(), UpdateRefusal> {
+    let mut body = ureq::get(url)
+        .header("User-Agent", &format!("tako/{CURRENT_VERSION}"))
+        .call()
+        .map_err(|e| UpdateRefusal::DownloadFailed(e.to_string()))?
+        .into_body();
+    let mut file =
+        std::fs::File::create(dest).map_err(|e| UpdateRefusal::ZipCreateFailed(e.to_string()))?;
+    std::io::copy(&mut body.as_reader(), &mut file)
+        .map_err(|e| UpdateRefusal::DownloadWriteFailed(e.to_string()))?;
+    Ok(())
 }
 
 /// ディレクトリ内の *.app バンドルを再帰的に探す
@@ -2365,7 +2822,8 @@ mod tests {
 
     #[test]
     fn test_repair_brew_rejects_non_broken() {
-        let result = repair_brew_typed();
+        // 本体を直に呼ぶ（#3023: 札 = `ApplySlot` を取る口は並走する他のテストと札を取り合う）
+        let result = repair_brew_unlocked();
         let method = detect_install_method_full();
         if method != InstallMethod::BrokenBrew {
             let err = result.expect_err("壊れていない配布系統は修復しない");
@@ -3350,9 +3808,14 @@ mod tests {
             UpdateRefusal::RestartFailed(_) => 22,
             UpdateRefusal::Installer(_) => 23,
             UpdateRefusal::InstallerNotLaunched(_) => 24,
+            UpdateRefusal::ApplyInProgress => 25,
+            UpdateRefusal::DownloadConnectTimedOut { .. } => 26,
+            UpdateRefusal::DownloadStalled { .. } => 27,
+            UpdateRefusal::RepairUnconfirmed(_) => 28,
+            UpdateRefusal::HandOverLost => 29,
         }
     }
-    const REFUSAL_VARIANTS: usize = 25;
+    const REFUSAL_VARIANTS: usize = 30;
 
     fn note_index(n: &UpdateNote) -> usize {
         match n {
@@ -3594,6 +4057,38 @@ mod tests {
             (
                 UpdateRefusal::InstallerNotLaunched(I::Launch("access denied".into())),
                 "インストーラーを起動できない: access denied。今の版のまま使えます".into(),
+            ),
+            // #3023 で足した断り（#2365 より前の文は無い = いまの日本語を固定する）
+            (
+                UpdateRefusal::ApplyInProgress,
+                "別の更新（apply / apply-zip / repair）が進行中です。終わってからもう一度実行してください"
+                    .into(),
+            ),
+            (
+                UpdateRefusal::DownloadConnectTimedOut { waited_secs: 30 },
+                "ダウンロードを打ち切りました: 配布元へ 30 秒以内に接続できなかった。\
+                 回線を確かめてから、もう一度実行してください"
+                    .into(),
+            ),
+            (
+                UpdateRefusal::DownloadStalled { waited_secs: 60 },
+                "ダウンロードを打ち切りました: 60 秒のあいだ 1 バイトも届かなかった\
+                 （途中のファイルは消しました）。回線を確かめてから、もう一度実行してください"
+                    .into(),
+            ),
+            (
+                UpdateRefusal::RepairUnconfirmed(UpdateProbeTimeout::Brew {
+                    command: "brew --version".into(),
+                    waited_secs: 10,
+                }),
+                "配布系統を確かめられなかったので修復していません（`brew --version` が 10 秒以内に\
+                 応答しなかった）。`brew doctor` で brew を確かめてから `tako update repair` をもう一度実行してください"
+                    .into(),
+            ),
+            (
+                UpdateRefusal::HandOverLost,
+                "インストーラーへの引き渡しの中身を読めない（内部の食い違い）。何も上書きしていないので今の版のまま使えます"
+                    .into(),
             ),
         ]
     }
@@ -3929,5 +4424,389 @@ mod tests {
         std::env::set_var(TIMEOUT_OVERRIDE_ENV, "3");
         assert_eq!(update_probe_timeout(), Duration::from_secs(3));
         assert_eq!(update_http_timeout(), Duration::from_secs(3));
+    }
+
+    // ===== #3023: 適用系の札・差し替え先の口・ダウンロードの上限・repair の打ち切り =====
+
+    /// #3023: 新しい断りは日英で理由（秒数）と次の一手を言う。repair の打ち切りは「修復は不要」と言わない
+    #[test]
+    fn issue3023_新しい断りは日英で理由と次の一手を言う() {
+        let unconfirmed = UpdateRefusal::RepairUnconfirmed(UpdateProbeTimeout::Brew {
+            command: "brew --version".into(),
+            waited_secs: 3,
+        });
+        let (ja, en) = (unconfirmed.text_in(Lang::Ja), unconfirmed.text_in(Lang::En));
+        for want in [
+            "確かめられなかった",
+            "`brew --version`",
+            "3 秒",
+            "brew doctor",
+            "tako update repair",
+        ] {
+            assert!(ja.contains(want), "{want}: {ja}");
+        }
+        for want in [
+            "could not be confirmed",
+            "`brew --version`",
+            "3 s",
+            "brew doctor",
+            "tako update repair",
+        ] {
+            assert!(en.contains(want), "{want}: {en}");
+        }
+        assert!(!ja.contains("修復は不要"), "{ja}");
+        assert!(!en.contains("no repair is needed"), "{en}");
+        // gh の打ち切りでも同じ形（repair が gh を問い合わせることは無いが、網羅で文を持つ）
+        let gh = UpdateRefusal::RepairUnconfirmed(UpdateProbeTimeout::Gh {
+            command: "gh auth token".into(),
+            waited_secs: 4,
+        });
+        assert!(gh.text_in(Lang::Ja).contains("`gh auth token` が 4 秒"));
+        for (r, ja_want, en_want) in [
+            (
+                UpdateRefusal::DownloadStalled { waited_secs: 7 },
+                ["7 秒", "届かなかった"],
+                ["7 s", "no data"],
+            ),
+            (
+                UpdateRefusal::DownloadConnectTimedOut { waited_secs: 9 },
+                ["9 秒", "接続できなかった"],
+                ["9 s", "could not connect"],
+            ),
+            (
+                UpdateRefusal::ApplyInProgress,
+                ["進行中", "apply-zip"],
+                ["in progress", "apply-zip"],
+            ),
+            (
+                UpdateRefusal::HandOverLost,
+                ["何も上書きしていない", "今の版"],
+                ["Nothing was", "current version"],
+            ),
+        ] {
+            let (ja, en) = (r.text_in(Lang::Ja), r.text_in(Lang::En));
+            for want in ja_want {
+                assert!(ja.contains(want), "{r:?}: {want}: {ja}");
+            }
+            for want in en_want {
+                assert!(en.contains(want), "{r:?}: {want}: {en}");
+            }
+            assert!(has_japanese(&en).is_none(), "{r:?}: {en}");
+        }
+    }
+
+    /// #3023: 適用・修復は 1 本ずつ。CLI / MCP の適用系（`apply_job`）も GUI の更新画面の口も同じ札で 2 本目を断り、
+    /// 断った後・済んだ後は札が返る
+    #[test]
+    fn issue3023_適用と修復は1本ずつ() {
+        // 札はプロセスで 1 つなので、並走する他のテストと取り合わないよう子で走らせる
+        if tako_core::run_alone!(issue3023_適用と修復は1本ずつ) {
+            return;
+        }
+        let in_progress = |e: &str| e.contains("進行中") || e.contains("in progress");
+        let first = ApplySlot::claim().expect("1 本目は札を取れる");
+        assert!(matches!(
+            ApplySlot::claim(),
+            Err(UpdateRefusal::ApplyInProgress)
+        ));
+        for kind in [
+            tako_control::UpdateApplyKind::Apply,
+            tako_control::UpdateApplyKind::ApplyZip,
+            tako_control::UpdateApplyKind::Repair,
+        ] {
+            match apply_job(kind, None) {
+                tako_control::UpdateApplied::Done(Err(e)) => {
+                    assert!(in_progress(&e), "{kind:?}: {e}")
+                }
+                _ => panic!("{kind:?}: 札が出ているのに走った"),
+            }
+        }
+        assert!(matches!(
+            repair_brew_typed(),
+            Err(UpdateRefusal::ApplyInProgress)
+        ));
+        drop(first);
+        // 札を取った repair は断っても札を返す（テストプロセスは brew を起こさない = 判別は zip = 修復は不要で断る）
+        match apply_job(tako_control::UpdateApplyKind::Repair, None) {
+            tako_control::UpdateApplied::Done(Err(e)) => {
+                assert!(e.contains("修復は不要") || e.contains("no repair"), "{e}")
+            }
+            _ => panic!("テストプロセスの repair が断られない"),
+        }
+        let again = ApplySlot::claim().expect("断った後も札が返っている");
+        drop(again);
+        assert!(ApplySlot::claim().is_ok());
+    }
+
+    /// #3023: Windows の着地へ運ぶ札は、着地が済むまで持ち越す（その間の 2 本目は断る）
+    #[test]
+    fn issue3023_着地へ運ぶ札は着地まで持ち越す() {
+        if tako_core::run_alone!(issue3023_着地へ運ぶ札は着地まで持ち越す) {
+            return;
+        }
+        let pending = PendingHandOver {
+            restart: Restart::OpenBundle,
+            slot: ApplySlot::claim().unwrap(),
+        };
+        let payload: Box<dyn std::any::Any + Send> = Box::new(pending);
+        assert!(matches!(
+            ApplySlot::claim(),
+            Err(UpdateRefusal::ApplyInProgress)
+        ));
+        let back = payload
+            .downcast::<PendingHandOver>()
+            .expect("着地は中身を読める");
+        assert!(matches!(
+            ApplySlot::claim(),
+            Err(UpdateRefusal::ApplyInProgress)
+        ));
+        drop(back);
+        assert!(ApplySlot::claim().is_ok(), "着地の後は札が返る");
+    }
+
+    /// #3023: 差し替え先の上書きは検証プロセスでだけ効く。判別・診断・差し替えが同じ口を見る
+    #[test]
+    fn issue3023_差し替え先の口は検証プロセスでだけ効く() {
+        if tako_core::run_alone!(issue3023_差し替え先の口は検証プロセスでだけ効く)
+        {
+            return;
+        }
+        std::env::remove_var(APP_INSTALL_PATH_OVERRIDE_ENV);
+        assert_eq!(app_install_path(), PathBuf::from("/Applications/tako.app"));
+        std::env::set_var(APP_INSTALL_PATH_OVERRIDE_ENV, "/tmp/t3023/tako.app");
+        // 門が偽（本番の GUI）なら上書きを読まない
+        assert_eq!(
+            verification_env_in(false, APP_INSTALL_PATH_OVERRIDE_ENV),
+            None
+        );
+        assert_eq!(
+            verification_env_in(true, APP_INSTALL_PATH_OVERRIDE_ENV).as_deref(),
+            Some("/tmp/t3023/tako.app")
+        );
+        // テストプロセスは検証プロセス = 上書きが効く
+        assert_eq!(app_install_path(), PathBuf::from("/tmp/t3023/tako.app"));
+        assert_eq!(
+            broken_brew_diagnosis(InstallMethod::BrokenBrew)
+                .unwrap()
+                .app_path,
+            "/tmp/t3023/tako.app"
+        );
+        // 空白だけの値は上書きしない
+        std::env::set_var(APP_INSTALL_PATH_OVERRIDE_ENV, "  ");
+        assert_eq!(app_install_path(), PathBuf::from(APP_INSTALL_PATH));
+    }
+
+    /// #3023: 本番の GUI と同じ「検証プロセスでない」答え（`TAKO_1253_LEGACY=1` = 門が偽）の子では、上書きの env が
+    /// 立っていても本物の置き場と既定の上限を返す（門は `is_verification_process()` の 1 実装を引く）
+    #[test]
+    fn issue3023_検証プロセスでなければ差し替え先と上限の上書きは効かない() {
+        if tako_core::run_alone!(issue3023_検証プロセスでなければ差し替え先と上限の上書きは効かない)
+        {
+            return;
+        }
+        std::env::set_var("TAKO_1253_LEGACY", "1");
+        std::env::set_var(APP_INSTALL_PATH_OVERRIDE_ENV, "/tmp/t3023/tako.app");
+        std::env::set_var(DOWNLOAD_TIMEOUT_OVERRIDE_ENV, "1");
+        assert!(
+            !tako_core::paths::is_verification_process(),
+            "門が偽になっていない（判定が env を書く前に覚えられた）"
+        );
+        assert_eq!(app_install_path(), PathBuf::from(APP_INSTALL_PATH));
+        assert_eq!(
+            download_limits(),
+            DownloadLimits {
+                connect: DOWNLOAD_CONNECT_TIMEOUT,
+                idle: DOWNLOAD_IDLE_TIMEOUT,
+            }
+        );
+    }
+
+    /// #3023: 受け取りの待ちは期限が無い・遠いときだけ無通信の上限まで縮め、理由は無通信（RecvBody）
+    #[test]
+    fn issue3023_受け取りの待ちを無通信の上限まで縮める() {
+        use ureq::unversioned::transport::{time::Duration as UDuration, NextTimeout};
+        let idle = Duration::from_secs(5);
+        let capped = cap_idle(
+            NextTimeout {
+                after: UDuration::NotHappening,
+                reason: ureq::Timeout::Global,
+            },
+            idle,
+        );
+        assert_eq!(*capped.after, idle);
+        assert_eq!(capped.reason, ureq::Timeout::RecvBody);
+        let far = cap_idle(
+            NextTimeout {
+                after: UDuration::Exact(Duration::from_secs(30)),
+                reason: ureq::Timeout::Connect,
+            },
+            idle,
+        );
+        assert_eq!((*far.after, far.reason), (idle, ureq::Timeout::RecvBody));
+        // 近い期限（接続の上限）はそのまま = 接続の打ち切りは接続の理由で返る
+        let near = cap_idle(
+            NextTimeout {
+                after: UDuration::Exact(Duration::from_secs(2)),
+                reason: ureq::Timeout::Connect,
+            },
+            idle,
+        );
+        assert_eq!(
+            (*near.after, near.reason),
+            (Duration::from_secs(2), ureq::Timeout::Connect)
+        );
+        let limits = DownloadLimits {
+            connect: Duration::from_secs(30),
+            idle: Duration::from_secs(60),
+        };
+        assert!(matches!(
+            timeout_refusal(ureq::Timeout::RecvBody, limits),
+            UpdateRefusal::DownloadStalled { waited_secs: 60 }
+        ));
+        for t in [
+            ureq::Timeout::Connect,
+            ureq::Timeout::Resolve,
+            ureq::Timeout::Global,
+        ] {
+            assert!(matches!(
+                timeout_refusal(t, limits),
+                UpdateRefusal::DownloadConnectTimedOut { waited_secs: 30 }
+            ));
+        }
+    }
+
+    /// #3023 の偽の配布元。頭を返して `body` を `chunks` 個に分け `gap` おきに送る。`stall_after` 個を送ったら黙る
+    /// （無通信）。`head_stall` なら要求を読んだだけで頭も返さずに黙る。黙ったまま持つのは戻り値の送り手を落とすまで
+    fn issue3023_fake_download(
+        body: Vec<u8>,
+        chunks: usize,
+        gap: Duration,
+        stall_after: Option<usize>,
+        head_stall: bool,
+    ) -> (String, std::sync::mpsc::Sender<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/d/tako.zip", listener.local_addr().unwrap());
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            if head_stall {
+                let _ = held.recv();
+                return;
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/zip\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n",
+                body.len()
+            );
+            let step = body.len().div_ceil(chunks.max(1)).max(1);
+            for (i, part) in body.chunks(step).enumerate() {
+                if stall_after == Some(i) {
+                    let _ = held.recv();
+                    return;
+                }
+                if stream
+                    .write_all(part)
+                    .and_then(|()| stream.flush())
+                    .is_err()
+                {
+                    return;
+                }
+                std::thread::sleep(gap);
+            }
+        });
+        (url, hold)
+    }
+
+    /// #3023: 届き続けている取得は、無通信の上限（注入で 1 秒）より長くかかっても全体の時間では切らない
+    #[test]
+    fn issue3023_届き続ける取得は全体の時間では切らない() {
+        if tako_core::run_alone!(issue3023_届き続ける取得は全体の時間では切らない)
+        {
+            return;
+        }
+        std::env::remove_var(tako_control::dispatch::ISSUE3023_LEGACY_ENV);
+        std::env::set_var(DOWNLOAD_TIMEOUT_OVERRIDE_ENV, "1");
+        let body: Vec<u8> = (0..4000u32).map(|i| (i % 251) as u8).collect();
+        // 8 個を 0.4 秒おき = 全体で約 3.2 秒（上限 1 秒の 3 倍）。どの待ちも 1 秒に届かない
+        let (url, _hold) =
+            issue3023_fake_download(body.clone(), 8, Duration::from_millis(400), None, false);
+        let dir = tako_core::test_residue::ScratchDir::new("update-3023-trickle");
+        let dest = dir.path().join("tako.zip");
+        let started = std::time::Instant::now();
+        download_zip(&url, &dest).expect("届き続ける取得が切られた");
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_secs(2),
+            "配る側が遅らせていない: {took:?}"
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), body, "取った中身が違う");
+    }
+
+    /// #3023: 本文の途中・応答の頭の前で黙った取得は、無通信の上限（注入で 1 秒）で理由つきで打ち切る
+    #[test]
+    fn issue3023_黙った取得は無通信の上限で打ち切る() {
+        if tako_core::run_alone!(issue3023_黙った取得は無通信の上限で打ち切る) {
+            return;
+        }
+        std::env::remove_var(tako_control::dispatch::ISSUE3023_LEGACY_ENV);
+        std::env::set_var(DOWNLOAD_TIMEOUT_OVERRIDE_ENV, "1");
+        let dir = tako_core::test_residue::ScratchDir::new("update-3023-stall");
+        for (label, stall_after, head_stall) in
+            [("本文の途中", Some(2), false), ("応答の頭の前", None, true)]
+        {
+            let (url, hold) = issue3023_fake_download(
+                vec![7u8; 4000],
+                8,
+                Duration::from_millis(50),
+                stall_after,
+                head_stall,
+            );
+            let dest = dir
+                .path()
+                .join(format!("tako-{}.zip", u8::from(head_stall)));
+            let started = std::time::Instant::now();
+            let refusal = download_zip(&url, &dest).expect_err(label);
+            let waited = started.elapsed();
+            assert!(
+                matches!(refusal, UpdateRefusal::DownloadStalled { waited_secs: 1 }),
+                "{label}: {refusal:?}"
+            );
+            assert!(
+                waited < Duration::from_secs(5),
+                "{label}: 上限で返っていない: {waited:?}"
+            );
+            drop(hold);
+        }
+    }
+
+    /// #3023: 取得と展開の作業 dir は断り・打ち切りの途中でも消える。A/B（`TAKO_3023_LEGACY=1`）は修正前と同じく残す
+    #[test]
+    fn issue3023_作業dirは途中で断っても残らない() {
+        if tako_core::run_alone!(issue3023_作業dirは途中で断っても残らない) {
+            return;
+        }
+        let dir = tako_core::test_residue::ScratchDir::new("update-3023-staging");
+        let staging = dir.path().join("tako-update");
+        let make = || {
+            std::fs::create_dir_all(&staging).unwrap();
+            std::fs::write(staging.join("tako.zip"), b"partial").unwrap();
+        };
+        std::env::remove_var(tako_control::dispatch::ISSUE3023_LEGACY_ENV);
+        make();
+        drop(StagingDir::new(&staging));
+        assert!(!staging.exists(), "途中のファイルが残った");
+        std::env::set_var(tako_control::dispatch::ISSUE3023_LEGACY_ENV, "1");
+        make();
+        drop(StagingDir::new(&staging));
+        assert!(
+            staging.join("tako.zip").exists(),
+            "A/B は修正前と同じく残す"
+        );
     }
 }

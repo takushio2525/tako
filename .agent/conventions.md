@@ -5615,6 +5615,11 @@ OS で分岐すると「macOS だけ通る道」が増えて、この等価性�
 - **テストプロセスから外部コマンドを起こさない**（#944 の `claude agents --json` と同型）。
   `update_checker::detect_install_method_full()`（本体は #3018 から `detect_install_method_probed`）の `brew` は空 HOME の実測で
   `~/Library/Caches/Homebrew` に 698 ファイル作っていた
+- **アプリ内更新の zip の差し替え先は検証プロセスでも既定で本物**（`/Applications/tako.app`）。隔離 GUI で
+  `tako update apply` / `apply-zip` を通すときは `TAKO_3023_APP_INSTALL_PATH` で一時 dir の偽の `tako.app` へ向ける
+  （#3023。検証プロセスだけが読む口 = `update_checker::app_install_path()`・本番の GUI では効かない）。向けずに叩くと
+  本物を差し替える。走っている GUI が口を読んでいるかは、偽の brew の台帳に無い状態の `tako update status` の
+  `broken_brew.app_path` で確かめられる（`scripts/test-update-apply-offload-3023.sh` はそれを確かめてからだけ中身のある zip を配る）
 - **器を直に起こす e2e は検証用の env を自分で持ち込む**（`tmux -L … new-session` を
   `Command::new` で叩く形）。tako の spawn 経路を通らないので自動では届かない
 - A/B は `TAKO_1253_LEGACY=1`（旧挙動を同一バイナリで再現）。番犬は
