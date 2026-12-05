@@ -521,6 +521,46 @@ pub fn solo_tab_naming(suffix: Option<&str>, dir: Option<&std::path::Path>) -> O
         })
 }
 
+/// master / solo を**新しいタブで**立てるとき、そのタブを開くフォルダ（#2989）。
+///
+/// 起動コマンドには `cd` が入らないので、master / solo の作業フォルダは流し込み先のペインの
+/// シェルの cwd で決まる。新しいタブをどこで開くかをここ 1 か所で決め、CLI の `tako master --tab` /
+/// `tako solo --tab`（と呼び出し元ペインが解けず新しいタブへ立てる #567 の経路）・返答の配送で
+/// 立てる master（#2182）が同じ表を通る。
+///
+/// | 起動 | プロファイルの `cwd` あり | `cwd` なし |
+/// |---|---|---|
+/// | master | その `cwd` | `None` = アプリの既定 |
+/// | solo | その `cwd` | `work_dir`（立てたフォルダ = タブ名を付けたフォルダ。#2127） |
+///
+/// `profile_cwd` は [`Profile::resolve_cwd_typed`] の結果（`~` 展開済み・在ることを確かめ済み。
+/// 無いフォルダはそこで断るので、ここへは来ない）。`work_dir` は呼び手が立てたフォルダ
+/// （CLI は cwd を移した後のプロセスの cwd、呼び出し元の無い経路は `None`）。
+///
+/// master は `cwd` が無ければアプリの既定のまま（#2989 の Issue の指定。master のタブ名は管轄
+/// プロジェクトから付けるのでフォルダに縛られず、スマホの「+ master」と返答の配送には立てた
+/// フォルダが無い）。solo はタブ名を立てたフォルダから付けるので、そのフォルダで開かないと
+/// 名前と作業場所が食い違う。#2989 前の CLI の master は `cwd` があってもアプリの既定で開いていた
+/// （A/B は [`legacy_master_new_tab_cwd`]）
+pub fn new_tab_cwd(
+    kind: orchestrator::ProfileKind,
+    profile_cwd: Option<&Path>,
+    work_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let fallback = match kind {
+        orchestrator::ProfileKind::Master => None,
+        orchestrator::ProfileKind::Solo => work_dir,
+    };
+    profile_cwd.or(fallback).map(Path::to_path_buf)
+}
+
+/// #2989 の A/B。`TAKO_2989_LEGACY=1` で、CLI の `tako master --tab`（と #567 の新しいタブ）が
+/// プロファイルの `cwd` を使わずアプリの既定で開く修正前の挙動へ戻る。
+/// 返答の配送で立てる master（#2182）は修正前からプロファイルの `cwd` で開いていたので効かない
+pub fn legacy_master_new_tab_cwd() -> bool {
+    std::env::var_os("TAKO_2989_LEGACY").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
