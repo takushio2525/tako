@@ -1701,7 +1701,8 @@ mod tests {
     #[test]
     fn issue2928_告知が消えた型で動き出したら閉じて送り直さない() {
         let end = T0 + 11 * 3600;
-        let cases: [(&str, bool, fn(usize, i64) -> bool, usize); 3] = [
+        type Case = (&'static str, bool, fn(usize, i64) -> bool, usize);
+        let cases: [Case; 3] = [
             (
                 "送達の後に動き出す",
                 true,
