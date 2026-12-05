@@ -251,7 +251,10 @@ worker_model_policy: inherit
   Pro プランでは master が起動できないため、起動時に警告が出る。worker の警告（`tako master` の起動と
   `profiles list` / `show` / `set` の `warnings`）は spawn が実際に付ける model（アカウントの
   `default_model` → `worker_agents.claude.model` → ポリシーの段 = `resolved_worker_model` と同じ値）で
-  判定し、既定の worker が claude のときだけ出す（worker を spawn しない solo のプロファイルには出さない。#2915）
+  判定し、既定の worker が claude のときだけ出す（worker を spawn しない solo のプロファイルには出さない。#2915）。
+  プロファイル本人の `model` の警告は `orchestrator::profile_one_m_model_note` の 1 実装で、見出しの語は
+  プロファイルの種別（`ProfileKind::as_str` = master / solo）から取る。`profiles show --solo` の `warnings` と
+  `tako solo` の起動の警告はどちらも「solo のモデル」（#2925。前は show だけ「master のモデル」と言っていた）
 - **`[1m]` 警告の解除の案内はモデルを決めた段から組む**（#2918。型 `orchestrator::OneMClear`・コマンドは
   `OneMClear::command` の 1 か所）。プロファイル名入りのそのまま打てる形で、段ごとに効く解除が違う:
   master / solo の `model` → `profiles set <名前> --clear-model`（solo は `--solo` 付き。無いと同名の

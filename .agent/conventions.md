@@ -576,7 +576,8 @@ UI 表示言語は日英切替（既定 = OS ロケール、`tako lang` / MCP `t
   cwd 移動の後に決めていたので、日本語表示でも移行の知らせだけ英語で混ざり、断りは日本語で固定されていた）。
   断りは `Reason`（`LaunchSetupFailed` / `ProfileCwdUnreachable` / `TabNewNoPane`）と型の口
   （`*_typed` + `ConfigError::text_in`・足した口は `validate_projects_typed` / `load_solo_profile_typed` /
-  `master_launch::{load_profile_in, load_solo_in}` / `one_m_model_warning_in`）、行は `ReplyNote`、既定の断りは
+  `master_launch::{load_profile_in, load_solo_in}` / `one_m_model_warning_in`。最後のものは #2925 で
+  `profiles show` と共有の `profile_one_m_model_note` へ寄せて外した）、行は `ReplyNote`、既定の断りは
   `HostRefusal::Default*`。`profile_warnings` はのちに型で返す形へ移した（下の項。スマホの「+ master」=
   `master_launch::plan`・引き継ぎの後任はのちに移した = 下の項）。読めないプロファイルの理由（#2256 の系統）は次の節。mcp_host は起動時に設定から表示言語を決め、`tako lang` の切り替えもその場で
   反映する（GUI と同じ）。番犬は同じ `issue1762_dispatch_error_lang.rs`（`CLI_NOTE_SCOPES` と

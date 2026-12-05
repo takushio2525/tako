@@ -14,12 +14,14 @@
 //! 実経路で見る（ビルドした `tako` を砂場の data dir / orchestrator の置き場 / HOME で叩く。GUI 無し）:
 //! 1. `profiles show` の `warnings`（CLI と MCP は同じ dispatch の `profile_to_json`）の `[1m]` 警告の
 //!    案内のコマンドが、出どころごとの期待と一致する（日英）
-//! 2. `tako master` / `tako solo` の起動の警告（GUI へ繋ぐ手前で止まる）が同じコマンドを出す
+//! 2. `tako master` / `tako solo` の起動の警告（GUI へ繋ぐ手前で止まる）が同じ見出しの語・同じコマンドを出す
+//!    （#2925: solo のプロファイルは show も起動も「solo のモデル」。修正前の show は「master のモデル」）
 //! 3. そのコマンドを `/bin/sh -c` でそのまま打つと、もう一度 `profiles show` したときにその警告が消える。
 //!    アカウントは `default_model` 以外の欄（config_dir・description・default_effort）が残る。solo は
 //!    同じ名前の master のプロファイルを触らない
 //!
-//! A/B: `TAKO_2918_BIN=<修正前の tako>` で別のバイナリを叩ける（修正前は 1〜3 が worker と solo で落ちる）。
+//! A/B: `TAKO_2918_BIN=<修正前の tako>` で別のバイナリを叩ける（#2918 の修正前は 1〜3 が worker と solo で落ちる。
+//! #2925 の修正前は solo の 1 = show の見出しで落ちる）。
 //! claude の所在確認（ログインシェル）は `TAKO_983_LEGACY=1` で外す（本物の claude を探さない・起こさない）。
 //!
 //! unix だけで走らせる: 案内のコマンドを利用者のシェル（`/bin/sh`）でそのまま打つのが検査の芯。
@@ -51,9 +53,9 @@ struct Case {
     profile: &'static str,
     solo: bool,
     yaml: &'static str,
-    /// 警告の出どころ（`OneMModelWarning` の `source`。show は master / worker、起動は master / worker / solo）
-    show_source: &'static str,
-    launch_source: &'static str,
+    /// 警告の出どころ（`OneMModelWarning` の `source` = 見出しの語。master / worker / solo）。
+    /// `profiles show` の warnings と起動の警告の両方をこの 1 つで見る = 見出しの語がずれたら落ちる（#2925）
+    source: &'static str,
     /// 警告が名指すモデル
     model: &'static str,
     /// 案内されるべきコマンド（そのまま打てる形）
@@ -67,8 +69,7 @@ fn cases() -> Vec<Case> {
             profile: "c2918master",
             solo: false,
             yaml: "model: claude-m-2918[1m]\n",
-            show_source: "master",
-            launch_source: "master",
+            source: "master",
             model: "claude-m-2918[1m]",
             want: "tako orchestrator profiles set c2918master --clear-model",
         },
@@ -77,8 +78,7 @@ fn cases() -> Vec<Case> {
             profile: "c2918policy",
             solo: false,
             yaml: "worker_model_policy: fixed\nworker_model: claude-fixed-2918[1m]\n",
-            show_source: "worker",
-            launch_source: "worker",
+            source: "worker",
             model: "claude-fixed-2918[1m]",
             want: "tako orchestrator profiles set c2918policy --clear-worker-model",
         },
@@ -88,8 +88,7 @@ fn cases() -> Vec<Case> {
             solo: false,
             yaml: "worker_model_policy: inherit\nworker_agents:\n  claude:\n    \
 model: claude-wa-2918[1m]\n",
-            show_source: "worker",
-            launch_source: "worker",
+            source: "worker",
             model: "claude-wa-2918[1m]",
             want: "tako orchestrator profiles set c2918agent --agent claude --clear-agent-model",
         },
@@ -98,8 +97,7 @@ model: claude-wa-2918[1m]\n",
             profile: "c2918acct",
             solo: false,
             yaml: "worker_model_policy: inherit\nworker_account: acct2918\n",
-            show_source: "worker",
-            launch_source: "worker",
+            source: "worker",
             model: "claude-acct-2918[1m]",
             want: "tako orchestrator accounts add acct2918 --config-dir '~/.claude-acct2918' \
 --description '大学 用 2918' --default-effort low",
@@ -109,8 +107,7 @@ model: claude-wa-2918[1m]\n",
             profile: "c2918acctm",
             solo: false,
             yaml: "worker_model_policy: inherit\nmaster_account: acct2918m\n",
-            show_source: "worker",
-            launch_source: "worker",
+            source: "worker",
             model: "claude-acctm-2918[1m]",
             want: "tako orchestrator accounts add acct2918m --inherit",
         },
@@ -119,9 +116,8 @@ model: claude-wa-2918[1m]\n",
             profile: "c2918solo",
             solo: true,
             yaml: "model: claude-s-2918[1m]\n",
-            // `profiles show --solo` の見出しは master（#2918 では変えない）・`tako solo` は solo
-            show_source: "master",
-            launch_source: "solo",
+            // `profiles show --solo` も `tako solo` も見出しは solo（#2925 より前の show は master と言っていた）
+            source: "solo",
             model: "claude-s-2918[1m]",
             want: "tako orchestrator profiles set c2918solo --solo --clear-model",
         },
@@ -338,10 +334,10 @@ fn check(case: &Case, lang: &str, failures: &mut Vec<String>) {
         }
     };
     let joined = before.join("\n");
-    let Some(shown) = hint_command(&joined, case.show_source, case.model, lang) else {
+    let Some(shown) = hint_command(&joined, case.source, case.model, lang) else {
         failures.push(format!(
             "{tag} profiles show に {} の [1m] 警告（{}）が出ない: {before:?}",
-            case.show_source, case.model
+            case.source, case.model
         ));
         return;
     };
@@ -354,7 +350,7 @@ fn check(case: &Case, lang: &str, failures: &mut Vec<String>) {
 
     // 2. tako master / tako solo の起動の警告が同じコマンドを出す
     let launch = sb.launch_output(case);
-    match hint_command(&launch, case.launch_source, case.model, lang) {
+    match hint_command(&launch, case.source, case.model, lang) {
         Some(cmd) if cmd == case.want => {}
         Some(cmd) => failures.push(format!(
             "{tag} 起動の警告の解除の案内が出どころに合わない\n  want: {}\n  got:  {cmd}",
@@ -362,7 +358,7 @@ fn check(case: &Case, lang: &str, failures: &mut Vec<String>) {
         )),
         None => failures.push(format!(
             "{tag} 起動の警告に {} の [1m] 警告（{}）が出ない:\n{launch}",
-            case.launch_source, case.model
+            case.source, case.model
         )),
     }
 
@@ -387,7 +383,7 @@ fn check(case: &Case, lang: &str, failures: &mut Vec<String>) {
             return;
         }
     };
-    if hint_command(&after.join("\n"), case.show_source, case.model, lang).is_some() {
+    if hint_command(&after.join("\n"), case.source, case.model, lang).is_some() {
         failures.push(format!(
             "{tag} 案内のコマンドを打っても警告が消えない: {shown}\n  前: {before:?}\n  後: {after:?}"
         ));
@@ -461,7 +457,7 @@ fn one_mの解除の案内は出どころから組み打つと警告が消える
     }
     assert!(
         failures.is_empty(),
-        "[1m] 警告の解除の案内が出どころと合わない（#2918）: {} 件\n{}",
+        "[1m] 警告の見出しの語・解除の案内が出どころと合わない（#2918 / #2925）: {} 件\n{}",
         failures.len(),
         failures.join("\n")
     );

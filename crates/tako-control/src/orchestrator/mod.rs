@@ -3230,14 +3230,32 @@ pub fn one_m_model_note(model: &str, source: &str, clear: OneMClear) -> Option<c
         })
 }
 
-/// [`one_m_model_note`] を表示言語を明示して組む口（`tako master` / `tako solo` の起動の流れ。#2365）
-pub fn one_m_model_warning_in(
-    model: &str,
-    source: &str,
-    clear: OneMClear,
-    lang: tako_core::i18n::Lang,
-) -> Option<String> {
-    one_m_model_note(model, source, clear).map(|n| n.text_in(lang))
+/// プロファイル本人の `model` の `[1m]` 警告（#2925）。
+///
+/// [`profile_warnings`]（`profiles list` / `show` / `set` の `warnings`）と `tako master` / `tako solo` の
+/// 起動の警告がこれ 1 つを呼ぶ。見出しの語は `kind` の [`ProfileKind::as_str`]（master / solo）から取り、
+/// 呼び手ごとに語を書かない。#2925 より前は `profile_warnings` が `kind` にかかわらず "master" を渡し、
+/// solo のプロファイルの `profiles show --solo` だけ「master のモデル」と言っていた（`tako solo` の起動は solo）。
+///
+/// claude 以外の master / solo の model は claude 表記でないため見ない（#127）。
+/// 解除はプロファイル本人の model（solo のプロファイルは `--solo` で指す。#2918）
+pub fn profile_one_m_model_note(
+    profile: &Profile,
+    name: &str,
+    kind: ProfileKind,
+) -> Option<crate::ReplyNote> {
+    if !profile.master_agent_is_claude() {
+        return None;
+    }
+    let model = profile.model.as_deref()?;
+    one_m_model_note(
+        model,
+        kind.as_str(),
+        OneMClear::Model {
+            profile: name.to_string(),
+            kind,
+        },
+    )
 }
 
 /// 既定の worker（spawn が agent / model / effort / account を省いて立てたとき）の `[1m]` 警告（#2915）。
@@ -4182,25 +4200,9 @@ pub fn profile_warnings(profile: &Profile, name: &str, kind: ProfileKind) -> Vec
     let mut warnings = Vec::new();
 
     // [1m] モデル（Max / API プラン限定）。inherit で master と同一なら master 分のみ。
-    // claude 以外の master の model は claude 表記でないため対象外（#127）。
-    // 解除はプロファイル本人の model（solo のプロファイルは `--solo` で指す。#2918）
-    if let Some(w) = profile
-        .model
-        .as_deref()
-        .filter(|_| profile.master_agent_is_claude())
-        .and_then(|m| {
-            one_m_model_note(
-                m,
-                "master",
-                OneMClear::Model {
-                    profile: name.to_string(),
-                    kind,
-                },
-            )
-        })
-    {
-        warnings.push(w);
-    }
+    // 見出しの語（master / solo）・claude 以外の除外（#127）・解除の案内（#2918）は
+    // `tako master` / `tako solo` の起動の警告と同じ 1 実装（#2925）
+    warnings.extend(profile_one_m_model_note(profile, name, kind));
     // worker は spawn の実際の model（上の段 = アカウントの既定・worker_agents.claude.model を含む。#2915）。
     // solo は worker を spawn しないので言わない（spawn の解決は master_account の既定まで引くので、
     // solo に出すと worker の居ない [1m] を名乗る。#2891 の注記と同じ扱い）
@@ -9238,6 +9240,12 @@ worker_agents:
                 .contains("`tako orchestrator profiles set p1 --solo --clear-model`"),
             "solo のプロファイルは --solo で指す: {w:?}"
         );
+        // solo のプロファイルの見出しは solo（master は居ない。#2925）
+        assert!(
+            w[0].text_in(tako_core::i18n::Lang::Ja)
+                .starts_with("[警告] solo のモデル "),
+            "{w:?}"
+        );
 
         let both = Profile {
             model: Some("claude-opus-4-6".into()),
@@ -9257,5 +9265,76 @@ worker_agents:
         // solo は worker を spawn しないので worker の [1m] は言わない（#2915）
         let w = profile_warnings(&both, "p1", ProfileKind::Solo);
         assert!(w.is_empty(), "solo は worker の [1m] を言わない: {w:?}");
+    }
+
+    /// プロファイル本人の `[1m]` 警告の見出しは kind の語（master / solo）で、`profiles show` の warnings と
+    /// `tako master` / `tako solo` の起動の警告（`profile_one_m_model_note`）が同じ文を出す（#2925）
+    #[test]
+    fn プロファイル本人の1m警告の見出しはkindの語で起動とshowがそろう() {
+        use tako_core::i18n::Lang;
+        let one_m = Profile {
+            model: Some("claude-opus-4-6[1m]".into()),
+            ..Default::default()
+        };
+        for (kind, ja, en) in [
+            (
+                ProfileKind::Master,
+                "[警告] master のモデル 'claude-opus-4-6[1m]' は 1M コンテキスト版のため",
+                "[warning] the master model 'claude-opus-4-6[1m]' is a 1M-context model",
+            ),
+            (
+                ProfileKind::Solo,
+                "[警告] solo のモデル 'claude-opus-4-6[1m]' は 1M コンテキスト版のため",
+                "[warning] the solo model 'claude-opus-4-6[1m]' is a 1M-context model",
+            ),
+        ] {
+            let launch = profile_one_m_model_note(&one_m, "p1", kind)
+                .unwrap_or_else(|| panic!("{kind:?}: [1m] の model に警告が出ない"));
+            let show = profile_warnings(&one_m, "p1", kind);
+            assert_eq!(show.len(), 1, "{kind:?}: {show:?}");
+            for (lang, head) in [(Lang::Ja, ja), (Lang::En, en)] {
+                let launch = launch.text_in(lang);
+                assert!(
+                    launch.starts_with(head),
+                    "{kind:?}（{lang:?}）の起動の警告の見出しが kind の語でない:\n  want: {head}…\n  got:  {launch}"
+                );
+                assert_eq!(
+                    show[0].text_in(lang),
+                    launch,
+                    "{kind:?}（{lang:?}）: profiles show の warnings と起動の警告がずれる"
+                );
+            }
+        }
+
+        // 言わない側の境界: model が無い・[1m] でない・claude 以外の master / solo（#127）は両 kind とも黙る
+        let silent = [
+            Profile::default(),
+            Profile {
+                model: Some("claude-opus-4-6".into()),
+                ..Default::default()
+            },
+            Profile {
+                model: Some("gpt-5[1m]".into()),
+                master_agent: Some("codex".into()),
+                ..Default::default()
+            },
+        ];
+        for profile in &silent {
+            for kind in [ProfileKind::Master, ProfileKind::Solo] {
+                assert!(
+                    profile_one_m_model_note(profile, "p1", kind).is_none(),
+                    "{kind:?}: 言わないはずの形で警告が出る: {profile:?}"
+                );
+                // worker の [1m]（#2915）は別の口なので、本人の見出しの警告が無いことだけを見る
+                let own = format!("[警告] {} のモデル", kind.as_str());
+                let show = profile_warnings(profile, "p1", kind);
+                assert!(
+                    !show
+                        .iter()
+                        .any(|n| n.text_in(Lang::Ja).starts_with(&own)),
+                    "{kind:?}: 言わないはずの形で warnings に本人の [1m] 警告が出る: {profile:?} → {show:?}"
+                );
+            }
+        }
     }
 }
