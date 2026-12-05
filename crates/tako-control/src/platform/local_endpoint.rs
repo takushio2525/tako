@@ -942,6 +942,7 @@ mod tests {
     // --- ソケット表で引けず nettop で引いた接続元（#3010）---
 
     /// 4 つ組から引いた接続元（nettop の口の形）を返す解決器
+    #[cfg(unix)]
     fn resolved(pid: u32, uid: u32) -> impl FnOnce(u16, u16) -> Option<LoopbackPeer> {
         move |_, _| {
             Some(LoopbackPeer {
@@ -953,6 +954,7 @@ mod tests {
     }
 
     /// 実行ファイル名をパスから引けた形
+    #[cfg(unix)]
     fn named(name: &str) -> impl FnOnce(u32) -> Option<ImageName> {
         let name = name.to_string();
         move |_| {
