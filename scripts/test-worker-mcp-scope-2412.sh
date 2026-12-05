@@ -275,11 +275,12 @@ run_arm() {
     echo "繋がった先が隔離インスタンスではない。中止する"
     exit 1
   fi
-  # 起こした GUI の実行ファイル（入れた本体ではないこと。#2997）
+  # 起こした GUI の実行ファイル（入れた本体ではないこと。#2997）。比べる相手は isolated_gui_bins が
+  # 決めたこの木のビルド（腕ごとに差し替わる APP_BIN と比べると、差し替えを見逃す）
   local gui_cmd
   gui_cmd="$(ps -o command= -p "$ISOLATED_GUI_PID" 2>/dev/null)"
   echo "  起こした GUI: ${gui_cmd#"$REPO_ROOT"/}"
-  check "$([ "${gui_cmd%% *}" = "$APP_BIN" ] && echo 1 || echo 0)" \
+  check "$([ "${gui_cmd%% *}" = "$NEW_APP_BIN" ] && echo 1 || echo 0)" \
     "[${arm}] GUI はこの木のビルド（/Applications の本体ではない）"
   sleep 3
   master="$("$TAKO_BIN" list | jq -r '.tabs[0].panes[0].id')"
