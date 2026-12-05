@@ -30,6 +30,12 @@
 //!    Windows の `OpenProcess` で開けない接続元（LocalSystem の tailscaled）は在籍表の
 //!    名前へ落とす（#2773）。名前しか見ない段なので、引き元が変わってもゲートの強さは同じ
 //!
+//! 接続元の pid は `procinfo::loopback_tcp_peer` が 4 つ組から引く。**macOS 27 ではソケット表
+//! （`pcblist_n`）が呼び手自身のソケットしか返さず**、root の tailscaled も App Store 版の拡張も
+//! 引けずに serve 経由が全部 `peer_unresolved` になった（#3010）。表で引けなければ Apple 署名の
+//! `/usr/bin/nettop` で同じ 4 つ組の持ち主を引き、所有者ゲートの uid はその pid の実効 uid にする。
+//! 引き元が変わっても 2 つのゲートは同じで、どちらでも引けなければ拒否のまま
+//!
 //! **分岐はプラットフォームではなくエンドポイントの形**で行う。`TAKO_REMOTE_ENDPOINT=unix`
 //! を明示した UDS 経路は、同一ユーザー限定をカーネルが強制しているので検証を通さない。
 //!
@@ -43,7 +49,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub use tako_core::platform::procinfo::{ImageName, ImageNameSource};
+pub use tako_core::platform::procinfo::{ImageName, ImageNameSource, LoopbackPeer, PeerLookup};
 
 /// ループバック TCP の接続先は常に 127.0.0.1（LAN へは出さない）
 const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -189,8 +195,12 @@ pub enum PeerTrust {
     /// 「serve 経由の identity を信じてよい」根拠がエンドポイントの形そのものにある
     NotRequired,
     /// 信頼できる（tailscale デーモンが張った接続）。`name_from` は名前ゲートが見た名前の
-    /// 引き元（在籍表へ落ちたかを診断へ残すため。#2773）
-    Trusted { name_from: ImageNameSource },
+    /// 引き元（在籍表へ落ちたかを診断へ残すため。#2773）。`pid_from` は接続元の pid の
+    /// 引き元（ソケット表か nettop か。nettop へ落ちたかを診断へ残すため。#3010）
+    Trusted {
+        name_from: ImageNameSource,
+        pid_from: PeerLookup,
+    },
     /// 信頼できない
     Rejected(PeerReject),
 }
@@ -287,15 +297,22 @@ impl PeerReject {
 /// 「接続が既に閉じていて所有者を引けない」も拒否側 = 攻撃者が接続を即閉じることで
 /// 検証を素通りさせられない
 pub fn verify_peer(endpoint: &Endpoint, peer: Option<SocketAddr>) -> PeerTrust {
-    verify_peer_naming(endpoint, peer, tako_core::platform::procinfo::image_name)
+    verify_peer_naming(
+        endpoint,
+        peer,
+        tako_core::platform::procinfo::loopback_tcp_peer,
+        tako_core::platform::procinfo::image_name,
+    )
 }
 
-/// [`verify_peer`] の本体。`name_of` は接続元 pid の実行ファイル名を引く口で、本番は
-/// `procinfo::image_name`（パス → 在籍表の順。#2773）。テストが `OpenProcess` の失敗を
-/// 注入するために分けてある
+/// [`verify_peer`] の本体。`resolve` は 4 つ組から接続元プロセスを引く口で、本番は
+/// `procinfo::loopback_tcp_peer`（ソケット表 → nettop の順。#3010）。`name_of` は接続元 pid の
+/// 実行ファイル名を引く口で、本番は `procinfo::image_name`（パス → 在籍表の順。#2773）。
+/// テストが「root / 別ユーザー / 別の権限境界の接続元」と `OpenProcess` の失敗を注入するために分けてある
 fn verify_peer_naming(
     endpoint: &Endpoint,
     peer: Option<SocketAddr>,
+    resolve: impl FnOnce(u16, u16) -> Option<LoopbackPeer>,
     name_of: impl FnOnce(u32) -> Option<ImageName>,
 ) -> PeerTrust {
     let Endpoint::Loopback(local_port) = endpoint else {
@@ -311,8 +328,7 @@ fn verify_peer_naming(
     if !peer.ip().is_loopback() || !matches!(peer.ip(), IpAddr::V4(_)) {
         return PeerTrust::Rejected(PeerReject::NotLoopback);
     }
-    let Some(found) = tako_core::platform::procinfo::loopback_tcp_peer(peer.port(), *local_port)
-    else {
+    let Some(found) = resolve(peer.port(), *local_port) else {
         return PeerTrust::Rejected(PeerReject::Unresolved);
     };
     // ① 所有者ゲート: 別 OS ユーザーのプロセスを排除する（UDS 0600 と同じ境界）。
@@ -332,6 +348,7 @@ fn verify_peer_naming(
     }
     PeerTrust::Trusted {
         name_from: image.source,
+        pid_from: found.via,
     }
 }
 
@@ -346,6 +363,7 @@ fn verify_peer_naming(
 /// 版番号・UUID・インストール先がすべて環境依存なので、**不変なのは名前に
 /// `tailscale` が入ること**だけ。拡張子と大文字小文字は落として比べる
 /// （`procinfo::details_by_name` と同じ畳み方）。
+/// 名前に `tailscale` を含まない導入形態は [`KNOWN_DAEMON_NAMES`] に完全一致で持つ（#3010）。
 /// 想定外の導入形態は [`TRUSTED_PEER_NAMES_ENV`] で名前を足せる
 pub fn looks_like_tailscale_daemon(file_name: &str) -> bool {
     let stem = peer_name_stem(file_name);
@@ -355,7 +373,26 @@ pub fn looks_like_tailscale_daemon(file_name: &str) -> bool {
     if stem.contains("tailscale") {
         return true;
     }
+    if known_daemon_name(&stem, tako_core::platform::procinfo::issue3010_legacy()) {
+        return true;
+    }
     extra_trusted_names().contains(&stem)
+}
+
+/// 名前に `tailscale` を含まない tailscale デーモンの実行ファイル名（[`peer_name_stem`] で畳んだ語の
+/// **完全一致**。#3010）。
+///
+/// - `ipnextension`: Mac App Store 版 Tailscale のネットワーク拡張（`IPNExtension.appex`）。
+///   App Store 版では tailscaled の本体がこの拡張の中で動き、サンドボックスの中でログインユーザーとして
+///   serve の中継の接続を張る（報告 #3010 の 2 つ目の形）。
+///
+/// 名前のゲートは名前しか見ないので、ここへ足しても強さは `tailscale` を含む名前と同じ
+/// （別 OS ユーザーを排除するのは所有者ゲート）。部分一致にはしない
+const KNOWN_DAEMON_NAMES: &[&str] = &["ipnextension"];
+
+/// [`KNOWN_DAEMON_NAMES`] に載っているか。`legacy`（`TAKO_3010_LEGACY=1`）は修正前の形 = 数えない
+fn known_daemon_name(stem: &str, legacy: bool) -> bool {
+    !legacy && KNOWN_DAEMON_NAMES.contains(&stem)
 }
 
 /// 所有者ゲートをこの OS で強制できるか（status の `owner_check` に出す）
@@ -635,7 +672,8 @@ mod tests {
         assert_eq!(
             verify_peer(&conn.endpoint, conn.peer()),
             PeerTrust::Trusted {
-                name_from: ImageNameSource::Image
+                name_from: ImageNameSource::Image,
+                pid_from: PeerLookup::SocketList,
             },
             "所有者ゲート + 実行ファイルゲートの両方を通れば信頼する。\
              自分のプロセスは開けるので、名前は従来どおりパスから引く（#2773 の落とし先を通らない）"
@@ -684,10 +722,12 @@ mod tests {
             verify_peer_naming(
                 &conn.endpoint,
                 conn.peer(),
+                tako_core::platform::procinfo::loopback_tcp_peer,
                 open_fails(roster_of(me, "tailscaled.exe"))
             ),
             PeerTrust::Trusted {
-                name_from: ImageNameSource::Roster
+                name_from: ImageNameSource::Roster,
+                pid_from: PeerLookup::SocketList,
             },
             "OpenProcess で開けなくても、在籍表の名前が tailscaled なら通す（#2773）"
         );
@@ -707,6 +747,7 @@ mod tests {
             verify_peer_naming(
                 &conn.endpoint,
                 conn.peer(),
+                tako_core::platform::procinfo::loopback_tcp_peer,
                 open_fails(roster_of(me, "evil.exe"))
             ),
             PeerTrust::Rejected(PeerReject::NotTailscaleDaemon),
@@ -726,7 +767,12 @@ mod tests {
         let me = std::process::id();
         // 在籍表そのものが取れない（Toolhelp の失敗 / 在籍表を持たない OS）
         assert_eq!(
-            verify_peer_naming(&conn.endpoint, conn.peer(), open_fails(|| None)),
+            verify_peer_naming(
+                &conn.endpoint,
+                conn.peer(),
+                tako_core::platform::procinfo::loopback_tcp_peer,
+                open_fails(|| None)
+            ),
             PeerTrust::Rejected(PeerReject::ImageUnknown),
             "パスでも在籍表でも引けなければ今までどおり断る（fail-closed）"
         );
@@ -735,6 +781,7 @@ mod tests {
             verify_peer_naming(
                 &conn.endpoint,
                 conn.peer(),
+                tako_core::platform::procinfo::loopback_tcp_peer,
                 open_fails(roster_of(me.wrapping_add(1), "tailscaled.exe"))
             ),
             PeerTrust::Rejected(PeerReject::ImageUnknown),
@@ -742,7 +789,12 @@ mod tests {
         );
         // 載っているが名前が空
         assert_eq!(
-            verify_peer_naming(&conn.endpoint, conn.peer(), open_fails(roster_of(me, "  "))),
+            verify_peer_naming(
+                &conn.endpoint,
+                conn.peer(),
+                tako_core::platform::procinfo::loopback_tcp_peer,
+                open_fails(roster_of(me, "  "))
+            ),
             PeerTrust::Rejected(PeerReject::ImageUnknown),
             "名前の無い行を名前として使わない"
         );
@@ -764,13 +816,15 @@ mod tests {
         let trust = verify_peer_naming(
             &conn.endpoint,
             conn.peer(),
+            tako_core::platform::procinfo::loopback_tcp_peer,
             open_fails(tako_core::platform::procinfo::snapshot_checked),
         );
         if tako_core::platform::procinfo::snapshot_supported() {
             assert_eq!(
                 trust,
                 PeerTrust::Trusted {
-                    name_from: ImageNameSource::Roster
+                    name_from: ImageNameSource::Roster,
+                    pid_from: PeerLookup::SocketList,
                 },
                 "在籍表から自分の実行ファイル名を引けるはず"
             );
@@ -857,7 +911,8 @@ mod tests {
         assert_eq!(
             verify_peer(&conn.endpoint, conn.peer()),
             PeerTrust::Trusted {
-                name_from: ImageNameSource::Image
+                name_from: ImageNameSource::Image,
+                pid_from: PeerLookup::SocketList,
             },
             "同じ接続でも材料が変われば判定も変わる（= 前回の答えを使い回していない）"
         );
@@ -882,6 +937,111 @@ mod tests {
             PeerTrust::NotRequired,
             "A/B の逃げ道: 検証前の挙動（XFF を無条件に信じる）を再現する"
         );
+    }
+
+    // --- ソケット表で引けず nettop で引いた接続元（#3010）---
+
+    /// 4 つ組から引いた接続元（nettop の口の形）を返す解決器
+    fn resolved(pid: u32, uid: u32) -> impl FnOnce(u16, u16) -> Option<LoopbackPeer> {
+        move |_, _| {
+            Some(LoopbackPeer {
+                pid,
+                uid: Some(uid),
+                via: PeerLookup::Nettop,
+            })
+        }
+    }
+
+    /// 実行ファイル名をパスから引けた形
+    fn named(name: &str) -> impl FnOnce(u32) -> Option<ImageName> {
+        let name = name.to_string();
+        move |_| {
+            Some(ImageName {
+                name,
+                source: ImageNameSource::Image,
+            })
+        }
+    }
+
+    /// 報告（#3010）の 2 つの形と、従来どおり断る形を、同じ 2 つのゲートに通す。
+    /// 接続元の引き方（ソケット表 → nettop）は tako-core の `procinfo` の単体テストが実物で押さえる
+    #[cfg(unix)]
+    #[test]
+    fn nettopで引いた接続元も所有者と名前のゲートを通る() {
+        // env を読む（LEGACY / 信頼名）ので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(nettopで引いた接続元も所有者と名前のゲートを通る)
+        {
+            return;
+        }
+        std::env::remove_var(LEGACY_ENV);
+        std::env::remove_var(TRUSTED_PEER_NAMES_ENV);
+        std::env::remove_var(tako_core::platform::procinfo::ISSUE3010_LEGACY_ENV);
+        let ep = Endpoint::Loopback(61064);
+        let peer = Some("127.0.0.1:61464".parse().expect("addr"));
+        let me = tako_core::platform::procinfo::current_uid().expect("unix は uid を引ける");
+        let trusted = PeerTrust::Trusted {
+            name_from: ImageNameSource::Image,
+            pid_from: PeerLookup::Nettop,
+        };
+        // 1) Homebrew 版: root の tailscaled
+        assert_eq!(
+            verify_peer_naming(&ep, peer, resolved(412, 0), named("tailscaled")),
+            trusted,
+            "root の tailscaled は通る"
+        );
+        // 2) App Store 版: ログインユーザーで動くサンドボックスの中の拡張
+        assert_eq!(
+            verify_peer_naming(&ep, peer, resolved(977, me), named("IPNExtension")),
+            trusted,
+            "App Store 版の拡張（IPNExtension）は通る"
+        );
+        // 3) 別 OS ユーザーのプロセスは名前が tailscaled でも断る（所有者ゲート）
+        let other = if me == 501 { 502 } else { 501 };
+        assert_eq!(
+            verify_peer_naming(&ep, peer, resolved(66, other), named("tailscaled")),
+            PeerTrust::Rejected(PeerReject::OwnerUntrusted),
+            "別 uid の偽 tailscaled は通さない"
+        );
+        assert_eq!(
+            verify_peer_naming(&ep, peer, resolved(66, other), named("IPNExtension")),
+            PeerTrust::Rejected(PeerReject::OwnerUntrusted),
+            "別 uid の偽 IPNExtension も通さない"
+        );
+        // 4) 同じユーザーでも tailscale でないプロセスは断る（名前ゲート）
+        for name in ["python3", "curl", "IPNExtension-evil", "ipnext"] {
+            assert_eq!(
+                verify_peer_naming(&ep, peer, resolved(77, me), named(name)),
+                PeerTrust::Rejected(PeerReject::NotTailscaleDaemon),
+                "`{name}` は tailscale デーモンではない（完全一致でしか足さない）"
+            );
+        }
+        // 5) どの口でも引けなければ従来どおり断る（fail-closed）
+        assert_eq!(
+            verify_peer_naming(&ep, peer, |_, _| None, named("tailscaled")),
+            PeerTrust::Rejected(PeerReject::Unresolved)
+        );
+        // 6) 引けたが名前を読めない（引いた直後に居なくなった）
+        assert_eq!(
+            verify_peer_naming(&ep, peer, resolved(412, 0), |_| None),
+            PeerTrust::Rejected(PeerReject::ImageUnknown)
+        );
+    }
+
+    /// App Store 版の名前は完全一致で、A/B（`TAKO_3010_LEGACY=1`）は修正前の形 = 数えない
+    #[test]
+    fn app_store版の拡張の名前は完全一致で数える() {
+        assert!(known_daemon_name(&peer_name_stem("IPNExtension"), false));
+        assert!(known_daemon_name(
+            &peer_name_stem("ipnextension.exe"),
+            false
+        ));
+        assert!(!known_daemon_name(&peer_name_stem("IPNExtension"), true));
+        assert!(!known_daemon_name(&peer_name_stem("IPNExtension2"), false));
+        assert!(!known_daemon_name(
+            &peer_name_stem("my-ipnextension"),
+            false
+        ));
+        assert!(!known_daemon_name("", false));
     }
 
     #[test]

@@ -121,8 +121,61 @@ pub struct LoopbackPeer {
     pub pid: u32,
     /// 接続元ソケットの所有ユーザー。**Windows は `None`**
     /// （この OS ではソケットの所有者を引く手段が無い = 呼び出し側は
-    /// 「所有者ゲートを強制できない」と扱う）
+    /// 「所有者ゲートを強制できない」と扱う）。macOS の nettop の口（#3010）は
+    /// その pid の実効 uid（`PROC_PIDT_SHORTBSDINFO`）を入れる
     pub uid: Option<u32>,
+    /// pid をどの口で引いたか（#3010。status と persist.log へ引き元の語だけを残す）
+    pub via: PeerLookup,
+}
+
+/// 接続元の pid をどの口で引いたか（#3010）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerLookup {
+    /// OS のソケット表（macOS = `net.inet.tcp.pcblist_n` / Windows = `GetExtendedTcpTable`）
+    SocketList,
+    /// macOS の `/usr/bin/nettop`（NetworkStatistics）。ソケット表が呼び手自身のソケットしか
+    /// 返さない環境（macOS 27 以降で確認された形）の落とし先（#3010）
+    Nettop,
+}
+
+impl PeerLookup {
+    /// ログ・JSON 用の安定した語
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::SocketList => "socket_list",
+            Self::Nettop => "nettop",
+        }
+    }
+}
+
+/// #3010 の A/B（`TAKO_3010_LEGACY=1`）。同一バイナリのまま修正前の形へ戻す:
+/// ソケット表で接続元を引けなくても nettop へ落とさず（macOS 27 では root の tailscaled も
+/// App Store 版の拡張も `peer_unresolved` になる）、App Store 版の拡張の名前
+/// （`IPNExtension`）も tailscale デーモンとして数えない。**ゲートはこの 1 か所**で、
+/// tako-control の名前の判定もここを読む
+pub fn issue3010_legacy() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        matches!(
+            std::env::var(ISSUE3010_LEGACY_ENV).ok().as_deref(),
+            Some("1" | "true" | "on")
+        )
+    })
+}
+
+/// [`issue3010_legacy`] の env 名
+pub const ISSUE3010_LEGACY_ENV: &str = "TAKO_3010_LEGACY";
+
+/// #3010 の注入（**検証プロセスでだけ効く**）。`scoped-list` でソケット表を
+/// 「呼び手自身のソケットだけを返す」形（macOS 27 の実測の形）にして、手元の古い macOS でも
+/// 報告と同じ状況を作る。本番の GUI / daemon では読まない
+pub const ISSUE3010_INJECT_ENV: &str = "TAKO_3010_INJECT";
+
+/// ソケット表を呼び手自身のソケットだけに絞る注入が効いているか（#3010）
+#[cfg(target_os = "macos")]
+fn scoped_socket_list_injected() -> bool {
+    crate::paths::is_verification_process()
+        && std::env::var(ISSUE3010_INJECT_ENV).is_ok_and(|v| v == "scoped-list")
 }
 
 /// `127.0.0.1:peer_port -> 127.0.0.1:local_port` の接続を張った側のプロセスを引く（#841）。
@@ -133,13 +186,94 @@ pub struct LoopbackPeer {
 ///
 /// **`lsof` / libproc の fd 走査では引けない**（実測 2026-09-12: 非 root から
 /// root 所有 tailscaled の fd は 1 件も見えない）。macOS は `netstat -anv` と同じ
-/// `net.inet.tcp.pcblist_n` sysctl を使う。これは所有者に関係なく全ソケットを返す。
-/// Windows は `GetExtendedTcpTable`（[`tcp_listeners`] と同じ表の非 LISTEN 行）
+/// `net.inet.tcp.pcblist_n` sysctl を使う。macOS 26 までは所有者に関係なく全ソケットを返していた。
+/// Windows は `GetExtendedTcpTable`（[`tcp_listeners`] と同じ表の非 LISTEN 行）。
+///
+/// **macOS 27 では `pcblist_n` が呼び手自身のソケットしか返さない**（#3010。ad-hoc 署名の tako から
+/// 引くと root の tailscaled も同じユーザーの App Store 版の拡張も表に載らず、serve 経由の接続が
+/// 全部 `peer_unresolved` になった）。表で引けなかったときは Apple 署名の `/usr/bin/nettop`
+/// （NetworkStatistics の特権を持つ）へ落とし、同じ 4 つ組の持ち主の pid を引く
+/// （[`resolve_loopback_peer`] の 1 実装）。nettop でも引けなければ `None` のまま = 拒否側
 pub fn loopback_tcp_peer(peer_port: u16, local_port: u16) -> Option<LoopbackPeer> {
     if peer_port == 0 || local_port == 0 || peer_port == local_port {
         return None;
     }
     imp::loopback_tcp_peer(peer_port, local_port)
+}
+
+/// 接続元の引き方の順（#3010）: まずソケット表、引けなければ nettop。`legacy`（[`issue3010_legacy`]）は
+/// 修正前の形 = 落とさない。どちらの口も「引けない = `None`」で、ここで信頼を作ることはない
+/// （所有者と名前のゲートは呼び手の `local_endpoint::verify_peer` がこの後に必ず通す）
+///
+/// 純関数なので全 OS でコンパイルして単体テストを回す（呼ぶのは macOS の口だけ）
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn resolve_loopback_peer(
+    socket_list: impl FnOnce() -> Option<LoopbackPeer>,
+    nettop: impl FnOnce() -> Option<LoopbackPeer>,
+    legacy: bool,
+) -> Option<LoopbackPeer> {
+    match socket_list() {
+        Some(found) => Some(found),
+        None if legacy => None,
+        None => nettop(),
+    }
+}
+
+/// 接続元の解決に使う nettop（#3010）。**絶対パスで起こす**（PATH に置かれた同名の偽物を
+/// 起こさない。`/usr/bin` は SIP で守られている）
+#[cfg(target_os = "macos")]
+const NETTOP: &str = "/usr/bin/nettop";
+/// 1 回分の採取（`-L 1`）・名前を引かない（`-n`）・TCP だけ（`-m tcp`）・ループバックだけ（`-t loopback`）・
+/// 列は状態だけ（`-J state` = プロセスの行と接続の行を状態の欄の有無で見分ける）
+#[cfg(target_os = "macos")]
+const NETTOP_ARGS: [&str; 9] = [
+    "-L", "1", "-n", "-m", "tcp", "-t", "loopback", "-J", "state",
+];
+/// nettop を待つ上限。実測は 10 ms 前後（2026-12-06・macOS 26.4）。越えたら引けない扱い = 拒否側
+#[cfg(target_os = "macos")]
+const NETTOP_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// nettop の出力（`-L 1 -n -m tcp -t loopback -J state`）から
+/// `127.0.0.1:peer_port -> 127.0.0.1:local_port` を張った側の pid を引く純関数（#3010）。
+///
+/// 出力はプロセスの行 `<名前>.<pid>,,` の後ろにそのプロセスの接続の行
+/// `tcp4 <手元>:<port><-><相手>:<port>,<状態>,` が続く形（実測 2026-12-06）。
+/// **行の種類は状態の欄で見分ける**: プロセスの行は状態が空、接続の行は空でない。名前は
+/// 利用者が付けられる（`,` も `<->` も入れられる）ので、行頭の語で見分けると名前で接続の行を
+/// 装い、直前のプロセスの pid へ接続を付け替えられる。名前は右から読み、最後の `.` の後ろを pid とする。
+///
+/// 引けないときは `None`（呼び手は拒否側へ倒す）:
+/// - 4 つ組が無い
+/// - 4 つ組の直前に読めるプロセスの行が無い（持ち主の分からない行を信じない）
+/// - 同じ 4 つ組が別の pid で 2 行ある（どちらか分からない）
+/// - pid が 0
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn nettop_peer_pid(text: &str, peer_port: u16, local_port: u16) -> Option<u32> {
+    let want = format!("tcp4 127.0.0.1:{peer_port}<->127.0.0.1:{local_port}");
+    let mut owner: Option<u32> = None;
+    let mut found: Option<u32> = None;
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split(',').collect();
+        // 末尾の 2 欄は「状態」と行末の空欄。接続の行だけ状態が入る
+        let state = fields.len().checked_sub(2).map(|i| fields[i].trim());
+        if state.is_none_or(str::is_empty) {
+            owner = line
+                .trim_end_matches(',')
+                .rsplit_once('.')
+                .and_then(|(_, pid)| pid.parse::<u32>().ok())
+                .filter(|&pid| pid != 0);
+            continue;
+        }
+        if fields[0] != want {
+            continue;
+        }
+        let pid = owner?;
+        match found {
+            Some(prev) if prev != pid => return None,
+            _ => found = Some(pid),
+        }
+    }
+    found
 }
 
 /// 自プロセスの所有ユーザー。**Windows は `None`**（[`LoopbackPeer::uid`] と対）
@@ -1060,7 +1194,7 @@ pub fn tako_app_alive(pid: u32) -> bool {
 
 #[cfg(windows)]
 mod imp {
-    use super::{LoopbackPeer, ProcEntry, TcpListenEntry};
+    use super::{LoopbackPeer, PeerLookup, ProcEntry, TcpListenEntry};
     use std::ffi::c_void;
 
     type Handle = *mut c_void;
@@ -1515,7 +1649,11 @@ mod imp {
                 _ => found = Some(r.owning_pid),
             }
         }
-        found.map(|pid| LoopbackPeer { pid, uid: None })
+        found.map(|pid| LoopbackPeer {
+            pid,
+            uid: None,
+            via: PeerLookup::SocketList,
+        })
     }
 
     /// Windows にはソケット / プロセスの所有ユーザーという概念の直接の対応が無い
@@ -1527,6 +1665,8 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    #[cfg(target_os = "macos")]
+    use super::PeerLookup;
     use super::{LoopbackPeer, ProcEntry, TcpListenEntry};
 
     /// macOS の検査は `procinfo/macos.rs` の libproc 実装が個別の口で答える（在籍表は返さない）。
@@ -1671,8 +1811,58 @@ mod imp {
     /// **必要なフィールドのオフセットだけ**を定数で持ち、レコード長で範囲を守る。
     /// オフセットの正しさは「自分で張った接続の pid / uid が自分と一致するか」を
     /// 見るユニットテストが実測で押さえる（ずれたら必ず落ちる）
+    ///
+    /// ## macOS 27 の表（#3010）
+    ///
+    /// macOS 27 では、この sysctl が**呼び手自身のソケットしか返さない**（エラーにはならず、
+    /// 表が自分のぶんだけになる。レコードの形は同じ）。そこで表で引けなければ [`nettop_peer`] へ
+    /// 落とす（順は [`super::resolve_loopback_peer`] の 1 実装・A/B は [`super::issue3010_legacy`]）
     #[cfg(target_os = "macos")]
     pub(super) fn loopback_tcp_peer(peer_port: u16, local_port: u16) -> Option<LoopbackPeer> {
+        let own_only = super::scoped_socket_list_injected();
+        super::resolve_loopback_peer(
+            || socket_list_peer(peer_port, local_port, own_only),
+            || nettop_peer(peer_port, local_port),
+            super::issue3010_legacy(),
+        )
+    }
+
+    /// nettop（Apple 署名・NetworkStatistics の特権つき）で 4 つ組の持ち主の pid を引き、
+    /// 所有者ゲートの材料としてその pid の実効 uid を添える（#3010）。
+    ///
+    /// uid は `PROC_PIDT_SHORTBSDINFO`（別ユーザー・root のプロセスでも引ける）の `pbsi_uid`。
+    /// ソケット表の口が持つ `so_uid`（ソケットを作った資格情報）とは引き元が違うが、どちらも
+    /// カーネルが答える事実で、名前のように利用者が詐称できない。**引けない = 既に居ない**ので
+    /// `None`（接続の直後に消えたプロセスを素通りさせない）
+    #[cfg(target_os = "macos")]
+    pub(super) fn nettop_peer(peer_port: u16, local_port: u16) -> Option<LoopbackPeer> {
+        let out = crate::probe::output_with_timeout(
+            super::NETTOP,
+            &super::NETTOP_ARGS,
+            super::NETTOP_BUDGET,
+        )
+        .into_output()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let pid = super::nettop_peer_pid(&text, peer_port, local_port)?;
+        let (_, uid, _) = super::macos::short_info(i32::try_from(pid).ok()?)?;
+        Some(LoopbackPeer {
+            pid,
+            uid: Some(uid),
+            via: PeerLookup::Nettop,
+        })
+    }
+
+    /// `net.inet.tcp.pcblist_n` で引く（#841 の口）。`own_only` は #3010 の注入
+    /// （macOS 27 の形 = 呼び手自身のソケットだけが表に載る）
+    #[cfg(target_os = "macos")]
+    pub(super) fn socket_list_peer(
+        peer_port: u16,
+        local_port: u16,
+        own_only: bool,
+    ) -> Option<LoopbackPeer> {
         /// `XSO_SOCKET`（socketvar.h）
         const XSO_SOCKET: u32 = 0x001;
         /// `XSO_INPCB`（socketvar.h）
@@ -1738,8 +1928,9 @@ mod imp {
                 let peer = LoopbackPeer {
                     pid,
                     uid: Some(u32_at(rec, SO_UID)),
+                    via: PeerLookup::SocketList,
                 };
-                if pid != 0 {
+                if pid != 0 && (!own_only || pid == std::process::id()) {
                     match found {
                         // 同じ 4 つ組が 2 本あって所有者が食い違う = どちらか分からない。
                         // 曖昧なまま「信頼できる pid」を名乗らせない（拒否へ倒す）
@@ -3111,5 +3302,284 @@ mod portable_tests {
         // かつ OpenProcess を使わないので権限エラーにもならない
         let _ = listening_ports_of_pid(4);
         assert!(scan(&[0x7fff_fff0]).is_empty());
+    }
+}
+
+/// #3010: ソケット表が呼び手自身のソケットしか返さない形（macOS 27）でも、別プロセス（root /
+/// 別の権限境界）が張ったループバック接続の持ち主を nettop で引ける。所有者と名前のゲートは
+/// `tako-control::platform::local_endpoint` の単体テストが持つ
+#[cfg(test)]
+mod issue3010_tests {
+    use super::{nettop_peer_pid, resolve_loopback_peer, LoopbackPeer, PeerLookup};
+
+    /// 接続元（serve の中継元）の手元のポート
+    const P: u16 = 61464;
+    /// daemon の待ち受け
+    const L: u16 = 61064;
+
+    fn row(peer: u16, local: u16, state: &str) -> String {
+        format!("tcp4 127.0.0.1:{peer}<->127.0.0.1:{local},{state},")
+    }
+
+    #[test]
+    fn nettopの出力から4つ組の持ち主のpidを引く() {
+        let text = [
+            ",state,".to_string(),
+            "launchd.1,,".to_string(),
+            "tcp4 127.0.0.1:631<->*:*,Listen,".to_string(),
+            "tailscaled.412,,".to_string(),
+            row(P, L, "Established"),
+            "tako.900,,".to_string(),
+            row(L, P, "Established"),
+        ]
+        .join("\n");
+        assert_eq!(nettop_peer_pid(&text, P, L), Some(412));
+        // 向きを逆にすると別のソケット（受け側 = daemon）を指す = 4 つ組をそのまま照合している
+        assert_eq!(nettop_peer_pid(&text, L, P), Some(900));
+        assert_eq!(nettop_peer_pid(&text, P, 1), None, "無い 4 つ組");
+        assert_eq!(nettop_peer_pid("", P, L), None, "空の出力");
+    }
+
+    #[test]
+    fn 名前に点やカンマが入ってもpidは右端から読む() {
+        let text = format!("io.tailscale.ip.977,,\n{}", row(P, L, "Established"));
+        assert_eq!(nettop_peer_pid(&text, P, L), Some(977));
+        let text = format!("a,b.c.55,,\n{}", row(P, L, "Established"));
+        assert_eq!(nettop_peer_pid(&text, P, L), Some(55));
+    }
+
+    /// 名前は利用者が付けられる。行頭の語で行の種類を決めると、`tcp4 …<->…` という名前の
+    /// プロセスが自分の行を「接続の行」に見せ、直後の自分の接続を前のプロセス（tailscaled）へ
+    /// 付け替えられる。状態の欄で見分けるので、接続は必ず自分の pid に付く
+    #[test]
+    fn 名前で接続の行を装っても持ち主は付け替わらない() {
+        for forged in [
+            format!("tcp4 127.0.0.1:{P}<->127.0.0.1:{L}"),
+            "tcp4 a<->b,Established".to_string(),
+        ] {
+            let text = [
+                "tailscaled.412,,".to_string(),
+                row(1, 2, "Established"),
+                format!("{forged}.666,,"),
+                row(P, L, "Established"),
+            ]
+            .join("\n");
+            assert_eq!(
+                nettop_peer_pid(&text, P, L),
+                Some(666),
+                "名前 `{forged}` で接続が tailscaled へ付け替わった"
+            );
+        }
+    }
+
+    #[test]
+    fn 持ち主の分からない行と曖昧な行は引けない() {
+        // プロセスの行より前の接続の行
+        assert_eq!(nettop_peer_pid(&row(P, L, "Established"), P, L), None);
+        // pid の読めないプロセスの行の後ろ
+        let text = format!("tailscaled.412,,\nweird,,\n{}", row(P, L, "Established"));
+        assert_eq!(nettop_peer_pid(&text, P, L), None);
+        // pid 0
+        let text = format!("kernel_task.0,,\n{}", row(P, L, "Established"));
+        assert_eq!(nettop_peer_pid(&text, P, L), None);
+        // 同じ 4 つ組が別の pid で 2 行
+        let text = format!(
+            "tailscaled.412,,\n{}\nother.77,,\n{}",
+            row(P, L, "Established"),
+            row(P, L, "TimeWait")
+        );
+        assert_eq!(nettop_peer_pid(&text, P, L), None);
+        // 同じ pid なら 1 つに決まる
+        let text = format!(
+            "tailscaled.412,,\n{}\n{}",
+            row(P, L, "Established"),
+            row(P, L, "Established")
+        );
+        assert_eq!(nettop_peer_pid(&text, P, L), Some(412));
+    }
+
+    #[test]
+    fn ipv4のループバック同士の4つ組だけを照合する() {
+        let text = format!(
+            "x.5,,\ntcp6 127.0.0.1:{P}<->127.0.0.1:{L},Established,\n\
+             y.6,,\ntcp4 127.0.0.12:{P}<->127.0.0.1:{L},Established,\n\
+             z.7,,\ntcp4 127.0.0.1:{P}<->127.0.0.1:{L}0,Established,"
+        );
+        assert_eq!(nettop_peer_pid(&text, P, L), None);
+    }
+
+    fn peer(pid: u32, via: PeerLookup) -> LoopbackPeer {
+        LoopbackPeer {
+            pid,
+            uid: Some(0),
+            via,
+        }
+    }
+
+    #[test]
+    fn ソケット表で引けなければnettopへ落ちる() {
+        let list = peer(10, PeerLookup::SocketList);
+        let top = peer(20, PeerLookup::Nettop);
+        assert_eq!(
+            resolve_loopback_peer(
+                || Some(list),
+                || panic!("表で引けたら nettop は起こさない"),
+                false
+            ),
+            Some(list)
+        );
+        assert_eq!(
+            resolve_loopback_peer(|| None, || Some(top), false),
+            Some(top)
+        );
+        assert_eq!(resolve_loopback_peer(|| None, || None, false), None);
+    }
+
+    /// A/B（`TAKO_3010_LEGACY=1`）は修正前の形 = 表で引けなければ `None`（nettop を起こさない）
+    #[test]
+    fn 修正前の形ではnettopへ落ちない() {
+        assert_eq!(
+            resolve_loopback_peer(|| None, || panic!("修正前の形は nettop を起こさない"), true),
+            None
+        );
+    }
+
+    /// 別プロセス（curl）に待ち受けへ繋がせ、要求を読まずに接続を開けたままにする
+    #[cfg(target_os = "macos")]
+    struct Connected {
+        child: std::process::Child,
+        _listener: std::net::TcpListener,
+        _accepted: std::net::TcpStream,
+        peer_port: u16,
+        local_port: u16,
+    }
+
+    #[cfg(target_os = "macos")]
+    fn connect_from_child() -> Connected {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+        let local_port = listener.local_addr().expect("listen addr").port();
+        let child = std::process::Command::new("/usr/bin/curl")
+            .args(["-s", "--max-time", "30"])
+            .arg(format!("http://127.0.0.1:{local_port}/"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("curl を起こせる");
+        let (accepted, addr) = listener.accept().expect("accept");
+        Connected {
+            child,
+            _listener: listener,
+            _accepted: accepted,
+            peer_port: addr.port(),
+            local_port,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for Connected {
+        fn drop(&mut self) {
+            // 自分で起こした子の pid だけを畳む
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// 報告の形（#3010）: 表が呼び手自身のソケットしか返さないと、別プロセスが張った接続は
+    /// 表に載らず修正前は `None` = `peer_unresolved`。nettop は同じ接続の持ち主の pid と uid を引く
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn 別プロセスの接続はソケット表に載らなくてもnettopで引ける() {
+        let c = connect_from_child();
+        let (p, l) = (c.peer_port, c.local_port);
+        assert_eq!(
+            super::imp::socket_list_peer(p, l, true),
+            None,
+            "自分のソケットだけの表（macOS 27 の形）には curl の接続が載らない"
+        );
+        assert!(
+            super::imp::socket_list_peer(p, l, false).is_some_and(|x| x.pid == c.child.id()),
+            "この macOS の全体の表には載る（注入が無ければ従来の口で引ける）"
+        );
+        let got = super::imp::nettop_peer(p, l).expect("nettop で curl の接続を引ける");
+        assert_eq!(got.pid, c.child.id(), "持ち主は curl");
+        assert_eq!(got.uid, super::current_uid(), "uid はその pid の実効 uid");
+        assert_eq!(got.via, PeerLookup::Nettop);
+        let fixed = resolve_loopback_peer(
+            || super::imp::socket_list_peer(p, l, true),
+            || super::imp::nettop_peer(p, l),
+            false,
+        );
+        assert_eq!(fixed, Some(got), "修正後の順は nettop で引く");
+        let legacy = resolve_loopback_peer(
+            || super::imp::socket_list_peer(p, l, true),
+            || super::imp::nettop_peer(p, l),
+            true,
+        );
+        assert_eq!(legacy, None, "修正前の形は引けない = peer_unresolved");
+    }
+
+    /// 境界: 接続の直後に持ち主が消えたら、nettop の口は引けない（接続を即閉じて素通りさせない）
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn 接続の直後に消えたプロセスはnettopでも引けない() {
+        let mut c = connect_from_child();
+        c.child.kill().expect("curl を止める");
+        c.child.wait().expect("curl を刈る");
+        assert_eq!(super::imp::nettop_peer(c.peer_port, c.local_port), None);
+    }
+
+    /// root のプロセスが張ったループバック接続（tailscale の拡張・システムのデーモン）が手元にあれば、
+    /// nettop の口が持ち主と uid 0 を引けることを確かめる。無ければ走ったかどうかを 1 行出して
+    /// 見送る（`I3010_REQUIRE_ROOT_PEER=1` なら見送りを失敗にする）
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rootが張った接続もnettopで持ち主とuidを引ける() {
+        let out = crate::probe::output_with_timeout(
+            super::NETTOP,
+            &super::NETTOP_ARGS,
+            super::NETTOP_BUDGET,
+        )
+        .into_output()
+        .expect("nettop が答える");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut owner: Option<u32> = None;
+        let mut candidate = None;
+        for line in text.lines() {
+            let fields: Vec<&str> = line.split(',').collect();
+            if fields.len() < 3 || fields[fields.len() - 2].is_empty() {
+                owner = line
+                    .trim_end_matches(',')
+                    .rsplit_once('.')
+                    .and_then(|(_, pid)| pid.parse().ok());
+                continue;
+            }
+            let Some(pair) = fields[0].strip_prefix("tcp4 127.0.0.1:") else {
+                continue;
+            };
+            let Some((p, l)) = pair.split_once("<->127.0.0.1:") else {
+                continue;
+            };
+            let (Ok(p), Ok(l), Some(pid)) = (p.parse::<u16>(), l.parse::<u16>(), owner) else {
+                continue;
+            };
+            let root = super::macos::short_info(pid as i32).is_some_and(|(_, uid, _)| uid == 0);
+            if root && fields[1] == "Established" {
+                candidate = Some((pid, p, l));
+                break;
+            }
+        }
+        let Some((pid, p, l)) = candidate else {
+            eprintln!("[issue3010] root のループバック接続: 手元に無いので見送った");
+            assert!(
+                std::env::var_os("I3010_REQUIRE_ROOT_PEER").is_none(),
+                "I3010_REQUIRE_ROOT_PEER=1 なのに root のループバック接続が無かった"
+            );
+            return;
+        };
+        eprintln!("[issue3010] root のループバック接続: 走った");
+        let got = super::imp::nettop_peer(p, l).expect("root の接続も nettop で引ける");
+        assert_eq!((got.pid, got.uid), (pid, Some(0)));
+        assert_eq!(got.via, PeerLookup::Nettop);
     }
 }
