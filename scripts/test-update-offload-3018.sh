@@ -200,7 +200,7 @@ srv.serve_forever()
 PY
 API_PORT=0
 start_api() {
-  rm -f "$TMP/api.port"
+  rm -f "${TMP:?}/api.port"
   /usr/bin/python3 -I "$TMP/api.py" "$FAKE_DIR" "$TMP/api.port" "$TMP/api.log" "$ARCH" "$API_PORT" \
     >/dev/null 2>"$TMP/api.err" &
   API_PID=$!
