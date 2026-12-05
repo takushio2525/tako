@@ -178,6 +178,22 @@ fn reason_en(reason: &WaitReason, launch: bool) -> String {
             "swap in use {} (one at a time after running jobs finish)",
             gb(*used_mb)
         ),
+        WaitReason::SwapGrowth {
+            used_mb,
+            grew_mb,
+            span_s,
+        } if launch => format!(
+            "swap grew {grew_mb} MB in {span_s} s ({} in use; no agent launches until it stops growing)",
+            gb(*used_mb)
+        ),
+        WaitReason::SwapGrowth {
+            used_mb,
+            grew_mb,
+            span_s,
+        } => format!(
+            "swap grew {grew_mb} MB in {span_s} s ({} in use; one at a time after running jobs finish, until it stops growing)",
+            gb(*used_mb)
+        ),
         WaitReason::MaxJobs {
             running,
             unmanaged,
@@ -232,9 +248,10 @@ fn reason_en(reason: &WaitReason, launch: bool) -> String {
 mod tests {
     use super::super::{
         admit_launches, effective_limits, LimitSettings, AGENT_ESTIMATE_MB, BUILD_ESTIMATE_MB,
+        DEFAULT_SWAP_GROWTH_MB,
     };
     use super::*;
-    use crate::resources::Pressure;
+    use crate::resources::{Pressure, SwapGrowth};
 
     fn limits_36gb() -> Limits {
         effective_limits(&LimitSettings::default(), Some(36 * GIB_MB))
@@ -246,6 +263,7 @@ mod tests {
             available_mb: Some(available_mb),
             pressure: Some(pressure),
             swap_used_mb: Some(0),
+            swap_growth: None,
         })
     }
 
@@ -323,12 +341,36 @@ mod tests {
             AGENT_ESTIMATE_MB,
         );
         assert_eq!(warn, Some(WaitReason::PressureWarn));
-        let swapped = Some(MachineView {
+        // swap は警戒線を超えて増えているときだけ（#3015）。高止まりで平らなら助言しない
+        let growing = Some(MachineView {
             swap_used_mb: Some(limits.swap_guard_mb),
+            swap_growth: Some(SwapGrowth {
+                grew_mb: DEFAULT_SWAP_GROWTH_MB,
+                span_s: 30,
+                observed_s: 120,
+            }),
             ..machine(30 * GIB_MB, Pressure::Normal).unwrap()
         });
         assert_eq!(
-            next_launch(swapped, limits, &[], AGENT_ESTIMATE_MB).map(|r| r.code()),
+            next_launch(growing, limits, &[], AGENT_ESTIMATE_MB).map(|r| r.code()),
+            Some("swap_growth")
+        );
+        let flat = Some(MachineView {
+            swap_growth: Some(SwapGrowth {
+                grew_mb: 0,
+                span_s: 0,
+                observed_s: 120,
+            }),
+            ..growing.unwrap()
+        });
+        assert_eq!(next_launch(flat, limits, &[], AGENT_ESTIMATE_MB), None);
+        // A/B（`TAKO_3015_LEGACY=1` = 量だけ）なら平らでも待つ = 修正前と同じ
+        let legacy = Limits {
+            swap_growth_mb: None,
+            ..limits
+        };
+        assert_eq!(
+            next_launch(flat, legacy, &[], AGENT_ESTIMATE_MB).map(|r| r.code()),
             Some("swap")
         );
         // 機の値が採れない（Windows は #2000 まで）: 起動待ちも時差だけなので助言も出さない
@@ -442,6 +484,11 @@ mod tests {
             WaitReason::PressureCritical,
             WaitReason::PressureWarn,
             WaitReason::Swap { used_mb: 2048 },
+            WaitReason::SwapGrowth {
+                used_mb: 10240,
+                grew_mb: 3072,
+                span_s: 40,
+            },
             WaitReason::Ahead,
             WaitReason::OvertakeLimit { max: 6 },
         ] {

@@ -8562,6 +8562,15 @@ fn print_queue_limits(v: &Value, lang: tako_core::i18n::Lang) {
         max_jobs: v["max_jobs"].to_string(),
         reserve_gb: v["reserve_gb"].to_string(),
         swap_guard_gb: v["swap_guard_gb"].to_string(),
+        // #3015: 増加の警戒（旧い GUI・A/B は欄が無い / null = 何も言わない）
+        swap_growth: v["swap_growth_mb"].as_u64().map(|mb| {
+            (
+                mb.to_string(),
+                v["swap_growth_window_s"]
+                    .as_u64()
+                    .map_or_else(|| "?".into(), |s| s.to_string()),
+            )
+        }),
         max_wait_min: v["max_wait_min"].to_string(),
         // 旧い GUI は欄を返さない（そのときは何も言わない）
         jobserver: match v["jobserver"].as_bool() {
@@ -8819,6 +8828,16 @@ fn print_queue_status(v: &Value, note: Option<&ReplyNote>, lang: tako_core::i18n
                         human_mb(swap["total"].as_u64().unwrap_or(0)),
                     )
                 }),
+                // #3015: 直近の増え方（比べる前の値が無い = 見た長さ 0 秒なら出さない）
+                swap_growth: m["swap_growth"]
+                    .as_object()
+                    .filter(|g| g["observed_s"].as_u64().is_some_and(|s| s > 0))
+                    .map(|g| {
+                        (
+                            g["grew_mb"].as_u64().unwrap_or(0).to_string(),
+                            g["observed_s"].as_u64().unwrap_or(0).to_string(),
+                        )
+                    }),
                 pressure: m["pressure"].as_str().map(str::to_string),
             }));
         println!("{}", memory.text_in(lang));

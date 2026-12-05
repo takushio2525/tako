@@ -33,6 +33,7 @@ fn limits(max_jobs: u32) -> Limits {
         max_jobs,
         reserve_mb: 4 * GIB,
         swap_guard_mb: 2 * GIB,
+        swap_growth_mb: Some(256),
         max_wait_min: 30,
     }
 }

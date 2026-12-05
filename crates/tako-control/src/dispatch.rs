@@ -42959,6 +42959,7 @@ mod tests {
                 available_mb: Some(20 * 1024),
                 pressure: Some(p),
                 swap_used_mb: Some(0),
+                swap_growth: None,
             })
         };
         with_test_project(|| {
@@ -43050,6 +43051,7 @@ mod tests {
                 available_mb: Some(20 * 1024),
                 pressure: Some(p),
                 swap_used_mb: Some(0),
+                swap_growth: None,
             })
         };
         with_test_project(|| {
@@ -43207,6 +43209,7 @@ mod tests {
                 available_mb: Some(20 * 1024),
                 pressure: Some(p),
                 swap_used_mb: Some(0),
+                swap_growth: None,
             })
         };
         let mut host = MockHost::new();
@@ -43416,6 +43419,7 @@ mod tests {
                     available_mb: Some(20 * 1024),
                     pressure: Some(Pressure::Critical),
                     swap_used_mb: Some(0),
+                    swap_growth: None,
                 }),
                 std::time::Duration::from_secs(60),
             );
@@ -43483,6 +43487,7 @@ mod tests {
                 available_mb: Some(20 * 1024),
                 pressure: Some(p),
                 swap_used_mb: Some(0),
+                swap_growth: None,
             })
         };
         with_test_project(|| {
@@ -43614,6 +43619,7 @@ mod tests {
                 available_mb: Some(20 * 1024),
                 pressure: Some(Pressure::Normal),
                 swap_used_mb: Some(0),
+                swap_growth: None,
             }),
             std::time::Duration::ZERO,
         );

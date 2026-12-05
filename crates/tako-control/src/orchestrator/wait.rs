@@ -2916,6 +2916,7 @@ mod tests {
                 available_mb: Some(20 * 1024),
                 pressure: Some(Pressure::Warn),
                 swap_used_mb: Some(0),
+                swap_growth: None,
             }),
             Duration::from_secs(60),
         );
