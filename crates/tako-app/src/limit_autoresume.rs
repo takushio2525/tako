@@ -269,9 +269,7 @@ impl TakoApp {
             let delivered_at = self
                 .prompt_delivery_states
                 .get(&pane)
-                .filter(|(status, _)| {
-                    status.state == tako_core::prompt_delivery::State::Delivered
-                })
+                .filter(|(status, _)| status.state == tako_core::prompt_delivery::State::Delivered)
                 .map(|(_, at)| *at);
             let obs = PaneObs {
                 observed: observed.as_ref(),
@@ -498,32 +496,11 @@ impl TakoApp {
     /// 見回りの生死と、再開予定を過ぎても 1 回も試していないペイン（#2928）。
     /// `tako orchestrator supervisor status` と `tako limit-resume` の応答に載る
     pub(crate) fn limit_resume_patrol_json(&self) -> serde_json::Value {
-        let now = limit_resume::now_unix();
-        let last = self.limit_patrol.last_run_at;
-        let mut overdue: Vec<(PaneId, i64, Option<String>)> = self
-            .limit_resume
-            .iter()
-            .filter(|(_, t)| t.attempts == 0 && now >= t.due_at() + OVERDUE_GRACE_SECS)
-            .map(|(p, t)| (*p, t.due_at(), t.last_outcome.clone()))
-            .collect();
-        overdue.sort_by_key(|(p, _, _)| *p);
-        serde_json::json!({
-            "alive": limit_resume::patrol_alive(last, now),
-            "last_run_at": last,
-            "seconds_since_last_run": last.map(|at| now - at),
-            "stale_after_secs": limit_resume::PATROL_STALE_SECS,
-            "enabled_panes": self.limit_patrol.enabled_panes,
-            "stopped_panes": self.limit_resume.len(),
-            "overdue": overdue
-                .into_iter()
-                .map(|(p, due, outcome)| serde_json::json!({
-                    "pane": p.as_u64(),
-                    "resume_at": due,
-                    "overdue_secs": now - due,
-                    "last_outcome": outcome,
-                }))
-                .collect::<Vec<_>>(),
-        })
+        patrol_json(
+            &self.limit_patrol,
+            &self.limit_resume,
+            limit_resume::now_unix(),
+        )
     }
 }
 
@@ -716,6 +693,38 @@ impl LimitPatrol {
     }
 }
 
+/// 見回りの生死の応答（#2928。[`TakoApp::limit_resume_patrol_json`] の本体 = 単体テストが時刻を注入する）
+pub(crate) fn patrol_json(
+    patrol: &LimitPatrol,
+    trackers: &LimitResumeTrackers,
+    now: i64,
+) -> serde_json::Value {
+    let last = patrol.last_run_at;
+    let mut overdue: Vec<(PaneId, i64, Option<String>)> = trackers
+        .iter()
+        .filter(|(_, t)| t.attempts == 0 && now >= t.due_at() + OVERDUE_GRACE_SECS)
+        .map(|(p, t)| (*p, t.due_at(), t.last_outcome.clone()))
+        .collect();
+    overdue.sort_by_key(|(p, _, _)| *p);
+    serde_json::json!({
+        "alive": limit_resume::patrol_alive(last, now),
+        "last_run_at": last,
+        "seconds_since_last_run": last.map(|at| now - at),
+        "stale_after_secs": limit_resume::PATROL_STALE_SECS,
+        "enabled_panes": patrol.enabled_panes,
+        "stopped_panes": trackers.len(),
+        "overdue": overdue
+            .into_iter()
+            .map(|(p, due, outcome)| serde_json::json!({
+                "pane": p.as_u64(),
+                "resume_at": due,
+                "overdue_secs": now - due,
+                "last_outcome": outcome,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
 /// 見回りが止まっている状態を作る注入（#2928。検証プロセスの中だけ = 本番の GUI では効かない）
 fn patrol_stall_injected() -> bool {
     tako_core::paths::is_verification_process()
@@ -764,8 +773,7 @@ pub(crate) fn step_pane(
         return step_notice_absent(trackers, pane, now, obs, input, legacy);
     };
     // 入力欄に人間の下書きがあるか。ダイアログ中は入力欄自体が無いので見ない
-    let user_draft =
-        matches!(observed.stop.kind, LimitStopKind::Idle) && input().unwrap_or(false);
+    let user_draft = matches!(observed.stop.kind, LimitStopKind::Idle) && input().unwrap_or(false);
     let tracker = trackers
         .entry(pane)
         .or_insert_with(|| LimitResumeTracker::new(observed, now, obs.fingerprint));
@@ -1485,7 +1493,10 @@ mod tests {
         let legacy = sim(true, T0, end, screen, Some(false));
         assert_eq!(legacy.acted.len() as u32, limit_resume::MAX_ATTEMPTS);
         assert!(
-            legacy.audits.iter().all(|(_, a)| !a.starts_with("gave up:")),
+            legacy
+                .audits
+                .iter()
+                .all(|(_, a)| !a.starts_with("gave up:")),
             "修正前は尽きても何も残らない"
         );
     }
@@ -1601,7 +1612,14 @@ mod tests {
             delivering: true,
             delivered_at: None,
         };
-        let step = step_pane(&mut trackers, pane, due_2928() + 2, &delivering, &mut idle, false);
+        let step = step_pane(
+            &mut trackers,
+            pane,
+            due_2928() + 2,
+            &delivering,
+            &mut idle,
+            false,
+        );
         assert!(step.audits.is_empty() && trackers.contains_key(&pane));
         let done = PaneObs {
             delivering: false,
@@ -1609,7 +1627,11 @@ mod tests {
         };
         let step = step_pane(&mut trackers, pane, due_2928() + 4, &done, &mut idle, false);
         assert!(trackers.is_empty());
-        assert!(step.audits[0].starts_with("recovered:"), "{:?}", step.audits);
+        assert!(
+            step.audits[0].starts_with("recovered:"),
+            "{:?}",
+            step.audits
+        );
     }
 
     /// 見回りの間隔があいたら、その秒数を返す（追跡中のエピソードへ 1 行残す材料）
@@ -1618,7 +1640,50 @@ mod tests {
         let mut p = LimitPatrol::default();
         assert_eq!(p.mark_run(1_000), None, "初回は比べる相手が無い");
         assert_eq!(p.mark_run(1_002), None);
-        assert_eq!(p.mark_run(1_002 + PATROL_GAP_RECORD_SECS), Some(PATROL_GAP_RECORD_SECS));
+        assert_eq!(
+            p.mark_run(1_002 + PATROL_GAP_RECORD_SECS),
+            Some(PATROL_GAP_RECORD_SECS)
+        );
         assert_eq!(p.last_run_at, Some(1_002 + PATROL_GAP_RECORD_SECS));
+    }
+
+    /// 見回りが止まっている状態（最後に走ってから時間がたった）を注入すると、応答が止まっていると読め、
+    /// 再開予定を過ぎても試していないペインが `overdue` に出る
+    #[test]
+    fn issue2928_見回りが止まっていると応答で読める() {
+        let pane = PaneId::from_raw(PANE_2928);
+        let mut trackers: LimitResumeTrackers = HashMap::new();
+        let seen = notice();
+        let mut idle = || Some(false);
+        let shown = PaneObs {
+            observed: Some(&seen),
+            fingerprint: 1,
+            busy: false,
+            delivering: false,
+            delivered_at: None,
+        };
+        let _ = step_pane(&mut trackers, pane, T0, &shown, &mut idle, false);
+        let mut patrol = LimitPatrol::default();
+        // 01:08 相当で最後に走り、そのまま止まった
+        patrol.mark_run(T0);
+        patrol.enabled_panes = 1;
+        // 生きている間（最後に走ってから 2 秒）
+        let alive = patrol_json(&patrol, &trackers, T0 + 2);
+        assert_eq!(alive["alive"], true);
+        assert_eq!(alive["overdue"].as_array().map(Vec::len), Some(0));
+        // 12:00 相当: 見回りは 01:08 から走っておらず、再開予定を大きく過ぎたペインが残っている
+        let noon = T0 + 11 * 3600;
+        let stalled = patrol_json(&patrol, &trackers, noon);
+        assert_eq!(stalled["alive"], false, "{stalled}");
+        assert_eq!(stalled["seconds_since_last_run"], noon - T0);
+        assert_eq!(stalled["stopped_panes"], 1);
+        let overdue = &stalled["overdue"][0];
+        assert_eq!(overdue["pane"], PANE_2928);
+        assert_eq!(overdue["resume_at"], due_2928());
+        assert_eq!(overdue["overdue_secs"], noon - due_2928());
+        // 一度も走っていない見回りも止まっていると読む
+        let never = patrol_json(&LimitPatrol::default(), &HashMap::new(), noon);
+        assert_eq!(never["alive"], false);
+        assert!(never["last_run_at"].is_null());
     }
 }

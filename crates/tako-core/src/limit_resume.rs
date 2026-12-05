@@ -1615,7 +1615,10 @@ mod tests {
 
     #[test]
     fn issue2928_見回りは最後に走ってから一定秒数で止まっていると読む() {
-        assert!(!patrol_alive(None, 1_000), "一度も走っていなければ止まっている");
+        assert!(
+            !patrol_alive(None, 1_000),
+            "一度も走っていなければ止まっている"
+        );
         assert!(patrol_alive(Some(1_000 - PATROL_STALE_SECS), 1_000));
         assert!(!patrol_alive(Some(1_000 - PATROL_STALE_SECS - 1), 1_000));
     }

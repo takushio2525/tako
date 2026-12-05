@@ -132,7 +132,10 @@ fn check_dispatch(file: &str, src: &str) -> Vec<String> {
     let with_literals = code_view::without_comments(src);
     let mut out = Vec::new();
     for (name, needle) in [
-        ("dispatch_orchestrator_supervisor", "\"limit_resume_patrol\""),
+        (
+            "dispatch_orchestrator_supervisor",
+            "\"limit_resume_patrol\"",
+        ),
         ("limit_resume_list", "limit_resume_patrol()"),
     ] {
         match fn_range(&code, name) {
@@ -203,7 +206,10 @@ fn 逆戻りを名指しできる() {
     // ④ 応答から落とす
     let dispatch = read(DISPATCH);
     for (from, label) in [
-        ("                \"limit_resume_patrol\": patrol,\n", "④ supervisor status"),
+        (
+            "                \"limit_resume_patrol\": patrol,\n",
+            "④ supervisor status",
+        ),
         (
             "    v[\"patrol\"] = json!(host.limit_resume_patrol());\n    v\n}",
             "④ limit-resume の一覧",
