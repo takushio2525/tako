@@ -5079,7 +5079,7 @@ mod pane_died_tests {
             let facts = stall_facts(socket, dump_dir, name);
             let stall = classify_stall(&facts);
             eprintln!(
-                "TAKO_2985_STAGE: 器 {name} の止まった段={stall:?}（{}） / {}",
+                "TAKO_2985_STAGE: 器 {name} の止まった段={stall:?} = {} / {}",
                 stall.describe(),
                 facts.summary()
             );
@@ -5093,7 +5093,7 @@ mod pane_died_tests {
     fn assert_gone(socket: &str, dump_dir: &Path, name: &str, what: &str) {
         if let Err(stall) = wait_gone(socket, dump_dir, name) {
             panic!(
-                "{what}: 止まった段={stall:?}（{}）。材料は TAKO_2985_STAGE の行",
+                "{what}: 止まった段={stall:?} = {}。材料は TAKO_2985_STAGE の行",
                 stall.describe()
             );
         }
@@ -5152,7 +5152,7 @@ mod pane_died_tests {
                 }
                 Self::HookMissing => "pane-died は出たがフックが立っていない",
                 Self::HookNotRun => {
-                    "pane-died は出たがこの器のフックが走っていない（書き出しも kill-pane も無い。別の器のフックの実行中として tmux がイベントを捨てた疑い）"
+                    "pane-died は出たがこの器のフックが走っていない（書き出しも kill-pane も無い。別の器のフックの save-buffer の待ちが明けた直後にこのペインが死ぬと、tmux はそのイベントを捨てる = #2985）"
                 }
                 Self::KillNotEffective => "フックは書き出しまで走ったが kill-pane が効いていない",
             }
