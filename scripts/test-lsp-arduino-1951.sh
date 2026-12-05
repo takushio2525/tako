@@ -6,7 +6,7 @@
 #   ⓪ GUI を除いた tako の実経路（manager + 既定の解決）で実の同梱物を起こす（e2e の
 #      `実機_arduino_ide_の同梱物で診断とホバーと補完が出る`）: 出どころ bundled・誤り 1 件を 12 行目・
 #      ホバー・補完・常駐・基板なし → 実の arduino-cli で選ぶ → 合図で起きる。面（tako-vd）が無くても測れる
-#   ⓪' GUI 無しの CLI の A/B: `tako lsp install --name arduino-language-server` が本番の旧版では
+#   ⓪' GUI 無しの CLI の A/B: `tako lsp install --name arduino-language-server` が修正前の本体では
 #      「知らないサーバ」・新版では検出表の行（取らない行）として答える
 #   ① 基板あり（sketch.yaml の default_fqbn）: 編集モードで開くだけで 起動 → 誤りの診断（.ino の行番号）→
 #      ホバー → 補完。出どころは Arduino IDE の同梱（bundled）。常駐（ALS + clangd の RSS の合計）を測る
@@ -15,7 +15,12 @@
 #      打つと（シェル統合の合図）起きる。合図が来ない形なら「もう一度確かめる」と同じ restart で起きる
 #   ④ ALS なし（注入 TAKO_1951_INJECT_NO_BUNDLE=1 = Arduino IDE の無い PC と同じ解決）: 未導入へ落ち、
 #      理由（同梱も探した）と導入コマンド（brew install --cask arduino-ide）が読め、編集は続けられる
-#   ⑤ A/B: 本番の /Applications/tako.app（#1951 より前）では .ino に言語サーバが付かない
+#   ⑤ A/B: 修正前の本体では .ino に言語サーバが付かない
+#
+# ⓪' と ⑤ の「修正前」は入れてある本体（既定は /Applications/tako.app。`OLD_TAKO_BIN` / `OLD_APP_BIN` で
+# 差し替え）。製品に #1951 の A/B の env は無いので、版の門（`scripts/lib/before-arm.sh`）で #1951 の入った
+# v0.8.35 より前の版のときだけ測り、それ以降（今の配布物）は「対照にならない」と理由つきの未実測にする
+# （修正が配布物に入ると旧の腕が新と同じ答えを返し、正しい修正でも FAIL が出ていた = #2999）
 #
 # **ユーザーの Arduino の設定・作業フォルダには書かない**: HOME を一時 dir へ差し替え（arduino-cli の既定の
 # data dir `~/Library/Arduino15`・作業フォルダ `~/Documents/Arduino` も一時 dir になる）、arduino:avr の
@@ -26,6 +31,7 @@
 #   TAKO_1951_DUMP_DIR=<dir>   画像の置き場（既定は一時 = 終わると消える）
 #   Arduino IDE（/Applications/Arduino IDE.app）か arduino:avr のコアが無い機では ⓪〜③ を「未実測」と出す。
 #   面（tako-vd）を用意できない機（蓋閉じ）では ①〜⑤ の GUI の段を「未実測」と出し、⓪ / ⓪' だけを測る
+#   OLD_TAKO_BIN=<tako> OLD_APP_BIN=<tako-app>   修正前の本体（既定は /Applications/tako.app の中。v0.8.35 より前なら測る）
 #
 # 窓は仮想ディスプレイ tako-vd へ出す（`scripts/lib/isolated-gui.sh` の 1 実装。#1141 / #1490）。
 # 落とすのは自分で起こした pid だけ。macOS の bash 3.2 で通す（#1499 / #1518）。
@@ -89,6 +95,14 @@ export TAKO_LSP_AUTOSTART=1
 isolated_gui_bins visual-test || exit 1
 NEW_TAKO_BIN="$TAKO_BIN"
 NEW_APP_BIN="$APP_BIN"
+# 修正前の本体（⓪' と ⑤）。#1951 の入った版より前のときだけ対照になる（#2999）
+# shellcheck source=lib/before-arm.sh
+. "$REPO_ROOT/scripts/lib/before-arm.sh"
+OLD_TAKO_BIN="${OLD_TAKO_BIN:-/Applications/tako.app/Contents/MacOS/tako}"
+OLD_APP_BIN="${OLD_APP_BIN:-/Applications/tako.app/Contents/MacOS/tako-app}"
+OLD_OK=0
+before_arm_gate "$OLD_TAKO_BIN" 0.8.35 1951 && OLD_OK=1
+OLD_REASON="$BEFORE_ARM_REASON"
 
 json() { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1]))" "$1" 2>/dev/null; }
 ms_now() { python3 -c 'import time; print(int(time.time() * 1000))'; }
@@ -228,6 +242,7 @@ wait_state() { # wait_state <ルート> <状態> <秒>
 echo "== 前提 =="
 echo "  Arduino IDE の同梱: $([ "$HAVE_IDE" = 1 ] && echo "あり（$("$IDE_DIR/arduino-cli" version 2>/dev/null | head -1 | sed "s#$TMP#<tmp>#g")・$("$IDE_DIR/clangd" --version 2>/dev/null | head -1)）" || echo 無い)"
 echo "  arduino:avr のコア: $([ "$HAVE_CORE" = 1 ] && echo 一時 HOME へ複製した || echo 無い)"
+echo "  修正前の本体（⓪' / ⑤）: ${OLD_REASON}"
 
 echo
 echo "== ⓪ GUI を除いた tako の実経路で実の同梱物を起こす（manager + 既定の解決） =="
@@ -248,15 +263,14 @@ else
 fi
 
 echo
-echo "== ⓪' GUI 無しの CLI の A/B（tako lsp install --name ${ID}。旧 = 本番の /Applications/tako.app） =="
-PROD_CLI="/Applications/tako.app/Contents/MacOS/tako"
+echo "== ⓪' GUI 無しの CLI の A/B（tako lsp install --name ${ID}。旧 = 修正前の本体） =="
 mkdir -p "$TMP/nodisc"
 cli_local() { env -u TAKO_SOCKET -u TAKO_TOKEN TAKO_DISCOVERY_DIR="$TMP/nodisc" TAKO_DATA_DIR="$TMP/cli-data" "$@" lsp install --name "$ID" --json 2>&1; }
 new_out="$(cli_local "$NEW_TAKO_BIN")"
 echo "    新: $(echo "$new_out" | head -c 300 | sed "s#$TMP#<tmp>#g")"
 check_eq "新: 検出表の行として答える（tako が取らない行）" "$ID" "$(echo "$new_out" | json 'd["servers"][0]["id"]')"
-if [ -x "$PROD_CLI" ]; then
-  old_out="$(cli_local "$PROD_CLI")"
+if [ "$OLD_OK" = 1 ]; then
+  old_out="$(cli_local "$OLD_TAKO_BIN")"
   echo "    旧: $(echo "$old_out" | head -c 300 | sed "s#$TMP#<tmp>#g")"
   check_eq "旧: 検出表に行が無い（servers が空か、知らない名前）" "True" \
     "$(echo "$old_out" | python3 -c 'import json,sys
@@ -267,7 +281,7 @@ try:
 except Exception:
     print(True)' "$ID")"
 else
-  unmeasured "⓪': /Applications/tako.app が無い"
+  unmeasured "⓪' の旧: ${OLD_REASON}（修正前の本体は OLD_TAKO_BIN / OLD_APP_BIN で渡す）"
 fi
 
 GUI_OK=1
@@ -406,10 +420,9 @@ fi
 
 if [ "$GUI_OK" = 1 ]; then
 echo
-echo "== ⑤ A/B: 本番の /Applications/tako.app（#1951 より前）では .ino に言語サーバが付かない =="
-PROD_APP="/Applications/tako.app/Contents/MacOS/tako-app"
-if [ -x "$PROD_APP" ] && [ -x "$PROD_CLI" ]; then
-  TAKO_BIN="$PROD_CLI" APP_BIN="$PROD_APP"
+echo "== ⑤ A/B: 修正前の本体（#1951 より前）では .ino に言語サーバが付かない =="
+if [ "$OLD_OK" = 1 ] && [ -x "$OLD_APP_BIN" ]; then
+  TAKO_BIN="$OLD_TAKO_BIN" APP_BIN="$OLD_APP_BIN"
   start_gui "$TMP/data-old" "$TMP/gui-old.log"
   open_edit "$S/Blink/Blink.ino" >/dev/null
   sleep 3
@@ -419,8 +432,10 @@ if [ -x "$PROD_APP" ] && [ -x "$PROD_CLI" ]; then
     "$("$TAKO_BIN" lsp servers --json 2>/dev/null | json 'any(r["id"] == "'$ID'" for r in d["servers"])')"
   stop_gui
   TAKO_BIN="$NEW_TAKO_BIN" APP_BIN="$NEW_APP_BIN"
+elif [ "$OLD_OK" = 1 ]; then
+  unmeasured "⑤: 修正前の GUI 本体が無い（${OLD_APP_BIN}）"
 else
-  unmeasured "⑤: /Applications/tako.app が無い"
+  unmeasured "⑤: ${OLD_REASON}（修正前の本体は OLD_TAKO_BIN / OLD_APP_BIN で渡す）"
 fi
 fi # GUI_OK
 

@@ -11,8 +11,9 @@
 #   ① GUI（新）: スケッチの .h だけを編集モードで開くと ALS の器（本体を tako が隠れて開く = hidden 1）・
 #      嘘のエラー 0 件・ホバー。.cpp を足して補完と 0 件。スケッチでないフォルダの .h は clangd。基板の無い
 #      スケッチの .h は起こさず unconfigured（帯の理由）
-#   ② GUI（旧 2 通り）: TAKO_2113_LEGACY=1 と本番の /Applications/tako.app（main）で、同じ .h が clangd へ行き
-#      嘘のエラーが出る
+#   ② GUI（旧 = この木のビルド + TAKO_2113_LEGACY=1）: 同じ .h が clangd へ行き嘘のエラーが出る。起こした GUI が
+#      この木のビルドであることも見る（入れてある /Applications/tako.app を旧に使うと、#2113 の入った v0.8.35 以降の
+#      配布物では旧の腕が新と同じ答えを返し対照が落ちる = #2999。同じ観測は env の腕で足りるのでその腕は外した）
 #   ③ visual-test lsp-servers: 新は .h に波線が出ずホバーのカード（clean）と基板なしの帯、旧は波線（diag）。
 #      画像の置き場は新旧で分ける
 #   ④ ユーザーのファイル（スケッチ）と本物の Arduino の data dir を書き換えていない（sha256 / mtime の前後）
@@ -89,13 +90,12 @@ echo "テストバイナリをビルドします…"
 # 隔離 GUI は言語サーバを自動では起こさない（#2048）。この検証は起こす前提なので明示する
 export TAKO_LSP_AUTOSTART=1
 isolated_gui_bins visual-test || exit 1
-NEW_TAKO_BIN="$TAKO_BIN"
 NEW_APP_BIN="$APP_BIN"
 
 json() { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1]))" "$1" 2>/dev/null; }
 
 # --- 隔離の土台 -------------------------------------------------------------------------
-mkdir -p "$TMP/home" "$TMP/zdot" "$TMP/disc" "$TMP/orch" "$TMP/rbin" "$DUMP/new" "$DUMP/old" "$DUMP/main"
+mkdir -p "$TMP/home" "$TMP/zdot" "$TMP/disc" "$TMP/orch" "$TMP/rbin" "$DUMP/new" "$DUMP/old"
 # 証拠ログに実ユーザー名・実ホスト名を写さない（#927）
 printf "PROMPT='tako %%1~ %%%% '\nRPROMPT=''\n" > "$TMP/zdot/.zshrc"
 printf 'export PATH="%s:$PATH"\n' "$TMP/rbin" > "$TMP/zdot/.zprofile"
@@ -420,6 +420,10 @@ if [ "$GUI_OK" = 1 ] && [ "$HAVE_IDE" = 1 ] && [ "$HAVE_CORE" = 1 ]; then
     echo
     echo "== ② GUI（旧 = TAKO_2113_LEGACY=1）: 同じ .h が clangd へ行き嘘のエラーが出る =="
     start_gui "$TMP/data-old" "$TMP/gui-old.log" TAKO_2113_LEGACY=1
+    # 旧の腕は入れてある本体の版に左右されない = 起こした GUI はこの木のビルド（#2999）
+    gui_cmd="$(ps -o command= -p "$APP_PID" 2>/dev/null)"
+    echo "    起こした GUI: ${gui_cmd#"$REPO_ROOT"/}"
+    check_eq "旧: GUI はこの木のビルド（/Applications の本体ではない）" "$NEW_APP_BIN" "${gui_cmd%% *}"
     pane_h="$(open_edit "$G/Blink2/helper.h")" || { fail "開けない"; exit 1; }
     wait_state clangd "$G" running 60 || true
     d_old="$(wait_diags "$pane_h" 60)"
@@ -432,28 +436,6 @@ if [ "$GUI_OK" = 1 ] && [ "$HAVE_IDE" = 1 ] && [ "$HAVE_CORE" = 1 ]; then
       fail "旧: 嘘のエラーが出ない（${d_old}）"
     fi
     stop_gui
-
-    PROD_APP="/Applications/tako.app/Contents/MacOS/tako-app"
-    PROD_CLI="/Applications/tako.app/Contents/MacOS/tako"
-    echo
-    echo "== ② の 2（旧 = 本番の /Applications/tako.app = main の #2113 より前）: 同じ .h に嘘のエラー =="
-    if [ -x "$PROD_APP" ] && [ -x "$PROD_CLI" ]; then
-      TAKO_BIN="$PROD_CLI" APP_BIN="$PROD_APP"
-      start_gui "$TMP/data-main" "$TMP/gui-main.log"
-      pane_h="$(open_edit "$G/Blink2/helper.h")" || { fail "開けない"; exit 1; }
-      d_main="$(wait_diags "$pane_h" 60)"
-      echo "    .h の診断（main）: $d_main"
-      check_eq "main: .h は clangd の器" "running" "$(server_field clangd "$G" '.get("state")')"
-      if [ "$(echo "$d_main" | awk '{print $2}')" -gt 0 ] 2>/dev/null; then
-        pass "main: 嘘のエラーが出る（$(echo "$d_main" | awk '{print $2}') 件）"
-      else
-        fail "main: 嘘のエラーが出ない（${d_main}）"
-      fi
-      stop_gui
-      TAKO_BIN="$NEW_TAKO_BIN" APP_BIN="$NEW_APP_BIN"
-    else
-      unmeasured "② の 2: /Applications/tako.app が無い"
-    fi
   else
     unmeasured "②: /usr/bin/clangd が無い（旧の行を起こせない）"
   fi

@@ -463,16 +463,5 @@ echo "  一般のペーストボードを戻す: $(general_restore "$TMP/general
 GENERAL_SAVED=0
 
 echo
-echo "== before（配布中の版 = この変更の前）の観測 =="
-OLD="/Applications/tako.app/Contents/MacOS/tako"
-if [ -x "$OLD" ]; then
-  OLD_HELP="$(env -u TAKO_SOCKET "$OLD" file copy a b 2>&1 | head -1)"
-  echo "  観測: 配布中の tako file copy → ${OLD_HELP}"
-  case "$OLD_HELP" in *unrecognized*|*unexpected*|*error*) pass "before: 配布中の CLI には file copy が無い" ;; *) fail "before: 配布中の CLI に file copy がある？" ;; esac
-else
-  echo "  未実測: 配布中の tako が無い"
-fi
-
-echo
 echo "結果: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
