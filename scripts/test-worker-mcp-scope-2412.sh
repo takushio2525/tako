@@ -54,6 +54,8 @@ SETTLE="${SETTLE:-}"
 
 PASS=0
 FAIL=0
+# カードを送った腕があったか（headless の腕は送らない = 偽 API の形の確かめの対象が無い。#2997）
+CARD_SENT=""
 pass() { PASS=$((PASS + 1)); echo "  [OK] $1"; }
 bad() { FAIL=$((FAIL + 1)); echo "  [NG] $1"; }
 check() { if [ "$1" = "1" ]; then pass "$2"; else bad "$2"; fi; }
@@ -321,6 +323,7 @@ run_arm() {
     echo "${arm} ${project} ${total}" >>"$API_TMP/summary.txt"
 
     # tako の MCP を呼ぶ（偽 API が tako_show_command を呼ぶ → 結果が来たら CARD-DONE）
+    CARD_SENT=1
     "$TAKO_BIN" send --pane "$pane" 'Show this card: {"commands":["echo 2412"],"label":"t2412"}' >/dev/null 2>&1
     local ok=0
     for i in $(seq 1 60); do
@@ -471,7 +474,12 @@ echo
 echo "=== 1 本あたりの常駐（claude と子孫の RSS 合計）==="
 [ -f "$API_TMP/summary.txt" ] && sed 's/^/  /' "$API_TMP/summary.txt"
 echo
-# 「呼べた / 呼べない」が偽 API の読み違い（claude の形の変化）ではないこと（#2986）
-if msg="$(fake_api_card_shape_ok "$API_TMP/fake.log")"; then pass "$msg"; else bad "$msg"; fi
+# 「呼べた / 呼べない」が偽 API の読み違い（claude の形の変化）ではないこと（#2986）。
+# カードを送るのは GUI の腕だけ。headless の腕だけの実行は偽 API に何も届かないのが正しいので確かめない（#2997）
+if [ -n "$CARD_SENT" ]; then
+  if msg="$(fake_api_card_shape_ok "$API_TMP/fake.log")"; then pass "$msg"; else bad "$msg"; fi
+else
+  echo "  （カードを送った腕が無い = headless の腕だけなので、偽 API の形の確かめは省く）"
+fi
 echo "PASS=${PASS} FAIL=${FAIL}"
 [ "$FAIL" = 0 ]
