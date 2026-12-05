@@ -5989,31 +5989,6 @@ mod pane_died_tests {
         }
     }
 
-    /// 器が消えたと確かめてから、その死の書き出しを読む（#2357）。無ければ名指しで落とす。
-    ///
-    /// tmux は `pane-died` フックの中で `save-buffer`（fopen → fwrite → fclose。書き終わるまで
-    /// 後ろのコマンドを待たせる）を終えてから `kill-pane` するので、**器が消えた時点で
-    /// 書き出しは書き終わっている**。製品も同じ順で読む（attach クライアントが終わった =
-    /// 器が消えた後。tako-app の `finish_backend_pane_log_exit`）。
-    ///
-    /// 修正前は「書き出しの出現」を合図に [`take_pane_died_dump`] を 100 ms ごとに呼んでいた。
-    /// 書きかけ（履歴に足りない）を読むと壊れた書き出しとして**消す**ので、残りの書き込みは
-    /// 名前の無いファイルへ行き、書き出しは二度と現れない（CI の「tako-m5 の書き出しが無い」。
-    /// 書き出しを 2 回に分けて間を空ける注入で同じ文言を再現した）。
-    ///
-    /// [`new_vessel`] の器専用（器を同期に起こすので、消えた = 起きた後に死んだ）。
-    /// `TerminalSession::spawn` の器は非同期に起きるので、先に attach クライアントの終わりを待つ
-    #[cfg(unix)]
-    fn wait_dump(socket: &str, dir: &Path, session: &str) -> PaneDiedDump {
-        assert_gone(
-            socket,
-            dir,
-            session,
-            &format!("{session} の書き出しが無い: 器が消えない"),
-        );
-        take_dump_after_gone(dir, session)
-    }
-
     /// 消えた器の書き出しを 1 回だけ読む（#2357）。無い・壊れているなら名指しで落とす
     #[cfg(unix)]
     fn take_dump_after_gone(dir: &Path, session: &str) -> PaneDiedDump {
@@ -6053,8 +6028,23 @@ mod pane_died_tests {
         }
     }
 
-    /// [`wait_dump`] の取りこぼしを拾う版（歯止めは [`assert_gone_or_reap`] と同じ）。
-    /// 回収で閉じた器の書き出しも、呼び手は今と同じ assert で中身を確かめる
+    /// 器が消えたと確かめてから、その死の書き出しを読む（#2357）。無ければ名指しで落とす。
+    /// 消えるのを待つのは [`assert_gone_or_reap`]（取りこぼしの段でだけ製品の回収を通す。歯止めも同じ）。
+    ///
+    /// tmux は `pane-died` フックの中で `save-buffer`（fopen → fwrite → fclose。書き終わるまで
+    /// 後ろのコマンドを待たせる）を終えてから `kill-pane` するので、**器が消えた時点で
+    /// 書き出しは書き終わっている**。製品の回収（`reap_dead_pane_args`）も同じ順の 1 回の tmux。
+    /// 製品も同じ順で読む（attach クライアントが終わった = 器が消えた後。tako-app の
+    /// `finish_backend_pane_log_exit`）。回収で閉じた器の書き出しも、呼び手は同じ assert で中身を確かめる。
+    ///
+    /// 修正前は「書き出しの出現」を合図に [`take_pane_died_dump`] を 100 ms ごとに呼んでいた。
+    /// 書きかけ（履歴に足りない）を読むと壊れた書き出しとして**消す**ので、残りの書き込みは
+    /// 名前の無いファイルへ行き、書き出しは二度と現れない（CI の「tako-m5 の書き出しが無い」。
+    /// 書き出しを 2 回に分けて間を空ける注入で同じ文言を再現した）。
+    ///
+    /// [`new_vessel`] の器専用（器を同期に起こすので、消えた = 起きた後に死んだ）。
+    /// `TerminalSession::spawn` の器は非同期に起きるので、先に attach クライアントの終わりを待つ。
+    /// 器が 1 つのテストは [`assert_gone`] + [`take_dump_after_gone`] で読む（回収を通さない）
     #[cfg(unix)]
     fn wait_dump_or_reap(socket: &str, dir: &Path, session: &str) -> PaneDiedDump {
         assert_gone_or_reap(
@@ -6116,10 +6106,15 @@ mod pane_died_tests {
         }
         let _ = crate::tmux::pane_log_probe_batch(Some(socket));
         let reaped = reap_missed_pane_died_at(socket, now_unix(), MISSED_PANE_DIED_GRACE, false);
+        // CI のログで 1 回 = 1 行に数えるので、材料の改行（`tmux -V` の末尾ほか）は空白へ寄せる
+        let summary = facts
+            .summary()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         let line = format!(
-            "TAKO_2985_REAP_IN_TEST: {} の器 {name}: tmux が pane-died を捨てた（{}）→ 製品の回収 {:?}\n",
+            "TAKO_2985_REAP_IN_TEST: {} の器 {name}: tmux が pane-died を捨てた（{summary}）→ 製品の回収 {:?}\n",
             std::thread::current().name().unwrap_or("?"),
-            facts.summary(),
             reaped
                 .iter()
                 .map(|r| (r.pane.session.as_str(), &r.outcome))
@@ -6877,7 +6872,9 @@ mod pane_died_tests {
             return;
         }
         let caps = tmux_caps();
-        let cases: [(&str, fn(String) -> String, Stall); 2] = [
+        /// 製品の conf への注入
+        type Inject = fn(String) -> String;
+        let cases: [(&str, Inject, Stall); 2] = [
             // フックを外す（remain-on-exit は set-hook と同じ行で立ったまま = 死んだペインが残る）
             (
                 "unhook",
