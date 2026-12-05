@@ -210,6 +210,7 @@ pub fn backend_conf(caps: &BackendCapabilities) -> String {
 /// A/B は `TAKO_974_LEGACY=1`（能力を無視して全部書く = #974 前の挙動）・
 /// `TAKO_2484_LEGACY=1`（`warm off` を書かない = #2484 前の挙動。ゲートは `backend::psmux::issue2484_legacy`）・
 /// `TAKO_2085_LEGACY=1`（自ら閉じたペインの最後の出力を書き出さない = #2085 前の挙動）・
+/// `TAKO_3002_LEGACY=1`（その書き出しと `kill-pane` に門 `#{pane_dead}` を置かない = #3002 前の挙動）・
 /// `TAKO_2741_LEGACY=1`（最後のセッションが消えたらサーバーも終わる = #2741 前の挙動）
 fn conf_body() -> String {
     let legacy = std::env::var("TAKO_974_LEGACY").is_ok_and(|v| v == "1");
@@ -222,6 +223,7 @@ fn conf_body() -> String {
         &caps,
         pane_died_dir().as_deref(),
         issue2085_legacy(),
+        issue3002_legacy(),
     ));
     body.push_str(&exit_empty_conf(&caps, issue2741_legacy()));
     body
@@ -286,6 +288,19 @@ pub fn issue2085_legacy() -> bool {
     *LEGACY.get_or_init(|| {
         matches!(
             std::env::var("TAKO_2085_LEGACY").ok().as_deref(),
+            Some("1" | "true" | "on")
+        )
+    })
+}
+
+/// #3002 の A/B（`TAKO_3002_LEGACY=1`）。同一バイナリのまま修正前のフック（門の無い `kill-pane`・
+/// 書き出しの条件に `#{pane_dead}` が無い）へ戻す。走っているサーバーも [`sync_conf`] で戻る。
+/// **ゲートはこの 1 か所**
+pub fn issue3002_legacy() -> bool {
+    static LEGACY: OnceLock<bool> = OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        matches!(
+            std::env::var("TAKO_3002_LEGACY").ok().as_deref(),
             Some("1" | "true" | "on")
         )
     })
@@ -374,32 +389,62 @@ pub fn pane_died_dir() -> Option<PathBuf> {
 ///   `Pane is dead (…)` を書き込む（履歴が 1 行増え、画面の最後の行が化ける）
 /// - 書き出すのは**器の最後のペインが死んだとき**（= セッションが消えるとき）だけ。
 ///   分割したペインや `tako-` 以外のセッションは書かずに `kill-pane` だけ（`remain-on-exit` off と同じ）
+/// - **書き出しも `kill-pane` も、文脈のペインが死んでいるときだけ**（#3002）。フックが走る前に
+///   自分の器が明示の kill で消えていると（別の器のフックの待ちの間に死んで並んだ pane-died）、
+///   tmux はフックの文脈を「いちばん最近使われたセッションの今のペイン」へ取り直す
+///   （3.6b の `notify_insert_hook`・3.8 の `hooks_insert` / `cmd_find_target` の `cmd_find_from_nothing`）。
+///   門が無いと**別の生きている器を閉じ、その名前で書き出した**（実測）。`kill-pane` の門は
+///   `kill-pane` の直前に置く（書き出しの `save-buffer` の待ちの間に文脈が無効になっても、
+///   閉じる瞬間の文脈で確かめる）。A/B（`ungated` = `TAKO_3002_LEGACY=1`）は門の無い修正前の形
 ///
 /// 能力の無い器（psmux）へは**1 行も書かない**。A/B（`legacy`）と置き場が無いときは、
 /// 生きているサーバーに立っていたものを外す行を書く
-pub fn pane_died_conf(caps: &BackendCapabilities, dir: Option<&Path>, legacy: bool) -> String {
+pub fn pane_died_conf(
+    caps: &BackendCapabilities,
+    dir: Option<&Path>,
+    legacy: bool,
+    ungated: bool,
+) -> String {
     if !caps.keeps_exit_output {
         return String::new();
     }
     let Some(dir) = dir.filter(|_| !legacy) else {
         return "set -g remain-on-exit off\nset-hook -gu pane-died\n".to_string();
     };
+    // 器の最後のペイン（`tako-` のセッション・ペイン 1 枚・窓 1 枚）
+    let last_vessel_pane = format!(
+        "#{{&&:#{{m:{SESSION_PREFIX}*,#{{session_name}}}},#{{&&:#{{==:#{{window_panes}},1}},#{{==:#{{session_windows}},1}}}}}}"
+    );
+    let (dump_if, kill) = if ungated {
+        // #3002 の A/B: 門の無い修正前の形
+        (last_vessel_pane, "kill-pane")
+    } else {
+        (
+            format!("#{{&&:#{{pane_dead}},{last_vessel_pane}}}"),
+            PANE_DIED_KILL,
+        )
+    };
     format!(
         "set -g @tako-pane-died-dir {dir}
 set-hook -g pane-died {{
-  if -F '#{{&&:#{{m:{prefix}*,#{{session_name}}}},#{{&&:#{{==:#{{window_panes}},1}},#{{==:#{{session_windows}},1}}}}}}' {{
+  if -F '{dump_if}' {{
     set -gF @tako-pane-died-name '#{{session_name}}.#{{history_size}}.#{{history_limit}}.#{{history_bytes}}.#{{alternate_on}}'
     capture-pane -b tako-pane-died -S - -E -
     save-buffer -b tako-pane-died '#{{@tako-pane-died-dir}}/#{{@tako-pane-died-name}}.{PANE_DIED_EXT}'
     delete-buffer -b tako-pane-died
   }}
-  kill-pane
+  {kill}
 }} ; set -g remain-on-exit on ; set -gq remain-on-exit-format ''
 ",
         dir = conf_quote(&dir.display().to_string()),
-        prefix = SESSION_PREFIX,
     )
 }
+
+/// 器の `pane-died` フックの `kill-pane`（#3002）。**生きているペインでは走らない**
+/// （フックの文脈が別の器へ取り直されたときに、生きている器を閉じない）。
+/// 門の `if -F` は失敗しないので、入れ子の書き出しの失敗とは別のリストのまま
+/// （後ろを捨てられない = [`pane_died_conf`] の実測の形を崩さない）
+const PANE_DIED_KILL: &str = "if -F '#{pane_dead}' { kill-pane }";
 
 /// tmux の設定ファイルの 1 語として引用する（#2085。データディレクトリのパス用）。
 /// 単引用符の中は何も解釈されないので、単引用符を含まなければそれで括る。含むときは
@@ -4844,26 +4889,32 @@ mod pane_died_tests {
         // psmux は `pane-died` の形を実測していない。1 行でも書くと未知の設定の警告が
         // ペインへ出る形（#974）を作りうるので、何も書かない
         assert_eq!(
-            pane_died_conf(&psmux_caps(), Some(Path::new("/tmp/d")), false),
+            pane_died_conf(&psmux_caps(), Some(Path::new("/tmp/d")), false, false),
             ""
         );
-        assert_eq!(pane_died_conf(&psmux_caps(), None, true), "");
+        assert_eq!(pane_died_conf(&psmux_caps(), None, true, true), "");
     }
 
     #[test]
     fn ab_と置き場が無いときは立っていたものを外す() {
         let off = "set -g remain-on-exit off\nset-hook -gu pane-died\n";
         assert_eq!(
-            pane_died_conf(&tmux_caps(), Some(Path::new("/tmp/d")), true),
+            pane_died_conf(&tmux_caps(), Some(Path::new("/tmp/d")), true, false),
             off
         );
-        assert_eq!(pane_died_conf(&tmux_caps(), None, false), off);
+        assert_eq!(pane_died_conf(&tmux_caps(), None, false, false), off);
+        // #3002 の A/B（門の無い形）でも、#2085 の A/B・置き場が無いときは外す行だけ
+        assert_eq!(
+            pane_died_conf(&tmux_caps(), Some(Path::new("/tmp/d")), true, true),
+            off
+        );
+        assert_eq!(pane_died_conf(&tmux_caps(), None, false, true), off);
     }
 
     /// 実測で決めた形を崩さない（崩れると死んだペインが残り続けて**閉じなくなる**）
     #[test]
     fn フックはkill_paneを入れ子の外に置きremain_on_exitはset_hookと同じ行() {
-        let conf = pane_died_conf(&tmux_caps(), Some(Path::new("/tmp/x")), false);
+        let conf = pane_died_conf(&tmux_caps(), Some(Path::new("/tmp/x")), false, false);
         let lines: Vec<&str> = conf.lines().collect();
         let at = |needle: &str| {
             lines
@@ -4872,7 +4923,8 @@ mod pane_died_tests {
                 .unwrap_or_else(|| panic!("{needle:?} が無い:\n{conf}"))
         };
         let inner_end = at("  }");
-        let kill = at("  kill-pane");
+        // `kill-pane` は文脈のペインが死んでいるときだけ（#3002）
+        let kill = at("  if -F '#{pane_dead}' { kill-pane }");
         let hook_end = lines
             .iter()
             .position(|l| l.starts_with("} ;"))
@@ -4907,6 +4959,39 @@ mod pane_died_tests {
             !save.contains("#{session_name}") && save.contains("#{@tako-pane-died-name}"),
             "{save}"
         );
+        // 書き出しの条件の頭は `#{pane_dead}`（生きている器の名前で書かない = #3002）
+        let dump_if = lines
+            .iter()
+            .find(|l| l.starts_with("  if -F '") && l.ends_with("' {"))
+            .expect("書き出しの if -F");
+        assert!(
+            dump_if.starts_with("  if -F '#{&&:#{pane_dead},#{&&:#{m:tako-*,#{session_name}},"),
+            "{dump_if}"
+        );
+        // `kill-pane` はどこでも門の中（門の無い `kill-pane` の行が無い）
+        assert_eq!(
+            lines.iter().filter(|l| l.contains("kill-pane")).count(),
+            1,
+            "{conf}"
+        );
+    }
+
+    /// #3002 の A/B（`TAKO_3002_LEGACY=1`）は門の無い修正前の形（それ以外の行は同じ）
+    #[test]
+    fn ab_の3002は門の無い修正前の形() {
+        let dir = Some(Path::new("/tmp/x"));
+        let gated = pane_died_conf(&tmux_caps(), dir, false, false);
+        let ungated = pane_died_conf(&tmux_caps(), dir, false, true);
+        assert!(ungated.contains("\n  kill-pane\n"), "{ungated}");
+        assert!(!ungated.contains("pane_dead"), "{ungated}");
+        assert_eq!(
+            ungated,
+            gated
+                .replace("  if -F '#{pane_dead}' { kill-pane }", "  kill-pane")
+                .replace("#{&&:#{pane_dead},#{&&:#{m:", "#{&&:#{m:")
+                .replace("1}}}}' {", "1}}}' {"),
+            "門だけが違う"
+        );
     }
 
     #[test]
@@ -4914,7 +4999,7 @@ mod pane_died_tests {
         assert_eq!(conf_quote("/a b/c"), "'/a b/c'");
         assert_eq!(conf_quote("/it's/$x"), "\"/it's/\\$x\"");
         assert_eq!(conf_quote("/q\"\\"), "'/q\"\\'");
-        let conf = pane_died_conf(&tmux_caps(), Some(Path::new("/d d")), false);
+        let conf = pane_died_conf(&tmux_caps(), Some(Path::new("/d d")), false, false);
         assert!(
             conf.starts_with("set -g @tako-pane-died-dir '/d d'\n"),
             "{conf}"
@@ -5016,7 +5101,7 @@ mod pane_died_tests {
         let caps = tmux_caps();
         std::fs::write(
             &conf,
-            backend_conf(&caps) + &pane_died_conf(&caps, Some(dump_dir), false),
+            backend_conf(&caps) + &pane_died_conf(&caps, Some(dump_dir), false, false),
         )
         .unwrap();
         conf
@@ -5660,6 +5745,225 @@ mod pane_died_tests {
         assert!(take_pane_died_dump(&tmp.0, "tako-live").is_none());
     }
 
+    /// FIFO の書き手（#3002）。フックの `run-shell 'cat <FIFO>'` を、読み手が開いたかで
+    /// 「待ちに入った」と見て、閉じるまで待たせる（時間の窓に頼らない注入）。
+    /// Drop で開いて閉じる = 読み手が残っていても EOF で帰す（テストが途中で落ちても `cat` を残さない）
+    #[cfg(unix)]
+    struct FifoHold {
+        path: PathBuf,
+        writer: Option<std::fs::File>,
+    }
+
+    #[cfg(unix)]
+    impl FifoHold {
+        fn new(path: PathBuf) -> Self {
+            use std::os::unix::ffi::OsStrExt;
+            let c = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("NUL を含まない");
+            // SAFETY: テストの一時ディレクトリの中へ FIFO を 1 つ作るだけ
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "{path:?}");
+            Self { path, writer: None }
+        }
+
+        /// 書き手を非ブロックで開く。読み手が居なければ開けない（ENXIO）= 待ちに入っていない
+        fn try_hold(&mut self) -> Option<()> {
+            use std::os::unix::fs::OpenOptionsExt;
+            if self.writer.is_none() {
+                self.writer = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&self.path)
+                    .ok();
+            }
+            self.writer.as_ref().map(|_| ())
+        }
+
+        /// 書き手を閉じる = 読み手（フックの `cat`）が EOF で終わり、フックの続きが走る
+        fn release(&mut self) {
+            self.writer = None;
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for FifoHold {
+        fn drop(&mut self) {
+            let _ = self.try_hold();
+            self.release();
+        }
+    }
+
+    /// #3002 の場面の結果
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct Issue3002Outcome {
+        /// フックの頭で記録した文脈（`セッション名:pane_dead` の並び。走った順）
+        contexts: String,
+        /// 生きている器（`tako-live`）が残っている
+        live_kept: bool,
+        /// 器の外のセッション（`keep`）が残っている
+        keep_kept: bool,
+        /// 置き場の書き出しの名前（並べ替え済み）
+        dumps: Vec<String>,
+    }
+
+    /// #3002 の場面を製品のフック（`pane_died_conf`）で走らせる（`ungated` = A/B の門の無い形）。
+    ///
+    /// 1. `tako-slow` が自ら死ぬ → そのフックの頭で FIFO を読んで待つ（注入。窓を時間ではなく FIFO で開ける）
+    /// 2. 待ちの間に `tako-x` が自ら死ぬ → その pane-died はグローバルな待ち行列の後ろに並ぶ
+    /// 3. tako が閉じるのと同じ [`kill_session`] で `tako-x` を消す
+    /// 4. 生きている器 `tako-live` を作る
+    /// 5. FIFO を閉じる → `tako-slow` のフックの続き → `tako-x` のフックが「消えた器」の文脈で走る
+    ///
+    /// フックへの注入は 3 行だけ（頭: 文脈の記録（観察）と `tako-slow` の待ち（窓）・尻: 走り終えた印（観察））。
+    /// 書き出しと `kill-pane` の形は製品のまま
+    #[cfg(unix)]
+    fn run_issue3002(tag: &str, ungated: bool) -> Issue3002Outcome {
+        let socket = format!("tako-coretest-{}-{tag}", std::process::id());
+        let _cleanup = TmuxTestGuard::new(vec![socket.clone()]);
+        let tmp = TempDir::new(tag);
+        let dump_dir = tmp.0.join("dump");
+        std::fs::create_dir_all(&dump_dir).unwrap();
+        // 書き手はサーバーより後に宣言する = 先に閉じる（`cat` を残さない）
+        let mut hold = FifoHold::new(tmp.0.join("hold.fifo"));
+        let caps = tmux_caps();
+        let product = pane_died_conf(&caps, Some(&dump_dir), false, ungated);
+        let head = "set-hook -g pane-died {\n";
+        let tail = "\n} ; set -g remain-on-exit on";
+        assert!(
+            product.contains(head) && product.contains(tail),
+            "{product}"
+        );
+        let injected = product
+            .replacen(
+                head,
+                &format!(
+                    "{head}  set -agF @tako-3002-ctx '#{{session_name}}:#{{pane_dead}} '\n  \
+                     if -F '#{{==:#{{session_name}},tako-slow}}' {{ run-shell \"cat '{}' >/dev/null\" }}\n",
+                    hold.path.display()
+                ),
+                1,
+            )
+            .replacen(tail, &format!("\n  set -ag @tako-3002-done .{tail}"), 1);
+        let conf = tmp.0.join("tmux.conf");
+        std::fs::write(&conf, backend_conf(&caps) + &injected).unwrap();
+        start_server(&socket, &conf);
+        let tmux = |args: &[&str]| crate::tmux::run_tmux(Some(&socket), args).unwrap_or_default();
+        let wait = |what: &str, step: &mut dyn FnMut() -> Option<()>| {
+            super::tests::wait_for_state(
+                what,
+                VESSEL_WAIT,
+                std::time::Duration::from_millis(50),
+                step,
+            )
+            .unwrap_or_else(|e| {
+                let seen = format!(
+                    "sessions={:?} ctx={:?} done={:?}",
+                    tmux(&["list-sessions", "-F", "#{session_name}"]),
+                    tmux(&["show-options", "-gqv", "@tako-3002-ctx"]),
+                    tmux(&["show-options", "-gqv", "@tako-3002-done"]),
+                );
+                panic!("{}", e.observed(seen))
+            });
+        };
+
+        new_vessel(&socket, &conf, "tako-slow", "echo slow");
+        wait(
+            "tako-slow のフックが FIFO の待ちに入る",
+            &mut || hold.try_hold(),
+        );
+        new_vessel(&socket, &conf, "tako-x", "echo x");
+        wait("tako-x が死んで pane-died を出す", &mut || {
+            let out = tmux(&[
+                "list-panes",
+                "-t",
+                &crate::tmux::exact_target("tako-x"),
+                "-F",
+                STALL_PANE_FORMAT,
+            ]);
+            out.lines()
+                .filter_map(parse_stall_pane)
+                .any(|p| p.dead && p.died_event)
+                .then_some(())
+        });
+        // tako がペインを閉じるのと同じ明示の kill（フックは待ち行列に並んだまま）
+        kill_session(&socket, "tako-x");
+        new_vessel(&socket, &conf, "tako-live", "exec sleep 300");
+        hold.release();
+        wait(
+            "tako-slow と tako-x のフックが走り終わる",
+            &mut || {
+                (tmux(&["show-options", "-gqv", "@tako-3002-done"]).trim() == "..").then_some(())
+            },
+        );
+        let alive = |name: &str| {
+            matches!(
+                crate::backend_reattach::probe_session(&socket, name),
+                crate::backend_reattach::SessionProbe::Alive { .. }
+            )
+        };
+        let mut dumps: Vec<String> = std::fs::read_dir(&dump_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        dumps.sort();
+        Issue3002Outcome {
+            contexts: tmux(&["show-options", "-gqv", "@tako-3002-ctx"])
+                .trim()
+                .to_string(),
+            live_kept: alive("tako-live"),
+            keep_kept: alive("keep"),
+            dumps,
+        }
+    }
+
+    /// #3002: 自分の器が明示の kill で先に消えた後にフックが走ると、tmux はフックの文脈を
+    /// いちばん最近使われたセッション（ここでは `tako-live`）へ取り直す。門の無い修正前の形は
+    /// **生きている器を閉じ、その名前で書き出した**。門つきは生きている器を残し、誤った書き出しも作らない。
+    /// 普段の後始末（`tako-slow` は自分のフックで書き出されて消える）は両方で変わらない
+    #[test]
+    #[cfg(unix)]
+    fn 実tmux_自分の器が先に消えた後のフックは生きている器を閉じず書き出さない() {
+        if !crate::tmux_test_gate::container() {
+            return;
+        }
+        let gated = run_issue3002("3002gated", false);
+        let ungated = run_issue3002("3002ungated", true);
+        eprintln!("TAKO_3002_AB: 門つき={gated:?}");
+        eprintln!("TAKO_3002_AB: 門なし（TAKO_3002_LEGACY=1 の形）={ungated:?}");
+        let slow_only = |dumps: &[String]| {
+            dumps.len() == 1 && parse_pane_died_name(&dumps[0], "tako-slow").is_some()
+        };
+        // 場面が成り立っている: 2 本目のフック（tako-x）は生きている tako-live の文脈で走った
+        for (what, outcome) in [("門つき", &gated), ("門なし", &ungated)] {
+            assert_eq!(
+                outcome.contexts, "tako-slow:1 tako-live:0",
+                "{what}: フックの文脈が想定と違う = 場面が成り立っていない: {outcome:?}"
+            );
+            assert!(
+                outcome.keep_kept,
+                "{what}: 器の外のセッションまで閉じた: {outcome:?}"
+            );
+        }
+        // 修正前の再現（門なし）: 生きている器が閉じられ、その名前で書き出された
+        assert!(
+            !ungated.live_kept
+                && ungated
+                    .dumps
+                    .iter()
+                    .any(|n| parse_pane_died_name(n, "tako-live").is_some()),
+            "門なしで #3002 を再現できない（場面の作り方が tmux の版で変わった？）: {ungated:?}"
+        );
+        // 修正後: 生きている器は残り、書き出しは自分で死んだ tako-slow のものだけ
+        assert!(
+            gated.live_kept,
+            "生きている器 tako-live が別の器のフックで閉じられた: {gated:?}"
+        );
+        assert!(
+            slow_only(&gated.dumps),
+            "書き出しが tako-slow の 1 つだけでない（生きている器の名前で書いた）: {gated:?}"
+        );
+    }
+
     /// 書き出しが失敗しても `kill-pane` は走る = ペインは閉じる。
     ///
     /// その場で失敗するコマンド（存在しないバッファの `save-buffer`）は同じリストの後ろを
@@ -5677,7 +5981,7 @@ mod pane_died_tests {
         let caps = tmux_caps();
         // その場で失敗する: 製品の conf の `save-buffer` だけを無いバッファへ向ける
         let conf = tmp.0.join("tmux.conf");
-        let failing = pane_died_conf(&caps, Some(&tmp.0), false).replace(
+        let failing = pane_died_conf(&caps, Some(&tmp.0), false, false).replace(
             "save-buffer -b tako-pane-died ",
             "save-buffer -b tako-pane-died-missing ",
         );
@@ -5773,7 +6077,7 @@ mod pane_died_tests {
         let _cleanup = TmuxTestGuard::new(vec![socket.clone()]);
         let tmp = TempDir::new("split");
         let caps = tmux_caps();
-        let original = pane_died_conf(&caps, Some(&tmp.0), false);
+        let original = pane_died_conf(&caps, Some(&tmp.0), false, false);
         let save = original
             .lines()
             .find(|l| l.contains("save-buffer"))
@@ -5838,7 +6142,7 @@ mod pane_died_tests {
         let conf = tmp.0.join("tmux.conf");
         let caps = tmux_caps();
         // 知らないフック名 = `set-hook` だけが失敗する tmux を模す
-        let broken = pane_died_conf(&caps, Some(&tmp.0), false)
+        let broken = pane_died_conf(&caps, Some(&tmp.0), false, false)
             .replace("set-hook -g pane-died", "set-hook -g pane-died-unknown");
         std::fs::write(&conf, backend_conf(&caps) + &broken).unwrap();
         start_server(&socket, &conf);
