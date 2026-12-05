@@ -223,6 +223,8 @@ pub enum NetworkCause {
     ReleasesNotFound,
     /// `予期しないステータスコード: <status>`
     UnexpectedStatus(u16),
+    /// 上限（[`UPDATE_HTTP_TIMEOUT`]）までに GitHub が応答を返し終えなかった（#3018。修正前は上限が無く返らなかった）
+    TimedOut { waited_secs: u64 },
 }
 
 /// [`CheckError::Parse`] の中身（`<e>` はライブラリの文）
@@ -251,6 +253,14 @@ impl NetworkCause {
             (Self::UnexpectedStatus(status), Lang::En) => {
                 format!("unexpected status code: {status}")
             }
+            (Self::TimedOut { waited_secs }, Lang::Ja) => format!(
+                "GitHub が {waited_secs} 秒以内に応答しなかったので打ち切りました。\
+                 回線を確かめてからもう一度実行してください"
+            ),
+            (Self::TimedOut { waited_secs }, Lang::En) => format!(
+                "GitHub did not respond within {waited_secs} s and the check was stopped. \
+                 Check the network, then run it again"
+            ),
         }
     }
 }
@@ -321,10 +331,18 @@ impl CheckError {
                 "message": self.text_in(lang),
                 "retry_after": retry_after,
             }),
-            CheckError::Network(cause) => serde_json::json!({
-                "type": "network",
-                "message": cause.text_in(lang),
-            }),
+            CheckError::Network(cause) => {
+                let mut json = serde_json::json!({
+                    "type": "network",
+                    "message": cause.text_in(lang),
+                });
+                // #3018: 上限での打ち切りだけ、機械が読める印を足す（それ以外の形は修正前と同じ）
+                if let NetworkCause::TimedOut { waited_secs } = cause {
+                    json["timed_out"] = serde_json::Value::Bool(true);
+                    json["waited_secs"] = serde_json::json!(waited_secs);
+                }
+                json
+            }
             CheckError::Parse(cause) => serde_json::json!({
                 "type": "parse",
                 "message": cause.text_in(lang),
@@ -475,17 +493,39 @@ fn windows_install_method() -> InstallMethod {
 }
 
 /// broken-brew を含む完全な配布系統判別（低速: brew サブプロセスを呼ぶ可能性あり）。
-/// background executor や CLI/MCP の status から呼ぶ。render パスでは呼ばない
+/// background executor や CLI/MCP の status から呼ぶ。render パスでは呼ばない。
+/// brew を上限で打ち切ったときは zip と答える（理由まで要る呼び手は [`detect_install_method_probed`]）
 pub fn detect_install_method_full() -> InstallMethod {
+    detect_install_method_probed().method
+}
+
+/// [`detect_install_method_full`] の判別と、brew を上限で打ち切ったときの理由（#3018）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallMethodProbe {
+    pub method: InstallMethod,
+    /// brew の問い合わせを上限で打ち切った（`method` は zip として答えた = broken-brew は確かめていない）
+    pub timeout: Option<UpdateProbeTimeout>,
+}
+
+/// broken-brew を含む判別の本体（#3018: brew の待ちに上限を持ち、打ち切ったら理由を返す）
+pub fn detect_install_method_probed() -> InstallMethodProbe {
+    let plain = |method| InstallMethodProbe {
+        method,
+        timeout: None,
+    };
+    let unconfirmed = |timeout| InstallMethodProbe {
+        method: InstallMethod::Zip,
+        timeout: Some(timeout),
+    };
     // Windows に brew は無い（台帳の確認もしない）
     if Platform::current() == Platform::Windows {
-        return windows_install_method();
+        return plain(windows_install_method());
     }
     let app_in_caskroom = is_app_in_caskroom();
     let exe_in_caskroom = is_exe_in_caskroom();
     let fast = detect_install_method_inner(app_in_caskroom, exe_in_caskroom);
     if fast != InstallMethod::Zip {
-        return fast;
+        return plain(fast);
     }
     // **テストプロセスからは外部コマンドを起こさない**（#1253。#944 の
     // `claude agents --json` と同型）。ここは `brew --version` / `brew list --cask` を
@@ -493,13 +533,23 @@ pub fn detect_install_method_full() -> InstallMethod {
     // 書き換えていた（実測: 空の HOME で回すと 698 ファイル出来る）。
     // 判定材料はファイルパスだけの高速パスに落とす = Zip
     if tako_core::paths::is_test_process() && !tako_core::paths::issue944_legacy() {
-        return InstallMethod::Zip;
+        return plain(InstallMethod::Zip);
     }
     // Zip 判定だが、実は broken-brew かもしれない — brew の台帳を確認
-    if applications_tako_app_exists() && is_brew_available() && !is_brew_cask_registered() {
-        return InstallMethod::BrokenBrew;
+    // （短絡の順は修正前と同じ: 実体が無い・brew が無いなら台帳は聞かない）
+    if !applications_tako_app_exists() {
+        return plain(InstallMethod::Zip);
     }
-    InstallMethod::Zip
+    match is_brew_available() {
+        BrewAnswer::Yes => {}
+        BrewAnswer::No => return plain(InstallMethod::Zip),
+        BrewAnswer::TimedOut(timeout) => return unconfirmed(timeout),
+    }
+    match is_brew_cask_registered() {
+        BrewAnswer::Yes => plain(InstallMethod::Zip),
+        BrewAnswer::No => plain(InstallMethod::BrokenBrew),
+        BrewAnswer::TimedOut(timeout) => unconfirmed(timeout),
+    }
 }
 
 fn is_app_in_caskroom() -> bool {
@@ -534,38 +584,239 @@ fn applications_tako_app_exists() -> bool {
 }
 
 /// brew コマンドが使えるか
-fn is_brew_available() -> bool {
-    // #586: GUI プロセスからの起動なのでコンソールウィンドウを出させない
-    tako_core::platform::process::no_console_window(&mut std::process::Command::new("brew"))
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+fn is_brew_available() -> BrewAnswer {
+    brew_answer(&["--version"])
 }
 
 /// brew の cask 台帳に tako が登録されているか
-fn is_brew_cask_registered() -> bool {
-    // #586: GUI プロセスからの起動なのでコンソールウィンドウを出させない
-    tako_core::platform::process::no_console_window(&mut std::process::Command::new("brew"))
-        .args(["list", "--cask", "takushio2525/tako/tako"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+fn is_brew_cask_registered() -> BrewAnswer {
+    brew_answer(&["list", "--cask", "takushio2525/tako/tako"])
 }
 
-/// broken-brew 状態の詳細診断（CLI/MCP の status 用）
-pub fn diagnose_broken_brew() -> Option<BrokenBrewDiagnosis> {
-    if detect_install_method_full() != InstallMethod::BrokenBrew {
-        return None;
+/// 判別に使う brew の 1 回の問い合わせの答え（#3018）
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BrewAnswer {
+    /// 終了コード 0 で終わった
+    Yes,
+    /// 0 以外で終わった・起こせなかった（PATH に無い）
+    No,
+    /// 上限（[`update_probe_timeout`]）までに終わらなかったので打ち切った（孫まで止めた）
+    TimedOut(UpdateProbeTimeout),
+}
+
+/// brew を上限つきで問い合わせる（#3018）。実行ファイルはこのプロセスの PATH で引いた絶対パス
+/// （[`update_cli`] = #2513）、待ちは門番 `agent_probe::output_within`（テストプロセスからは起こさない = #1261・
+/// 打ち切ったらプロセスグループごと止める = #2942）。A/B（`TAKO_3018_LEGACY=1`）は修正前の形
+fn brew_answer(args: &[&str]) -> BrewAnswer {
+    if tako_control::dispatch::issue3018_legacy() {
+        return brew_answer_legacy(args);
     }
-    Some(BrokenBrewDiagnosis {
+    let Some(program) = update_cli("brew") else {
+        return BrewAnswer::No;
+    };
+    match tako_control::agent_probe::output_within(&program, args, update_probe_timeout()) {
+        tako_core::probe::Outcome::Done { status, .. } if status.success() => BrewAnswer::Yes,
+        tako_core::probe::Outcome::Done { .. } | tako_core::probe::Outcome::Failed { .. } => {
+            BrewAnswer::No
+        }
+        tako_core::probe::Outcome::TimedOut { label, waited, .. } => {
+            BrewAnswer::TimedOut(UpdateProbeTimeout::Brew {
+                command: label,
+                waited_secs: waited.as_secs(),
+            })
+        }
+    }
+}
+
+/// 修正前の brew の問い合わせ（#3018 の A/B の腕だけが呼ぶ）: 素の名前・上限なし
+fn brew_answer_legacy(args: &[&str]) -> BrewAnswer {
+    // #586: GUI プロセスからの起動なのでコンソールウィンドウを出させない
+    let ok =
+        tako_core::platform::process::no_console_window(&mut std::process::Command::new("brew"))
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+    if ok {
+        BrewAnswer::Yes
+    } else {
+        BrewAnswer::No
+    }
+}
+
+/// broken-brew 状態の詳細診断（判別をもう 1 回やり直す。#3018 の A/B の status だけが呼ぶ = 修正前の形）
+pub fn diagnose_broken_brew() -> Option<BrokenBrewDiagnosis> {
+    broken_brew_diagnosis(detect_install_method_full())
+}
+
+/// 判別済みの配布系統から broken-brew の診断を組む（#3018: status は判別を 1 回だけ行い、その答えから組む）
+fn broken_brew_diagnosis(method: InstallMethod) -> Option<BrokenBrewDiagnosis> {
+    (method == InstallMethod::BrokenBrew).then(|| BrokenBrewDiagnosis {
         app_path: APP_INSTALL_PATH.into(),
         brew_available: true,
         cask_registered: false,
         repair_command: "brew install --cask takushio2525/tako/tako --force".into(),
     })
+}
+
+// ---------------------------------------------------------------------------
+// 更新確認の外部の待ち（#3018）
+// ---------------------------------------------------------------------------
+
+/// 更新確認が起こす外部 CLI（`brew --version` / `brew list --cask` / `gh auth token`）1 本の待ちの上限（#3018）。
+/// 実測でいちばん遅い `brew list --cask` の 0.28〜0.47 秒の 20 倍余り。打ち切ったら孫まで止め、
+/// 「確かめられなかった」を理由と次の一手つきで応答へ載せる（[`UpdateProbeTimeout`]）
+const UPDATE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// GitHub API の 1 回の GET の上限（#3018。名前の解決から本文の読み終わりまで = ureq の `timeout_global`）。
+/// 修正前は上限を設定しておらず、回線が詰まると返らなかった
+const UPDATE_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 検証専用: 2 つの上限を秒で上書きする（[`verification_env`] の門の内側でだけ読む = 本番の GUI では効かない。
+/// 打ち切りの実経路を短い上限で確かめるため）
+const TIMEOUT_OVERRIDE_ENV: &str = "TAKO_3018_TIMEOUT_SECS";
+
+/// 検証専用: GitHub API の宛先を上書きする（門は [`TIMEOUT_OVERRIDE_ENV`] と同じ。待たせる偽のサーバーへ向けるため）
+const RELEASES_URL_OVERRIDE_ENV: &str = "TAKO_3018_RELEASES_URL";
+
+/// 検証専用の env を読む。検証プロセス（`TAKO_ISOLATED` / セルフテスト / テスト）でなければ読まない
+fn verification_env(name: &str) -> Option<String> {
+    if !tako_core::paths::is_verification_process() {
+        return None;
+    }
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// 外部 CLI 1 本の待ちの上限（#3018）
+fn update_probe_timeout() -> Duration {
+    tako_core::probe::parse_timeout_secs(
+        verification_env(TIMEOUT_OVERRIDE_ENV).as_deref(),
+        UPDATE_PROBE_TIMEOUT,
+    )
+}
+
+/// GitHub API の GET の上限（#3018）
+fn update_http_timeout() -> Duration {
+    tako_core::probe::parse_timeout_secs(
+        verification_env(TIMEOUT_OVERRIDE_ENV).as_deref(),
+        UPDATE_HTTP_TIMEOUT,
+    )
+}
+
+/// GitHub API の宛先（検証プロセスだけ [`RELEASES_URL_OVERRIDE_ENV`] で差し替えられる）
+fn releases_api_url() -> String {
+    verification_env(RELEASES_URL_OVERRIDE_ENV).unwrap_or_else(|| RELEASES_API_URL.to_string())
+}
+
+/// 更新確認が問い合わせる外部 CLI の実行ファイル（#3018 / #2513）。
+///
+/// GUI は長生きするので、素の名前のまま起こすと PATH の手前の空振りのたびに親の実行ファイルのままの子が
+/// 一瞬でき、install の差し替えの後は AppleSystemPolicy に 1 本ずつ拒否される。このプロセスの PATH で
+/// 絶対パスへ引いて起こす（`exe::find_in_process_path` = 子を起こさず、起こすたびに引き直す）。
+/// unix で PATH に無ければ `None` = 起こさない（素の名前で起こしても ENOENT で終わるだけ = 答えは同じ
+/// 「使えない」。Dock から起こした GUI の PATH は `/usr/bin:/bin:/usr/sbin:/sbin` で brew / gh は無い）。
+/// Windows は素の名前（`CreateProcessW` の探索は空振りで子を作らない）
+fn update_cli(name: &str) -> Option<String> {
+    if cfg!(unix) {
+        tako_core::platform::exe::find_in_process_path(name)
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// 適用・修復が起こす `brew`（#3018 / #2513）。起こすたびにこのプロセスの PATH で引いた絶対パス
+/// （PATH に無ければ素の名前 = 起こせずに `BrewNotRun` の断り = 修正前と同じ答え）。待ちは上限なしのまま
+/// （ダウンロードを含み、利用者が終わりを待つ操作。適用系を UI スレッドの外へ出すのは別 Issue）
+fn brew_for_apply() -> String {
+    if tako_control::dispatch::issue3018_legacy() {
+        return "brew".to_string();
+    }
+    tako_core::platform::exe::resolve_for_spawn("brew")
+}
+
+/// 更新確認の外部の待ちを上限で打ち切った（#3018）。
+///
+/// 打ち切っても応答は返す（brew = 配布系統は zip として答え、broken-brew の判定は確かめていない・gh = 認証なしで
+/// GitHub API を引いた）。応答には `probe_timeout`（[`Self::to_json_in`]）として理由と次の一手を載せる。
+/// 文は表示言語の (バリアント, 言語) の網羅 match（#2365）。`command` は実行ファイル名と引数だけ
+/// （`probe::label` = パスを含めない = #927）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateProbeTimeout {
+    /// `brew --version` / `brew list --cask …`
+    Brew { command: String, waited_secs: u64 },
+    /// `gh auth token`
+    Gh { command: String, waited_secs: u64 },
+}
+
+impl UpdateProbeTimeout {
+    /// 表示言語を明示しての文言（(バリアント, 言語) の網羅 match）
+    pub fn text_in(&self, lang: Lang) -> String {
+        match (self, lang) {
+            (
+                Self::Brew {
+                    command,
+                    waited_secs,
+                },
+                Lang::Ja,
+            ) => format!(
+                "`{command}` が {waited_secs} 秒以内に応答しなかったので打ち切りました。配布系統は zip として答え、\
+                 brew の台帳との食い違い（broken-brew）は確かめていません。`brew doctor` で brew を確かめてから \
+                 `tako update` をもう一度実行してください"
+            ),
+            (
+                Self::Brew {
+                    command,
+                    waited_secs,
+                },
+                Lang::En,
+            ) => format!(
+                "`{command}` did not answer within {waited_secs} s and was stopped. The install method is reported \
+                 as zip and the brew cask record (broken-brew) was not checked. Check brew with `brew doctor`, \
+                 then run `tako update` again"
+            ),
+            (
+                Self::Gh {
+                    command,
+                    waited_secs,
+                },
+                Lang::Ja,
+            ) => format!(
+                "`{command}` が {waited_secs} 秒以内に応答しなかったので打ち切り、認証なし（1 時間に 60 回まで）で \
+                 GitHub を確かめました。`gh auth status` で gh を確かめてください"
+            ),
+            (
+                Self::Gh {
+                    command,
+                    waited_secs,
+                },
+                Lang::En,
+            ) => format!(
+                "`{command}` did not answer within {waited_secs} s and was stopped; GitHub was checked without \
+                 authentication (60 requests per hour). Check gh with `gh auth status`"
+            ),
+        }
+    }
+
+    /// 応答の `probe_timeout`（`message` は [`Self::text_in`] と同じ言語）
+    pub fn to_json_in(&self, lang: Lang) -> serde_json::Value {
+        let (probe, command, waited_secs) = match self {
+            Self::Brew {
+                command,
+                waited_secs,
+            } => ("brew", command, waited_secs),
+            Self::Gh {
+                command,
+                waited_secs,
+            } => ("gh", command, waited_secs),
+        };
+        serde_json::json!({
+            "probe": probe,
+            "command": command,
+            "waited_secs": waited_secs,
+            "message": self.text_in(lang),
+        })
+    }
 }
 
 /// broken-brew 診断結果
@@ -591,12 +842,14 @@ pub fn repair_brew_typed() -> Result<UpdateNote, UpdateRefusal> {
     if method != InstallMethod::BrokenBrew {
         return Err(UpdateRefusal::RepairNotNeeded(method));
     }
-    // #586: GUI プロセスからの起動なのでコンソールウィンドウを出させない
-    let output =
-        tako_core::platform::process::no_console_window(&mut std::process::Command::new("brew"))
-            .args(["install", "--cask", "takushio2525/tako/tako", "--force"])
-            .output()
-            .map_err(|e| UpdateRefusal::BrewNotRun(e.to_string()))?;
+    // #586: GUI プロセスからの起動なのでコンソールウィンドウを出させない。
+    // #3018 / #2513: PATH で引いた絶対パスで起こす（待ちは上限なしのまま = [`brew_for_apply`]）
+    let output = tako_core::platform::process::no_console_window(&mut std::process::Command::new(
+        brew_for_apply(),
+    ))
+    .args(["install", "--cask", "takushio2525/tako/tako", "--force"])
+    .output()
+    .map_err(|e| UpdateRefusal::BrewNotRun(e.to_string()))?;
     if output.status.success() {
         Ok(UpdateNote::Repaired)
     } else {
@@ -792,8 +1045,57 @@ fn is_newer(a: &str, b: &str) -> bool {
     }
 }
 
-/// gh CLI の認証トークンを取得（#416）。メモリ内のみで保持しログ・設定に書かない
-fn gh_auth_token() -> Option<String> {
+/// `gh auth token` の答え（#3018）。トークンはメモリ内のみで保持しログ・設定に書かない
+#[derive(Default)]
+struct GhToken {
+    token: Option<String>,
+    /// 上限で打ち切った（トークンなし = 認証なしで GitHub API を引く）
+    timeout: Option<UpdateProbeTimeout>,
+}
+
+/// gh CLI の認証トークンを取得（#416）。#3018: 実行ファイルは PATH で引いた絶対パス（[`update_cli`]）、
+/// 待ちは門番 `agent_probe::output_within` の上限つき（打ち切ったらプロセスグループごと止める）。
+/// A/B（`TAKO_3018_LEGACY=1`）は修正前の形
+fn gh_auth_token() -> GhToken {
+    if tako_control::dispatch::issue3018_legacy() {
+        return GhToken {
+            token: gh_auth_token_legacy(),
+            timeout: None,
+        };
+    }
+    let Some(program) = update_cli("gh") else {
+        return GhToken::default();
+    };
+    match tako_control::agent_probe::output_within(
+        &program,
+        &["auth", "token"],
+        update_probe_timeout(),
+    ) {
+        tako_core::probe::Outcome::Done { status, stdout, .. } if status.success() => GhToken {
+            token: token_of(stdout),
+            timeout: None,
+        },
+        tako_core::probe::Outcome::Done { .. } | tako_core::probe::Outcome::Failed { .. } => {
+            GhToken::default()
+        }
+        tako_core::probe::Outcome::TimedOut { label, waited, .. } => GhToken {
+            token: None,
+            timeout: Some(UpdateProbeTimeout::Gh {
+                command: label,
+                waited_secs: waited.as_secs(),
+            }),
+        },
+    }
+}
+
+/// `gh auth token` の標準出力からトークンを取り出す（空・UTF-8 でなければ None）
+fn token_of(stdout: Vec<u8>) -> Option<String> {
+    let token = String::from_utf8(stdout).ok()?.trim().to_string();
+    (!token.is_empty()).then_some(token)
+}
+
+/// 修正前の `gh auth token`（#3018 の A/B の腕だけが呼ぶ）: 素の名前・上限なし
+fn gh_auth_token_legacy() -> Option<String> {
     // #586: 更新確認は GUI プロセスから走るのでコンソールウィンドウを出させない
     let output =
         tako_core::platform::process::no_console_window(&mut std::process::Command::new("gh"))
@@ -805,11 +1107,7 @@ fn gh_auth_token() -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    let token = String::from_utf8(output.stdout).ok()?.trim().to_string();
-    if token.is_empty() {
-        return None;
-    }
-    Some(token)
+    token_of(output.stdout)
 }
 
 /// レート制限中にキャッシュを見せるときの補助表示（`rate_limit_note`。#416 / 日英は #2365）
@@ -832,24 +1130,43 @@ fn rate_limit_note_in(retry_after: Option<u64>, lang: Lang) -> String {
 /// gh CLI トークンがあれば認証付き（5000req/h）、なければ未認証（60req/h）。
 /// レート制限時はキャッシュがあれば rate_limit_note 付きで返す
 pub fn check_all_channels() -> Result<ChannelUpdates, CheckError> {
-    let token = gh_auth_token();
+    check_all_channels_probed().0
+}
 
-    let agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
+/// [`check_all_channels`] と、`gh auth token` を上限で打ち切ったときの理由（#3018。CLI / MCP の応答に載せる）
+pub fn check_all_channels_probed() -> (
+    Result<ChannelUpdates, CheckError>,
+    Option<UpdateProbeTimeout>,
+) {
+    let gh = gh_auth_token();
+    (fetch_channels(gh.token.as_deref()), gh.timeout)
+}
 
+/// GitHub API の 1 回の GET（#3018: 上限 [`update_http_timeout`] つき。A/B は修正前と同じく上限なし）
+fn fetch_channels(token: Option<&str>) -> Result<ChannelUpdates, CheckError> {
+    let legacy = tako_control::dispatch::issue3018_legacy();
+    let budget = update_http_timeout();
+    let mut config = ureq::Agent::config_builder().http_status_as_error(false);
+    if !legacy {
+        config = config.timeout_global(Some(budget));
+    }
+    let agent = config.build().new_agent();
+
+    let url = releases_api_url();
     let mut req = agent
-        .get(RELEASES_API_URL)
+        .get(&url)
         .header("User-Agent", &format!("tako/{CURRENT_VERSION}"))
         .header("Accept", "application/vnd.github+json");
-    if let Some(ref t) = token {
+    if let Some(t) = token {
         req = req.header("Authorization", &format!("Bearer {t}"));
     }
 
-    let resp = req
-        .call()
-        .map_err(|e| CheckError::Network(NetworkCause::Transport(e.to_string())))?;
+    let resp = req.call().map_err(|e| match e {
+        ureq::Error::Timeout(_) => CheckError::Network(NetworkCause::TimedOut {
+            waited_secs: budget.as_secs(),
+        }),
+        other => CheckError::Network(NetworkCause::Transport(other.to_string())),
+    })?;
 
     let status = resp.status().as_u16();
     if status == 403 || status == 429 {
@@ -875,10 +1192,13 @@ pub fn check_all_channels() -> Result<ChannelUpdates, CheckError> {
         return Err(CheckError::Network(NetworkCause::UnexpectedStatus(status)));
     }
 
-    let body: String = resp
-        .into_body()
-        .read_to_string()
-        .map_err(|e| CheckError::Parse(ParseCause::ReadBody(e.to_string())))?;
+    let body: String = resp.into_body().read_to_string().map_err(|e| match e {
+        // 本文の読み取りの途中で上限に達した（#3018）
+        ureq::Error::Timeout(_) => CheckError::Network(NetworkCause::TimedOut {
+            waited_secs: budget.as_secs(),
+        }),
+        other => CheckError::Parse(ParseCause::ReadBody(other.to_string())),
+    })?;
     let releases: Vec<serde_json::Value> = serde_json::from_str(&body)
         .map_err(|e| CheckError::Parse(ParseCause::Json(e.to_string())))?;
 
@@ -1508,12 +1828,14 @@ fn update_via_installer(info: &UpdateInfo) -> Result<Applied, UpdateRefusal> {
 }
 
 fn update_via_homebrew(info: &UpdateInfo) -> Result<UpdateNote, UpdateRefusal> {
-    // #586: GUI プロセスからの起動なのでコンソールウィンドウを出させない
-    let output =
-        tako_core::platform::process::no_console_window(&mut std::process::Command::new("brew"))
-            .args(["upgrade", "--cask", "takushio2525/tako/tako"])
-            .output()
-            .map_err(|e| UpdateRefusal::BrewNotRun(e.to_string()))?;
+    // #586: GUI プロセスからの起動なのでコンソールウィンドウを出させない。
+    // #3018 / #2513: PATH で引いた絶対パスで起こす（待ちは上限なしのまま = [`brew_for_apply`]）
+    let output = tako_core::platform::process::no_console_window(&mut std::process::Command::new(
+        brew_for_apply(),
+    ))
+    .args(["upgrade", "--cask", "takushio2525/tako/tako"])
+    .output()
+    .map_err(|e| UpdateRefusal::BrewNotRun(e.to_string()))?;
     if output.status.success() {
         Ok(UpdateNote::HomebrewDone)
     } else {
@@ -1638,9 +1960,12 @@ pub fn restart_app(restart: &Restart) -> Result<(), String> {
     }
 }
 
-/// dispatch 層に公開する更新情報の JSON 表現（broken-brew 診断を含む）
+/// dispatch 層に公開する更新情報の JSON 表現（broken-brew 診断を含む）。
+/// CLI / MCP の `tako update`（status）は background から呼ぶ（#3018 = `ControlHost::update_status_job`）
 pub fn update_status_json() -> serde_json::Value {
-    let method = detect_install_method_full();
+    // #3018: 判別（brew の子 2 本）は 1 回だけ行い、broken-brew の診断もその答えから組む
+    let probed = detect_install_method_probed();
+    let method = probed.method;
     let duplicates = detect_duplicate_cli();
     let current = effective_current_version();
     // `-win.N` は Windows の正規配布なので stable 扱い（#723）
@@ -1660,7 +1985,13 @@ pub fn update_status_json() -> serde_json::Value {
         "arch": env.arch.map(Arch::as_str),
         "asset_pattern": env.arch.map(|a| release_assets::asset_name(env.platform, a, "<tag>")),
     });
-    if let Some(diag) = diagnose_broken_brew() {
+    let diagnosis = if tako_control::dispatch::issue3018_legacy() {
+        // A/B: 修正前と同じく判別をもう 1 回やり直す
+        diagnose_broken_brew()
+    } else {
+        broken_brew_diagnosis(method)
+    };
+    if let Some(diag) = diagnosis {
         json["broken_brew"] = serde_json::json!({
             "app_path": diag.app_path,
             "brew_available": diag.brew_available,
@@ -1670,6 +2001,78 @@ pub fn update_status_json() -> serde_json::Value {
                      `tako update repair` で台帳を再締結するか、\
                      `tako update apply-zip` で zip 経由の更新に切り替えてください",
         });
+    }
+    // #3018: brew を上限で打ち切ったときだけ、理由と次の一手を載せる
+    if let Some(timeout) = probed.timeout {
+        json["probe_timeout"] = timeout.to_json_in(tako_core::i18n::lang());
+    }
+    json
+}
+
+/// `tako update check` の応答（CLI / MCP。#3018: 同期の腕と background の腕 = `ControlHost::update_check_job` の
+/// 1 実装。GUI の host から移した）。`channel` が読めなければ全チャンネル（修正前と同じ）
+pub fn update_check_json(channel: Option<&str>) -> serde_json::Value {
+    let ch = channel.and_then(|s| s.parse::<Channel>().ok());
+    let format_info = |info: &UpdateInfo| {
+        serde_json::json!({
+            "version": info.version,
+            "channel": info.channel.label(),
+            "download_url": info.download_url,
+            // 自分の環境向けにどの配布物を掴んだか（#595）
+            "asset_name": info.asset_name,
+        })
+    };
+    let (checked, gh_timeout) = check_all_channels_probed();
+    // `error` と `error_message` は同じ表示言語で組む（読むのは 1 回。#608 / #2365）
+    let lang = tako_core::i18n::lang();
+    let mut json = match ch {
+        Some(specific) => match checked.map(|updates| match specific {
+            Channel::Stable => updates.stable,
+            Channel::Test => updates.test,
+        }) {
+            Ok(Some(info)) => {
+                let mut j = format_info(&info);
+                j["available"] = serde_json::json!(true);
+                j
+            }
+            Ok(None) => serde_json::json!({ "available": false, "channel": specific.label() }),
+            Err(e) => {
+                let mut json = serde_json::json!({
+                    "available": false,
+                    "channel": specific.label(),
+                    "error": e.to_json_in(lang),
+                });
+                json["error_message"] = serde_json::Value::String(e.text_in(lang));
+                json
+            }
+        },
+        None => match checked {
+            Ok(updates) => {
+                let mut json = serde_json::json!({ "available": updates.stable.is_some() || updates.test.is_some() });
+                if let Some(ref s) = updates.stable {
+                    json["stable"] = format_info(s);
+                }
+                if let Some(ref t) = updates.test {
+                    json["test"] = format_info(t);
+                }
+                if let Some(ref note) = updates.rate_limit_note {
+                    json["rate_limit_note"] = serde_json::Value::String(note.clone());
+                }
+                json
+            }
+            Err(e) => {
+                let mut json = serde_json::json!({
+                    "available": false,
+                    "error": e.to_json_in(lang),
+                });
+                json["error_message"] = serde_json::Value::String(e.text_in(lang));
+                json
+            }
+        },
+    };
+    // #3018: `gh auth token` を上限で打ち切ったときだけ、理由と次の一手を載せる
+    if let Some(timeout) = gh_timeout {
+        json["probe_timeout"] = timeout.to_json_in(lang);
     }
     json
 }
@@ -3355,5 +3758,176 @@ mod tests {
             limited.to_json_in(Lang::En)["message"],
             "GitHub rate limit reached (resets soon)"
         );
+    }
+
+    // ===== #3018: 更新確認の外部の待ちの上限 =====
+
+    /// #3018: 打ち切りの文は全バリアントが日英を持ち、待った秒数と次の一手を言う。パスは含めない（#927）
+    #[test]
+    fn issue3018_打ち切りの文は日英で理由と次の一手を言う() {
+        let brew = UpdateProbeTimeout::Brew {
+            command: "brew list --cask takushio2525/tako/tako".into(),
+            waited_secs: 10,
+        };
+        let gh = UpdateProbeTimeout::Gh {
+            command: "gh auth token".into(),
+            waited_secs: 7,
+        };
+        for (t, secs, next) in [(&brew, "10", "brew doctor"), (&gh, "7", "gh auth status")] {
+            let (ja, en) = (t.text_in(Lang::Ja), t.text_in(Lang::En));
+            assert_ne!(ja, en, "{t:?}");
+            assert!(has_japanese(&ja).is_some(), "{t:?}: {ja}");
+            assert!(has_japanese(&en).is_none(), "{t:?}: {en}");
+            for text in [&ja, &en] {
+                assert!(text.contains(secs), "{t:?}: 秒数が無い: {text}");
+                assert!(text.contains(next), "{t:?}: 次の一手が無い: {text}");
+                assert!(
+                    !text.contains('/') || text.contains("takushio2525/tako/tako"),
+                    "{text}"
+                );
+            }
+            let json = t.to_json_in(Lang::En);
+            assert_eq!(json["message"], en);
+            assert_eq!(json["waited_secs"].as_u64(), secs.parse::<u64>().ok());
+        }
+        assert_eq!(brew.to_json_in(Lang::Ja)["probe"], "brew");
+        assert_eq!(gh.to_json_in(Lang::Ja)["probe"], "gh");
+        assert_eq!(gh.to_json_in(Lang::Ja)["command"], "gh auth token");
+
+        let e = CheckError::Network(NetworkCause::TimedOut { waited_secs: 20 });
+        let (ja, en) = (e.text_in(Lang::Ja), e.text_in(Lang::En));
+        assert!(
+            ja.starts_with("ネットワークエラー: GitHub が 20 秒以内に"),
+            "{ja}"
+        );
+        assert!(
+            en.starts_with("network error: GitHub did not respond within 20 s"),
+            "{en}"
+        );
+        assert!(has_japanese(&en).is_none(), "{en}");
+        let json = e.to_json_in(Lang::Ja);
+        assert_eq!(json["type"], "network");
+        assert_eq!(json["timed_out"], true);
+        assert_eq!(json["waited_secs"], 20);
+        // 打ち切り以外の形は修正前と同じ（印を足さない）
+        let other = CheckError::Network(NetworkCause::ReleasesNotFound).to_json_in(Lang::Ja);
+        assert!(other.get("timed_out").is_none(), "{other}");
+        assert!(other.get("waited_secs").is_none(), "{other}");
+    }
+
+    /// 答えない（受けるだけで何も返さない）・答える偽の GitHub API を立てる（#3018）。
+    /// `delay` だけ待ってから `body` を返す。`None` なら返さずに持ち続ける
+    fn issue3018_fake_api(body: Option<&'static str>) -> (String, std::sync::mpsc::Sender<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/releases", listener.local_addr().unwrap());
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                match body {
+                    Some(body) => {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                    // 答えずに持ち続ける（テストが終わるまで）
+                    None => {
+                        let _ = stopped.recv();
+                        return;
+                    }
+                }
+            }
+        });
+        (url, stop)
+    }
+
+    /// #3018: GitHub API が答えないとき、更新の確認は上限（検証の上書き 1 秒）で打ち切って理由つきで返る。
+    /// 修正前は上限を設定しておらず、返らなかった
+    #[test]
+    fn issue3018_github_apiが答えなければ上限で打ち切る() {
+        // env を書き換えるので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(issue3018_github_apiが答えなければ上限で打ち切る) {
+            return;
+        }
+        let (url, _hold) = issue3018_fake_api(None);
+        std::env::set_var(RELEASES_URL_OVERRIDE_ENV, &url);
+        std::env::set_var(TIMEOUT_OVERRIDE_ENV, "1");
+        std::env::remove_var(tako_control::dispatch::ISSUE3018_LEGACY_ENV);
+        assert_eq!(update_http_timeout(), Duration::from_secs(1));
+        let started = std::time::Instant::now();
+        let json = update_check_json(None);
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(5),
+            "上限で返っていない: {took:?}"
+        );
+        assert_eq!(json["available"], false, "{json}");
+        assert_eq!(json["error"]["type"], "network", "{json}");
+        assert_eq!(json["error"]["timed_out"], true, "{json}");
+        assert_eq!(json["error"]["waited_secs"], 1, "{json}");
+        assert!(
+            json["error_message"].as_str().unwrap().contains('1'),
+            "{json}"
+        );
+        // チャンネル指定も同じ打ち切り（応答の `channel` は修正前と同じ）
+        let json = update_check_json(Some("test"));
+        assert_eq!(json["channel"], "test", "{json}");
+        assert_eq!(json["error"]["timed_out"], true, "{json}");
+        // テストプロセスは gh を起こさない（#1261 の門番）= 打ち切りの印は gh の分を持たない
+        assert!(json.get("probe_timeout").is_none(), "{json}");
+    }
+
+    /// #3018: 答える偽の GitHub API に対して、応答の形は修正前と同じ（リリースが無ければ更新なし）
+    #[test]
+    fn issue3018_github_apiが答えれば応答の形は修正前と同じ() {
+        if tako_core::run_alone!(issue3018_github_apiが答えれば応答の形は修正前と同じ)
+        {
+            return;
+        }
+        let (url, _hold) = issue3018_fake_api(Some("[]"));
+        std::env::set_var(RELEASES_URL_OVERRIDE_ENV, &url);
+        std::env::remove_var(TIMEOUT_OVERRIDE_ENV);
+        std::env::remove_var(tako_control::dispatch::ISSUE3018_LEGACY_ENV);
+        assert_eq!(
+            update_check_json(None),
+            serde_json::json!({ "available": false })
+        );
+        assert_eq!(
+            update_check_json(Some("stable")),
+            serde_json::json!({ "available": false, "channel": "stable" })
+        );
+        // 読めないチャンネルは全チャンネル（修正前と同じ）
+        assert_eq!(
+            update_check_json(Some("beta")),
+            serde_json::json!({ "available": false })
+        );
+    }
+
+    /// #3018: 検証用の上書き（宛先・上限）の既定と、上限は外せないこと（`0` は既定へ）
+    #[test]
+    fn issue3018_上限の既定と上書き() {
+        if tako_core::run_alone!(issue3018_上限の既定と上書き) {
+            return;
+        }
+        std::env::remove_var(TIMEOUT_OVERRIDE_ENV);
+        std::env::remove_var(RELEASES_URL_OVERRIDE_ENV);
+        assert_eq!(update_probe_timeout(), UPDATE_PROBE_TIMEOUT);
+        assert_eq!(update_http_timeout(), UPDATE_HTTP_TIMEOUT);
+        assert_eq!(releases_api_url(), RELEASES_API_URL);
+        std::env::set_var(TIMEOUT_OVERRIDE_ENV, "0");
+        assert_eq!(
+            update_probe_timeout(),
+            UPDATE_PROBE_TIMEOUT,
+            "0 で上限を外せる"
+        );
+        std::env::set_var(TIMEOUT_OVERRIDE_ENV, "3");
+        assert_eq!(update_probe_timeout(), Duration::from_secs(3));
+        assert_eq!(update_http_timeout(), Duration::from_secs(3));
     }
 }
