@@ -3660,7 +3660,7 @@ fn catch_up_backend_close(
     let (last_history, last_bytes, anchor) = backend_baseline(manager, pane)?;
     // 増分が無くても、probe の後に伸びた行を揃えで拾う
     let plan = backend_close_plan(&probe, last_history, last_bytes, budget);
-    let mut lines =
+    let mut lines: Vec<String> =
         tako_core::tmux::capture_scrollback_plain(Some(socket), session, plan.lines_to_read())
             .ok()?;
     let screen = lines.split_off(lines.len().checked_sub(height)?);

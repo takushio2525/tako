@@ -783,6 +783,7 @@ pub fn pane_died_observation(
         screen,
     } = dump;
     let plan = backend_close_plan(&probe, last_history, last_bytes, budget);
+    // 切り出し安全: history は行の `Vec<String>`（`PaneDiedDump::history`）で文字列ではない
     let tail = history.split_off(history.len().saturating_sub(plan.lines_to_read()));
     (backend_observation(&probe, plan, anchor, tail), screen)
 }
