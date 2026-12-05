@@ -28,8 +28,10 @@
 #                 常駐の実測用。秘密を持つもの（github / slack）は使わない。npx / uv のキャッシュは
 #                 利用者のもの（npm_config_cache / UV_CACHE_DIR）を読む（設定ファイルではない）
 #
-# 本物の設定（~/.claude.json・設定 dir・projects.yaml）には触らない: 一時の HOME と CLAUDE_CONFIG_DIR、
-# 隔離の data / orchestrator / discovery / tmux ソケット。**CI には登録しない**（実物の claude と tako-vd が要る）。
+# 本物の設定（~/.claude.json・設定 dir・~/.codex/config.toml・projects.yaml）には触らない（読みもしない）:
+# 一時の HOME・CLAUDE_CONFIG_DIR・CODEX_HOME、隔離の data / orchestrator / discovery / tmux ソケット。
+# GUI を通さずその場で計算する CLI（`orchestrator projects`）は sandbox_cli で砂場の env を付けて呼び、
+# 一覧に出た名前が砂場の定義だけかを件数で確かめる（#3000）。**CI には登録しない**（実物の claude と tako-vd が要る）。
 #
 # 使い方: scripts/test-worker-mcp-scope-2412.sh                # 両腕・偽 MCP
 #         ARMS=new REAL_MCP=1 KEEP=1 scripts/test-worker-mcp-scope-2412.sh
@@ -176,8 +178,25 @@ worker_claude_pid() {
   descendants "$ISOLATED_GUI_PID" | awk '{ n = split($4, a, "/"); if (a[n] == "claude" && $5 != "-p") { print $1; exit } }'
 }
 
-# 腕ごとの砂場（一時の HOME・設定 dir・プロジェクト 2 つ・隔離の data / orchestrator）。
-# TMP / sock / GHOME / CCD / P1 / P2 と TAKO_BIN / APP_BIN を呼び出し側へ残す
+# 腕の砂場で CLI を呼ぶ（#3000）。`orchestrator projects` は GUI を通さずその場で計算し、`projects mcp` は
+# claude の user scope（`CLAUDE_CONFIG_DIR` → `$HOME/.claude*`）と codex の `$CODEX_HOME/config.toml` を読む。
+# スクリプトのシェルの env のままだと本物の `~/.claude.json` と `~/.codex/config.toml` を読むので、HOME・
+# claude の設定 dir・CODEX_HOME を砂場へ向ける。GUI へ繋ぐ CLI（list / spawn / send / read / close）は
+# GUI の env（砂場の HOME）で決まるので通さなくてよい
+sandbox_cli() {
+  env HOME="$GHOME" CLAUDE_CONFIG_DIR="$CCD" CODEX_HOME="$CXH" "$TAKO_BIN" "$@"
+}
+
+# `projects mcp` の一覧の行（`<見出し>: a, b`）に出た MCP の名前のうち、砂場で定義していないもの
+# （= 本物の設定から読んだもの）の件数（#3000）。名前そのものは出さない（利用者の設定の中身）。
+# 標準入力 = CLI の標準出力（警告は標準エラーなので混ざらない）
+outside_sandbox_names() {
+  grep ': ' | sed 's/^.*: //; s/^tako + //' | tr ',' '\n' | sed 's/^ *//; s/ *$//' \
+    | grep -v -e '^$' -e '^（なし）$' -e '^(none)$' | grep -cvxF -f "$TMP/sandbox-mcp-names.txt"
+}
+
+# 腕ごとの砂場（一時の HOME・設定 dir・CODEX_HOME・プロジェクト 2 つ・隔離の data / orchestrator）。
+# TMP / sock / GHOME / CCD / CXH / P1 / P2 と TAKO_BIN / APP_BIN を呼び出し側へ残す
 setup_sandbox() {
   local arm="$1" bin_arm="$2" resp
   TMP="$(mktemp -d /tmp/t2412-${arm}-XXXXXX)"
@@ -198,8 +217,8 @@ setup_sandbox() {
   esac
   echo "  本体: ${APP_BIN#"$REPO_ROOT"/}（この木のビルド）${how}"
 
-  GHOME="$TMP/home" CCD="$TMP/ccd" P1="$TMP/p1" P2="$TMP/p2"
-  mkdir -p "$GHOME" "$CCD" "$P1" "$P2" "$TMP/fsroot"
+  GHOME="$TMP/home" CCD="$TMP/ccd" CXH="$TMP/codex" P1="$TMP/p1" P2="$TMP/p2"
+  mkdir -p "$GHOME" "$CCD" "$CXH" "$P1" "$P2" "$TMP/fsroot"
   write_fake_mcp "$TMP/fake-mcp.mjs"
   : >"$TMP/mcp.log"
   # P1: .mcp.json（プロジェクトの MCP）と local scope の MCP を持つ
@@ -220,6 +239,19 @@ setup_sandbox() {
     }' >"$CCD/.claude.json"
   # tako の MCP の呼び出しを許可（user の settings.json が --settings と並んで効くことも見る）
   printf '%s\n' '{"permissions":{"allow":["mcp__tako"]}}' >"$CCD/settings.json"
+  # codex の user 設定（#3000）。codex の worker は起こさない = `projects mcp` の codex の一覧が砂場の
+  # CODEX_HOME を読んだことの目印（codex-fake）。sequential-thinking は p1 で足すので置く（無いと警告が出る）
+  {
+    printf '[mcp_servers.codex-fake]\ncommand = "%s"\nargs = ["%s", "codex-fake"]\n\n' "$NODE" "$TMP/fake-mcp.mjs"
+    printf '[mcp_servers.sequential-thinking]\ncommand = "%s"\nargs = ["%s", "codex-sequential-thinking"]\n' \
+      "$NODE" "$TMP/fake-mcp.mjs"
+  } >"$CXH/config.toml"
+  # 砂場で定義した MCP の名前（#3000。`projects mcp` の一覧の名前がこの外 = 本物の設定を読んだ）
+  {
+    jq -r '.mcpServers, (.projects[].mcpServers // {}) | keys[]' "$CCD/.claude.json"
+    jq -r '.mcpServers | keys[]' "$P1/.mcp.json"
+    printf '%s\n' codex-fake sequential-thinking
+  } | sort -u >"$TMP/sandbox-mcp-names.txt"
 
   export TAKO_DATA_DIR="$TMP/data"
   export TAKO_DISCOVERY_DIR="$TMP/disc"
@@ -234,23 +266,33 @@ setup_sandbox() {
 env:
   CLAUDE_CONFIG_DIR: "$CCD"
 YAML
-  "$TAKO_BIN" orchestrator projects add --key p1 --cwd "$P1" --description "#2412 の検証" >/dev/null 2>&1
-  "$TAKO_BIN" orchestrator projects add --key p2 --cwd "$P2" --description "#2412 の検証" >/dev/null 2>&1
+  sandbox_cli orchestrator projects add --key p1 --cwd "$P1" --description "#2412 の検証" >/dev/null 2>&1
+  sandbox_cli orchestrator projects add --key p2 --cwd "$P2" --description "#2412 の検証" >/dev/null 2>&1
   if [ "$bin_arm" = new ]; then
     # 境界: 存在しない名前は足すが警告 / 空の追加は断る
-    resp="$("$TAKO_BIN" orchestrator projects mcp p1 add no-such-server 2>&1)"
+    resp="$(sandbox_cli orchestrator projects mcp p1 add no-such-server 2>&1)"
     check "$(grep -q '警告: .*no-such-server' <<<"$resp" && echo 1 || echo 0)" \
       "存在しない名前を足すと警告が出る"
-    "$TAKO_BIN" orchestrator projects mcp p1 remove no-such-server >/dev/null 2>&1
-    local rc
-    resp="$("$TAKO_BIN" orchestrator projects mcp p1 add 2>&1)"
+    sandbox_cli orchestrator projects mcp p1 remove no-such-server >/dev/null 2>&1
+    local rc outside
+    resp="$(sandbox_cli orchestrator projects mcp p1 add 2>&1)"
     rc=$?
     check "$([ "$rc" -ne 0 ] && grep -q 'servers' <<<"$resp" && echo 1 || echo 0)" \
       "servers の無い add は断る（終了コード ${rc}）"
     # P1 だけに sequential-thinking を足す
-    "$TAKO_BIN" orchestrator projects mcp p1 add sequential-thinking >/dev/null 2>&1
-    resp="$("$TAKO_BIN" orchestrator projects mcp p1 2>&1)"
-    echo "$resp" | sed 's/^/    /'
+    sandbox_cli orchestrator projects mcp p1 add sequential-thinking >/dev/null 2>&1
+    sandbox_cli orchestrator projects mcp p1 >"$TMP/projects-mcp-p1.out" 2>"$TMP/projects-mcp-p1.err"
+    # 一覧の名前は砂場で定義したものだけ（#3000）。外の名前があれば一覧はログへ出さない
+    outside="$(outside_sandbox_names <"$TMP/projects-mcp-p1.out")"
+    if [ "$outside" = 0 ]; then
+      cat "$TMP/projects-mcp-p1.out" "$TMP/projects-mcp-p1.err" | sed 's/^/    /'
+    else
+      echo "    （一覧は出さない: 砂場の外の名前が ${outside} 件 = 本物の設定を読んだ）"
+    fi
+    check "$([ "$outside" = 0 ] && echo 1 || echo 0)" \
+      "[${arm}] projects mcp p1 の一覧の名前はすべて砂場の MCP（砂場の外 ${outside} 件。#3000）"
+    check "$(grep -q '^  codex の worker で止める（config.toml）: .*codex-fake' "$TMP/projects-mcp-p1.out" && echo 1 || echo 0)" \
+      "[${arm}] codex の一覧は砂場の CODEX_HOME の config.toml を読む（codex-fake を止める。#3000）"
   fi
 }
 
@@ -375,7 +417,7 @@ run_arm() {
 # 決めたもので、ファイルの形は worker_mcp::settings_json と同じ（単体テストが固定）。
 # GUI が要る確認（tako の MCP が呼べる・spawn の応答）はこの腕では見ない
 run_headless() {
-  local arm="$1" bin_arm="${1#headless-}" project cwd denied file cmd cpid i tree total names screen
+  local arm="$1" bin_arm="${1#headless-}" project cwd denied file cmd cpid i tree total names screen outside
   setup_sandbox "$arm" "$bin_arm" || return
   local cache_env=""
   [ -n "$REAL_MCP" ] && cache_env="npm_config_cache=$REAL_HOME/.npm"
@@ -385,12 +427,21 @@ run_headless() {
     [ "$project" = p2 ] && cwd="$P2"
     cmd="TAKO_ORCHESTRATOR_ROLE='worker:${project}:m' claude"
     if [ "$bin_arm" = new ]; then
-      denied="$("$TAKO_BIN" orchestrator projects mcp "$project" 2>/dev/null | sed -n 's/^  止める（user scope）: //p')"
+      # 止める名前は砂場の user scope から決める（#3000。シェルの env のままだと本物の設定を読む）
+      sandbox_cli orchestrator projects mcp "$project" >"$TMP/projects-mcp-${project}.out" 2>/dev/null
+      outside="$(outside_sandbox_names <"$TMP/projects-mcp-${project}.out")"
+      check "$([ "$outside" = 0 ] && echo 1 || echo 0)" \
+        "[${arm}/${project}] 止める名前を決めた projects mcp の一覧はすべて砂場の MCP（砂場の外 ${outside} 件。#3000）"
+      denied="$(sed -n 's/^  止める（user scope）: //p' "$TMP/projects-mcp-${project}.out")"
       [ "$denied" = "（なし）" ] && denied=""
       file="$TMP/deny-${project}.json"
       printf '%s\n' "$denied" | tr ',' '\n' | sed 's/^ *//; /^$/d' \
         | jq -R . | jq -s '{ deniedMcpServers: map({ serverName: . }) }' >"$file"
-      echo "  [${project}] 止める: ${denied:-（なし）}"
+      if [ "$outside" = 0 ]; then
+        echo "  [${project}] 止める: ${denied:-（なし）}"
+      else
+        echo "  [${project}] 止める: （出さない: 砂場の外の名前が ${outside} 件）"
+      fi
       cmd="$cmd --settings '$file'"
     fi
     : >"$TMP/mcp.log"
