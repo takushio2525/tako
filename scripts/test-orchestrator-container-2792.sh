@@ -485,7 +485,7 @@ agent_expect() {
   fi
   check "$([ "$src" = "${agent}-session" ] && echo 1 || echo 0)" \
     "[${arm}] ${agent} の status は会話の記録（${agent}-session）で決まる（${tag}: ${src:-なし}）"
-  check "$([ "$rsrc" = transcript ] && [ "$ragent" = "$agent" ] && case "$rtext" in *REPORT-2792*) true ;; *) false ;; esac && echo 1 || echo 0)" \
+  check "$([ "$rsrc" = transcript ] && [ "$ragent" = "$agent" ] && case "$rtext" in (*REPORT-2792*) true ;; (*) false ;; esac && echo 1 || echo 0)" \
     "[${arm}] ${agent} の report が会話の記録から worker の報告を返す（${tag}: source=${rsrc:-なし} agent=${ragent:-なし}）"
 }
 
@@ -506,7 +506,7 @@ agent_steps() {
   check "$([ "$(grep -c '^SUBMIT' "$FAKE_DIR/${agent}.log" 2>/dev/null || true)" -ge 1 ] && echo 1 || echo 0)" \
     "[${arm}] ${agent} の worker へ依頼文が届いた"
   watch_of "$cpane" "$agent" 120
-  check "$(case "$WATCH_OUT" in *WORKER_IDLE*) echo 1 ;; *) echo 0 ;; esac)" "[${arm}] ${agent} の watch が WORKER_IDLE を返す"
+  check "$(case "$WATCH_OUT" in (*WORKER_IDLE*) echo 1 ;; (*) echo 0 ;; esac)" "[${arm}] ${agent} の watch が WORKER_IDLE を返す"
   status_of "$cpane" "$agent"
   children_expect "$arm" "$agent" spawn 1
   report_of "$cpane" "$agent"
@@ -589,14 +589,14 @@ run_arm() {
 
   # ---- ② watch / status / report ----
   watch_of "$wpane" first 60
-  check "$(case "$WATCH_OUT" in *WORKER_IDLE*) echo 1 ;; *) echo 0 ;; esac)" "[${arm}] watch が WORKER_IDLE を返す"
+  check "$(case "$WATCH_OUT" in (*WORKER_IDLE*) echo 1 ;; (*) echo 0 ;; esac)" "[${arm}] watch が WORKER_IDLE を返す"
   wait_until 60 '[ -n "$(iso_cli orchestrator status --pane "$wpane" 2>/dev/null | jq -r ".resolved_session_id // empty")" ]'
   status_of "$wpane" first
   children_expect "$arm" claude first 1
   sid="$(jq -r '.resolved_session_id // empty' <<<"$STATUS_JSON" 2>/dev/null)"
   check "$([ -n "$sid" ] && echo 1 || echo 0)" "[${arm}] status が会話 ID を解決した（${sid:-なし}）"
   report_of "$wpane" first
-  check "$(case "$(jq -r '.text // empty' <<<"$REPORT_JSON")" in *REPORT-2792*) echo 1 ;; *) echo 0 ;; esac)" \
+  check "$(case "$(jq -r '.text // empty' <<<"$REPORT_JSON")" in (*REPORT-2792*) echo 1 ;; (*) echo 0 ;; esac)" \
     "[${arm}] report が worker の報告（REPORT-2792）を返す（source=$(jq -r '.source // "なし"' <<<"$REPORT_JSON")）"
 
   # ---- ③ 追加の指示 ----
@@ -617,7 +617,7 @@ run_arm() {
   wait_until 20 '[ -z "$(fake_pids "$W")" ]'
   sleep 2
   watch_of "$wpane" dead 40
-  check "$(case "$WATCH_OUT" in *WORKER_DEAD*) echo 1 ;; *) echo 0 ;; esac)" "[${arm}] 突然死の後の watch が WORKER_DEAD を返す"
+  check "$(case "$WATCH_OUT" in (*WORKER_DEAD*) echo 1 ;; (*) echo 0 ;; esac)" "[${arm}] 突然死の後の watch が WORKER_DEAD を返す"
   status_of "$wpane" dead
   children_expect "$arm" claude dead 0
   local rcmd
@@ -632,7 +632,7 @@ run_arm() {
       "[${arm}] 案内を打つと同じ会話（${sid:-なし}）で起き直す"
     wait_until 30 '[ -n "$(fake_pids "$W")" ]'
     report_of "$wpane" after-resume
-    check "$(case "$(jq -r '.text // empty' <<<"$REPORT_JSON")" in *REPORT-2792*) echo 1 ;; *) echo 0 ;; esac)" \
+    check "$(case "$(jq -r '.text // empty' <<<"$REPORT_JSON")" in (*REPORT-2792*) echo 1 ;; (*) echo 0 ;; esac)" \
       "[${arm}] 起き直した後も report が同じ会話の報告を返す"
   fi
 
@@ -685,7 +685,7 @@ run_arm() {
     status_of "$wpane" after-restart
     children_expect "$arm" claude after-restart 1
     report_of "$wpane" after-restart
-    check "$(case "$(jq -r '.text // empty' <<<"$REPORT_JSON")" in *REPORT-2792*) echo 1 ;; *) echo 0 ;; esac)" \
+    check "$(case "$(jq -r '.text // empty' <<<"$REPORT_JSON")" in (*REPORT-2792*) echo 1 ;; (*) echo 0 ;; esac)" \
       "[${arm}] GUI の再起動の後も report が同じ会話の報告を返す"
   else
     bad "[${arm}] 再起動の後に worker のペインが見つからない"
@@ -721,7 +721,7 @@ run_arm() {
     local closed
     closed="$(jq -r --arg w "$wid" '[.workers[]? | select((.worker_id|tostring) == $w)] | .[0] | "\(.status) \(.close_reason // "")"' "$RESP/workers-after-close.json" 2>/dev/null)"
     echo "    workers --all（close 後）: ${closed:-なし}"
-    check "$(case "$closed" in closed*) echo 1 ;; *) echo 0 ;; esac)" "[${arm}] close の後のレジストリは closed（${closed:-なし}）"
+    check "$(case "$closed" in (closed*) echo 1 ;; (*) echo 0 ;; esac)" "[${arm}] close の後のレジストリは closed（${closed:-なし}）"
   fi
 
   # codex / agy の worker も閉じる（agent の後始末の検査は claude の worker で見る）
