@@ -913,7 +913,8 @@ pub fn tools() -> Vec<Value> {
             "name": "tako_preview_reload",
             "description": "表示中プレビューファイルのライブリロードを設定する。enabled 省略は現在状態を返す。\
                 有効時は外部変更をイベント駆動で検知し、デバウンス後に background で再構築する。\
-                編集中の外部変更は表示内容を上書きせず競合として通知する。",
+                編集中の外部変更は表示内容を上書きせず競合として通知する。\
+                unwatched は監視できないファイルと理由（親が戻れば true で付け直す）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {

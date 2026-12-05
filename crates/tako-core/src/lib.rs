@@ -176,7 +176,7 @@ pub use preview_cache::{
 pub use preview_outline::{
     OutlineRefusal, PreviewOutline, PreviewOutlineItem, PreviewOutlineTarget,
 };
-pub use preview_reload::PreviewReloadState;
+pub use preview_reload::{PreviewReloadState, PreviewWatchFailure, PreviewWatchStatus};
 pub use preview_view::{
     PreviewViewState, PreviewViewUpdate, PreviewZoomCommand, ViewRefusal, PREVIEW_ZOOM_MAX,
     PREVIEW_ZOOM_MIN, PREVIEW_ZOOM_STEP,
