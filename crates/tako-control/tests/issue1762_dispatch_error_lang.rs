@@ -21596,6 +21596,12 @@ const NOTE_ITEM_SCOPES: &[(&str, &str, &str)] = &[
         ORCH_MOD_SRC,
         "pub fn worker_one_m_model_note(",
     ),
+    // #2925: プロファイル本人の `[1m]`（profiles show と master / solo の起動の警告が共有）
+    (
+        ORCH_MOD_PATH,
+        ORCH_MOD_SRC,
+        "pub fn profile_one_m_model_note(",
+    ),
     (ORCH_MOD_PATH, ORCH_MOD_SRC, "pub fn decide_adopt("),
     (CLAUDE_CTX_PATH, CLAUDE_CTX_SRC, "pub fn window_warning("),
     (
