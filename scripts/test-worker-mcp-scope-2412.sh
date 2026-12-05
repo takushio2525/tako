@@ -3,12 +3,17 @@
 # （tako の MCP は使える・プロジェクトで足した MCP と .mcp.json / local scope は立つ）を、
 # 隔離した tako-app（仮想ディスプレイ tako-vd）+ 実物の claude + 偽の Messages API で測る。
 #
-# 腕:
-#   new    … この木のビルド（修正後）
-#   before … /Applications/tako.app（修正前の main。BEFORE_APP で差し替えられる）
+# 腕（どれもこの木のビルド。A/B は env = 入れた本体の版に結果が左右されない。#2997）:
+#   new    … 修正後
+#   before … GUI に `TAKO_2412_LEGACY=1`（user scope を全部持ち込む #2412 前の起動 = 修正前）。
+#            spawn の応答の mcp.mode が legacy であること（env が GUI に届いた）も確かめる
 #   headless-before / headless-new … GUI を使わない腕（蓋閉じで tako-vd が描画できないとき）。隔離 tmux の
 #     ペインで spawn と同じ形の起動コマンドを打つ（修正後は CLI が決めた止める名前を --settings で渡す）。
 #     tako の MCP が呼べるか・spawn の応答はこの腕では見ない
+#
+# 修正前の腕に /Applications/tako.app を使わない（#2997）: #2412 は v0.8.40 から配布物に入っているので、
+# 入れた本体を「修正前」に使うと before の腕も user scope の MCP を止め、対照が落ちていた。
+# 以前の BEFORE_APP は使わない（渡されたら知らせて無視する）
 #
 # 測るもの（腕ごとに worker を 1 本ずつ spawn し、測り終えたら閉じる = 同時に立つ claude は 1 本）:
 #   - worker の claude の子孫（コマンド名と RSS の合計）
@@ -40,7 +45,9 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$REPO_ROOT/scripts/lib/fake-messages-api.sh"
 ARMS="${ARMS:-before new}"
 REAL_MCP="${REAL_MCP:-}"
-BEFORE_APP="${BEFORE_APP:-/Applications/tako.app/Contents/MacOS}"
+if [ -n "${BEFORE_APP:-}" ]; then
+  echo "注意: BEFORE_APP は #2997 から使わない（before の腕はこの木のビルド + TAKO_2412_LEGACY=1）"
+fi
 # MCP が立ち上がるまで待つ秒数（実物の npx は初回の解決に時間がかかる）
 SETTLE="${SETTLE:-}"
 [ -n "$SETTLE" ] || { if [ -n "$REAL_MCP" ]; then SETTLE=45; else SETTLE=15; fi; }
@@ -178,14 +185,16 @@ setup_sandbox() {
   SOCKETS="$SOCKETS $sock"
   echo
   echo "=== 腕: ${arm}（user scope の MCP: $([ -n "$REAL_MCP" ] && echo 実物 || echo 偽)）==="
-  if [ "$bin_arm" = before ]; then
-    TAKO_BIN="$BEFORE_APP/tako"
-    APP_BIN="$BEFORE_APP/tako-app"
-  else
-    TAKO_BIN="$NEW_TAKO_BIN"
-    APP_BIN="$NEW_APP_BIN"
-  fi
+  # どの腕もこの木のビルド（修正前は A/B の env で表す。#2997）
+  TAKO_BIN="$NEW_TAKO_BIN"
+  APP_BIN="$NEW_APP_BIN"
   [ -x "$TAKO_BIN" ] && [ -x "$APP_BIN" ] || { bad "バイナリが無い: $APP_BIN"; return 1; }
+  local how=""
+  case "$arm" in
+    before) how="・修正前 = GUI に TAKO_2412_LEGACY=1" ;;
+    headless-before) how="・修正前 = 起動の行に --settings を渡さない" ;;
+  esac
+  echo "  本体: ${APP_BIN#"$REPO_ROOT"/}（この木のビルド）${how}"
 
   GHOME="$TMP/home" CCD="$TMP/ccd" P1="$TMP/p1" P2="$TMP/p2"
   mkdir -p "$GHOME" "$CCD" "$P1" "$P2" "$TMP/fsroot"
@@ -248,12 +257,15 @@ run_arm() {
   setup_sandbox "$arm" "$arm" || return
   local extra_env="ISOLATED_GUI_NONE=1"
   [ -n "$REAL_MCP" ] && extra_env="npm_config_cache=$REAL_HOME/.npm"
+  # 修正前 = 同じビルドの #2412 の A/B（dispatch の worker_mcp::prepare が GUI の env で読む）
+  local arm_env=""
+  [ "$arm" = before ] && arm_env="TAKO_2412_LEGACY=1"
   launch_isolated_gui "$TMP/app.log" "HOME=$GHOME" "CLAUDE_CONFIG_DIR=$CCD" \
     "ANTHROPIC_BASE_URL=http://127.0.0.1:$API_PORT" "ANTHROPIC_API_KEY=$API_KEY" \
     "DISABLE_AUTOUPDATER=1" "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1" \
     "MCP_LOG=$TMP/mcp.log" "TAKO_PERSIST=0" "SHELL=/bin/zsh" \
     "UV_CACHE_DIR=$REAL_HOME/.cache/uv" "UV_PYTHON_INSTALL_DIR=$REAL_HOME/.local/share/uv/python" \
-    "$extra_env" "PATH=$CLAUDE_DIR:$(dirname "$NODE"):/opt/homebrew/bin:/usr/bin:/bin" || exit $?
+    "$extra_env" ${arm_env:+"$arm_env"} "PATH=$CLAUDE_DIR:$(dirname "$NODE"):/opt/homebrew/bin:/usr/bin:/bin" || exit $?
   if ! wait_isolated_gui "$TMP/app.log"; then
     stop_isolated_gui "$ISOLATED_GUI_PID"
     bad "隔離 GUI が起動しない"
@@ -263,6 +275,12 @@ run_arm() {
     echo "繋がった先が隔離インスタンスではない。中止する"
     exit 1
   fi
+  # 起こした GUI の実行ファイル（入れた本体ではないこと。#2997）
+  local gui_cmd
+  gui_cmd="$(ps -o command= -p "$ISOLATED_GUI_PID" 2>/dev/null)"
+  echo "  起こした GUI: ${gui_cmd#"$REPO_ROOT"/}"
+  check "$([ "${gui_cmd%% *}" = "$APP_BIN" ] && echo 1 || echo 0)" \
+    "[${arm}] GUI はこの木のビルド（/Applications の本体ではない）"
   sleep 3
   master="$("$TAKO_BIN" list | jq -r '.tabs[0].panes[0].id')"
 
@@ -277,7 +295,12 @@ run_arm() {
       bad "spawn が通らない: $(printf '%s' "$resp" | head -c 300)"
       continue
     fi
-    echo "  [${project}] worker pane=${pane} mcp=$(printf '%s' "$resp" | jq -c '.mcp // "（応答に無い = 修正前）"')"
+    echo "  [${project}] worker pane=${pane} mcp=$(printf '%s' "$resp" | jq -c '.mcp // "（応答に無い）"')"
+    if [ "$arm" = before ]; then
+      # A/B の env が GUI に届いた（届かなければ対照は修正後と同じ形で落ちる）
+      check "$([ "$(printf '%s' "$resp" | jq -r '.mcp.mode // empty' 2>/dev/null)" = legacy ] && echo 1 || echo 0)" \
+        "[before] spawn の応答の mcp.mode は legacy（TAKO_2412_LEGACY=1 が GUI に届いた）"
+    fi
     cpid=""
     for i in $(seq 1 120); do
       cpid="$(worker_claude_pid)"
