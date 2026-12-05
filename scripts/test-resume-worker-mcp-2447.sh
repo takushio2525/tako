@@ -512,18 +512,18 @@ run_arm() {
   for pid in $(codex_pids_under_server); do tree="$tree$(descendants "$pid")"$'\n'; done
   echo "  復元後に起動した偽 MCP: ${names:-（なし）}・http の口への要求 ${web}"
   local started_alpha started_tako bridge
-  started_alpha="$(case " $names " in *" user-alpha "*) echo 1 ;; *) echo 0 ;; esac)"
-  started_tako="$(case " $names " in *" tako "*) echo 1 ;; *) echo 0 ;; esac)"
+  started_alpha="$(case " $names " in (*" user-alpha "*) echo 1 ;; (*) echo 0 ;; esac)"
+  started_tako="$(case " $names " in (*" tako "*) echo 1 ;; (*) echo 0 ;; esac)"
   bridge="$(grep -q ' mcp serve' <<<"$tree" && echo 1 || echo 0)"
   if [ "$arm" = legacy ]; then
     check "$started_alpha" "[legacy] 修正前の復元では user 設定の user-alpha が立つ（対照）"
     check "$([ "$bridge" = 0 ] && echo 1 || echo 0)" "[legacy] 修正前の復元では tako の MCP の一時注入が無い（対照）"
   else
     check "$([ "$started_alpha" = 0 ] && echo 1 || echo 0)" "[${arm}] 復元した codex で user-alpha（stdio）が立たない"
-    check "$(case " $names " in *" user-beta "*) echo 0 ;; *) echo 1 ;; esac)" "[${arm}] 復元した codex で user-beta（stdio）が立たない"
+    check "$(case " $names " in (*" user-beta "*) echo 0 ;; (*) echo 1 ;; esac)" "[${arm}] 復元した codex で user-beta（stdio）が立たない"
     check "$([ "$web" = 0 ] && echo 1 || echo 0)" "[${arm}] 復元した codex が user-web（http）へ繋ぎに行かない（${web} 件）"
-    check "$(case " $names " in *" user-keep "*) echo 1 ;; *) echo 0 ;; esac)" "[${arm}] p1 で足した user-keep は立つ"
-    check "$(case " $names " in *" proj-shared "*) echo 1 ;; *) echo 0 ;; esac)" "[${arm}] p1 の .codex/config.toml の同名（proj-shared）は立つ"
+    check "$(case " $names " in (*" user-keep "*) echo 1 ;; (*) echo 0 ;; esac)" "[${arm}] p1 で足した user-keep は立つ"
+    check "$(case " $names " in (*" proj-shared "*) echo 1 ;; (*) echo 0 ;; esac)" "[${arm}] p1 の .codex/config.toml の同名（proj-shared）は立つ"
     check "$([ "$started_tako" = 0 ] && [ "$bridge" = 1 ] && echo 1 || echo 0)" \
       "[${arm}] tako の MCP は一時注入のブリッジ（tako mcp serve）で立つ（user 設定の登録ではない）"
   fi

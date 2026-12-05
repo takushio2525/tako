@@ -330,7 +330,7 @@ phase_dialog() {
   check_eq "ダイアログ中の Escape は ${want_code} で 1 バイトも届かない" "$want_code | " "$out"
   daemon_err="$(jq -r '.error' "$TMP/body")"
   check_eq "断りの文は tako send --key と同じ（daemon の文が CLI の出力に含まれる）" "1" \
-    "$(case "$cli_err" in *"$daemon_err"*) echo 1 ;; *) echo 0 ;; esac)"
+    "$(case "$cli_err" in (*"$daemon_err"*) echo 1 ;; (*) echo 0 ;; esac)"
   # 生の ESC を含む本文は #748 の素通し = ダイアログ中でも届く。最初に届いたのがこれなら、断った keys は届いていない
   local base code
   base="$(rec_lines "$rec")"
