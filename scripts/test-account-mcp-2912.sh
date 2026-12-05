@@ -29,8 +29,10 @@
 #   - `tako master --tab` の新しいタブは GUI の既定のフォルダ（砂場の HOME）で開く（プロファイルの cwd を渡さない =
 #     #2912 の範囲外）。信頼の確認が出たままだと MCP が起きないので、砂場の HOME も信頼済みにしておく
 #
-# 本物の設定（~/.claude*・アカウントの設定 dir・projects.yaml）には触らない: 一時の HOME と CLAUDE_CONFIG_DIR、
-# 隔離の data / orchestrator / discovery / tmux ソケット。**CI には登録しない**（実物の claude と tako-vd が要る）。
+# 本物の設定（~/.claude*・アカウントの設定 dir・~/.codex/config.toml・projects.yaml）には触らない（読みもしない）:
+# 一時の HOME・CLAUDE_CONFIG_DIR・CODEX_HOME、隔離の data / orchestrator / discovery / tmux ソケット。
+# GUI を通さずその場で計算する `orchestrator projects mcp` の一覧に出た名前が砂場の定義だけかを件数で確かめる
+# （#3005）。**CI には登録しない**（実物の claude と tako-vd が要る）。
 #
 # 使い方: bash scripts/test-account-mcp-2912.sh            # 両腕
 #         ARMS=new KEEP=1 bash scripts/test-account-mcp-2912.sh
@@ -64,7 +66,8 @@ unset TAKO_SOCKET TAKO_TOKEN TAKO_PANE_ID TAKO_TAB_ID TAKO_ORCHESTRATOR_ROLE TAK
   CLAUDE_CODE_PLUGIN_DIRS TAKO_CLI TAKO_ORCHESTRATOR_DIR TAKO_DISCOVERY_DIR TMUX \
   TAKO_2412_LEGACY TAKO_2912_LEGACY
 unset CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_SESSION_ID CLAUDECODE CLAUDE_CODE_ENTRYPOINT
-unset CLAUDE_CONFIG_DIR ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL
+# 呼び出し元が export した CODEX_HOME（本物の config.toml の置き場）も持ち込まない（#3005）
+unset CLAUDE_CONFIG_DIR CODEX_HOME ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL
 
 isolated_gui_bins || exit 1
 
@@ -143,12 +146,21 @@ claude_pid_except() {
   descendants "$ISOLATED_GUI_PID" | awk -v seen=" $seen " '{ n = split($4, a, "/"); if (a[n] == "claude" && $5 != "-p" && index(seen, " " $1 " ") == 0) { print $1; exit } }'
 }
 
-# CLI（この木のビルド）。腕の env を付け、HOME と claude の設定 dir も砂場へ向ける（`tako master` の登録の
-# 確かめ・claude の実体の検出が本物のホームの `.claude.json` や rc を読まない）
+# CLI（この木のビルド）。腕の env を付け、HOME・claude の設定 dir・CODEX_HOME も砂場へ向ける（`tako master`
+# の登録の確かめ・claude の実体の検出が本物のホームの `.claude.json` や rc を読まない。`orchestrator projects
+# mcp` は GUI を通さずその場で計画を組み、codex の一覧を `$CODEX_HOME/config.toml` から読む = #3005）
 cli() {
-  env HOME="$GHOME" CLAUDE_CONFIG_DIR="$CCD0" SHELL=/bin/zsh \
+  env HOME="$GHOME" CLAUDE_CONFIG_DIR="$CCD0" CODEX_HOME="$CXH" SHELL=/bin/zsh \
     PATH="$CLAUDE_DIR:$(dirname "$NODE"):/opt/homebrew/bin:/usr/bin:/bin" \
     ${ARM_ENV:+"$ARM_ENV"} "$TAKO_BIN" "$@"
+}
+
+# `projects mcp` の一覧の行（`<見出し>: a, b`）に出た MCP の名前のうち、砂場で定義していないもの
+# （= 本物の設定から読んだもの）の件数（#3005。2412 の同名の関数と同じ形）。名前そのものは出さない
+# （利用者の設定の中身）。標準入力 = CLI の標準出力（警告は標準エラーなので混ざらない）
+outside_sandbox_names() {
+  grep ': ' | sed 's/^.*: //; s/^tako + //' | tr ',' '\n' | sed 's/^ *//; s/ *$//' \
+    | grep -v -e '^$' -e '^（なし）$' -e '^(none)$' | grep -cvxF -f "$TMP/sandbox-mcp-names.txt"
 }
 
 # 砂場（腕ごと）
@@ -161,8 +173,8 @@ setup_sandbox() {
   SOCKETS="$SOCKETS $sock"
   echo
   echo "=== 腕: ${arm}${ARM_ENV:+（${ARM_ENV}）} ==="
-  GHOME="$TMP/home" CCD0="$TMP/ccd0" ACC_A="$TMP/acc-a" ACC_B="$TMP/acc-b" P1="$TMP/p1"
-  mkdir -p "$GHOME" "$CCD0" "$ACC_A" "$ACC_B" "$P1"
+  GHOME="$TMP/home" CCD0="$TMP/ccd0" CXH="$TMP/codex" ACC_A="$TMP/acc-a" ACC_B="$TMP/acc-b" P1="$TMP/p1"
+  mkdir -p "$GHOME" "$CCD0" "$CXH" "$ACC_A" "$ACC_B" "$P1"
   write_fake_mcp "$TMP/fake-mcp.mjs"
   : >"$TMP/mcp.log"
   local dir user
@@ -186,6 +198,17 @@ setup_sandbox() {
       }' >"$dir/.claude.json"
     printf '%s\n' '{"permissions":{"allow":["mcp__tako"]}}' >"$dir/settings.json"
   done
+  # codex の user 設定（#3005）。codex の worker は起こさない = `projects mcp` の codex の一覧が砂場の
+  # CODEX_HOME を読んだことの目印（codex-fake）
+  printf '[mcp_servers.codex-fake]\ncommand = "%s"\nargs = ["%s", "codex-fake"]\n' "$NODE" "$TMP/fake-mcp.mjs" \
+    >"$CXH/config.toml"
+  # 砂場で定義した MCP の名前（#3005。`projects mcp` の一覧の名前がこの外 = 本物の設定を読んだ）
+  {
+    for dir in "$CCD0" "$ACC_A" "$ACC_B"; do
+      jq -r '.mcpServers | keys[]' "$dir/.claude.json"
+    done
+    echo codex-fake
+  } | sort -u >"$TMP/sandbox-mcp-names.txt"
 
   export TAKO_DATA_DIR="$TMP/data"
   export TAKO_DISCOVERY_DIR="$TMP/disc"
@@ -207,6 +230,19 @@ master_account: acct-a
 YAML
   cli orchestrator projects add --key p1 --cwd "$P1" --description "#2912 の検証" >/dev/null 2>&1
   cli orchestrator projects mcp p1 add keepme >/dev/null 2>&1
+  # 一覧の名前は砂場で定義したものだけ（#3005）。外の名前があれば一覧はログへ出さない
+  local outside
+  cli orchestrator projects mcp p1 >"$TMP/projects-mcp-p1.out" 2>"$TMP/projects-mcp-p1.err"
+  outside="$(outside_sandbox_names <"$TMP/projects-mcp-p1.out")"
+  if [ "$outside" = 0 ]; then
+    sed 's/^/    /' "$TMP/projects-mcp-p1.out"
+  else
+    echo "    （一覧は出さない: 砂場の外の名前が ${outside} 件 = 本物の設定を読んだ）"
+  fi
+  check "$([ "$outside" = 0 ] && echo 1 || echo 0)" \
+    "[${arm}] projects mcp p1 の一覧の名前はすべて砂場の MCP（砂場の外 ${outside} 件。#3005）"
+  check "$(grep -q '^  codex の worker で止める（config.toml）: .*codex-fake' "$TMP/projects-mcp-p1.out" && echo 1 || echo 0)" \
+    "[${arm}] codex の一覧は砂場の CODEX_HOME の config.toml を読む（codex-fake を止める。#3005）"
 }
 
 # ペインに CARD-DONE（偽 API が tako_show_command の結果を受けた印）が出るまで待つ
@@ -334,7 +370,7 @@ run_arm() {
   [ "$arm" = legacy ] && ARM_ENV="TAKO_2912_LEGACY=1"
   setup_sandbox "$arm"
   # shellcheck disable=SC2086 # 空なら渡さない
-  launch_isolated_gui "$TMP/app.log" "HOME=$GHOME" "CLAUDE_CONFIG_DIR=$CCD0" \
+  launch_isolated_gui "$TMP/app.log" "HOME=$GHOME" "CLAUDE_CONFIG_DIR=$CCD0" "CODEX_HOME=$CXH" \
     "ANTHROPIC_BASE_URL=http://127.0.0.1:$API_PORT" "ANTHROPIC_API_KEY=$API_KEY" \
     "DISABLE_AUTOUPDATER=1" "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1" \
     "MCP_LOG=$TMP/mcp.log" "TAKO_PERSIST=0" "SHELL=/bin/zsh" "ISOLATED_GUI_NONE=1" \
