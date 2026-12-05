@@ -7706,6 +7706,22 @@ impl TakoApp {
                         })
                         .await;
                 }
+                // ② background: tmux が pane-died を捨てて死んだまま残った器を閉じる（#2985）。
+                // 死んだペインは上の取り込みの器の一覧（`list-panes -a`）に相乗りして覚えているので、
+                // ここで確かめるのは錠 1 回だけ。子プロセス（tmux 1 本）は回収が要る器があるときだけ
+                {
+                    let socket = tako_core::tmux_backend::socket_name();
+                    if tako_core::tmux_backend::missed_pane_died_pending(&socket) {
+                        cx.background_executor()
+                            .spawn(async move {
+                                tako_core::tmux_backend::reap_missed_pane_died(
+                                    &socket,
+                                    tako_control::diag::persist_log,
+                                );
+                            })
+                            .await;
+                    }
+                }
                 // 全体上限の強制は低頻度（約 60 秒ごと）で十分
                 pane_log_tick = pane_log_tick.wrapping_add(1);
                 if pane_log_tick % 30 == 1 {

@@ -1068,18 +1068,47 @@ pub fn pane_log_probe_batch(
     socket: Option<&str>,
 ) -> std::collections::HashMap<String, PaneLogProbe> {
     match run_tmux(socket, &PANE_LOG_PROBE_BATCH_ARGS) {
-        Ok(text) => parse_pane_log_probe_batch(text.lines()),
+        Ok(text) => {
+            // #2985: 同じ一覧で死んだペインを覚える（取りこぼしの回収への相乗り）
+            crate::tmux_backend::note_dead_panes(socket, parse_dead_panes(text.lines()));
+            parse_pane_log_probe_batch(text.lines())
+        }
         Err(_) => std::collections::HashMap::new(),
     }
 }
 
-/// [`pane_log_probe_batch`] の argv（[`pane_log_probe_and_capture`] の先頭にも同じものを置く）
+/// [`pane_log_probe_batch`] の argv（[`pane_log_probe_and_capture`] の先頭にも同じものを置く）。
+///
+/// 7〜9 欄目（`#{pane_id}` / `#{pane_dead}` / `#{pane_dead_time}`）は、器の後始末の取りこぼし
+/// （tmux が `pane-died` を捨てて死んだまま残る器。#2985）を拾う回収のための相乗り
+/// （[`parse_dead_panes`] → `tmux_backend::note_dead_panes`）。器の一覧は出力の無い器にも
+/// 30 秒ごとの保険で走るので、回収のために子プロセスを増やさない
 const PANE_LOG_PROBE_BATCH_ARGS: [&str; 4] = [
     "list-panes",
     "-a",
     "-F",
-    "#{session_name}\t#{pane_active}\t#{history_size}\t#{history_limit}\t#{history_bytes}\t#{alternate_on}",
+    "#{session_name}\t#{pane_active}\t#{history_size}\t#{history_limit}\t#{history_bytes}\t#{alternate_on}\t#{pane_id}\t#{pane_dead}\t#{pane_dead_time}",
 ];
+
+/// [`PANE_LOG_PROBE_BATCH_ARGS`] の出力から死んだペインを拾う（純関数。#2985）。
+/// 欄が足りない行（古い書式・器が混ぜた警告）・ID の形でない行は読まない
+fn parse_dead_panes<'a>(
+    lines: impl Iterator<Item = &'a str>,
+) -> Vec<crate::tmux_backend::DeadPane> {
+    lines
+        .filter_map(|line| {
+            let f: Vec<&str> = line.trim_end_matches('\r').split('\t').collect();
+            if f.len() < 9 || f[7] != "1" || !f[6].starts_with('%') {
+                return None;
+            }
+            Some(crate::tmux_backend::DeadPane {
+                session: f[0].to_string(),
+                pane_id: f[6].to_string(),
+                dead_time: f[8].trim().parse().ok(),
+            })
+        })
+        .collect()
+}
 
 /// [`PANE_LOG_PROBE_BATCH_ARGS`] の出力のパース（純関数）
 fn parse_pane_log_probe_batch<'a>(
@@ -1129,6 +1158,12 @@ pub fn pane_log_probe_and_capture(
     let args = pane_log_probe_and_capture_args(&marker, captures);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let text = run_tmux(socket, &arg_refs)?;
+    // #2985: 先頭の器の一覧（区切りの前）で死んだペインを覚える（取りこぼしの回収への相乗り）
+    let first = format!("{marker}-0");
+    crate::tmux_backend::note_dead_panes(
+        socket,
+        parse_dead_panes(text.lines().take_while(|l| *l != first)),
+    );
     parse_pane_log_probe_and_capture(&text, &marker, captures.len())
 }
 
@@ -1935,6 +1970,44 @@ mod tests {
         let b = &map["sess-b"];
         assert_eq!(b.history, 0);
         assert!(b.alternate);
+    }
+
+    /// #2985: 器の一覧に相乗りした 7〜9 欄目から死んだペインだけを拾い、probe の読みは変えない
+    #[test]
+    fn probe_batchの相乗りの欄から死んだペインを拾う() {
+        // 3.6b の実測の形（生きているペインの #{pane_dead_time} は空）
+        let output = "keep\t1\t0\t2000\t0\t0\t%0\t0\t\n\
+                      tako-m2\t1\t0\t2000\t1300\t0\t%1\t1\t1796478290\n\
+                      tako-old\t1\t0\t2000\t0\t0\t%2\t1\t\n\
+                      tako-short\t1\t0\t2000\t0\t0\n\
+                      tako-bad\t1\t0\t2000\t0\t0\tx\t1\t5\r\n";
+        let dead = parse_dead_panes(output.lines());
+        assert_eq!(
+            dead,
+            vec![
+                crate::tmux_backend::DeadPane {
+                    session: "tako-m2".into(),
+                    pane_id: "%1".into(),
+                    dead_time: Some(1796478290),
+                },
+                // pane_dead_time を出さない tmux（tako が初めて見た時刻から数える）
+                crate::tmux_backend::DeadPane {
+                    session: "tako-old".into(),
+                    pane_id: "%2".into(),
+                    dead_time: None,
+                },
+            ],
+            "欄が足りない行・ID の形でない行は読まない"
+        );
+        let probes = parse_pane_log_probe_batch(output.lines());
+        assert_eq!(
+            probes["tako-m2"].bytes, 1300,
+            "probe の読みは相乗りの欄に影響されない"
+        );
+        assert!(!probes["keep"].alternate);
+        assert!(
+            PANE_LOG_PROBE_BATCH_ARGS[3].ends_with("\t#{pane_id}\t#{pane_dead}\t#{pane_dead_time}")
+        );
     }
 
     #[test]
