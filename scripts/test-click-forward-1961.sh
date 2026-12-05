@@ -38,6 +38,8 @@ export TAKO_ISOLATED=1
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$REPO_ROOT/scripts/lib/queue.sh" # run_heavy = 重い処理を順番待ちへ（#1994）
+# shellcheck source=lib/fake-messages-api.sh
+. "$REPO_ROOT/scripts/lib/fake-messages-api.sh" # fake_api_card_shape_ok = カードの判定の前提（#2986）
 ONLY="${ONLY:-}"
 PASS=0
 FAIL=0
@@ -224,8 +226,10 @@ if want claude; then
       finish "$arm" direct click-forward-claude
     done
     grep -c '"summarize":true' "$FAKE_LOG" | sed 's/^/      | 要約の要求（compact）: /'
-    grep -c '"tool":"' "$FAKE_LOG" | sed 's/^/      | AI のツール呼び出し（tako_show_command）: /'
+    grep -c '"tool":"[^"]*tako_show_command"' "$FAKE_LOG" | sed 's/^/      | AI のツール呼び出し（tako_show_command）: /'
     grep -c '"path"' "$FAKE_LOG" | sed 's/^/      | 偽 API への要求: /'
+    # 節のカード（④ の前提）が出ないとき、偽 API の読み違い（claude の形の変化）かを名指す（#2986）
+    if msg="$(fake_api_card_shape_ok "$FAKE_LOG")"; then pass "$msg"; else fail "$msg"; fi
   fi
 fi
 
