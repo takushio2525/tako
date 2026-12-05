@@ -807,8 +807,9 @@ tako preview-copy-code
 tako preview-copy-code 2
 
 # ファイルが書き換わったら自動で反映（既定 ON）
-tako preview-reload          # 現在値
+tako preview-reload          # 現在値と、見張れていないファイル（unwatched）と理由
 tako preview-reload off
+tako preview-reload on       # ON のままでも見張り直す（消えたフォルダが戻ったとき）
 
 # デコード済み画像キャッシュの上限（既定 512 MiB、256〜8192）。上限は天井で、
 # 実際に効かせる上限は見えているプレビューの量から決まる。裏のタブ・退避中の

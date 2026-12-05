@@ -28679,9 +28679,19 @@ impl PreviewHost for TakoApp {
         }
         // OS 監視の初期化に失敗したプロセスで ON を報告しない。
         let effective = enabled && self.preview_file_watcher.is_some();
-        if self.preview_reload.set_enabled(effective) {
+        // #3016: 既に ON でも `on` は同期し直す（無かった親が戻った dir をその場で付け直す口）
+        let resync = effective && !crate::preview_watch::issue3016_legacy();
+        if self.preview_reload.set_enabled(effective) || resync {
             self.sync_preview_watches();
         }
+    }
+
+    fn preview_watch_status(&self) -> tako_core::PreviewWatchStatus {
+        // OFF のあいだは監視していないので空（同期が空の集合を渡している）
+        self.preview_file_watcher
+            .as_ref()
+            .map(preview_watch::PreviewFileWatcher::status)
+            .unwrap_or_default()
     }
 
     fn preview_cache_stats(&self) -> tako_core::PreviewCacheStats {
