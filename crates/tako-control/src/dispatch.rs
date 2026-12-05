@@ -30512,7 +30512,14 @@ fn launch_master_for_response(
                 .filter(|n| n.is_manual())
                 .map(|n| n.title.clone()),
             focus: Some(false),
-            cwd: plan.cwd.as_ref().map(|p| p.display().to_string()),
+            // 新しいタブを開くフォルダは CLI の `tako master --tab` と同じ 1 実装（#2989。
+            // 呼び出し元のフォルダは無いので、cwd の無いプロファイルはアプリの既定）
+            cwd: crate::orchestrator::master_launch::new_tab_cwd(
+                crate::orchestrator::ProfileKind::Master,
+                plan.cwd.as_deref(),
+                None,
+            )
+            .map(|p| p.display().to_string()),
         },
         PaneOrigin::User,
     ) {
@@ -59520,6 +59527,98 @@ tako | pane 2 [ compact ]       [-]
         let value = user_task_respond_finish(delivered).unwrap();
         assert_eq!(value["delivery"]["state"], "launched");
         assert_eq!(value["delivery"]["pane"], pane.as_u64());
+    }
+
+    /// #2989: 返答の配送で立てる master の新しいタブは、CLI の `tako master --tab` と同じ 1 実装
+    /// （`master_launch::new_tab_cwd`）を通ってプロファイルの cwd で開く（修正前から開いていた経路。
+    /// 1 実装へ寄せても変わらないことを見る）。cwd の無いプロファイルはアプリの既定（cwd なし）
+    #[test]
+    fn issue2989_返答の配送で立てるmasterはプロファイルのcwdで開く() {
+        // env を書き換えるので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(issue2989_返答の配送で立てるmasterはプロファイルのcwdで開く)
+        {
+            return;
+        }
+        let work = tako_core::test_residue::ScratchDir::new("t2989-work");
+        let canonical =
+            tako_core::platform::path::canonicalize(work.path()).expect("作業フォルダの実体");
+        for (tag, cwd, expected) in [
+            (
+                "t2989-cwd",
+                Some(work.path().to_path_buf()),
+                Some(canonical),
+            ),
+            ("t2989-nocwd", None, None),
+        ] {
+            let (dir, _guard) = t1479_env(tag);
+            let path = dir.path().join("user-tasks.yaml");
+            let (mut host, master, id) = t2086_master_task();
+            t2182_set_master_role(&mut host, master, None);
+            let mut p = t1479_params("respond", Some(&id));
+            p.decision = Some("approve".into());
+            p.comment = Some("プロファイルの cwd で起こす".into());
+            p.via = Some("pwa".into());
+            let stored = respond_store_at(path.clone(), &p, PaneOrigin::Cli).unwrap();
+            let UserTaskRespondStep::Launch(job) = user_task_respond_deliver(&mut host, stored)
+            else {
+                panic!("{tag}: master が居ないのに運び終えた");
+            };
+            let mut plan = t2182_plan(&job.profile);
+            plan.cwd = cwd;
+            let landing = UserTaskLaunchLanding {
+                plan: Ok(plan),
+                job: *job,
+            };
+            let (delivered, _) = user_task_launch_land(&mut host, landing);
+            let pane = delivered.delivery.pane.expect("起こしたペイン");
+            assert_eq!(
+                host.attached_options.get(&pane).map(|o| o.cwd.clone()),
+                Some(expected),
+                "{tag}: 新しいタブのフォルダがプロファイルの cwd と違う"
+            );
+            let value = user_task_respond_finish(delivered).unwrap();
+            assert_eq!(value["delivery"]["state"], "launched", "{tag}");
+        }
+    }
+
+    /// #2989: スマホの「+ master」（#1078 / #1449）は、PWA が一覧（`profile_to_json`）の `cwd` を
+    /// `POST /api/tabs` へ渡してタブを作り、そのタブへ master を流す。その値が CLI・返答の配送の
+    /// 1 実装（`resolve_cwd_typed` → `master_launch::new_tab_cwd`）と同じであることを見る
+    /// （`~/` の展開を含む。無いフォルダは `TabNew` が断るのでタブも master も立たない）
+    #[test]
+    fn issue2989_スマホが渡すcwdは新しいタブの1実装と同じ値() {
+        use crate::orchestrator::ProfileKind;
+        let work = tako_core::test_residue::ScratchDir::new("t2989-phone");
+        for raw in [work.path().display().to_string(), "~/".to_string()] {
+            let mut profile = ProfileKind::Master.default_profile();
+            profile.cwd = Some(raw.clone());
+            let listed = profile_to_json(ProfileKind::Master, "t2989", &profile);
+            let resolved = profile.resolve_cwd_typed().expect("在るフォルダ");
+            let opened = crate::orchestrator::master_launch::new_tab_cwd(
+                ProfileKind::Master,
+                resolved.as_deref(),
+                None,
+            )
+            .map(|p| p.display().to_string());
+            assert!(
+                opened.is_some(),
+                "{raw}: cwd のあるプロファイルで開く先が無い"
+            );
+            assert_eq!(
+                listed["cwd"].as_str(),
+                opened.as_deref(),
+                "{raw}: スマホが渡す cwd と CLI / 返答の配送が開く cwd がずれた"
+            );
+        }
+        // cwd の無いプロファイル: 一覧に cwd が無い（PWA は cwd なしでタブを作る）= アプリの既定
+        let profile = ProfileKind::Master.default_profile();
+        assert!(profile.cwd.is_none());
+        let listed = profile_to_json(ProfileKind::Master, "t2989", &profile);
+        assert!(listed.get("cwd").is_none(), "{listed}");
+        assert_eq!(
+            crate::orchestrator::master_launch::new_tab_cwd(ProfileKind::Master, None, None),
+            None
+        );
     }
 
     /// もう一巡を出せない直の呼び手（`finish_offload`）は、起票 master が居なくても組み立てを

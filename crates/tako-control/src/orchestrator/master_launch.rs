@@ -814,4 +814,47 @@ mod tests {
             "{p}"
         );
     }
+
+    /// #2989: 新しいタブを開くフォルダの表。プロファイルの cwd があれば master も solo もそこ。
+    /// cwd が無いとき master はアプリの既定（`None`）、solo は立てたフォルダ（#2127 のタブ名の元）
+    #[test]
+    fn issue2989_新しいタブのcwdはmasterもsoloもプロファイルのcwd() {
+        let profile = Path::new("/p/profile-cwd");
+        let work = Path::new("/w/caller");
+        for kind in [M, S] {
+            assert_eq!(
+                new_tab_cwd(kind, Some(profile), Some(work)).as_deref(),
+                Some(profile),
+                "{kind:?}: プロファイルの cwd より立てたフォルダを優先した"
+            );
+            assert_eq!(
+                new_tab_cwd(kind, Some(profile), None).as_deref(),
+                Some(profile),
+                "{kind:?}: 呼び出し元の無い経路でプロファイルの cwd を落とした"
+            );
+            assert_eq!(new_tab_cwd(kind, None, None), None, "{kind:?}");
+        }
+        // cwd の無いプロファイル: master はアプリの既定のまま（#2989 の Issue の指定）、
+        // solo は立てたフォルダ（タブ名を付けたフォルダで開く = #2127）
+        assert_eq!(new_tab_cwd(M, None, Some(work)), None);
+        assert_eq!(new_tab_cwd(S, None, Some(work)).as_deref(), Some(work));
+    }
+
+    /// #2989 の A/B の門は `TAKO_2989_LEGACY` の空・`0` を立てない（他の A/B と同じ読み）
+    #[test]
+    fn issue2989_legacyの門は空と0を立てない() {
+        // env を書き換えるので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(issue2989_legacyの門は空と0を立てない) {
+            return;
+        }
+        for (value, expected) in [(None, false), (Some(""), false), (Some("0"), false)] {
+            match value {
+                None => std::env::remove_var("TAKO_2989_LEGACY"),
+                Some(v) => std::env::set_var("TAKO_2989_LEGACY", v),
+            }
+            assert_eq!(legacy_master_new_tab_cwd(), expected, "{value:?}");
+        }
+        std::env::set_var("TAKO_2989_LEGACY", "1");
+        assert!(legacy_master_new_tab_cwd());
+    }
 }
