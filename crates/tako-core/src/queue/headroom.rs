@@ -342,7 +342,7 @@ mod tests {
         );
         assert_eq!(warn, Some(WaitReason::PressureWarn));
         // swap は警戒線を超えて増えているときだけ（#3015）。高止まりで平らなら助言しない
-        let growing = Some(MachineView {
+        let growing = MachineView {
             swap_used_mb: Some(limits.swap_guard_mb),
             swap_growth: Some(SwapGrowth {
                 grew_mb: DEFAULT_SWAP_GROWTH_MB,
@@ -350,9 +350,9 @@ mod tests {
                 observed_s: 120,
             }),
             ..machine(30 * GIB_MB, Pressure::Normal).unwrap()
-        });
+        };
         assert_eq!(
-            next_launch(growing, limits, &[], AGENT_ESTIMATE_MB).map(|r| r.code()),
+            next_launch(Some(growing), limits, &[], AGENT_ESTIMATE_MB).map(|r| r.code()),
             Some("swap_growth")
         );
         let flat = Some(MachineView {
@@ -361,7 +361,7 @@ mod tests {
                 span_s: 0,
                 observed_s: 120,
             }),
-            ..growing.unwrap()
+            ..growing
         });
         assert_eq!(next_launch(flat, limits, &[], AGENT_ESTIMATE_MB), None);
         // A/B（`TAKO_3015_LEGACY=1` = 量だけ）なら平らでも待つ = 修正前と同じ
