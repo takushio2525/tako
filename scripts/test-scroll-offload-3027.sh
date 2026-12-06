@@ -594,10 +594,11 @@ run_phase() {
       ;;
     pre)
       expect=blocked
-      TAKO_BIN="$PRE_DIR/target/debug/tako"
-      APP_BIN="$PRE_DIR/target/debug/tako-app"
+      # 置き場の相対パスはヘルパの 1 か所（ISOLATED_GUI_*_REL）を通す（#1490）
+      TAKO_BIN="$PRE_DIR/$ISOLATED_GUI_CLI_REL"
+      APP_BIN="$PRE_DIR/$ISOLATED_GUI_APP_REL"
       if [ ! -x "$TAKO_BIN" ] || [ ! -x "$APP_BIN" ]; then
-        unmeasured "pre: 修正前のバイナリが無い（$PRE_DIR/target/debug）"
+        unmeasured "pre: 修正前のバイナリが無い（${TAKO_BIN} / ${APP_BIN}。PRE_DIR の木で先に cargo build -p tako-cli -p tako-app）"
         return 0
       fi
       ;;
