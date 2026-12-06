@@ -32739,8 +32739,7 @@ mod tests {
         /// #3026: 書き戻しの状態（GUI の `preview_remote_push` の代役 = `preview_remote_state` の `state` ほか）
         remote_push_states: std::collections::HashMap<u64, Value>,
         /// #3026: 同期の押し出し（`save_preview`）が当てる結果（ssh / sftp の代わり。`None` は書けた）
-        remote_push_canned:
-            Option<Result<tako_core::remote_fs::SaveReport, tako_core::remote_fs::RemoteError>>,
+        remote_push_canned: Option<Issue3026PushResult>,
         /// #1681: `show_lsp_hover` が出したカード（ペイン・位置・本文）。GUI の `LspHoverUi::card` の代役
         hover_cards: Vec<(u64, tako_core::lsp::completion::At, String)>,
         collapsed: std::collections::HashSet<u64>,
@@ -67678,6 +67677,17 @@ tako | pane 2 [ compact ]       [-]
 
     // --- #3026: SSH 先のプレビューの保存の段 ----------------------------------------------
 
+    /// 押し出しの結果（ssh / sftp の代わりに当てる）
+    type Issue3026PushResult =
+        Result<tako_core::remote_fs::SaveReport, tako_core::remote_fs::RemoteError>;
+
+    /// 段を通した結果（応答・押し出した本文の列・押し出しの最中の書き戻しの状態）
+    type Issue3026Staged = (
+        Result<Value, DispatchError>,
+        Vec<Vec<u8>>,
+        Vec<Option<Value>>,
+    );
+
     /// #3026 の見本: 実在するファイルを開いた SSH 先のプレビュー（編集中・未保存）。置き場はスコープで消える
     fn issue3026_host(tag: &str) -> (MockHost, PaneId, tako_core::test_residue::ScratchDir) {
         let dir = tako_core::test_residue::ScratchDir::new(&format!("dispatch-3026-{tag}"));
@@ -67744,13 +67754,9 @@ tako | pane 2 [ compact ]       [-]
     fn issue3026_staged(
         host: &mut MockHost,
         request: Request,
-        result: Result<tako_core::remote_fs::SaveReport, tako_core::remote_fs::RemoteError>,
+        result: Issue3026PushResult,
         mut between: impl FnMut(&mut MockHost, PaneId),
-    ) -> (
-        Result<Value, DispatchError>,
-        Vec<Vec<u8>>,
-        Vec<Option<Value>>,
-    ) {
+    ) -> Issue3026Staged {
         let job = match prepare_offload(host, &request) {
             Some(Ok(job)) => job,
             Some(Err(e)) => panic!("準備が断った: {e}"),
