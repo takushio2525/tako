@@ -7396,6 +7396,13 @@ pub enum OffloadJob {
     /// スマホの一覧（#1984）。`claude agents --json`（上限 15 秒）と器の `list-panes` を
     /// UI スレッドで待たない（workspace に触らないのでそのまま background から応答する）
     RemoteAgents,
+    /// 会話ログの末尾（`tako_remote_messages`。#3032）。会話ファイル（claude の transcript `.jsonl`）を先頭から全行読み、
+    /// 全行を JSON として解析してから末尾 `tail` 件を残すので（100 MB で `dispatch:RemoteMessages` 1617ms）、UI スレッドで
+    /// 読まない。写すのは要求の値だけ（workspace に触らないので background から応答する）
+    RemoteMessages {
+        session_id: String,
+        tail: Option<usize>,
+    },
     /// リモートの daemon の起動（#1555。host が渡した [`crate::host::RemoteStartJob`]）。
     /// 子の起動情報を最長 30 秒待ち、子は起動の途中で GUI の IPC へ probe を送るので、UI スレッドで
     /// 待つと子の読み取りの上限（10 秒）まで互いに待ち合う。workspace に触らないので background から応答する
@@ -8569,6 +8576,14 @@ pub fn prepare_offload(
         Request::RemoteAgents if !tako_core::probe::issue1984_legacy() => {
             Some(Ok(OffloadJob::RemoteAgents))
         }
+        // #3032: 会話ファイルの全行の読みと解析を UI スレッドで行わない（写すのは要求の値だけ = 所在の走査もしない）。
+        // A/B の `TAKO_3032_LEGACY=1` は修正前と同じ `None` = UI スレッドの同期の腕で読む
+        Request::RemoteMessages { session_id, tail } if !remote_messages_offload_legacy() => {
+            Some(Ok(OffloadJob::RemoteMessages {
+                session_id: session_id.clone(),
+                tail: *tail,
+            }))
+        }
         // #1555: daemon の起動を UI スレッドで待たない（子が起動の途中で GUI の IPC へ probe を送るので、
         // 待つと子の読み取りの上限 10 秒まで互いに待ち合う）。仕事を渡さない host（テスト等）と
         // A/B の `TAKO_1555_LEGACY=1` は同期の腕（`host.remote_start()`）
@@ -9280,6 +9295,29 @@ fn remote_scrollback_reply(session: &str, lines: Option<u32>) -> Result<Value, D
     Ok(json!({ "lines": result }))
 }
 
+/// #3032 の A/B の env（`1` = 修正前と同じく、MCP `tako_remote_messages` の会話ファイルの読みと全行の解析を
+/// UI スレッドの同期の腕で行う）
+pub const REMOTE_MESSAGES_OFFLOAD_LEGACY_ENV: &str = "TAKO_3032_LEGACY";
+
+/// #3032 の腕を background へ出さず、修正前と同じく UI スレッドで読むか（**門はここ 1 か所**）。
+/// 要求のたびに読む（テストが `run_alone!` の子で切り替えられるよう、値を覚えない）
+pub fn remote_messages_offload_legacy() -> bool {
+    matches!(
+        std::env::var(REMOTE_MESSAGES_OFFLOAD_LEGACY_ENV)
+            .ok()
+            .as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// `tako_remote_messages` の応答（同期の腕と background の腕 = [`OffloadJob::RemoteMessages`] が通る 1 実装。#3032）。
+/// 会話ファイルを先頭から全行読んで解析する（会話が長いほど遅い）ので、GUI では background の段で呼ぶ。
+/// 断りは表示言語で文にする（#2365。言語は全体の設定なので、どのスレッドで組んでも同じ文）
+fn remote_messages_reply(session_id: &str, tail: Option<usize>) -> Result<Value, DispatchError> {
+    crate::transcript::read_messages_typed(session_id, tail.unwrap_or(30))
+        .map_err(crate::RemoteRefusal::operation)
+}
+
 /// スリープ防止の OS への操作のうち外部プロセスを待つもの（#2961。`tako_sleep_guard` の action）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SleepGuardOs {
@@ -9619,6 +9657,10 @@ impl OffloadJob {
             OffloadJob::RunResolve { ctx } => finish_run_resolve(&ctx),
             OffloadJob::RunConfigSketch(job) => job.run(),
             OffloadJob::RemoteAgents => remote_agents_reply(),
+            // #3032: 同期の腕（`Request::RemoteMessages`）と同じ関数
+            OffloadJob::RemoteMessages { session_id, tail } => {
+                remote_messages_reply(&session_id, tail)
+            }
             // #1555: 同期の腕（`host.remote_start().map_err(DispatchError::Operation)`）と同じ応答
             OffloadJob::RemoteStart(job) => job().map_err(DispatchError::Operation),
             // #2630: 同期の腕（`Request::RemoteStop` / `Request::RemoteStatus`）と同じ応答
@@ -14341,10 +14383,9 @@ fn dispatch_inner(
         // IPC / MCP 経由は prepare_offload が background へ出す（#1984）
         Request::RemoteAgents => remote_agents_reply(),
 
-        Request::RemoteMessages { session_id, tail } => {
-            crate::transcript::read_messages_typed(&session_id, tail.unwrap_or(30))
-                .map_err(crate::RemoteRefusal::operation)
-        }
+        // #3032: IPC / MCP は `prepare_offload` が background へ出す（`OffloadJob::RemoteMessages`）。ここへ来るのは
+        // `TAKO_OFFLOAD=0`・A/B の `TAKO_3032_LEGACY=1`・直呼び
+        Request::RemoteMessages { session_id, tail } => remote_messages_reply(&session_id, tail),
 
         // ペアリング済み端末の管理（#283 / #1452）。
         //
@@ -63545,6 +63586,204 @@ tako | pane 2 [ compact ]       [-]
             }
             _ => panic!("器のセッション名の採取がジョブにならない"),
         }
+    }
+
+    /// #3032: 会話ログの末尾（`RemoteMessages`）は準備で background のジョブになり（写すのは要求の値だけ）、
+    /// UI スレッドへの続きを作らずに同期の腕と同じ応答を返す。tail の数通り・省略・0・無い会話・空・
+    /// 壊れた行だけ・不正な ID を、日英の表示で比べる。同じ会話を 2 本同時に読んでも同じ応答
+    #[test]
+    fn issue3032_remote_messagesはbackgroundから同じ応答を返す() {
+        if tako_core::run_alone!(issue3032_remote_messagesはbackgroundから同じ応答を返す)
+        {
+            return;
+        }
+        const SID: &str = "30320000-0000-4000-8000-000000000001";
+        const EMPTY: &str = "30320000-0000-4000-8000-0000000000e0";
+        const BROKEN: &str = "30320000-0000-4000-8000-0000000000b0";
+        const MISSING: &str = "30320000-0000-4000-8000-00000000dead";
+        let scratch = tako_core::test_residue::ScratchDir::new("remote-messages-3032");
+        let home = scratch.path().join("home");
+        let proj = home
+            .join(".claude")
+            .join("projects")
+            .join("-fictional-3032");
+        std::fs::create_dir_all(&proj).unwrap();
+        // 会話の所在は一時 HOME の既定の設定 dir だけを見る（本物の設定 dir を探さない）
+        std::env::remove_var(crate::orchestrator::CLAUDE_CONFIG_DIR_ENV);
+        let _home = crate::test_home::HomeGuard::set(&home);
+        // 架空の会話: 正規化の分岐（同じ requestId の統合・通知の集約・キュー・サイドチェーン・壊れた行・
+        // 書きかけの最後の行）を並べる
+        let mut lines: Vec<String> = Vec::new();
+        for i in 0..40 {
+            lines.push(
+                json!({"type": "user", "timestamp": format!("2026-12-06T00:00:{:02}Z", i % 60),
+                    "message": {"content": format!("架空の発話 {i}")}})
+                .to_string(),
+            );
+            lines.push(
+                json!({"type": "assistant", "requestId": format!("r{i}"),
+                    "message": {"content": [{"type": "text", "text": format!("架空の応答 {i}")}]}})
+                .to_string(),
+            );
+        }
+        lines.extend(
+            [
+                json!({"type": "assistant", "requestId": "rm", "message": {"content": [{"type": "text", "text": "統合の前半"}]}}),
+                json!({"type": "assistant", "requestId": "rm", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "/tmp/fictional.txt"}}]}}),
+                json!({"type": "user", "message": {"content": "<task-notification>架空の通知 a</task-notification>"}}),
+                json!({"type": "user", "message": {"content": "<task-notification>架空の通知 b</task-notification>"}}),
+                json!({"type": "queue-operation", "operation": "enqueue", "content": "キューの発話"}),
+                json!({"type": "queue-operation", "operation": "dequeue"}),
+                json!({"type": "user", "message": {"content": "キューの発話"}}),
+                json!({"type": "user", "isSidechain": true, "message": {"content": "サイドチェーン"}}),
+            ]
+            .iter()
+            .map(Value::to_string),
+        );
+        lines.push(r#"{"type":"user","message":"#.into());
+        let mut body = lines.join("\n");
+        body.push_str("\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"書きかけ");
+        std::fs::write(proj.join(format!("{SID}.jsonl")), body).unwrap();
+        std::fs::write(proj.join(format!("{EMPTY}.jsonl")), "").unwrap();
+        std::fs::write(
+            proj.join(format!("{BROKEN}.jsonl")),
+            "{\"type\":\"user\",\"message\":\nこれは JSON ではない\n{\"type\":\"assistant\"",
+        )
+        .unwrap();
+
+        let cases: Vec<(&str, Option<usize>)> = vec![
+            (SID, None),
+            (SID, Some(0)),
+            (SID, Some(1)),
+            (SID, Some(3)),
+            (SID, Some(30)),
+            (SID, Some(1000)),
+            (EMPTY, Some(30)),
+            (BROKEN, Some(30)),
+            (MISSING, Some(30)),
+            ("not/a-session", Some(30)),
+            ("", None),
+        ];
+        let mut host = MockHost::new();
+        for lang in [tako_core::i18n::Lang::Ja, tako_core::i18n::Lang::En] {
+            tako_core::i18n::set_lang(lang);
+            for (sid, tail) in &cases {
+                let request = Request::RemoteMessages {
+                    session_id: (*sid).into(),
+                    tail: *tail,
+                };
+                let job = match prepare_offload(&mut host, &request) {
+                    Some(Ok(job)) => job,
+                    Some(Err(e)) => panic!("{request:?} の準備が断った（準備では読まない）: {e:?}"),
+                    None => panic!("{request:?} を UI スレッドの同期の腕で読んでいる（#3032）"),
+                };
+                match &job {
+                    OffloadJob::RemoteMessages {
+                        session_id,
+                        tail: job_tail,
+                    } => {
+                        assert_eq!(session_id, sid, "要求の値をそのまま写す");
+                        assert_eq!(job_tail, tail, "要求の値をそのまま写す");
+                    }
+                    _ => panic!("{request:?} が RemoteMessages のジョブにならない"),
+                }
+                let offloaded = match job.run_staged() {
+                    OffloadOutcome::Reply(reply) => reply,
+                    OffloadOutcome::OnUi(_) => {
+                        panic!("{request:?} の続きを UI スレッドへ戻している")
+                    }
+                };
+                let synced = dispatch(&mut host, request.clone(), PaneOrigin::Mcp);
+                assert_eq!(
+                    format!("{offloaded:?}"),
+                    format!("{synced:?}"),
+                    "{lang:?} {request:?}"
+                );
+                if let (Ok(a), Ok(b)) = (&offloaded, &synced) {
+                    assert_eq!(a.to_string(), b.to_string(), "{lang:?} {request:?}");
+                }
+            }
+        }
+        tako_core::i18n::set_lang(tako_core::i18n::Lang::Ja);
+        // 中身の確かめ（同値だけでは「両方とも空」を見逃す）
+        let reply = |sid: &str, tail: Option<usize>| {
+            let request = Request::RemoteMessages {
+                session_id: sid.into(),
+                tail,
+            };
+            match prepare_offload(&mut MockHost::new(), &request) {
+                Some(Ok(job)) => match job.run_staged() {
+                    OffloadOutcome::Reply(reply) => reply,
+                    OffloadOutcome::OnUi(_) => panic!("続きを UI スレッドへ戻している"),
+                },
+                _ => panic!("ジョブにならない"),
+            }
+        };
+        let messages = |v: &Value| v["messages"].as_array().map(Vec::len);
+        assert_eq!(messages(&reply(SID, Some(3)).unwrap()), Some(3));
+        // 省略は 30 件・0 は 1 件（`normalize_lines` の下限）
+        assert_eq!(messages(&reply(SID, None).unwrap()), Some(30));
+        assert_eq!(messages(&reply(SID, Some(0)).unwrap()), Some(1));
+        assert_eq!(messages(&reply(EMPTY, Some(30)).unwrap()), Some(0));
+        assert_eq!(messages(&reply(BROKEN, Some(30)).unwrap()), Some(0));
+        let last = reply(SID, Some(1)).unwrap();
+        assert_eq!(
+            last["messages"][0]["text"], "キューの発話",
+            "末尾はキューから届いた発話（サイドチェーン・壊れた行・書きかけは数えない）: {last}"
+        );
+        match reply(MISSING, Some(30)) {
+            Err(DispatchError::Operation(text)) => assert!(text.contains(MISSING), "{text}"),
+            other => panic!("無い会話を断らない: {other:?}"),
+        }
+        // 同じ会話を 2 本同時に読む（background の 2 本が並ぶ形）
+        let expected = format!("{:?}", reply(SID, Some(30)));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let request = Request::RemoteMessages {
+                        session_id: SID.into(),
+                        tail: Some(30),
+                    };
+                    match prepare_offload(&mut MockHost::new(), &request) {
+                        Some(Ok(job)) => match job.run_staged() {
+                            OffloadOutcome::Reply(reply) => format!("{reply:?}"),
+                            OffloadOutcome::OnUi(_) => panic!("続きを UI スレッドへ戻している"),
+                        },
+                        _ => panic!("ジョブにならない"),
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert_eq!(handle.join().expect("読みのスレッドが落ちない"), expected);
+        }
+    }
+
+    /// #3032 の A/B: `TAKO_3032_LEGACY=1` は修正前と同じく準備がジョブを作らない（UI スレッドの同期の腕で読む）
+    #[test]
+    fn issue3032_legacyは同期の腕で読む() {
+        if tako_core::run_alone!(issue3032_legacyは同期の腕で読む) {
+            return;
+        }
+        let mut host = MockHost::new();
+        // 読みに届かない ID（準備は値を写すだけなので、ここでは会話の置き場に触れない）
+        let request = Request::RemoteMessages {
+            session_id: "not/a-session".into(),
+            tail: None,
+        };
+        assert!(
+            matches!(
+                prepare_offload(&mut host, &request),
+                Some(Ok(OffloadJob::RemoteMessages { .. }))
+            ),
+            "既定は background のジョブ"
+        );
+        std::env::set_var(REMOTE_MESSAGES_OFFLOAD_LEGACY_ENV, "1");
+        assert!(
+            prepare_offload(&mut host, &request).is_none(),
+            "A/B は修正前と同じく同期の腕（UI スレッド）"
+        );
+        assert!(dispatch(&mut host, request, PaneOrigin::Mcp).is_err());
     }
 
     /// #2961: `OpenRemote` は ssh の実体（unix はログインシェル）を先取りしてから UI スレッドで dispatch する。
