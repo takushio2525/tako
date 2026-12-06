@@ -962,6 +962,76 @@ pub struct PreviewConflict {
     pub remote: bool,
 }
 
+/// SSH 先のファイルのプレビューの押し出し（#3026。[`PreviewHost::save_preview_place`] が UI スレッドで作る）。
+///
+/// 押し出す本文・宛先・順番札（[`tako_core::remote_fs::PushTicket`]）を**保存の UI の段で**写したもので、
+/// [`Self::run`] は UI スレッドの外で ssh / sftp を待つ。札の順 = 本文を写した順なので、同じファイルへ GUI の
+/// ⌘S・自動保存と CLI / MCP の保存が重なっても、最後に相手へ書かれるのは最後に写した本文になる
+#[derive(Debug)]
+pub struct RemotePreviewPush {
+    pub pane: PaneId,
+    pub remote: tako_core::remote_fs::RemoteRef,
+    /// 押し出す本文（編集バッファの写し。最大 8 MiB なので着地まで 1 つを共有する）
+    pub bytes: std::sync::Arc<Vec<u8>>,
+    /// 競合を承知で上書きする（`tako edit save --force` / MCP の `action=overwrite`。#1659 / #1833）
+    pub force: bool,
+    pub ticket: tako_core::remote_fs::PushTicket,
+}
+
+impl RemotePreviewPush {
+    /// 自分の番を待ってから書き戻す（**UI スレッドで呼ばない**。上限は `remote_fs` の各バッチ = #2973）
+    pub fn run(self) -> RemotePreviewPushed {
+        let Self {
+            pane,
+            remote,
+            bytes,
+            force,
+            ticket,
+        } = self;
+        let result = ticket.wait_turn().and_then(|()| {
+            tako_core::remote_fs::save_file(&remote.host, &remote.path, &bytes, force)
+        });
+        // 書き終えたらすぐ次の札の番にする（着地 = UI スレッドへの往復を後ろの書き戻しに待たせない）
+        drop(ticket);
+        RemotePreviewPushed {
+            pane,
+            remote,
+            bytes,
+            result,
+        }
+    }
+}
+
+/// 押し出しの結果（#3026。[`PreviewHost::land_preview_push`] が UI スレッドでペインへ反映する）
+#[derive(Debug)]
+pub struct RemotePreviewPushed {
+    pub pane: PaneId,
+    pub remote: tako_core::remote_fs::RemoteRef,
+    pub bytes: std::sync::Arc<Vec<u8>>,
+    pub result: Result<tako_core::remote_fs::SaveReport, tako_core::remote_fs::RemoteError>,
+}
+
+impl RemotePreviewPushed {
+    /// 失敗の文（GUI のヘッダ・`remote.error`・保存の断りと同じ 1 実装 = 要約 / 次の一手 / 詳細）
+    pub fn failure_message(error: &tako_core::remote_fs::RemoteError) -> String {
+        format!(
+            "{} / {} / {}",
+            error.summary(),
+            error.next_step(),
+            error.detail
+        )
+    }
+}
+
+/// 押し出しの着地の結末（#3026。[`PreviewHost::land_preview_push`]）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewPushLanding {
+    /// ペインへ反映した（同期の保存 = `save_preview` の後半と同じ結果。`Err` は失敗の文）
+    Applied(Result<(), String>),
+    /// 転送の間にペインが閉じられた・別のファイルへ差し替わった（ペインへは反映しない。失敗なら退避は済み）
+    Gone,
+}
+
 /// 整形（#1683）の材料（[`PreviewHost::preview_format_source`]）。**頼んだときの編集バッファ**の
 /// 全文と版で、答えはこの版にだけ当てる
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1288,6 +1358,31 @@ pub trait PreviewHost {
     /// （`TextBuffer::save_overwrite`）。成功すれば外部変更の競合は解ける
     fn save_preview(&mut self, _pane: PaneId, _force: bool) -> Result<(), String> {
         Err(crate::HostRefusal::DefaultPreviewEdit.into())
+    }
+    /// 保存の UI の段（#3026。CLI / MCP の保存と実行の前の保存が background の段を通るときの入口）。
+    ///
+    /// ローカルの写しへ保存し（[`Self::save_preview`] の前半と同じ口・同じ断り）、SSH 先のファイルなら押し出す
+    /// 本文と宛先を写して順番札を取った [`RemotePreviewPush`] を返す（**ssh / sftp は待たない**）。押し出しが
+    /// 要らない（ローカルのファイル・#966 の A/B）なら `None` = 保存はここで済んだ。
+    /// 既定は SSH 先のプレビューを持たない host（テストの host）= [`Self::save_preview`] のまま
+    fn save_preview_place(
+        &mut self,
+        pane: PaneId,
+        force: bool,
+    ) -> Result<Option<RemotePreviewPush>, String> {
+        self.save_preview(pane, force).map(|()| None)
+    }
+    /// 押し出しの着地（#3026。UI スレッド）。結果をペインへ反映する（同期の保存の後半と同じ = ヘッダの状態・
+    /// 競合の帯・失敗の退避）。転送の間にペインが閉じられた・別のファイルへ差し替わったら反映せず
+    /// [`PreviewPushLanding::Gone`]（失敗なら内容の退避だけは済ませる）
+    fn land_preview_push(&mut self, pushed: &RemotePreviewPushed) -> PreviewPushLanding {
+        PreviewPushLanding::Applied(
+            pushed
+                .result
+                .as_ref()
+                .map(|_| ())
+                .map_err(RemotePreviewPushed::failure_message),
+        )
     }
     /// 編集バッファをディスクの中身で読み直す（#1659。`TextBuffer::reload_from_disk`）。
     /// 成功すれば外部変更の競合は解ける。編集中の変更は undo 1 回で戻せる

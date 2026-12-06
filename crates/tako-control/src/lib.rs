@@ -174,10 +174,11 @@ pub use health_text::{ContainerLimitNote, HealthText};
 pub use host::{
     cleanup_tmux_servers_default, ChangelogDiffTarget, MirrorScrollLanded, MirrorScrollPrepared,
     MirrorScrollProbe, MirrorScrollQueryJob, OrphanCleanupPlan, PreviewConflict,
-    PreviewFormatSource, PreviewGotoSource, PreviewHost, PreviewLineTarget, RemoteHost,
-    RemoteStartJob, RemoteStatusJob, RemoteStopJob, SessionHost, SystemHost, TmuxCleanupJob,
-    TmuxHost, UiStateHost, UpdateApplied, UpdateApplyJob, UpdateApplyKind, UpdateHandOver,
-    UpdateQueryJob, VideoStatus, WebViewHost, WorkspaceHost,
+    PreviewFormatSource, PreviewGotoSource, PreviewHost, PreviewLineTarget, PreviewPushLanding,
+    RemoteHost, RemotePreviewPush, RemotePreviewPushed, RemoteStartJob, RemoteStatusJob,
+    RemoteStopJob, SessionHost, SystemHost, TmuxCleanupJob, TmuxHost, UiStateHost, UpdateApplied,
+    UpdateApplyJob, UpdateApplyKind, UpdateHandOver, UpdateQueryJob, VideoStatus, WebViewHost,
+    WorkspaceHost,
 };
 pub use host_refusal::{HostRefusal, VideoRefusal};
 pub use ipc::{IncomingRequest, IpcServer};
