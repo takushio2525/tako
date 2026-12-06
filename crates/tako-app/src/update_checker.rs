@@ -779,7 +779,7 @@ impl UpdateProbeTimeout {
             ) => format!(
                 "`{command}` が {waited_secs} 秒以内に応答しなかったので打ち切りました。配布系統は zip として答え、\
                  brew の台帳との食い違い（broken-brew）は確かめていません。`brew doctor` で brew を確かめてから \
-                 `tako update status` をもう一度実行してください"
+                 `tako update` をもう一度実行してください"
             ),
             (
                 Self::Brew {
@@ -790,7 +790,7 @@ impl UpdateProbeTimeout {
             ) => format!(
                 "`{command}` did not answer within {waited_secs} s and was stopped. The install method is reported \
                  as zip and the brew cask record (broken-brew) was not checked. Check brew with `brew doctor`, \
-                 then run `tako update status` again"
+                 then run `tako update` again"
             ),
             (
                 Self::Gh {
