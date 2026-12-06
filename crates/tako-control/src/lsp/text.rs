@@ -110,6 +110,18 @@ pub const FETCH_NETWORK_REASON: Note = Note::new(
     "Could not download {item} ({detail})",
 );
 
+/// 配布元へ上限の秒数のうちに接続できなかった。`{item}` / `{secs}`（#3033）
+pub const FETCH_CONNECT_TIMED_OUT_REASON: Note = Note::new(
+    "{item} の配布元へ {secs} 秒以内に接続できなかったので打ち切った",
+    "Could not connect to the server for {item} within {secs} s, so the download was stopped",
+);
+
+/// 受け取りが無通信の上限を超えて途絶えた。`{item}` / `{secs}`（#3033。届き続けている間は時間で切らない）
+pub const FETCH_STALLED_REASON: Note = Note::new(
+    "{item} の受け取りが {secs} 秒のあいだ途絶えたので打ち切った（途中の物は使わない）",
+    "No data arrived for {item} for {secs} s, so the download was stopped (the partial download is not used)",
+);
+
 /// 配布元が 200 以外。`{item}` / `{status}`
 pub const FETCH_HTTP_REASON: Note = Note::new(
     "{item} の取得で配布元が HTTP {status} を返した",

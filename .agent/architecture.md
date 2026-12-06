@@ -2194,6 +2194,21 @@ lid-guard.json が使う）:
   読みから書き終わりまで錠の内側。番犬は `issue2646_orchestrator_offload_watchdog.rs` の 5 節、A/B は `TAKO_3017_LEGACY=1`、
   内訳は `TAKO_PERF_VERBOSE=1` の span 統計の `self:*`（background では `bg:self:*`）、実経路は
   `scripts/test-self-offload-3017.sh`（FR-2.26.10）
+- **orchestrator の設定（projects / profiles / accounts）の読み書きも UI スレッドで待たない**（#3028）: 本番の perf.log
+  （12/05 06:46Z〜21:20Z）で `dispatch:OrchestratorProjects` が 161 回（平均 41ms・最大 98ms。projects.yaml は 47 KB・93 件）
+  専有していた（#2646 の対象外だった）。MCP の `tako_orchestrator_projects` / `profiles` / `accounts` は host に触らないので、
+  `prepare_offload` が門つきの 1 つの腕で要求を写して `OffloadJob::OrchestratorConfig` にし、`run_reply` と同期の腕
+  （`dispatch_inner`）は同じ `orchestrator_config_reply` で答える（読み取り・書き込み・断りの全 action）。書き込みはファイル
+  ごとの錠（`config_io::lock_exclusive_typed` = flock / LockFileEx。スレッドをまたいでも 1 本ずつ）の下の read-modify-write
+  なので、background で並んで走っても片方が消えない（CLI は手元で同じ関数を呼ぶので GUI と CLI の並びも同じ錠）。
+  設定画面のプロファイルのタブは list / show / accounts / projects の 4 本を `load_profiles` の background
+  （`load_profiles_snapshot` + `orchestrator_config_reply`）で読み、着地で種別・一覧・選択・詳細・選択肢を**まとめて**映す
+  （待つ間は前の状態のまま = チップだけ新しくフォームは前のプロファイル、にならない。世代 `load_seq` が進んでいれば古い答えは
+  捨てる。書き込みの後の読み直しは、着地を待っているチップ・種別の行き先 `pending` を引き継いで取り消さない）。
+  書き込み（set / create / copy / delete）は UI スレッドの同期のまま（プロファイル 1 件の read-modify-write。続けて押した
+  項目が押した順に当たる）で、set の応答（`show` と同じ形）を詳細へその場で映す（着地の前の次の操作が古い値から組まれない）。
+  番犬は `issue2646_orchestrator_offload_watchdog.rs` の 6 節、A/B は `TAKO_3028_LEGACY=1`（設定画面も同じ門）、
+  実経路は `scripts/test-orchestrator-config-offload-3028.sh`（visual-test の節 `profiles-3028` を含む。FR-2.26.11）
 - **ペインの close の worker レジストリへの記録も UI スレッドで書かない**（#2657）: 明示 close の記録
   （`mark_closed_by_origin`）は workers.yaml を読んで YAML を解釈し、上限の無い flock を取り、書き出して世代バックアップを回し
   `sync_all`（macOS は F_FULLFSYNC）まで行う。#2618 の段 1 の実測では器の worker の close の専有の 9 割以上がこれで、裾は
@@ -2254,9 +2269,18 @@ lid-guard.json が使う）:
   tako-app の `apply_stale_binary_scan` が読んでいた起動時のバイナリの版は背景の走査が読んで運ぶ（`StaleScanResult::running_version`）。
   #2961 の番犬の `KNOWN` は空になった。グラフの外の tako-app の着地は番犬の `TAKO_APP_UI_LANDINGS` が本文で見る。
   状態の照会は今の claude の版を覚えから使う（#2966。`stale_status_versions`）（FR-2.14.29）
+- **会話ログの末尾（`tako_remote_messages`）も UI スレッドで会話ファイルを読まない**（#3032）: `RemoteMessages` は会話の所在の走査
+  （設定 dir ごとの `projects/` の `read_dir`）と、会話ファイルの全行の読み + 全行の JSON の解析（`normalize_lines`）を行う。準備の段
+  （UI）は要求の値（`session_id` / `tail`）だけを写して `OffloadJob::RemoteMessages` を作り、`run_reply` と同期の腕が同じ
+  `remote_messages_reply` で答える（応答の JSON と日英の断りは修正前とバイト一致。断りの言語は全体の設定なのでどのスレッドで組んでも同じ）。
+  スマホ（remote daemon）の `/api/sessions/<id>/messages` は daemon のプロセスで同じ `read_messages_typed` を呼ぶので元から GUI を止めない。
+  末尾だけを読む最適化は入れていない（`normalize_lines` はキューの印・連続する通知の集約・同じ requestId の統合を前の行から持ち越す
+  畳み込みで、窓の境界で応答が変わりうる）。A/B は `TAKO_3032_LEGACY=1`（門は `remote_messages_offload_legacy()` の 1 か所）・番犬
+  `issue3032_remote_messages_offload_watchdog`（#2956 の葉は外部プロセスだけなので、この要求に絞ってファイルの読みを葉にする）・
+  実経路 `scripts/test-remote-messages-offload-3032.sh`（FR-2.14.34）
 - **MCP の登録とリモートフォルダの外部コマンドは上限つきで待つ**（#2967 / #2973）: #2961 で UI スレッドからは出したが、background の待ち自体に上限が無かった（返らない CLI で応答と setup の書き込みの錠が止まる）。エージェント CLI の書き込み（`claude mcp remove` / `add`・`codex mcp list` / `add`・`agy mcp add`）は門番 `agent_probe::command_with_timeout`（組み立て済みの `Command` = cwd を持てる・名札を呼び手が決める = 実体のパスを載せない。上限 `probe_timeout`・孫まで止める）、ssh / sftp は `remote_fs::spawn_capture` が `probe::wait_with_timeout` で待つ（上限は `remote_timeout` 30 秒・`ssh -O` 5 秒・転送は大きさから）。打ち切りは `SetupRefusal::ClaudeMcpTimedOut` / `AgentMcpError::TimedOut` / `RemoteErrorKind::NoResponse` で理由と次の一手を返す。番犬 `issue2967_unbounded_cli_wait_watchdog.rs` が入口から辿って上限なしの `.output()` / `.wait_with_output()` を名指す（FR-2.14.30）
 - **リモートフォルダの自動復帰の見張りも UI スレッドで ssh を待たない**（#2976）: 定期の tick の `drive_remote_recovery` は積み込みだけ（判定の最中の印の無いホストを選び、ホストごとの背景の仕事を切り離して投げる）。生死の判定 `remote_fs::liveness`（ログインシェルで ssh を引き `ssh -O check`）は背景の `judge_remote_host`、着地 `land_remote_liveness` が修正前と同じ判断の 1 実装 `advance_recovery` で進める。同じホストの判定は重ねない。tako-app の着地なので番犬 #2956 の `TAKO_APP_UI_LANDINGS` が本文で見る（FR-2.14.31）
-- **残骸の掃除・設定の移行・ペインログの一覧と読みも UI スレッドでディスクを走査・削除しない**（#3029）: MCP `tako_test_residue` / `tako_migrate` と `tako logs list` / `show`（MCP `tako_logs` の list / read）は `prepare_offload` の腕（A/B の門 `disk_scan_offload_legacy`）が `OffloadJob::TestResidue` / `Migrate` / `LogsScan` にし、background が同期の腕と同じ `test_residue_reply` / `migrate_reply` / `logs_scan_reply` で答える。UI スレッドで写すのはログの読みのライブのペインの現行ファイルの名前だけ（`logs_scan_prepare`）。並ぶ掃除・移行は錠 `TEST_RESIDUE_SERIAL` / `MIGRATE_SERIAL` で 1 本ずつ（UI スレッドの直列と同じ結果）。番犬 #2956 の 5 節（`DISK_TARGETS`）が UI スレッドで回る段からディスクの走査・削除へ届く行を名指す（FR-2.14.34）
+- **残骸の掃除・設定の移行・ペインログの一覧と読みも UI スレッドでディスクを走査・削除しない**（#3029）: MCP `tako_test_residue` / `tako_migrate` と `tako logs list` / `show`（MCP `tako_logs` の list / read）は `prepare_offload` の腕（A/B の門 `disk_scan_offload_legacy`）が `OffloadJob::TestResidue` / `Migrate` / `LogsScan` にし、background が同期の腕と同じ `test_residue_reply` / `migrate_reply` / `logs_scan_reply` で答える。UI スレッドで写すのはログの読みのライブのペインの現行ファイルの名前だけ（`logs_scan_prepare`）。並ぶ掃除・移行は錠 `TEST_RESIDUE_SERIAL` / `MIGRATE_SERIAL` で 1 本ずつ（UI スレッドの直列と同じ結果）。番犬 #2956 の 5 節（`DISK_TARGETS`）が UI スレッドで回る段からディスクの走査・削除へ届く行を名指す（FR-2.14.35）
 - **照会 1 回の中では `ps` / `tmux list-panes -a` を 1 回だけ起こす**（#1968）: 状態照会は
   `has_running_children` と claude / codex / agy の会話 ID 解決が**それぞれ** `ps` と
   `tmux list-panes -a` を起こしていた（報告 1 回で `ps` 3 本）。`agents::with_shared_scan` の

@@ -1910,6 +1910,20 @@ stderr の読み手が先に閉じたパイプなら EPIPE で同じことが起
   上限に達した回も打ち切る前に 1 回は聞く）。単体テストは時計と眠りを差し替えて
   「上限ちょうど」「踏み越えない」を固定し、判定を外す回帰が**固まらずに落ちる**よう
   聞き直しの回数に頭打ちを入れる。打ち切ったら「まだ実行中」を返し、相手（実行）は止めない
+- **大きな取得物の HTTP は「接続の上限 + 無通信の上限」で縛り、全体の時間で切らない**（#3023 / #3033）。
+  ureq 3.3.0 の段の上限は前の段の終わりから数える（`CallTimings::next_timeout` は今の段の期限と前の段の期限の
+  早いほうを使う）ので、応答の頭の上限 `timeout_recv_response` を付けると本文の受け取りも頭を受け取った時刻から
+  その秒数で切られ、本文の上限 `timeout_recv_body` は 1 回の待ちの上限にしかならない（#3033: インストーラーと
+  言語サーバの取得が、届き続けていても頭から 30 秒で切られうった）。配布物の zip・Windows のインストーラー・
+  言語サーバの取得は共有モジュール `tako_control::download_limits` の 1 実装を通す: 接続は `timeout_resolve` /
+  `timeout_connect`、接続の後の受け取り（応答の頭・本文・TLS の握手の読み）は TCP の上に被せた `IdleCap` が
+  1 回の待ちを無通信の上限（`IDLE_TIMEOUT` = 60 秒）まで縮める（`DownloadLimits::agent` / `Plan::for_download`）。
+  打ち切りの理由は `Stop`（接続できない / 受け取りが途絶えた）で分け、呼び手の断りへ秒数つきで寄せる。
+  小さな API の GET（GitHub API の JSON・remote の自己疎通）は全体の上限 `timeout_global` でよい。
+  段の上限を A/B の腕（`download_limits::legacy_agent`）の外に書く・`IdleCap` を 2 つ目に定義する・インストーラーと
+  言語サーバの取得が共有の組を通らないと、番犬 `crates/tako-control/tests/issue3033_download_body_timeout_watchdog.rs`
+  が file:line で落とす。A/B `TAKO_3033_LEGACY=1`（検証プロセスだけ・修正前の段の上限）、検証専用の秒数の上書き
+  `TAKO_3033_DOWNLOAD_TIMEOUT_SECS`、実経路 `bash scripts/test-download-timeout-3033.sh`
 
 ## テストの偽の実行ファイルは作った時点で空打ちしてから上限つきで待つ（Issue #2222）
 

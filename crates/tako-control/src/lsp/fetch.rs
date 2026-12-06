@@ -33,6 +33,7 @@ use tako_core::platform::child_cmd::{self, ChildCmd};
 
 use super::archive::{self, ArchiveError};
 use super::text;
+use crate::download_limits::{LegacyLimits, Plan, Stop};
 
 /// `TAKO_1944_LEGACY=1` で取得をまるごと止める（#1678 の「案内だけ」へ戻す A/B の入口）
 pub fn legacy() -> bool {
@@ -42,12 +43,13 @@ pub fn legacy() -> bool {
     )
 }
 
-/// 接続の上限（DNS・TCP・TLS）
+/// 接続の上限（名前の解決・TCP の接続のそれぞれ）。接続の後の受け取り（応答の頭・本文）は無通信の上限
+/// （`download_limits::IDLE_TIMEOUT`）で縛り、届き続けている限り全体の時間では切らない（#3033）
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// 応答のヘッダが来るまでの上限
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
-/// 中身を受け取り切るまでの上限（遅い回線で 50 MB を受ける余裕を見る）
-const BODY_TIMEOUT: Duration = Duration::from_secs(600);
+/// 修正前の応答の頭の上限（#3033 の A/B の腕だけが使う。修正前はこれが本文の受け取りも頭から 30 秒で切っていた）
+const LEGACY_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// 修正前の本文の上限（#3033 の A/B の腕だけ。1 回の待ちの上限としてしか効かなかった）
+const LEGACY_BODY_TIMEOUT: Duration = Duration::from_secs(600);
 /// 進捗の知らせの間隔（UI の描き直しを詰まらせない）
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -166,6 +168,10 @@ pub enum FetchError {
     Unsupported,
     /// 届かない（DNS・接続・TLS・途中で切れた）
     Network { item: String, detail: String },
+    /// 配布元へ上限の秒数のうちに接続できなかった（#3033）
+    ConnectTimedOut { item: String, waited_secs: u64 },
+    /// 接続の後、受け取りが無通信の上限を超えて途絶えた（応答の頭が来ない・本文が止まった。#3033）
+    Stalled { item: String, waited_secs: u64 },
     /// 配布元が 200 以外を返した
     Http { item: String, status: u16 },
     /// ハッシュが固定値と合わない（捨てた）
@@ -184,6 +190,8 @@ impl FetchError {
         match self {
             Self::Unsupported => "unsupported",
             Self::Network { .. } => "network",
+            Self::ConnectTimedOut { .. } => "connect_timed_out",
+            Self::Stalled { .. } => "stalled",
             Self::Http { .. } => "http",
             Self::Digest { .. } => "digest",
             Self::TooLarge { .. } => "too_large",
@@ -199,6 +207,14 @@ impl FetchError {
             Self::Network { item, detail } => text::fill(
                 text::FETCH_NETWORK_REASON,
                 &[("item", item), ("detail", detail)],
+            ),
+            Self::ConnectTimedOut { item, waited_secs } => text::fill(
+                text::FETCH_CONNECT_TIMED_OUT_REASON,
+                &[("item", item), ("secs", &waited_secs.to_string())],
+            ),
+            Self::Stalled { item, waited_secs } => text::fill(
+                text::FETCH_STALLED_REASON,
+                &[("item", item), ("secs", &waited_secs.to_string())],
             ),
             Self::Http { item, status } => text::fill(
                 text::FETCH_HTTP_REASON,
@@ -1021,19 +1037,38 @@ fn download(
     on_progress: &dyn Fn(),
 ) -> Result<u64, FetchError> {
     let url = table::rewrite_url(&asset.url, config.base.as_deref());
+    // #3033: 接続の上限 + 無通信の上限（届き続けている限り切らない）。A/B は修正前の段の上限
+    let plan = Plan::for_download(
+        CONNECT_TIMEOUT,
+        LegacyLimits {
+            connect: CONNECT_TIMEOUT,
+            response: LEGACY_RESPONSE_TIMEOUT,
+            body: LEGACY_BODY_TIMEOUT,
+        },
+    );
+    let stopped = |stop: Stop| match stop {
+        Stop::ConnectTimedOut { waited_secs } => FetchError::ConnectTimedOut {
+            item: item.to_string(),
+            waited_secs,
+        },
+        Stop::Stalled { waited_secs } => FetchError::Stalled {
+            item: item.to_string(),
+            waited_secs,
+        },
+    };
     let network = |detail: String| FetchError::Network {
         item: item.to_string(),
         detail,
     };
-    let agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_connect(Some(CONNECT_TIMEOUT))
-        .timeout_recv_response(Some(RESPONSE_TIMEOUT))
-        .timeout_recv_body(Some(BODY_TIMEOUT))
-        .user_agent(format!("tako/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .new_agent();
-    let response = agent.get(&url).call().map_err(|e| network(e.to_string()))?;
+    let agent = plan.agent(
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .user_agent(format!("tako/{}", env!("CARGO_PKG_VERSION"))),
+    );
+    let response = agent.get(&url).call().map_err(|e| {
+        plan.stop_of(&e)
+            .map_or_else(|| network(e.to_string()), stopped)
+    })?;
     let status = response.status().as_u16();
     if status != 200 {
         return Err(FetchError::Http {
@@ -1067,7 +1102,10 @@ fn download(
     let mut done = 0u64;
     let mut last_note = Instant::now();
     loop {
-        let n = reader.read(&mut buf).map_err(|e| network(e.to_string()))?;
+        let n = reader.read(&mut buf).map_err(|e| {
+            plan.stop_of_io(&e)
+                .map_or_else(|| network(e.to_string()), stopped)
+        })?;
         if n == 0 {
             break;
         }
@@ -1251,5 +1289,209 @@ mod tests {
             ["-c".to_string(), snippet],
             "シェル片は本番と同じ"
         );
+    }
+
+    // --- #3033: 取得の上限（接続 + 無通信。届き続けている限り切らない） -------------------------------
+
+    /// #3033 の偽の配布元（インストーラー・配布物の偽物と同じ形）。頭を返して `body` を `chunks` 個に分け
+    /// `gap` おきに送る。`stall_after` 個を送ったら黙る（無通信）。`head_stall` なら要求を読んだだけで頭も
+    /// 返さずに黙る。黙ったまま持つのは戻り値の送り手を落とすまで
+    fn trickle_server(
+        body: Vec<u8>,
+        chunks: usize,
+        gap: Duration,
+        stall_after: Option<usize>,
+        head_stall: bool,
+    ) -> (String, std::sync::mpsc::Sender<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut req = [0u8; 4096];
+            let _ = stream.read(&mut req);
+            if head_stall {
+                let _ = held.recv();
+                return;
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\
+                 Content-Type: application/gzip\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let step = body.len().div_ceil(chunks.max(1)).max(1);
+            for (i, part) in body.chunks(step).enumerate() {
+                if stall_after == Some(i) {
+                    let _ = held.recv();
+                    return;
+                }
+                if stream
+                    .write_all(part)
+                    .and_then(|()| stream.flush())
+                    .is_err()
+                {
+                    return;
+                }
+                std::thread::sleep(gap);
+            }
+        });
+        (format!("http://{addr}/srv/server.gz"), hold)
+    }
+
+    /// #3033 の注入の量: 上限は 1 秒（`TAKO_3033_DOWNLOAD_TIMEOUT_SECS`）、届く本文は 8 個を 0.4 秒おき
+    /// = 全体で約 3.2 秒（上限の 3 倍）。どの待ちも 1 秒に届かない
+    const TRICKLE_LIMIT_SECS: &str = "1";
+    const TRICKLE_CHUNKS: usize = 8;
+    const TRICKLE_GAP_MS: u64 = 400;
+
+    fn trickle_body() -> Vec<u8> {
+        (0..4000u32).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// 偽の配布元の 1 つの取得物（ハッシュは `body` から）を `dest` へ取る
+    fn fetch_one(url: &str, body: &[u8], dest: &Path) -> Result<u64, FetchError> {
+        let root = dest.parent().expect("取得物の置き場").to_path_buf();
+        let config = FetchConfig::with_root(root, None);
+        let asset = OwnedAsset {
+            url: url.to_string(),
+            digest: Digest::Sha256(Box::leak(digest_of(body, false).into_boxed_str())),
+            archive: Archive::Gzip,
+            size: body.len() as u64,
+        };
+        download(
+            &config,
+            &asset,
+            dest,
+            "server 1.0",
+            &Progress::new(),
+            &|| {},
+        )
+    }
+
+    /// #3033: 届き続けている取得は、応答の頭から上限（注入で 1 秒）を超えても切らない。
+    /// A/B: `TAKO_3033_LEGACY=1` を付けて走らせると修正前の形（応答の頭の上限が本文も頭から切る）で落ちる
+    #[test]
+    fn issue3033_届き続ける取得は応答の頭から切らない() {
+        if tako_core::run_alone!(issue3033_届き続ける取得は応答の頭から切らない) {
+            return;
+        }
+        std::env::set_var(
+            crate::download_limits::TIMEOUT_OVERRIDE_ENV,
+            TRICKLE_LIMIT_SECS,
+        );
+        let dir = tako_core::test_residue::ScratchDir::new("lsp-fetch-3033-trickle");
+        let dest = dir.path().join("server.gz");
+        let body = trickle_body();
+        let gap = Duration::from_millis(TRICKLE_GAP_MS);
+        let (url, _hold) = trickle_server(body.clone(), TRICKLE_CHUNKS, gap, None, false);
+        let started = Instant::now();
+        let got = fetch_one(&url, &body, &dest).expect(
+            "届き続ける取得が切られた（TAKO_3033_LEGACY=1 なら修正前の形で頭から 1 秒で切る）",
+        );
+        let took = started.elapsed();
+        let slowest = gap * 5;
+        assert!(took >= slowest, "配る側が遅らせていない: {took:?}");
+        assert_eq!(got, body.len() as u64);
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+    }
+
+    /// #3033: 修正前の形（A/B の腕）は、同じ届き続ける取得を応答の頭から上限で切っていた（直した理由の固定）
+    #[test]
+    fn issue3033_修正前の形は届き続ける取得を頭から切っていた() {
+        if tako_core::run_alone!(issue3033_修正前の形は届き続ける取得を頭から切っていた)
+        {
+            return;
+        }
+        std::env::set_var(crate::download_limits::LEGACY_ENV, "1");
+        std::env::set_var(
+            crate::download_limits::TIMEOUT_OVERRIDE_ENV,
+            TRICKLE_LIMIT_SECS,
+        );
+        let dir = tako_core::test_residue::ScratchDir::new("lsp-fetch-3033-legacy");
+        let dest = dir.path().join("server.gz");
+        let body = trickle_body();
+        let gap = Duration::from_millis(TRICKLE_GAP_MS);
+        let (url, _hold) = trickle_server(body.clone(), TRICKLE_CHUNKS, gap, None, false);
+        let err =
+            fetch_one(&url, &body, &dest).expect_err("修正前の形なら応答の頭から 1 秒で切られる");
+        assert!(
+            matches!(&err, FetchError::Network { detail, .. } if detail.contains("timeout")),
+            "{err:?}"
+        );
+    }
+
+    /// #3033: 本文の途中・応答の頭の前で黙った取得は、無通信の上限（注入で 1 秒）で理由つきで打ち切る
+    #[test]
+    fn issue3033_黙った取得は無通信の上限で理由つきで打ち切る() {
+        if tako_core::run_alone!(issue3033_黙った取得は無通信の上限で理由つきで打ち切る)
+        {
+            return;
+        }
+        std::env::remove_var(crate::download_limits::LEGACY_ENV);
+        std::env::set_var(
+            crate::download_limits::TIMEOUT_OVERRIDE_ENV,
+            TRICKLE_LIMIT_SECS,
+        );
+        let dir = tako_core::test_residue::ScratchDir::new("lsp-fetch-3033-stall");
+        let body = trickle_body();
+        // 上限 1 秒に対し、黙った取得を待つのは 4 倍まで（修正前の形なら 30 秒）
+        let budget = Duration::from_millis(TRICKLE_GAP_MS) * 10;
+        for (label, stall_after, head_stall) in
+            [("本文の途中", Some(2), false), ("応答の頭の前", None, true)]
+        {
+            let (url, hold) = trickle_server(
+                body.clone(),
+                TRICKLE_CHUNKS,
+                Duration::from_millis(50),
+                stall_after,
+                head_stall,
+            );
+            let dest = dir
+                .path()
+                .join(format!("server-{}.gz", u8::from(head_stall)));
+            let started = Instant::now();
+            let err = fetch_one(&url, &body, &dest).expect_err(label);
+            let waited = started.elapsed();
+            assert!(
+                matches!(&err, FetchError::Stalled { waited_secs: 1, .. }),
+                "{label}: {err:?}"
+            );
+            assert_eq!(err.slug(), "stalled", "{label}");
+            assert!(waited < budget, "{label}: 上限で返っていない: {waited:?}");
+            drop(hold);
+        }
+    }
+
+    /// #3033: 打ち切りの理由は接続と無通信を分け、秒数と取得物の名前を言う
+    #[test]
+    fn issue3033_打ち切りの理由は接続と無通信を分けて言う() {
+        let stalled = FetchError::Stalled {
+            item: "pyright 1.1.414".into(),
+            waited_secs: 60,
+        };
+        assert_eq!(stalled.slug(), "stalled");
+        let reason = stalled.reason();
+        assert!(reason.contains("pyright 1.1.414"), "{reason}");
+        assert!(reason.contains("60"), "{reason}");
+        let connect = FetchError::ConnectTimedOut {
+            item: "Node.js 24.21.0".into(),
+            waited_secs: 15,
+        };
+        assert_eq!(connect.slug(), "connect_timed_out");
+        let reason = connect.reason();
+        assert!(reason.contains("Node.js 24.21.0"), "{reason}");
+        assert!(reason.contains("15"), "{reason}");
+        for note in [
+            text::FETCH_STALLED_REASON,
+            text::FETCH_CONNECT_TIMED_OUT_REASON,
+        ] {
+            for lang in [tako_core::i18n::Lang::Ja, tako_core::i18n::Lang::En] {
+                let t = note.text_in(lang);
+                assert!(t.contains("{item}") && t.contains("{secs}"), "{t}");
+            }
+        }
     }
 }

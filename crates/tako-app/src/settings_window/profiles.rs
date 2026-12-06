@@ -95,6 +95,94 @@ pub struct ProfilesTabState {
     /// ネットワーク取得なので数秒かかる）。`候補を取得` を押したときだけ
     /// background で取り、系統ごとに覚える
     model_catalogs: std::collections::BTreeMap<String, ModelCatalogState>,
+    /// 読み直しの世代（#3028）。background で読んだ答えは、頼んだときの世代がまだ最新のときだけ映す
+    /// （後から頼んだ読み直し・書き込みがあれば、先に頼んだ古い答えで上書きしない）
+    load_seq: u64,
+    /// 着地を待っている読み直しの行き先（種別, 選びたいプロファイル）。`None` = 待っていない（#3028）。
+    /// 種別の切替・一覧のチップの押下は**この着地で**種別・選択・詳細をまとめて映すので、待つ間の画面は
+    /// 前の状態のまま食い違わない（チップだけ新しく、フォームは前のプロファイル、にならない）
+    pending: Option<(ProfileKind, Option<String>)>,
+    /// 世代が古くて映さずに捨てた着地の数（#3028。visual-test の節 `profiles-3028` が「古い答えを捨てた」ことを読む）
+    #[cfg(feature = "visual-test")]
+    stale_dropped: u64,
+}
+
+/// プロファイルタブの表示に必要な状態の 1 回ぶんの読み（#3028）。UI スレッドの外で組み、着地で
+/// [`SettingsWindow::apply_profiles_snapshot`] がまとめて映す
+pub(super) struct ProfilesSnapshot {
+    kind: ProfileKind,
+    list: Vec<serde_json::Value>,
+    selected: Option<String>,
+    detail: Option<serde_json::Value>,
+    accounts: Vec<String>,
+    projects: Vec<String>,
+}
+
+/// 一覧 → 選択の確定 → 詳細 → 選択肢（アカウント / プロジェクト）の順に読む（#3028 で `refresh_profiles` の
+/// 本体を切り出した。`fetch` は UI スレッドの `query`（A/B）か background の
+/// [`tako_control::dispatch::orchestrator_config_reply`]。どちらも同じ dispatch の 1 実装を通る）
+pub(super) fn load_profiles_snapshot(
+    kind: ProfileKind,
+    wanted: Option<String>,
+    mut fetch: impl FnMut(Request) -> Option<serde_json::Value>,
+) -> ProfilesSnapshot {
+    let list = fetch(profiles_request("list", kind, None))
+        .and_then(|v| v["profiles"].as_array().cloned())
+        .unwrap_or_default();
+
+    // 選択中のプロファイルが消えていたら先頭へ戻す（CLI からの削除に追随）
+    let names: Vec<String> = list
+        .iter()
+        .filter_map(|p| p["name"].as_str().map(String::from))
+        .collect();
+    let selected = match wanted {
+        Some(name) if names.contains(&name) => Some(name),
+        _ => names.first().cloned(),
+    };
+    let detail = selected
+        .as_deref()
+        .and_then(|name| fetch(profiles_request("show", kind, Some(name))));
+
+    let accounts = fetch(Request::OrchestratorAccounts {
+        action: "list".into(),
+        name: None,
+        config_dir: None,
+        inherit: None,
+        description: None,
+        default_model: None,
+        default_effort: None,
+    })
+    .and_then(|v| v["accounts"].as_array().cloned())
+    .map(|arr| {
+        arr.iter()
+            .filter_map(|a| a["name"].as_str().map(String::from))
+            .collect()
+    })
+    .unwrap_or_default();
+
+    let projects = fetch(Request::OrchestratorProjects {
+        action: "list".into(),
+        key: None,
+        cwd: None,
+        description: None,
+        servers: Vec::new(),
+    })
+    .and_then(|v| v["projects"].as_array().cloned())
+    .map(|arr| {
+        arr.iter()
+            .filter_map(|p| p["key"].as_str().map(String::from))
+            .collect()
+    })
+    .unwrap_or_default();
+
+    ProfilesSnapshot {
+        kind,
+        list,
+        selected,
+        detail,
+        accounts,
+        projects,
+    }
 }
 
 /// 1 系統ぶんのモデル一覧の状態（#1002）
@@ -113,84 +201,97 @@ pub enum ModelCatalogState {
 impl SettingsWindow {
     // --- 状態の取得（タブ表示・種別切替・操作後に呼ぶ）---
 
-    /// プロファイルタブの表示に必要な状態を dispatch から読み直す。
-    /// 一覧 → 選択の確定 → 詳細 → 選択肢（アカウント / プロジェクト）の順
+    /// プロファイルタブの表示に必要な状態を dispatch から読み直す（タブ表示・書き込みの後に呼ぶ）。
+    /// 着地を待っている読み直し（種別の切替・チップの押下）があればその行き先へ、無ければ今の種別と選択で読む
+    /// （書き込みの後の読み直しが、押したばかりのチップの行き先を取り消さない。#3028）
     pub(super) fn refresh_profiles(&mut self, cx: &mut Context<Self>) {
-        let kind = self.profiles.kind;
-        let list = self
-            .query(profiles_request("list", kind, None), cx)
-            .and_then(|v| v["profiles"].as_array().cloned())
-            .unwrap_or_default();
+        let (kind, wanted) = self
+            .profiles
+            .pending
+            .clone()
+            .unwrap_or_else(|| (self.profiles.kind, self.profiles.selected.clone()));
+        self.load_profiles(kind, wanted, cx);
+    }
 
-        // 選択中のプロファイルが消えていたら先頭へ戻す（CLI からの削除に追随）
-        let names: Vec<String> = list
-            .iter()
-            .filter_map(|p| p["name"].as_str().map(String::from))
-            .collect();
-        let selected = match self.profiles.selected.clone() {
-            Some(name) if names.contains(&name) => Some(name),
-            _ => names.first().cloned(),
-        };
+    /// `kind` の一覧を読み、`wanted` を選んだ状態にする（種別の切替・チップの押下・作成 / 削除の後）。
+    ///
+    /// #3028: 読み（list / show / accounts / projects の 4 本 = profiles が 101 件で 354ms）は UI スレッドで
+    /// 待たず background で行い、着地で種別・一覧・選択・詳細・選択肢を**まとめて**映す。後から別の読み直しを
+    /// 頼んでいれば（世代 `load_seq` が進んでいれば）古い答えは映さずに捨てる。待つ間は前の状態をそのまま出す
+    /// （書き込みは UI スレッドの同期のままなので、続けて押した項目の順序と結果は変わらない = [`Self::set_profile`]）。
+    /// A/B の `TAKO_3028_LEGACY=1` は修正前と同じく UI スレッドで読んでその場で映す
+    pub(super) fn load_profiles(
+        &mut self,
+        kind: ProfileKind,
+        wanted: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.profiles.load_seq += 1;
+        if tako_control::dispatch::orchestrator_config_offload_legacy() {
+            self.profiles.pending = None;
+            let snapshot = load_profiles_snapshot(kind, wanted, |r| self.query(r, cx));
+            self.apply_profiles_snapshot(snapshot);
+            return;
+        }
+        let seq = self.profiles.load_seq;
+        self.profiles.pending = Some((kind, wanted.clone()));
+        let task = cx.background_executor().spawn(async move {
+            load_profiles_snapshot(kind, wanted, |r| {
+                tako_control::dispatch::orchestrator_config_reply(r).ok()
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let snapshot = task.await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                if this.profiles.load_seq != seq {
+                    #[cfg(feature = "visual-test")]
+                    {
+                        this.profiles.stale_dropped += 1;
+                    }
+                    return;
+                }
+                this.profiles.pending = None;
+                this.apply_profiles_snapshot(snapshot);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 
-        self.profiles.list = list;
-        self.profiles.selected = selected.clone();
-        self.profiles.detail = selected
-            .as_deref()
-            .and_then(|name| self.query(profiles_request("show", kind, Some(name)), cx));
+    /// 読んだ状態をまとめて映す（同期の A/B と background の着地が通る 1 実装。#3028）
+    fn apply_profiles_snapshot(&mut self, snapshot: ProfilesSnapshot) {
+        self.profiles.kind = snapshot.kind;
+        self.profiles.list = snapshot.list;
+        self.profiles.selected = snapshot.selected;
+        self.profiles.detail = snapshot.detail;
         if self.profiles.agent_target.is_empty() {
             self.profiles.agent_target = "claude".into();
         }
-
-        self.profiles.accounts = self
-            .query(
-                Request::OrchestratorAccounts {
-                    action: "list".into(),
-                    name: None,
-                    config_dir: None,
-                    inherit: None,
-                    description: None,
-                    default_model: None,
-                    default_effort: None,
-                },
-                cx,
-            )
-            .and_then(|v| v["accounts"].as_array().cloned())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|a| a["name"].as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        self.profiles.projects = self
-            .query(
-                Request::OrchestratorProjects {
-                    action: "list".into(),
-                    key: None,
-                    cwd: None,
-                    description: None,
-                    servers: Vec::new(),
-                },
-                cx,
-            )
-            .and_then(|v| v["projects"].as_array().cloned())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|p| p["key"].as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
+        self.profiles.accounts = snapshot.accounts;
+        self.profiles.projects = snapshot.projects;
     }
 
     /// プロファイルを更新する dispatch（set）を撃って表示を読み直す。
-    /// 名前が無い（＝ 1 つも無い）ときは何もしない
+    /// 名前が無い（＝ 1 つも無い）ときは何もしない。
+    ///
+    /// 書き込みは UI スレッドの同期のまま（プロファイル 1 件の read-modify-write。続けて押した項目が
+    /// 押した順に当たる）。#3028 以後、読み直しは background なので、着地までの間も次の操作が今の値から
+    /// 組めるよう、set の応答（`show` と同じ形 = 書いた後のプロファイル）を詳細へその場で映す
     fn set_profile(&mut self, mutate: impl FnOnce(&mut ProfilesSet), cx: &mut Context<Self>) {
         let Some(name) = self.profiles.selected.clone() else {
             return;
         };
         let mut params = ProfilesSet::default();
         mutate(&mut params);
-        self.run(params.into_request(self.profiles.kind, name), cx);
+        match self.dispatch(params.into_request(self.profiles.kind, name), cx) {
+            Ok(written) => {
+                self.message = None;
+                if !tako_control::dispatch::orchestrator_config_offload_legacy() {
+                    self.profiles.detail = Some(written);
+                }
+            }
+            Err(e) => self.message = Some((e, true)),
+        }
         self.refresh_profiles(cx);
     }
 
@@ -365,12 +466,11 @@ impl SettingsWindow {
                     })
                     .child(kind_label(kind))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        // 種別ごとに選択を独立させる（切替時は先頭を選び直す）
-                        this.profiles.kind = kind;
-                        this.profiles.selected = None;
+                        // 種別ごとに選択を独立させる（切替時は先頭を選び直す）。種別と選択は読み直しの
+                        // 着地でまとめて映す（#3028）
                         this.profiles.confirm_delete = None;
                         this.message = None;
-                        this.refresh_profiles(cx);
+                        this.load_profiles(kind, None, cx);
                         cx.notify();
                     })),
             );
@@ -436,10 +536,11 @@ impl SettingsWindow {
                         name.clone()
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.profiles.selected = Some(for_click.clone());
+                        // 選択は読み直しの着地で詳細とまとめて映す（#3028）
                         this.profiles.confirm_delete = None;
                         this.message = None;
-                        this.refresh_profiles(cx);
+                        let kind = this.profiles.kind;
+                        this.load_profiles(kind, Some(for_click.clone()), cx);
                         cx.notify();
                     })),
             );
@@ -544,11 +645,14 @@ impl SettingsWindow {
             Ok(_) => {
                 self.message = None;
                 self.profiles.new_name.clear();
-                self.profiles.selected = Some(name);
+                // 作ったものを選ぶ（選択は読み直しの着地で映す。#3028）
+                self.load_profiles(kind, Some(name), cx);
             }
-            Err(e) => self.message = Some((e, true)),
+            Err(e) => {
+                self.message = Some((e, true));
+                self.refresh_profiles(cx);
+            }
         }
-        self.refresh_profiles(cx);
         cx.notify();
     }
 
@@ -1255,11 +1359,14 @@ impl SettingsWindow {
         match self.dispatch(profiles_request("delete", kind, Some(&name)), cx) {
             Ok(_) => {
                 self.message = None;
-                self.profiles.selected = None;
+                // 消したら先頭を選び直す（読み直しの着地で映す。#3028）
+                self.load_profiles(kind, None, cx);
             }
-            Err(e) => self.message = Some((e, true)),
+            Err(e) => {
+                self.message = Some((e, true));
+                self.refresh_profiles(cx);
+            }
         }
-        self.refresh_profiles(cx);
         cx.notify();
     }
 
@@ -1626,15 +1733,31 @@ impl SettingsWindow {
 impl SettingsWindow {
     /// 種別を切り替える（種別スイッチのクリックと同じ経路）
     pub(crate) fn st_profiles_set_kind(&mut self, kind: ProfileKind, cx: &mut Context<Self>) {
-        self.profiles.kind = kind;
-        self.profiles.selected = None;
-        self.refresh_profiles(cx);
+        self.load_profiles(kind, None, cx);
     }
 
     /// プロファイルを選ぶ（一覧チップのクリックと同じ経路）
     pub(crate) fn st_profiles_select(&mut self, name: &str, cx: &mut Context<Self>) {
-        self.profiles.selected = Some(name.to_string());
-        self.refresh_profiles(cx);
+        let kind = self.profiles.kind;
+        self.load_profiles(kind, Some(name.to_string()), cx);
+    }
+
+    /// 読み直しの着地を待っているか（#3028。読みは background なので、種別の切替・選択・タブの表示・
+    /// 書き込みの後は**これが偽になるのを待ってから**一覧・詳細を読む）
+    pub(crate) fn st_profiles_loading(&self) -> bool {
+        self.profiles.pending.is_some()
+    }
+
+    /// 今の種別と選択（visual-test の節 `profiles-3028` だけが読む。#3028。着地で映ったかを確かめる）
+    #[cfg(feature = "visual-test")]
+    pub(crate) fn st_profiles_current(&self) -> (ProfileKind, Option<String>) {
+        (self.profiles.kind, self.profiles.selected.clone())
+    }
+
+    /// 世代が古くて映さずに捨てた着地の数（visual-test の節 `profiles-3028` だけが読む。#3028）
+    #[cfg(feature = "visual-test")]
+    pub(crate) fn st_profiles_stale_dropped(&self) -> u64 {
+        self.profiles.stale_dropped
     }
 
     /// 一覧の表示名（描画に使っているのと同じ配列から取る）
@@ -1869,23 +1992,35 @@ mod tests {
     #[test]
     fn モデル一覧はタブを開いた時点では取らない() {
         let src = include_str!("profiles.rs");
-        // `refresh_profiles` の本体だけを切り出す（次の `pub(super) fn` / `pub fn` まで）
-        let start = src
-            .find("pub(super) fn refresh_profiles(")
-            .expect("refresh_profiles がある");
-        let rest = &src[start + 1..];
-        let end = rest
-            .find("\n    pub(super) fn ")
-            .or_else(|| rest.find("\n    pub fn "))
-            .or_else(|| rest.find("\n    fn "))
+        // タブを開いたときの読み直しの本体を切り出す（次の `fn` まで）。#3028 で読みは
+        // `load_profiles` → `load_profiles_snapshot`（background）→ `apply_profiles_snapshot`（着地）へ分かれた
+        for sig in [
+            "pub(super) fn refresh_profiles(",
+            "pub(super) fn load_profiles(",
+            "pub(super) fn load_profiles_snapshot(",
+            "fn apply_profiles_snapshot(",
+        ] {
+            let start = src.find(sig).unwrap_or_else(|| panic!("{sig} がある"));
+            let rest = &src[start + 1..];
+            // いちばん近い区切り（次のメソッドか、自由関数なら閉じ括弧の行）
+            let end = [
+                "\n    pub(super) fn ",
+                "\n    pub fn ",
+                "\n    fn ",
+                "\n}\n",
+            ]
+            .iter()
+            .filter_map(|cut| rest.find(cut))
+            .min()
             .unwrap_or(rest.len());
-        let body = &rest[..end];
-        assert!(
-            !body.contains("fetch_model_catalog"),
-            "refresh_profiles がモデル一覧を取っている。`agy models` はネットワーク取得（実測で数秒）\n\
-             なので、タブを開くたびに呼ぶと #168 / #212 と同じ「画面が固まる」を作る。\n\
-             取得は「候補を取得」ボタン（`model_options`）から background で行うこと"
-        );
+            let body = &rest[..end];
+            assert!(
+                !body.contains("fetch_model_catalog") && !body.contains("agent_models::"),
+                "{sig} がモデル一覧を取っている。`agy models` はネットワーク取得（実測で数秒）\n\
+                 なので、タブを開くたびに呼ぶと #168 / #212 と同じ「画面が固まる」を作る。\n\
+                 取得は「候補を取得」ボタン（`model_options`）から background で行うこと"
+            );
+        }
         // 取得そのものは background へ出ていること（同期呼び出しへ戻していない）
         let fetch_start = src
             .find("fn fetch_model_catalog(")
