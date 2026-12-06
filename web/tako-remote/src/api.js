@@ -1,5 +1,14 @@
 const TIMEOUT_MS = 10000;
 
+// このタブの WS の印（#3047）。daemon は「同じ端末・同じペイン・同じ印」の WS が来たら、
+// つなぎ直しとして前の購読を外す（届かなくなった古い接続が残り続けない）。
+// 読み込みごとに作り直して保存しない = 同じ端末の別のタブは別の印なので互いを外さない
+const WS_CLIENT_KEY = (() => {
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+})();
+
 // PWA は daemon 自身（Tailscale Serve 経由の固定 ts.net URL）から配信されるため、
 // API は常に同一 origin。認証は機器ペアリング二層認証がサーバー側で行う（#283）:
 // - 層①: tailscale serve が付与する identity ヘッダ（クライアント側の作業なし）
@@ -164,7 +173,7 @@ export function createClient() {
     wsUrl(paneId) {
       const proto = base.startsWith('https') ? 'wss' : 'ws';
       const hostPart = base.replace(/^https?:\/\//, '');
-      return `${proto}://${hostPart}/ws?pane=${encodeURIComponent(paneId)}`;
+      return `${proto}://${hostPart}/ws?pane=${encodeURIComponent(paneId)}&client=${WS_CLIENT_KEY}`;
     },
     // ファイルアップロード（#285: POST /api/upload。Interact role 必須）
     async upload(paneId, file) {
