@@ -4738,7 +4738,7 @@ A/B は `TAKO_1038_LEGACY=1`（UDS 固定 + 自己疎通チェック無し = #10
 （`remote_http_send::serve`。`remote.rs` の `dispatch_one` の `/ws` 以外の枝）。tiny_http は書き込みが失敗しても
 接続を閉じないので、応答の送り口 `remote_http_send::respond`（daemon の応答の書き手はすべてここを通る）が
 期限切れを拾い、`serve` が引き当てたソケットを `shutdown` で畳む。Windows は待ち受けから受け継いだ期限で
-もとから戻る（引き当てない = 畳む口は無い）。UDS は 4 つ組が無く引き当てられない（既知の制約）。全体は FR-6.30。
+もとから戻る（引き当てない = 畳む口は無い）。UDS は 4 つ組が無く引き当てられない（既知の制約）。全体は FR-6.31。
 
 ### remote の秘密のファイルの置き場（境界 B32。#1632 / #2581）
 
@@ -4755,9 +4755,9 @@ A/B は `TAKO_1038_LEGACY=1`（UDS 固定 + 自己疎通チェック無し = #10
 | `load_or_create_token_at`（tako-control の lib） | IPC / MCP の常設トークン `<data_dir>/token` | `create` → `restrict` |
 | `usage::load_or_create_salt` | usage の鍵の塩 `<data_dir>/machine_id` | `create_new` |
 | `ShortcutsFile::save_to` | `remote/remote_shortcuts.json`（管理トークンと同じ置き場） | `restrict_dir` → `restrict` |
-| `remote::save_received_file` | スマホから受け取ったファイル（#287 P2-1。置き場 `.tako-remote-uploads/` はペインの作業ディレクトリなので絞らない） | `create` → `restrict` |
+| `remote::save_received_file` | スマホから受け取ったファイルの**修正前の書き方**（#287 P2-1。#3055 から A/B `TAKO_3055_LEGACY=1` の腕 `store_upload_legacy` だけが使う。置き場 `.tako-remote-uploads/` はペインの作業ディレクトリなので絞らない） | `create` → `restrict` |
 | `tmux_backend::ensure_pane_died_dir` | ペインの最後の出力の置き場（#2085） | `restrict_dir` |
-| `uploads::stage_all`（`tako_send_input` の `attachments`。#2743） | 添付の写し（置き場 `.tako-remote-uploads/` は同じく絞らない） | `create_new` |
+| `uploads::stage_all`（`tako_send_input` の `attachments`。#2743）/ `uploads::stage_bytes`（スマホの添付 `POST /api/upload` = `remote::store_upload`。#3055） | 添付の写し（書き手は 1 実装 `uploads::write_new` = 同じ名前を上書きせず `名前-2.拡張子` へずらす。置き場 `.tako-remote-uploads/` は同じく絞らず、`.gitignore` を無ければ置く） | `create_new` |
 
 | | unix | Windows |
 |---|---|---|

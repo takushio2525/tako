@@ -7635,7 +7635,9 @@ fn app_dispatch(
 /// POST /api/upload: リモート端末からのファイルアップロード（#285）
 ///
 /// Interact role 必須 / 20MB 上限 / 保存先は対象ペインの cwd 配下
-/// `.tako-remote-uploads/` 固定 / パス traversal 検証 / 実行権限なし
+/// `.tako-remote-uploads/` 固定 / パス traversal 検証 / 実行権限なし。
+/// 書くのは CLI / MCP の添付と同じ 1 実装（[`store_upload`] → `tako_core::uploads::stage_bytes`。
+/// #3055）なので、同じ名前は上書きせずにずらし（返す `path` が実際の名前）、置き場に `.gitignore` を置く
 fn handle_upload(
     mut request: tiny_http::Request,
     ctx: &Arc<DaemonCtx>,
@@ -7727,63 +7729,12 @@ fn handle_upload(
         return refuse(request, 404, crate::RemoteRefusal::UploadPaneCwdUnknown);
     };
 
-    // 保存先ディレクトリの作成
-    let upload_dir = std::path::Path::new(&cwd).join(UPLOAD_DIR);
-    if let Err(e) = std::fs::create_dir_all(&upload_dir) {
-        return refuse(
-            request,
-            500,
-            crate::RemoteRefusal::UploadDirCreate(e.to_string()),
-        );
-    }
-
-    // symlink follow 拒否: upload_dir 自体がシンボリックリンクなら拒否する。
-    // リンク先への意図しない書き込み（任意パスへのファイル配置）を防ぐ（#287 P2-4）
-    if upload_dir
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
-    {
-        return refuse(request, 400, crate::RemoteRefusal::UploadDirSymlink);
-    }
-
-    // パスの最終検証（canonicalize で traversal を防止）
-    let target_path = upload_dir.join(&file_name);
-
-    // target_path が既存の symlink なら拒否（上書きによるリンク先改変を防ぐ。#287 P2-4）
-    if target_path
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
-    {
-        return refuse(request, 400, crate::RemoteRefusal::UploadTargetSymlink);
-    }
-
-    let canonical_dir = match upload_dir.canonicalize() {
-        Ok(p) => p,
-        Err(e) => {
-            return refuse(
-                request,
-                500,
-                crate::RemoteRefusal::UploadPathResolve(e.to_string()),
-            );
-        }
+    // 置き場へ写す（#3055: CLI / MCP の添付と同じ 1 実装 `tako_core::uploads::stage_bytes` を通す =
+    // 同じ名前を上書きせず `名前-2.拡張子` へずらし、置き場に `.gitignore` を置く）
+    let stored_name = match store_upload(std::path::Path::new(&cwd), &file_name, &file_data) {
+        Ok(name) => name,
+        Err((status, refusal)) => return refuse(request, status, refusal),
     };
-
-    // ファイル書き込み（所有者のみ読み書き可。#287 P2-1 / #2581）
-    if let Err(e) = save_received_file(&target_path, &file_data) {
-        return refuse(
-            request,
-            500,
-            crate::RemoteRefusal::UploadWrite(e.to_string()),
-        );
-    }
-
-    // canonicalize で traversal していないことを最終確認
-    if let Ok(canonical_target) = target_path.canonicalize() {
-        if !canonical_target.starts_with(&canonical_dir) {
-            let _ = std::fs::remove_file(&target_path);
-            return refuse(request, 400, crate::RemoteRefusal::UploadTraversal);
-        }
-    }
 
     // 監査ログ（ファイル名はペイン内容に準じ記録しない。バイト数のみ。#287 P2-2）
     ctx.registry.lock().unwrap().audit(
@@ -7796,7 +7747,8 @@ fn handle_upload(
         }),
     );
 
-    let relative_path = format!("{UPLOAD_DIR}/{file_name}");
+    // 返すのは実際に書いた名前（同じ名前が在ってずらしたときは `名前-2.拡張子`。#3055）
+    let relative_path = format!("{UPLOAD_DIR}/{stored_name}");
     respond(
         request,
         200,
@@ -7811,11 +7763,121 @@ fn handle_upload(
     )
 }
 
+/// スマホの添付を対象ペインの作業ディレクトリの置き場へ写す（#3055）。返すのは置き場の中で
+/// 実際に書いた名前（`handle_upload` はこれを相手へ返す）。
+///
+/// 書くのは CLI / MCP の添付と同じ 1 実装 `tako_core::uploads::stage_bytes`（上書きしない・
+/// `.gitignore` を無ければ置く・リンクの置き場を断る・本人だけが読める形）。修正前の受け口が
+/// 持っていた守りのうち、置き場の外へ書かないことの最後の確かめ（canonicalize の突き合わせ）と
+/// 書き先の名前が既存のリンクなら断る（#287 P2-4）はここで続ける。A/B（`TAKO_3055_LEGACY=1`）は
+/// 修正前の書き方 [`store_upload_legacy`] へ戻す
+fn store_upload(
+    cwd: &std::path::Path,
+    file_name: &str,
+    data: &[u8],
+) -> Result<String, (u16, crate::RemoteRefusal)> {
+    use crate::RemoteRefusal as R;
+    if tako_core::uploads::issue3055_legacy() {
+        return store_upload_legacy(cwd, file_name, data);
+    }
+    let upload_dir = tako_core::uploads::dir_in(cwd);
+    let is_link = |p: &std::path::Path| {
+        p.symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+    };
+    // 書き先の名前が既存のリンクなら断る（#287 P2-4）。`stage_bytes` は在る名前（リンクを含む）を
+    // 使わずにずらすので外へは書かないが、置き場に仕込まれたリンクは修正前と同じく断って知らせる。
+    // 置き場そのものがリンクのときは `stage_bytes` が断る（修正前と同じ順で置き場の断りを先に返す）
+    if !is_link(&upload_dir) && is_link(&upload_dir.join(file_name)) {
+        return Err((400, R::UploadTargetSymlink));
+    }
+    let staged = tako_core::uploads::stage_bytes(cwd, file_name, data)
+        .map_err(|refusal| upload_refusal(&upload_dir, refusal))?;
+    // 書いた先が置き場の中か最後に確かめる（traversal の二重の守り。名前は検査済みなので届かない想定）
+    // 両辺とも境界 B26（`platform::path::canonicalize`）で解く = Windows の verbatim の有無で食い違わない
+    let canonical_dir = tako_core::platform::path::canonicalize(&upload_dir)
+        .map_err(|e| (500, R::UploadPathResolve(e.to_string())))?;
+    if let Ok(canonical_target) = tako_core::platform::path::canonicalize(&staged.path) {
+        if !canonical_target.starts_with(&canonical_dir) {
+            let _ = std::fs::remove_file(&staged.path);
+            return Err((400, R::UploadTraversal));
+        }
+    }
+    staged
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or((500, R::UploadWrite(String::new())))
+}
+
+/// `tako_core::uploads` の断りをスマホの受け口の断り（状態コード + 文言）へ写す（#3055）。
+/// 修正前から在る断りは同じ状態コード・同じ文言のまま返す
+fn upload_refusal(
+    upload_dir: &std::path::Path,
+    refusal: tako_core::uploads::StageRefusal,
+) -> (u16, crate::RemoteRefusal) {
+    use crate::RemoteRefusal as R;
+    use tako_core::uploads::StageRefusal as S;
+    match refusal {
+        S::DirSymlink(_) => (400, R::UploadDirSymlink),
+        S::NameInvalid(_) | S::NoName(_) => (400, R::UploadFileNameInvalid),
+        S::TooLarge { limit_mb, .. } => (413, R::UploadTooLarge(limit_mb)),
+        // ペインの作業ディレクトリが消えている（修正前は置き場ごと作り直していた）
+        S::CwdMissing(_) => (404, R::UploadPaneCwdUnknown),
+        S::NamesExhausted(_) => (409, R::UploadNamesExhausted),
+        S::Io { path, error } if path == upload_dir => (500, R::UploadDirCreate(error)),
+        S::Io { error, .. } => (500, R::UploadWrite(error)),
+        // ファイルの添付だけの断り（バイト列の写しでは起きない）
+        other @ (S::NotAbsolute(_) | S::SourceMissing(_) | S::NotFile(_)) => {
+            (500, R::UploadWrite(other.to_string()))
+        }
+    }
+}
+
+/// 修正前（#3055 の前）のスマホの添付の書き方。A/B（`TAKO_3055_LEGACY=1`）でだけ通る:
+/// 置き場を素で作り（`.gitignore` を置かない）、同じ名前を切り詰めて上書きする
+fn store_upload_legacy(
+    cwd: &std::path::Path,
+    file_name: &str,
+    data: &[u8],
+) -> Result<String, (u16, crate::RemoteRefusal)> {
+    use crate::RemoteRefusal as R;
+    let upload_dir = tako_core::uploads::dir_in(cwd);
+    std::fs::create_dir_all(&upload_dir).map_err(|e| (500, R::UploadDirCreate(e.to_string())))?;
+    if upload_dir
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err((400, R::UploadDirSymlink));
+    }
+    let target_path = upload_dir.join(file_name);
+    if target_path
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err((400, R::UploadTargetSymlink));
+    }
+    let canonical_dir = upload_dir
+        .canonicalize()
+        .map_err(|e| (500, R::UploadPathResolve(e.to_string())))?;
+    save_received_file(&target_path, data).map_err(|e| (500, R::UploadWrite(e.to_string())))?;
+    if let Ok(canonical_target) = target_path.canonicalize() {
+        if !canonical_target.starts_with(&canonical_dir) {
+            let _ = std::fs::remove_file(&target_path);
+            return Err((400, R::UploadTraversal));
+        }
+    }
+    Ok(file_name.to_string())
+}
+
 /// リモート端末から受け取ったファイルを本人だけが読み書きできる形で書く（#287 P2-1。本人以外が
 /// 触る必要がない）。unix は 0600、Windows は中身を書く前に継承を切った本人 + SYSTEM の DACL
 /// （境界 `platform::private_file`・#2581）。同じ名前を上書きしたときも書いた後で絞り直す
 /// （作るときの mode は既に在るファイルへ効かない）。置き場（`.tako-remote-uploads/`）は
-/// ペインの作業ディレクトリの中なので、unix と同じく絞らない
+/// ペインの作業ディレクトリの中なので、unix と同じく絞らない。
+///
+/// #3055 からは修正前の書き方 [`store_upload_legacy`]（A/B の腕）だけが使う（本筋は
+/// `tako_core::uploads::stage_bytes` = 上書きしない `create_new`）
 fn save_received_file(path: &std::path::Path, data: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
     tako_core::platform::private_file::create(path)?.write_all(data)?;
@@ -14228,3 +14290,7 @@ mod ws_feed_tests;
 /// #3056 の `/ws` 以外の HTTP 応答の送信の期限のテスト（ワーカー 1 本の daemon と本物のファイル API で確かめる）
 #[cfg(test)]
 mod http_send_tests;
+
+/// #3055 のスマホの添付の受け取りのテスト（上書きしない・`.gitignore`・既存の守り）
+#[cfg(test)]
+mod upload_tests;
