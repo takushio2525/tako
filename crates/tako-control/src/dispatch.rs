@@ -7483,6 +7483,18 @@ pub enum OffloadJob {
     /// スクロールバックの採取（`tako_remote_scrollback`。#2961）。器のセッション名の解決（workspace を読む）は
     /// UI スレッド、器の `capture-pane` は background（workspace に触らないのでそのまま応答する）
     RemoteScrollback { session: String, lines: Option<u32> },
+    /// テスト・検証プロセスの残骸の掃除（`tako_test_residue`。#3029）。一時 dir の列挙・各 dir の大きさの再帰の
+    /// 走査・`remove_dir_all` を UI スレッドで待たない。workspace に触らないのでそのまま background から応答する
+    TestResidue { apply: bool },
+    /// 設定・データファイルの移行（`tako_migrate`。#3029）。永続ファイル一式の読み・検査（run は退避と書き換え）を
+    /// UI スレッドで待たない。workspace に触らないのでそのまま background から応答する
+    Migrate {
+        action: Option<String>,
+        schema: Option<String>,
+    },
+    /// ペインログの一覧・末尾の読み（`tako logs list` / `read` = `tako_logs`。#3029）。置き場の全件の走査と
+    /// ファイルの読みを UI スレッドで待たない。UI スレッドで写すのはライブのペインの現行ファイルの名前だけ
+    LogsScan(Box<LogsScanJob>),
     /// リモートフォルダの操作（`tako_remote_folder`。#2961）。接続・一覧・取得・押し出し・接続の生死（ssh / sftp）を
     /// UI スレッドで待たない。ツリーへ載せる・プレビューへ流す・フォルダを外すのは UI スレッドの着地
     /// （[`OffloadContinuation::RemoteFolderOpened`] / [`OffloadContinuation::RemoteFileFetched`] /
@@ -8757,6 +8769,35 @@ pub fn prepare_offload(
                 }
             }))
         }
+        // #3029: 残骸の掃除（一時 dir の列挙・大きさの再帰の走査・`remove_dir_all`）・設定の移行（永続ファイル一式の
+        // 読み・退避・書き換え）・ペインログの一覧と読み（置き場の全件の `read_dir` + `metadata`）を UI スレッドで
+        // 待たない（隔離 GUI の実測で残骸 15,000 ファイルの apply が 619ms・ログ 10,600 本の一覧が 110ms の専有）。
+        // 写すのは要求と、ログの読みのライブのペインの現行ファイルの名前（メモリ）だけ。並ぶ掃除・移行は錠で 1 本ずつ。
+        // A/B の `TAKO_3029_LEGACY=1` は修正前と同じ `None` = UI スレッドで同期に答える
+        Request::TestResidue { apply } if !disk_scan_offload_legacy() => {
+            Some(Ok(OffloadJob::TestResidue { apply: *apply }))
+        }
+        Request::Migrate { action, schema } if !disk_scan_offload_legacy() => {
+            Some(Ok(OffloadJob::Migrate {
+                action: action.clone(),
+                schema: schema.clone(),
+            }))
+        }
+        Request::Logs {
+            action,
+            pane,
+            session_id,
+            lines,
+            ..
+        } if logs_scan_action(action) && !disk_scan_offload_legacy() => {
+            Some(Ok(OffloadJob::LogsScan(Box::new(logs_scan_prepare(
+                host,
+                action,
+                *pane,
+                session_id.clone(),
+                *lines,
+            )))))
+        }
         // #2961: リモートフォルダの接続・一覧・取得・押し出し・接続の生死（ssh / sftp）を UI スレッドで待たない。
         // action ごとに段を分ける（[`remote_folder_prepare`]）。待たない action（auto / pending）は `None` = 同期の腕
         Request::RemoteFolder { .. } if !sync_arm_offload_legacy() => {
@@ -9121,6 +9162,58 @@ pub fn sync_arm_offload_legacy() -> bool {
         std::env::var(SYNC_ARM_OFFLOAD_LEGACY_ENV).ok().as_deref(),
         Some("1" | "true" | "on")
     )
+}
+
+/// #3029 の A/B の env（`1` = 修正前と同じく `TestResidue` / `Migrate` / `Logs`（list・read）を UI スレッドの
+/// 同期の腕で答える = ディスクの走査・削除を UI スレッドで待つ）
+pub const DISK_SCAN_OFFLOAD_LEGACY_ENV: &str = "TAKO_3029_LEGACY";
+
+/// #3029 の腕を background へ出さず、修正前と同じく UI スレッドで走査するか（**門はここ 1 か所**）。
+/// 要求のたびに読む（テストが `run_alone!` の子で切り替えられるよう、値を覚えない）
+pub fn disk_scan_offload_legacy() -> bool {
+    matches!(
+        std::env::var(DISK_SCAN_OFFLOAD_LEGACY_ENV).ok().as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// 残骸の掃除（`tako_test_residue`）を 1 本ずつにする錠（#3029）。UI スレッドで答えていた間は届いた順に 1 本ずつ
+/// 走っていた。background へ出した後に apply が重なると、両方が同じ残骸を列挙して消しにかかり（`remove_dir_all` の
+/// 途中で相手が消した = 「もう無い」も消した数に入る）、消した数を二重に数える。見るだけ（dry-run）も同じ錠を
+/// 取る（掃除の途中の半端な置き場を数えない = 修正前と同じく、掃除の前か後のどちらかを答える）
+static TEST_RESIDUE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 明示の移行（`tako_migrate`）を 1 本ずつにする錠（#3029）。run は読み → 退避（`.pre-v<N>.bak`）→ 書き換えの
+/// read-modify-write なので、重なると同じ旧形式を 2 本が移して退避と記録を二重にする（修正前は UI スレッドで
+/// 直列だった = 2 本目は移した後のファイルを読んで「最新」と答えた）。status も同じ錠を取る（移行の途中の
+/// 半分だけ移った状態を答えない）
+static MIGRATE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 錠を取る（前の持ち手が panic していても順序だけは保つ）
+fn disk_scan_serial(lock: &'static std::sync::Mutex<()>) -> std::sync::MutexGuard<'static, ()> {
+    lock.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `tako_test_residue` の応答（同期の腕と background の腕 = [`OffloadJob::TestResidue`] が通る 1 実装。#3029）。
+/// 判定・削除・JSON 化は `tako_core::test_residue` の 1 実装（CLI の `tako test-residue` と同じ）
+fn test_residue_reply(apply: bool) -> Result<Value, DispatchError> {
+    let _serial = disk_scan_serial(&TEST_RESIDUE_SERIAL);
+    let (temp, items, outcome) = tako_core::test_residue::sweep_temp(apply);
+    if apply {
+        crate::diag::persist_log(&outcome.log_line());
+    }
+    Ok(tako_core::test_residue::report_json(
+        &temp, &items, &outcome,
+    ))
+}
+
+/// `tako_migrate` の応答（同期の腕と background の腕 = [`OffloadJob::Migrate`] が通る 1 実装。#3029）。
+/// 本体は CLI（`tako migrate`）と同じ `migrations::report_json`
+fn migrate_reply(action: Option<&str>, schema: Option<&str>) -> Result<Value, DispatchError> {
+    let _serial = disk_scan_serial(&MIGRATE_SERIAL);
+    crate::migrations::report_json(action.unwrap_or("status"), schema)
+        .map_err(DispatchError::InvalidParams)
 }
 
 /// `tako_setup_mcp` の background の仕事（#2961。[`setup_mcp_prepare`] が UI スレッドで作る）
@@ -9711,6 +9804,12 @@ impl OffloadJob {
             OffloadJob::RemoteScrollback { session, lines } => {
                 remote_scrollback_reply(&session, lines)
             }
+            // #3029: 同期の腕（`Request::TestResidue` / `Request::Migrate` / `Request::Logs` の list・read）と同じ関数
+            OffloadJob::TestResidue { apply } => test_residue_reply(apply),
+            OffloadJob::Migrate { action, schema } => {
+                migrate_reply(action.as_deref(), schema.as_deref())
+            }
+            OffloadJob::LogsScan(job) => logs_scan_reply(&job),
             OffloadJob::UsageShow { query, shown } => crate::usage::usage_payload(
                 &query,
                 crate::usage::Refresh::Budget(crate::usage::MCP_REFRESH_BUDGET),
@@ -15072,16 +15171,9 @@ fn dispatch_inner(
 
         // テスト・検証プロセスの残骸の掃除（#1296）。判定・削除・JSON 化は
         // tako_core::test_residue の 1 実装で、CLI（tako test-residue）と同じ経路を通る。
-        // **既定は dry-run**（apply のときだけ消す）
-        Request::TestResidue { apply } => {
-            let (temp, items, outcome) = tako_core::test_residue::sweep_temp(apply);
-            if apply {
-                crate::diag::persist_log(&outcome.log_line());
-            }
-            Ok(tako_core::test_residue::report_json(
-                &temp, &items, &outcome,
-            ))
-        }
+        // **既定は dry-run**（apply のときだけ消す）。#3029: IPC / MCP の要求は `prepare_offload` が
+        // background へ出す。ここへ来るのは A/B（`TAKO_3029_LEGACY=1`）と、準備を通らない直の呼び手だけ
+        Request::TestResidue { apply } => test_residue_reply(apply),
 
         // 起動時ロードの予算（#1139）。判定は tako_core::context_budget の純粋関数、
         // 集めるのは crate::context_budget。CLI・MCP とも同じ 1 本を通る
@@ -15453,33 +15545,26 @@ fn dispatch_inner(
             .invalid()),
         },
 
+        // ペインログの一覧と末尾の読み（#112）。ログの置き場の全件の走査（`list_files`）とファイルの読みは
+        // [`logs_scan_reply`] の 1 本。#3029: IPC / MCP の要求は `prepare_offload` が background へ出す
+        // （UI スレッドで写すのはライブのペインの現行ファイルの名前だけ = [`logs_scan_prepare`]）
         Request::Logs {
             action,
             pane,
             session_id,
             lines,
+            ..
+        } if logs_scan_action(&action) => {
+            let job = logs_scan_prepare(host, &action, pane, session_id, lines);
+            logs_scan_reply(&job)
+        }
+        Request::Logs {
+            action,
             enabled,
             max_mb,
             total_max_mb,
+            ..
         } => match action.as_str() {
-            "list" => {
-                let dir = tako_core::pane_log::log_dir()
-                    .ok_or_else(|| Reason::DataDirUnresolved.operation())?;
-                let files: Vec<Value> = tako_core::pane_log::list_files(&dir)
-                    .into_iter()
-                    .map(|f| {
-                        json!({
-                            "path": f.path,
-                            "pane": f.pane,
-                            "tab": f.tab,
-                            "size": f.size,
-                            "modified": f.modified,
-                        })
-                    })
-                    .collect();
-                Ok(json!({ "dir": dir, "files": files }))
-            }
-            "read" => dispatch_logs_read(host, pane, session_id.as_deref(), lines),
             "status" => {
                 let config = host.pane_log_config();
                 Ok(pane_log_status_json(&config))
@@ -16519,11 +16604,9 @@ fn dispatch_inner(
         }
 
         // 移行はファイル操作だけで完結する（GUI の状態に触らない）。
-        // GUI が壊れた設定で起動できない状況でも CLI から同じ経路が使えることが本質
-        Request::Migrate { action, schema } => {
-            crate::migrations::report_json(action.as_deref().unwrap_or("status"), schema.as_deref())
-                .map_err(DispatchError::InvalidParams)
-        }
+        // GUI が壊れた設定で起動できない状況でも CLI から同じ経路が使えることが本質。
+        // #3029: IPC / MCP の要求は `prepare_offload` が background へ出す（同じ関数で答える）
+        Request::Migrate { action, schema } => migrate_reply(action.as_deref(), schema.as_deref()),
         Request::Welcome { action } => {
             let action = action.as_deref().unwrap_or("status");
             match action {
@@ -17686,11 +17769,88 @@ fn pane_log_status_json(config: &tako_core::pane_log::PaneLogConfig) -> Value {
     })
 }
 
+/// `tako logs list` / `read` の仕事（#3029）。[`logs_scan_prepare`] が UI スレッドでメモリだけを写して作り、
+/// [`logs_scan_reply`] が置き場の走査（`list_files` = 全件の `read_dir` + `metadata`）とファイルの読みを行う。
+/// IPC / MCP の要求は background（[`OffloadJob::LogsScan`]）、A/B と直の呼び手は同期の腕で同じ関数を通る
+#[derive(Debug)]
+pub enum LogsScanJob {
+    /// ログファイルの一覧
+    List,
+    /// 末尾の読み（引数は要求のまま）
+    Read {
+        pane: Option<u64>,
+        session_id: Option<String>,
+        lines: Option<usize>,
+        /// ライブのペインの現行ファイル（GUI のペインログの書き手が持つ名前。メモリの写し。
+        /// 会話 ID で引くときは読まない = 修正前と同じ）
+        live_file: Option<PathBuf>,
+    },
+}
+
+/// ペインログの要求のうち、置き場を走査・読み取りするもの（#3029。`status` / `set` は UI スレッドのまま）
+fn logs_scan_action(action: &str) -> bool {
+    matches!(action, "list" | "read")
+}
+
+/// [`LogsScanJob`] を作る（UI スレッドの段。ディスクに触らない = ライブのペインの現行ファイルの名前を
+/// GUI のペインログの書き手から写すだけ。存在の確かめ（`is_file`）は background の [`dispatch_logs_read`]）
+fn logs_scan_prepare(
+    host: &dyn ControlHost,
+    action: &str,
+    pane: Option<u64>,
+    session_id: Option<String>,
+    lines: Option<usize>,
+) -> LogsScanJob {
+    if action == "list" {
+        return LogsScanJob::List;
+    }
+    let live_file = match (&session_id, pane) {
+        (None, Some(p)) => host.pane_log_file(PaneId::from_raw(p)),
+        _ => None,
+    };
+    LogsScanJob::Read {
+        pane,
+        session_id,
+        lines,
+        live_file,
+    }
+}
+
+/// `tako logs list` / `read` の応答（同期の腕と background の腕 = [`OffloadJob::LogsScan`] が通る 1 実装。#3029）
+fn logs_scan_reply(job: &LogsScanJob) -> Result<Value, DispatchError> {
+    match job {
+        LogsScanJob::List => {
+            let dir = tako_core::pane_log::log_dir()
+                .ok_or_else(|| Reason::DataDirUnresolved.operation())?;
+            let files: Vec<Value> = tako_core::pane_log::list_files(&dir)
+                .into_iter()
+                .map(|f| {
+                    json!({
+                        "path": f.path,
+                        "pane": f.pane,
+                        "tab": f.tab,
+                        "size": f.size,
+                        "modified": f.modified,
+                    })
+                })
+                .collect();
+            Ok(json!({ "dir": dir, "files": files }))
+        }
+        LogsScanJob::Read {
+            pane,
+            session_id,
+            lines,
+            live_file,
+        } => dispatch_logs_read(live_file.clone(), *pane, session_id.as_deref(), *lines),
+    }
+}
+
 /// `tako logs read` の対象ログファイルを解決して末尾を返す。
 /// 対象解決: `session_id`（カタログの log_file → 記録ペインの最新ファイル）→
-/// `pane`（ライブペインの現行ファイル → クローズ済みでもファイル名から検索）
+/// `pane`（ライブペインの現行ファイル → クローズ済みでもファイル名から検索）。
+/// ライブペインの現行ファイルの名前は [`logs_scan_prepare`] が UI スレッドで写した `live_file`（#3029）
 fn dispatch_logs_read(
-    host: &dyn ControlHost,
+    live_file: Option<PathBuf>,
     pane: Option<u64>,
     session_id: Option<&str>,
     lines: Option<usize>,
@@ -17720,8 +17880,7 @@ fn dispatch_logs_read(
         (path, entry.pane)
     } else if let Some(p) = pane {
         // ライブペインなら現行ファイル、無ければファイル名から検索（クローズ済み対応）
-        let path = host
-            .pane_log_file(PaneId::from_raw(p))
+        let path = live_file
             .filter(|f| f.is_file())
             .or_else(|| tako_core::pane_log::latest_for_pane(&dir, p))
             .ok_or_else(|| Reason::PaneLogNotFound(p).operation())?;
@@ -63585,6 +63744,483 @@ tako | pane 2 [ compact ]       [-]
                 assert_eq!(lines, Some(10));
             }
             _ => panic!("器のセッション名の採取がジョブにならない"),
+        }
+    }
+
+    // ===== #3029: 残骸の掃除・移行・ペインログの一覧と読みを background で答える =====
+
+    /// #3029 の単体テストの砂場。一時 dir（unix は TMPDIR・Windows は TMP / TEMP）・data dir・オーケストレーターの
+    /// 置き場・ペインログの置き場・HOME を使い捨ての置き場へ向ける（`run_alone!` の子の中だけで作る）。
+    /// `ScratchDir` の後片付けは「元の一時 dir の配下」を確かめてから消すので、向けた env はこの値の `Drop` で
+    /// 先に戻す（構造体の `Drop` はフィールドより先に走る = panic で抜けても戻る）
+    struct Issue3029Sandbox {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        scratch: tako_core::test_residue::ScratchDir,
+    }
+
+    impl Issue3029Sandbox {
+        fn new(tag: &str) -> Self {
+            tako_core::test_child::assert_alone("Issue3029Sandbox::new");
+            let scratch = tako_core::test_residue::ScratchDir::new(tag);
+            let root = scratch.path().to_path_buf();
+            let mut saved = Vec::new();
+            for (key, leaf) in [
+                ("TMPDIR", "tmp"),
+                ("TMP", "tmp"),
+                ("TEMP", "tmp"),
+                ("TAKO_DATA_DIR", "data"),
+                ("TAKO_ORCHESTRATOR_DIR", "orch"),
+                ("TAKO_PANE_LOG_DIR", "logs"),
+                ("HOME", "home"),
+            ] {
+                let dir = root.join(leaf);
+                std::fs::create_dir_all(&dir).unwrap();
+                saved.push((key, std::env::var_os(key)));
+                std::env::set_var(key, &dir);
+            }
+            std::env::remove_var(DISK_SCAN_OFFLOAD_LEGACY_ENV);
+            let sandbox = Self { saved, scratch };
+            // 消す・書くテストの安全弁: 置き場がすべて砂場を向いていることを確かめてから使う
+            let inside = |what: &str, dir: Option<PathBuf>| {
+                let dir = dir.unwrap_or_else(|| panic!("{what} が解けない"));
+                assert!(
+                    dir.starts_with(sandbox.root()),
+                    "{what} が砂場の外: {dir:?}"
+                );
+            };
+            inside("一時 dir", Some(std::env::temp_dir()));
+            inside("data dir", tako_core::paths::data_dir());
+            inside("ペインログの置き場", tako_core::pane_log::log_dir());
+            inside(
+                "オーケストレーターの置き場",
+                crate::orchestrator::config_dir(),
+            );
+            sandbox
+        }
+
+        fn root(&self) -> &Path {
+            self.scratch.path()
+        }
+    }
+
+    impl Drop for Issue3029Sandbox {
+        fn drop(&mut self) {
+            tako_core::test_child::assert_alone("Issue3029Sandbox::drop");
+            for (key, value) in self.saved.drain(..) {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// 残骸の名前に使う pid（`pid_alive` が偽 = 掃除の対象）。macOS / Linux / Windows のどれでも使われない大きさ
+    const ISSUE3029_DEAD_PIDS: [u32; 6] = [
+        1_999_999_901,
+        1_999_999_902,
+        1_999_999_903,
+        1_999_999_904,
+        1_999_999_905,
+        1_999_999_906,
+    ];
+
+    /// 死んだ pid の残骸（`tako-test-scratch-<pid>` に `files` 本ずつ）を砂場の一時 dir へ置く
+    fn issue3029_residues(sandbox: &Issue3029Sandbox, files: usize) {
+        let temp = std::env::temp_dir();
+        assert!(
+            temp.starts_with(sandbox.root()),
+            "一時 dir が砂場の外: {temp:?}"
+        );
+        for pid in ISSUE3029_DEAD_PIDS {
+            assert!(
+                !tako_core::platform::process::pid_alive(pid),
+                "残骸の名前の pid {pid} が生きている"
+            );
+            let dir = temp.join(format!("tako-test-scratch-{pid}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for i in 0..files {
+                std::fs::write(dir.join(format!("f{i}")), "residue").unwrap();
+            }
+        }
+    }
+
+    /// 死んだ pid の残骸のうち、まだ在る数
+    fn issue3029_residues_left() -> usize {
+        ISSUE3029_DEAD_PIDS
+            .iter()
+            .filter(|pid| {
+                std::env::temp_dir()
+                    .join(format!("tako-test-scratch-{pid}"))
+                    .exists()
+            })
+            .count()
+    }
+
+    /// 準備で background のジョブになり、UI スレッドへ続きを戻さずに答える（#3029。ならなければ理由つきで落ちる）
+    fn issue3029_offloaded(host: &mut MockHost, request: &Request) -> Result<Value, DispatchError> {
+        let job = match prepare_offload(host, request) {
+            Some(Ok(job)) => job,
+            Some(Err(e)) => {
+                panic!("{request:?} の準備が断った（断りは background の応答で返す）: {e:?}")
+            }
+            None => panic!("{request:?} を UI スレッドの同期の腕で答えている（#3029）"),
+        };
+        match job.run_staged() {
+            OffloadOutcome::Reply(reply) => reply,
+            OffloadOutcome::OnUi(_) => {
+                panic!("{request:?} の続きを UI スレッドへ戻している（#3029）")
+            }
+        }
+    }
+
+    /// #3029: 残骸の掃除は準備（UI スレッド）で background のジョブになり、dry-run も apply も同期の腕と
+    /// 同じ応答を返す（apply は同じ残骸を置き直して突き合わせる）。消すのは砂場の死んだ pid の残骸だけ
+    #[test]
+    fn issue3029_残骸の掃除はbackgroundから同期の腕と同じ応答を返す() {
+        if tako_core::run_alone!(issue3029_残骸の掃除はbackgroundから同期の腕と同じ応答を返す)
+        {
+            return;
+        }
+        // host は砂場より先に作る（host が持つ `ScratchDir` は、砂場が一時 dir を戻した後に落ちる）
+        let mut host = MockHost::new();
+        let sandbox = Issue3029Sandbox::new("dispatch-3029-residue");
+        issue3029_residues(&sandbox, 5);
+        for apply in [false, true] {
+            let request = Request::TestResidue { apply };
+            let offloaded = issue3029_offloaded(&mut host, &request);
+            let removed = offloaded.as_ref().map(|v| v["summary"]["removed"].clone());
+            if apply {
+                assert_eq!(
+                    issue3029_residues_left(),
+                    0,
+                    "background の apply が残骸を消していない"
+                );
+                // 同期の腕も同じ状態から答える
+                issue3029_residues(&sandbox, 5);
+            } else {
+                assert_eq!(
+                    issue3029_residues_left(),
+                    ISSUE3029_DEAD_PIDS.len(),
+                    "dry-run が消した"
+                );
+            }
+            let synced = dispatch(&mut host, request, PaneOrigin::Mcp);
+            assert_eq!(
+                format!("{offloaded:?}"),
+                format!("{synced:?}"),
+                "apply={apply} の background の応答が同期の腕と違う"
+            );
+            let expected = if apply { ISSUE3029_DEAD_PIDS.len() } else { 0 };
+            assert_eq!(removed.ok(), Some(json!(expected)), "apply={apply}");
+        }
+        assert_eq!(
+            issue3029_residues_left(),
+            0,
+            "同期の腕の apply が残骸を消していない"
+        );
+    }
+
+    /// #3029: background の apply が 2 本同時に走っても、修正前（UI スレッドで直列）と同じく 1 本目が全部消し、
+    /// 2 本目は消した後を見る（両方が同じ残骸を列挙して消しにかからない = 錠 `TEST_RESIDUE_SERIAL`）
+    #[test]
+    fn issue3029_並ぶ掃除のapplyは1本ずつ消す() {
+        if tako_core::run_alone!(issue3029_並ぶ掃除のapplyは1本ずつ消す) {
+            return;
+        }
+        // host は砂場より先に作る（host が持つ `ScratchDir` は、砂場が一時 dir を戻した後に落ちる）
+        let mut host = MockHost::new();
+        let sandbox = Issue3029Sandbox::new("dispatch-3029-residue-race");
+        issue3029_residues(&sandbox, 200);
+        let request = Request::TestResidue { apply: true };
+        let jobs: Vec<OffloadJob> = (0..2)
+            .map(|_| match prepare_offload(&mut host, &request) {
+                Some(Ok(job)) => job,
+                _ => panic!("apply が background のジョブにならない"),
+            })
+            .collect();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(jobs.len()));
+        let replies: Vec<Value> = jobs
+            .into_iter()
+            .map(|job| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    match job.run_staged() {
+                        OffloadOutcome::Reply(reply) => reply.expect("apply が答える"),
+                        OffloadOutcome::OnUi(_) => panic!("UI スレッドへ戻している"),
+                    }
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().expect("apply のスレッドが panic した"))
+            .collect();
+        let mut removable: Vec<u64> = replies
+            .iter()
+            .map(|r| r["summary"]["removable"].as_u64().unwrap())
+            .collect();
+        removable.sort();
+        let n = ISSUE3029_DEAD_PIDS.len() as u64;
+        assert_eq!(
+            removable,
+            vec![0, n],
+            "2 本が同じ残骸を列挙した: {replies:#?}"
+        );
+        let removed: u64 = replies
+            .iter()
+            .map(|r| r["summary"]["removed"].as_u64().unwrap())
+            .sum();
+        let failed: u64 = replies
+            .iter()
+            .map(|r| r["summary"]["failed"].as_u64().unwrap())
+            .sum();
+        assert_eq!((removed, failed), (n, 0), "{replies:#?}");
+        assert_eq!(issue3029_residues_left(), 0);
+    }
+
+    /// 移行の材料（`bypass_sandbox` を持たない v2 のプロファイル）を砂場のオーケストレーターの置き場へ置く
+    fn issue3029_v2_profiles(sandbox: &Issue3029Sandbox, n: usize) -> PathBuf {
+        let profiles = crate::orchestrator::config_dir()
+            .expect("オーケストレーターの置き場")
+            .join("profiles");
+        assert!(profiles.starts_with(sandbox.root()), "{profiles:?}");
+        std::fs::create_dir_all(&profiles).unwrap();
+        for i in 0..n {
+            std::fs::write(
+                profiles.join(format!("m3029-{i}.yaml")),
+                "ctx_threshold: 55\nenv:\n  PATH: \"/usr/bin:/bin\"\n",
+            )
+            .unwrap();
+        }
+        profiles
+    }
+
+    /// 移行で退避した旧内容（`m3029-*` の `.bak`）の数
+    fn issue3029_backups(profiles: &Path) -> usize {
+        std::fs::read_dir(profiles)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                name.starts_with("m3029-") && name.ends_with(".bak")
+            })
+            .count()
+    }
+
+    /// #3029: 移行（status / run / 断り）は background から同期の腕と同じ応答を返し、run が 2 本同時に走っても
+    /// 移すのは 1 本だけ（退避も 1 件ずつ。修正前の UI スレッドの直列と同じ = 錠 `MIGRATE_SERIAL`）
+    #[test]
+    fn issue3029_移行はbackgroundから同期の腕と同じ応答を返し並ぶrunは1回だけ移す() {
+        if tako_core::run_alone!(issue3029_移行はbackgroundから同期の腕と同じ応答を返し並ぶrunは1回だけ移す)
+        {
+            return;
+        }
+        // host は砂場より先に作る（host が持つ `ScratchDir` は、砂場が一時 dir を戻した後に落ちる）
+        let mut host = MockHost::new();
+        let sandbox = Issue3029Sandbox::new("dispatch-3029-migrate");
+        // 件数は 2 本の読み → 書き換えが重なる窓を作れるだけ置く（8 件では錠を外しても重ならなかった）
+        let n = 200;
+        let profiles = issue3029_v2_profiles(&sandbox, n);
+        let migrate = |action: &str, schema: Option<&str>| Request::Migrate {
+            action: Some(action.to_string()),
+            schema: schema.map(str::to_string),
+        };
+        // 見るだけ・断り（未知の action / 種別）は background と同期の腕で同じ
+        for request in [
+            migrate("status", Some("profiles")),
+            migrate("status", None),
+            migrate("nope", None),
+            migrate("status", Some("nope")),
+        ] {
+            let offloaded = issue3029_offloaded(&mut host, &request);
+            let synced = dispatch(&mut host, request.clone(), PaneOrigin::Mcp);
+            assert_eq!(
+                format!("{offloaded:?}"),
+                format!("{synced:?}"),
+                "{request:?} の background の応答が同期の腕と違う"
+            );
+        }
+        assert_eq!(issue3029_backups(&profiles), 0, "status が書いた");
+        // run を 2 本同時に
+        let request = migrate("run", Some("profiles"));
+        let jobs: Vec<OffloadJob> = (0..2)
+            .map(|_| match prepare_offload(&mut host, &request) {
+                Some(Ok(job)) => job,
+                _ => panic!("run が background のジョブにならない"),
+            })
+            .collect();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(jobs.len()));
+        let replies: Vec<Value> = jobs
+            .into_iter()
+            .map(|job| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    match job.run_staged() {
+                        OffloadOutcome::Reply(reply) => reply.expect("run が答える"),
+                        OffloadOutcome::OnUi(_) => panic!("UI スレッドへ戻している"),
+                    }
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().expect("run のスレッドが panic した"))
+            .collect();
+        let mut migrated: Vec<u64> = replies
+            .iter()
+            .map(|r| r["migrated"].as_u64().unwrap())
+            .collect();
+        migrated.sort();
+        assert_eq!(
+            migrated,
+            vec![0, n as u64],
+            "2 本が同じ旧形式を移した: {replies:#?}"
+        );
+        assert_eq!(issue3029_backups(&profiles), n, "退避が二重 / 欠けている");
+        // 移した後の run は background と同期の腕で同じ（どちらも何もしない）
+        let offloaded = issue3029_offloaded(&mut host, &request);
+        let synced = dispatch(&mut host, request, PaneOrigin::Mcp);
+        assert_eq!(format!("{offloaded:?}"), format!("{synced:?}"));
+        assert_eq!(issue3029_backups(&profiles), n);
+    }
+
+    /// #3029: ペインログの一覧と読み（閉じたペイン・載っていないペイン・対象の指定なし・カタログに無い会話）は
+    /// background から同期の腕と同じ応答を返す。status / set と未知の action は同期の腕のまま
+    #[test]
+    fn issue3029_ペインログの一覧と読みはbackgroundから同期の腕と同じ応答を返す() {
+        if tako_core::run_alone!(issue3029_ペインログの一覧と読みはbackgroundから同期の腕と同じ応答を返す)
+        {
+            return;
+        }
+        // host は砂場より先に作る（host が持つ `ScratchDir` は、砂場が一時 dir を戻した後に落ちる）
+        let mut host = MockHost::new();
+        let _sandbox = Issue3029Sandbox::new("dispatch-3029-logs");
+        let dir = tako_core::pane_log::log_dir().expect("ペインログの置き場");
+        let base =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        let write = |name: &str, body: &str, secs: u64| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|f| f.set_modified(base + std::time::Duration::from_secs(secs)))
+                .unwrap();
+        };
+        for i in 0..20u64 {
+            write(
+                &format!("20200101-0000{i:02}_tab9_pane{}.log", 100 + i),
+                "synthetic\n",
+                i,
+            );
+        }
+        // 閉じたペイン（ログだけが残る）と載っていないペインの ID は採番器から取る（決め打ちの ID は実在しうる = #1868）
+        let closed = tako_core::unused_id::pane().as_u64();
+        let missing = tako_core::unused_id::pane().as_u64();
+        write(
+            &format!("20200101-000100_tab9_pane{closed}_old.log"),
+            "old 1\nold 2\n",
+            30,
+        );
+        write(
+            &format!("20200101-000200_tab9_pane{closed}_new.log"),
+            "new 1\nnew 2\nnew 3\n",
+            40,
+        );
+        let logs = |action: &str, pane: Option<u64>, session_id: Option<&str>| Request::Logs {
+            action: action.to_string(),
+            pane,
+            session_id: session_id.map(str::to_string),
+            lines: Some(2),
+            enabled: None,
+            max_mb: None,
+            total_max_mb: None,
+        };
+        for request in [
+            logs("list", None, None),
+            logs("read", Some(closed), None),
+            logs("read", Some(missing), None),
+            logs("read", None, None),
+            logs("read", None, Some("30290000-dead")),
+        ] {
+            let offloaded = issue3029_offloaded(&mut host, &request);
+            let synced = dispatch(&mut host, request.clone(), PaneOrigin::Mcp);
+            assert_eq!(
+                format!("{offloaded:?}"),
+                format!("{synced:?}"),
+                "{request:?} の background の応答が同期の腕と違う"
+            );
+        }
+        let list = issue3029_offloaded(&mut host, &logs("list", None, None)).unwrap();
+        assert_eq!(list["files"].as_array().map(Vec::len), Some(22));
+        let read = issue3029_offloaded(&mut host, &logs("read", Some(closed), None)).unwrap();
+        assert_eq!(
+            read["content"], "new 2\nnew 3",
+            "新しい方の末尾を読んでいない"
+        );
+        // status / set と未知の action は UI スレッドのまま（設定の読み書きと host の状態）
+        for action in ["status", "set", "nope"] {
+            assert!(
+                prepare_offload(&mut host, &logs(action, None, None)).is_none(),
+                "{action} を background へ出している"
+            );
+        }
+        let unknown = dispatch(&mut host, logs("nope", None, None), PaneOrigin::Mcp).unwrap_err();
+        assert!(
+            format!("{unknown:?}").contains("list / read / status / set"),
+            "{unknown:?}"
+        );
+    }
+
+    /// #3029 の A/B: `TAKO_3029_LEGACY=1` は修正前と同じく同期の腕（UI スレッドで走査・削除する）
+    #[test]
+    fn issue3029_legacyは残骸と移行とペインログを同期の腕で答える() {
+        if tako_core::run_alone!(issue3029_legacyは残骸と移行とペインログを同期の腕で答える)
+        {
+            return;
+        }
+        // host は砂場より先に作る（host が持つ `ScratchDir` は、砂場が一時 dir を戻した後に落ちる）
+        let mut host = MockHost::new();
+        let _sandbox = Issue3029Sandbox::new("dispatch-3029-legacy");
+        let requests = [
+            Request::TestResidue { apply: false },
+            Request::Migrate {
+                action: Some("status".into()),
+                schema: None,
+            },
+            Request::Logs {
+                action: "list".into(),
+                pane: None,
+                session_id: None,
+                lines: None,
+                enabled: None,
+                max_mb: None,
+                total_max_mb: None,
+            },
+            Request::Logs {
+                action: "read".into(),
+                pane: Some(tako_core::unused_id::pane().as_u64()),
+                session_id: None,
+                lines: None,
+                enabled: None,
+                max_mb: None,
+                total_max_mb: None,
+            },
+        ];
+        assert!(!disk_scan_offload_legacy());
+        for request in &requests {
+            assert!(prepare_offload(&mut host, request).is_some(), "{request:?}");
+        }
+        std::env::set_var(DISK_SCAN_OFFLOAD_LEGACY_ENV, "1");
+        assert!(disk_scan_offload_legacy());
+        for request in requests {
+            assert!(
+                prepare_offload(&mut host, &request).is_none(),
+                "A/B なのに {request:?} を background へ出している"
+            );
+            // 同期の腕は今も答える（応答の形は変えていない）
+            let _ = dispatch(&mut host, request, PaneOrigin::Cli);
         }
     }
 
