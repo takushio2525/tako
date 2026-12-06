@@ -1278,6 +1278,10 @@ Windows CI のテスト（`crates/tako-control/src/ipc.rs` の `windows_tests::i
       tako の前に出て対象のファイルが選ばれている（tako の後ろ・別のデスクトップに出ない）
 - [ ] ファイルツリーの右クリック →「Finder で表示」と、`tako file reveal <ファイル>` でも同じく前に出る
 - [ ] `TAKO_2247_LEGACY=1` で起動した tako では（Finder が前に出ないなら）修正前の形が再現する
+- [ ] （#3014、2026-12-06）上の入口で続けて数回押しても tako が落ちない（`<data_dir>/panic.log` に
+      `RefCell already borrowed` が増えない）。修正前は AppKit の Services の入れ子のイベントループで GUI ごと
+      落ちていた。注入による再現（修正前は落ち・修正後は落ちない）は `scripts/test-reveal-nested-3014.sh` で
+      機械検証済み（本物の Finder は呼んでいない）
 
 ## codex の worker も tako の MCP だけで起動する（#2418、2026-10-27）
 

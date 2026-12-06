@@ -235,13 +235,36 @@ fn is_drive_spec(component: &str) -> bool {
 }
 
 /// 大小を無視した `strip_prefix`（`\\?\unc\` も受ける。`UNC` は Win32 が
-/// 大小を区別しないので、`canonicalize` の戻り以外の入力でも取り落とさない）
+/// 大小を区別しないので、`canonicalize` の戻り以外の入力でも取り落とさない）。
+///
+/// **前置きの長さの位置が文字の境界でなければ「前置きなし」**（#3031）。前置きは ASCII なので、
+/// 一致するならその位置は必ず境界になる = 境界でない入力（`C:\作業\repo` の 8 バイト目が「業」の
+/// 途中）は一致しようがない。修正前は境界を確かめずに `split_at` して panic していた
 fn strip_prefix_ascii_case<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if legacy_3031() {
+        return strip_prefix_ascii_case_3031_legacy(path, prefix);
+    }
+    let (head, rest) = path.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(rest)
+}
+
+/// #3031 の修正前の形（A/B の旧アーム `TAKO_3031_LEGACY=1` と、修正前後で答えが同じことを
+/// 確かめる単体テストのためだけに残す）
+fn strip_prefix_ascii_case_3031_legacy<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     if path.len() < prefix.len() {
         return None;
     }
+    // 切り出し安全: わざと残した #3031 の修正前の形（検証プロセスの A/B でだけ通る = legacy_3031 の門）
     let (head, rest) = path.split_at(prefix.len());
     head.eq_ignore_ascii_case(prefix).then_some(rest)
+}
+
+/// #3031 の修正前（境界を確かめずに `split_at` して多バイト文字の途中で panic する形）へ戻す
+/// A/B（`TAKO_3031_LEGACY=1`）。**panic を起こす旧アームなので検証プロセスの中でだけ効く**
+/// （本番の GUI では [`crate::paths::is_verification_process`] が偽 = env を読みもしない）
+fn legacy_3031() -> bool {
+    crate::paths::is_verification_process()
+        && std::env::var_os("TAKO_3031_LEGACY").is_some_and(|v| v == "1")
 }
 
 /// `C:\…` の形か。**区切りまで要求する**のが要点: `\\?\C:` は C: の**ルート**だが
@@ -604,6 +627,205 @@ mod tests {
             raw,
             "TAKO_970_LEGACY=1 では canonicalize の戻りをそのまま返す"
         );
+    }
+
+    /// #3031 の a〜e と境界: 前置きの長さ（`\\?\` = 4 / `\\?\UNC\` = 8 バイト）の位置が多バイト文字の
+    /// 途中に当たっても panic せず、前置きが無いものはそのまま・有るものは剥がす（修正前は a / b / e と
+    /// 境界の 3 つが `split_at` で panic した）
+    #[test]
+    fn issue3031_前置きの長さが多バイト文字の途中でも落ちない() {
+        let cases: &[(&str, &str, &str)] = &[
+            // (説明, 入力, 期待)
+            (
+                "a ドライブ直下が日本語の作業 dir",
+                r"C:\作業\repo",
+                r"C:\作業\repo",
+            ),
+            (
+                "b canonicalize の戻りの形",
+                r"\\?\C:\作業\repo",
+                r"C:\作業\repo",
+            ),
+            (
+                "d 8 バイト目が ASCII の区切り",
+                r"C:\Users\山田\repo",
+                r"C:\Users\山田\repo",
+            ),
+            (
+                "d の verbatim",
+                r"\\?\C:\Users\山田\repo",
+                r"C:\Users\山田\repo",
+            ),
+            ("e macOS の形", "/tmp/é日本", "/tmp/é日本"),
+            ("空文字列", "", ""),
+            ("前置きより短い", r"\\?", r"\\?"),
+            ("`\\\\?` の直後が多バイト", r"\\?日", r"\\?日"),
+            ("前置きちょうど", r"\\?\", r"\\?\"),
+            ("UNC の前置きちょうど", r"\\?\UNC\", r"\\?\UNC\"),
+            (
+                "4 バイトの文字が 8 バイト目に掛かる",
+                r"\\?\UN😀",
+                r"\\?\UN😀",
+            ),
+            ("ドライブ直下が 4 バイトの文字", r"\\?\C:\😀\x", r"C:\😀\x"),
+            (
+                "UNC の後ろが多バイト",
+                r"\\?\UNC\サーバ\共有\x",
+                r"\\サーバ\共有\x",
+            ),
+        ];
+        // 1 件目で止めず、落ちた入力をまとめて名指す
+        let bad: Vec<String> = cases
+            .iter()
+            .filter_map(|(label, input, want)| {
+                let got = std::panic::catch_unwind(|| strip_verbatim_str(input).into_owned());
+                match got {
+                    Ok(got) if got == *want => None,
+                    Ok(got) => Some(format!("{label}: {input:?} → {got:?}（期待 {want:?}）")),
+                    Err(_) => Some(format!("{label}: {input:?} で panic した")),
+                }
+            })
+            .collect();
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+        // 比較用の剥がし（relative_under）も同じ前置きの判定を通る
+        assert_eq!(
+            relative_under(Path::new(r"\\?\D:\開発"), Path::new("D:/開発/app/src")),
+            Some("app/src".to_string())
+        );
+        assert_eq!(
+            relative_under(Path::new("D:/開発"), Path::new(r"\\?\D:\開発\app")),
+            Some("app".to_string())
+        );
+    }
+
+    /// 修正前後で答えが変わらない入力（ASCII だけのパス・UNC の verbatim・大小の違う前置き）。
+    /// [`issue3031_修正前後で答えが同じ`] と旧アームの A/B の両方で使う
+    const ISSUE3031_SAME: &[&str] = &[
+        r"C:\Users\x\repo",
+        r"\\?\C:\Users\x\repo",
+        r"\\?\c:\users\x",
+        r"\\?\UNC\srv\share\dir",
+        r"\\?\unc\srv\share\dir",
+        r"\\?\Unc\srv\share",
+        r"\\?\Volume{0123}\x",
+        r"\\.\PhysicalDrive0",
+        r"\\?\C:\dir\NUL",
+        r"\\?\C:\a/b",
+        "/Users/me/dev",
+        "relative/path",
+        r"\\?\C:\Users\山田\repo",
+        r"C:\Users\山田\repo",
+        r"\\?\UNC\サーバ\共有\x",
+    ];
+
+    /// 修正前は panic した入力（#3031 の a / b / e と境界）
+    const ISSUE3031_PANICKED: &[&str] = &[
+        r"C:\作業\repo",
+        r"\\?\C:\作業\repo",
+        "/tmp/é日本",
+        r"\\?日",
+        r"\\?\UN😀",
+        r"\\?\C:\😀\x",
+    ];
+
+    /// #3031: 修正前の `strip_prefix_ascii_case` が panic しない入力ではすべて同じ答えを返し、
+    /// panic した入力では「前置きなし」（`None`）を返す。入力は文字の境界ごとの頭（長さの違う
+    /// 全部の切り口）まで広げ、前置きの長さの位置が ASCII・多バイトの途中・4 バイトの途中の
+    /// すべてに当たるようにする
+    #[test]
+    fn issue3031_修正前後で答えが同じ() {
+        let mut inputs: Vec<&str> = Vec::new();
+        for s in ISSUE3031_SAME.iter().chain(ISSUE3031_PANICKED) {
+            inputs.extend(s.char_indices().map(|(at, _)| &s[..at]));
+            inputs.push(s);
+        }
+        let (mut same, mut was_panic) = (0, 0);
+        for input in &inputs {
+            for prefix in [VERBATIM, VERBATIM_UNC, r"\\?\unc\"] {
+                let new = strip_prefix_ascii_case(input, prefix);
+                let old =
+                    std::panic::catch_unwind(|| strip_prefix_ascii_case_3031_legacy(input, prefix));
+                match old {
+                    Ok(old) => {
+                        assert_eq!(new, old, "{input:?} / {prefix:?} で修正前と答えが違う");
+                        same += 1;
+                    }
+                    Err(_) => {
+                        assert_eq!(
+                            new, None,
+                            "{input:?} / {prefix:?}: 境界でなければ前置きなし"
+                        );
+                        was_panic += 1;
+                    }
+                }
+            }
+        }
+        // 両方の側を実際に通ったこと（入力が偏って片側だけ見ていたら緑にしない）
+        assert!(
+            same >= 200 && was_panic >= 10,
+            "同じ {same} / 修正前は panic {was_panic}"
+        );
+        // 前置きを剥がす側も実際に通っている（全部 None で一致していたら比べた意味が無い）
+        assert_eq!(
+            strip_prefix_ascii_case(r"\\?\unc\srv", VERBATIM_UNC),
+            Some("srv")
+        );
+    }
+
+    /// `TAKO_3031_LEGACY` を立てて、panic しても必ず戻す（[`LegacyEnv`] と同じ作法。#2400）
+    struct Legacy3031Env;
+
+    impl Legacy3031Env {
+        fn set() -> Self {
+            crate::test_child::assert_alone("Legacy3031Env::set");
+            // SAFETY: 子のプロセスにはこのテストしか居ない（上の assert_alone）
+            unsafe { std::env::set_var("TAKO_3031_LEGACY", "1") };
+            Self
+        }
+    }
+
+    impl Drop for Legacy3031Env {
+        fn drop(&mut self) {
+            // tako:env-write-ok 戻すだけ（作る側の set が assert_alone で子の中を確かめている）
+            // SAFETY: 同上
+            unsafe { std::env::remove_var("TAKO_3031_LEGACY") };
+        }
+    }
+
+    /// #3031 の A/B: `TAKO_3031_LEGACY=1` では修正前の形へ戻り、a / b / e と境界の入力が
+    /// `split_at` で panic する（= このテストの入力は修正前を実際に落とす）。d と
+    /// [`ISSUE3031_SAME`] は旧アームでも panic せず、今の答えと同じ
+    #[test]
+    fn issue3031_legacy_envで修正前の形へ戻り文字の途中で落ちる() {
+        // env を書き換えるので、この 1 本だけの子で走らせる（#2400）
+        if crate::run_alone!(issue3031_legacy_envで修正前の形へ戻り文字の途中で落ちる)
+        {
+            return;
+        }
+        let now: Vec<String> = ISSUE3031_SAME
+            .iter()
+            .map(|s| strip_verbatim_str(s).into_owned())
+            .collect();
+        let _legacy = Legacy3031Env::set();
+        assert!(
+            legacy_3031(),
+            "テストプロセスは検証プロセスなので旧アームが効く"
+        );
+        for input in ISSUE3031_PANICKED {
+            let got = std::panic::catch_unwind(|| strip_verbatim_str(input).into_owned());
+            assert!(
+                got.is_err(),
+                "旧アームで {input:?} が panic しない（注入が効いていない）"
+            );
+        }
+        let got = std::panic::catch_unwind(|| {
+            relative_under(Path::new(r"\\?\D:\開発"), Path::new("D:/開発/app/src"))
+        });
+        assert!(got.is_err(), "旧アームでは比較用の剥がしも落ちる");
+        for (input, want) in ISSUE3031_SAME.iter().zip(&now) {
+            let got = std::panic::catch_unwind(|| strip_verbatim_str(input).into_owned());
+            assert_eq!(got.ok().as_ref(), Some(want), "{input:?} は修正前後で同じ");
+        }
     }
 
     #[test]

@@ -1072,7 +1072,7 @@ Win32 のパス正規化と `MAX_PATH` 制限を無効にする**入口指定**�
   持ち出す形（区切りを `/` へ正規化する）を作るので、表示用の短縮とは役目が違う。
   番犬の `ALLOWED_SHORTEN` に理由つきで載せてある
 
-## 文字列をバイト位置で切らない（Issue #1728 / #1746 / #1756 / #1757 / #2043 / #1790）
+## 文字列をバイト位置で切らない（Issue #1728 / #1746 / #1756 / #1757 / #2043 / #1790 / #3031）
 
 文字列の添字（`&s[..N]` / `&s[a..]`）と `s.len()` は**バイト**で数える。UTF-8 では日本語が
 1 文字 3 バイト・絵文字が 4 バイトなので、文字を数えたつもりの位置は多バイト文字の途中に
@@ -1147,6 +1147,18 @@ Win32 のパス正規化と `MAX_PATH` 制限を無効にする**入口指定**�
 `….to_vec()` / `….as_bytes()` / `[0u8; 512]` で作った・切り出しの直後が `.iter()` / `.join(` 等・
 受け手が `….as_bytes()`。起点が `enumerate()` / `position(` の添字なら行の窓と読むのはテストの窓だけ
 （本番では `s.bytes().enumerate()` の位置で文字列を切る形まで通してしまう）
+
+**`split_at` 系も同じ**（#3031）: `s.split_at(n)` / `split_at_mut(n)` / `split_off(n)` / `truncate(n)` は
+受け手が文字列なら `n` が文字の途中で panic する。#3031 は verbatim の判定 `path.split_at(prefix.len())`
+（前置きの長さで切ってから一致を見る）が、ドライブ直下が日本語のパス（`C:\作業\repo` の 8 バイト目 =
+「業」の途中）で落ちた（Windows の `canonicalize` を通る操作と worker の信頼の鍵の全部が届く）。
+切る前に境界を確かめる: 境界でなければ切らないなら `s.split_at_checked(n)?` / `s.get(..n)`、
+丸めてよいなら `s.split_at(s.floor_char_boundary(n))`。#1790 の番犬は本番の領域の `split_at` 系のうち
+**数値の長さで切る形**（数値・定数の位置・`.min(`・`len()` から引く / 割る・**受け手とは別の値の長さ**）を
+落とす（`range_index::cut_sites`）。通すのは位置の丸め・`split_at_checked`・手前 5 行以内の
+`.is_char_boundary(`・受け手を削った長さ（`s.trim_end().len()` / `s.len() - s.trim_start().len()`）・
+`Vec` / スライスの受け手（宣言の型・同じファイルの構造体のフィールドの型）・理由コメント。
+`find` / `rfind` の答えの変数で切る形（`rest.split_at(at)`）は範囲添字と同じく数えない（既知の穴）
 
 ## 一括 dismiss に食われないクリック要素の作り方（Issue #496 / #503）
 
@@ -1445,8 +1457,12 @@ AppleSystemPolicy が読めずに 1 本ずつ拒否する。記録されるパ�
     素の名前のまま試すのは引けないことが「PATH に無い」を意味しないとき（Windows・A/B）だけ
     （`tailscale::try_unresolved_bare`）。起こさなかった素の名前も、動く候補が無ければ最後にログインシェルで
     引き直す（#1816 の段は変わらない）。PATH の相対エントリ・空エントリにだけ在る CLI は試さない
-  - 縛らない口: ユーザー操作で 1 回（`open` / `osascript` / Code Runner / LSP の起動）・1 日 1 回
-    （アプリ内更新の `brew`）・オプトインの送信（telemetry の `hostname` 等）・macOS で届かない落ち先
+  - **アプリ内更新の `brew` / `gh`**（#3018）: 1 日 1 回と見ていたが、本番では 6 時間おきに `tako update` が
+    叩かれていた。いまは `update_checker::update_cli` が `find_in_process_path` で引いた絶対パスを
+    上限つきの門番（`agent_probe::output_within`・10 秒）で待ち（PATH に無ければ起こさない）、適用・修復の
+    `brew` も `resolve_for_spawn` で起こす。素の名前は A/B（`TAKO_3018_LEGACY=1`）の腕（`*_legacy`）だけ
+    （番犬 `crates/tako-control/tests/issue3018_update_offload_watchdog.rs`）
+  - 縛らない口: ユーザー操作で 1 回（`open` / `osascript` / Code Runner / LSP の起動）・オプトインの送信（telemetry の `hostname` 等）・macOS で届かない落ち先
     （`agents` の `ps` は libproc が先に答える）・既に絶対パスかログインシェルで引く口（claude・ssh・
     ffmpeg・`/bin/ps`・`/usr/bin/ditto`）。ログインシェルで引く口を周期の経路から呼ぶなら、答え（絶対パス）を
     覚えて毎回ログインシェルを起こさない（claude = #1968 の `stale_binary::WHICH_MEMO`・ssh / sftp = #2980 の
@@ -5597,8 +5613,13 @@ OS で分岐すると「macOS だけ通る道」が増えて、この等価性�
   `HISTFILE=${ZDOTDIR:-$HOME}/.zsh_history` を**無条件で代入**する。rc の後に必ず走る
   precmd で当て直す（`shell-integration/zshenv.zsh` の `TAKO_VERIFY_HISTFILE`）
 - **テストプロセスから外部コマンドを起こさない**（#944 の `claude agents --json` と同型）。
-  `update_checker::detect_install_method_full()` の `brew` は空 HOME の実測で
+  `update_checker::detect_install_method_full()`（本体は #3018 から `detect_install_method_probed`）の `brew` は空 HOME の実測で
   `~/Library/Caches/Homebrew` に 698 ファイル作っていた
+- **アプリ内更新の zip の差し替え先は検証プロセスでも既定で本物**（`/Applications/tako.app`）。隔離 GUI で
+  `tako update apply` / `apply-zip` を通すときは `TAKO_3023_APP_INSTALL_PATH` で一時 dir の偽の `tako.app` へ向ける
+  （#3023。検証プロセスだけが読む口 = `update_checker::app_install_path()`・本番の GUI では効かない）。向けずに叩くと
+  本物を差し替える。走っている GUI が口を読んでいるかは、偽の brew の台帳に無い状態の `tako update status` の
+  `broken_brew.app_path` で確かめられる（`scripts/test-update-apply-offload-3023.sh` はそれを確かめてからだけ中身のある zip を配る）
 - **器を直に起こす e2e は検証用の env を自分で持ち込む**（`tmux -L … new-session` を
   `Command::new` で叩く形）。tako の spawn 経路を通らないので自動では届かない
 - A/B は `TAKO_1253_LEGACY=1`（旧挙動を同一バイナリで再現）。番犬は

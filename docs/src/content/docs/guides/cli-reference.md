@@ -327,7 +327,7 @@ tako の MCP サーバーは、tako の中から起動されたことを環境�
 アプリのアップデートを確認・実行します。Homebrew / ZIP（macOS）・インストーラー（Windows）のどれでインストールしたかを自動判別します。Windows はインストーラーを配布元の sha256 で確かめてから無言で実行し、tako を終了して入れ替え、終わると起動し直します（ポータブル版はアプリ内では更新しません）。更新チェックは「自分の OS 向けのアセットを含む最新リリース」を探すため、他 OS 版だけが先に出ている状況で「更新はあるが入れられない」通知が出ることはありません。
 
 ```bash
-tako update status      # 配布系統・現在バージョン・PATH 上の重複 CLI を診断
+tako update             # 配布系統・現在バージョン・PATH 上の重複 CLI を診断（= tako update status）
 tako update check       # 新しいバージョンがあるか確認（更新はしない）
 tako update apply       # 更新を実行（レイアウト保存 → 更新 → 自動再起動）
 
@@ -807,8 +807,9 @@ tako preview-copy-code
 tako preview-copy-code 2
 
 # ファイルが書き換わったら自動で反映（既定 ON）
-tako preview-reload          # 現在値
+tako preview-reload          # 現在値と、見張れていないファイル（unwatched）と理由
 tako preview-reload off
+tako preview-reload on       # ON のままでも見張り直す（消えたフォルダが戻ったとき）
 
 # デコード済み画像キャッシュの上限（既定 512 MiB、256〜8192）。上限は天井で、
 # 実際に効かせる上限は見えているプレビューの量から決まる。裏のタブ・退避中の

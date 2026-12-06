@@ -79,7 +79,7 @@ async fn vt2247_settle(
 }
 
 /// この OS で tako が Finder へ前面を譲れるか（`yieldActivation…` は macOS 14 から）
-fn vt2247_expect_yield() -> bool {
+pub(super) fn vt2247_expect_yield() -> bool {
     tako_control::telemetry::os_version()
         .and_then(|v| {
             v.strip_prefix("macOS ")

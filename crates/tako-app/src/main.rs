@@ -3660,7 +3660,7 @@ fn catch_up_backend_close(
     let (last_history, last_bytes, anchor) = backend_baseline(manager, pane)?;
     // 増分が無くても、probe の後に伸びた行を揃えで拾う
     let plan = backend_close_plan(&probe, last_history, last_bytes, budget);
-    let mut lines =
+    let mut lines: Vec<String> =
         tako_core::tmux::capture_scrollback_plain(Some(socket), session, plan.lines_to_read())
             .ok()?;
     let screen = lines.split_off(lines.len().checked_sub(height)?);
@@ -6527,6 +6527,8 @@ impl TakoApp {
         // WebView2 の AcceleratorKeyPressed から届く。macOS は #326 の monitor が AppKit の
         // イベントをそのまま gpui へ通すので、このタスクには何も届かない）
         Self::spawn_webview_shortcut_relay(cx);
+        // #3014: 「Finder で表示」の入れ子のイベントループの注入の受け口（検証プロセスだけ）
+        Self::install_reveal_reentry_probe(cx);
 
         // IPC リクエストを UI スレッドで dispatch するループ。
         // 操作セマンティクスは tako-control::dispatch に一元化されている（設計原則 5）
@@ -7703,6 +7705,22 @@ impl TakoApp {
                             process_pane_log_jobs(&mgr, &socket, log_jobs);
                         })
                         .await;
+                }
+                // ② background: tmux が pane-died を捨てて死んだまま残った器を閉じる（#2985）。
+                // 死んだペインは上の取り込みの器の一覧（`list-panes -a`）に相乗りして覚えているので、
+                // ここで確かめるのは錠 1 回だけ。子プロセス（tmux 1 本）は回収が要る器があるときだけ
+                {
+                    let socket = tako_core::tmux_backend::socket_name();
+                    if tako_core::tmux_backend::missed_pane_died_pending(&socket) {
+                        cx.background_executor()
+                            .spawn(async move {
+                                tako_core::tmux_backend::reap_missed_pane_died(
+                                    &socket,
+                                    tako_control::diag::persist_log,
+                                );
+                            })
+                            .await;
+                    }
                 }
                 // 全体上限の強制は低頻度（約 60 秒ごと）で十分
                 pane_log_tick = pane_log_tick.wrapping_add(1);
@@ -16522,6 +16540,9 @@ impl TakoApp {
     /// `updated` は false で、何が起きるかを `installer_started` / `quitting` で返す。
     /// 起こせなければ Err（今の版のまま動き続ける）。macOS（`.app` は差し替え済み）は
     /// 従来どおり CLI / MCP からは起動し直さない
+    ///
+    /// #3023: CLI / MCP の `apply` は background の仕事（`update_checker::apply_job`）が適用まで済ませ、
+    /// ここ（`update_hand_over` の着地）は UI スレッドで layout を書き終えて起こすだけ
     fn hand_over_to_installer(
         &mut self,
         restart: &update_checker::Restart,
@@ -16541,6 +16562,20 @@ impl TakoApp {
         json["quitting"] = true.into();
         json["installer_log"] = prepared.log_path.display().to_string().into();
         Ok(())
+    }
+
+    /// 適用の仕事の答えを同期の腕で受ける（#3023）: 済んだ・断った答えはそのまま、Windows のインストーラーへの
+    /// 引き渡しは background の腕と同じ着地（`update_hand_over`）を通す
+    fn land_update_applied(
+        &mut self,
+        applied: tako_control::UpdateApplied,
+    ) -> Result<serde_json::Value, String> {
+        match applied {
+            tako_control::UpdateApplied::Done(result) => result,
+            tako_control::UpdateApplied::HandOver(hand_over) => {
+                <Self as tako_control::SystemHost>::update_hand_over(self, hand_over)
+            }
+        }
     }
 
     pub(crate) fn open_update_window_impl(&mut self, cx: &mut Context<Self>) {
@@ -24284,6 +24319,40 @@ impl TakoApp {
         wake_tx
     }
 
+    /// #3014 の注入の受け口（検証プロセスで `TAKO_3014_INJECT_NESTED_LOOP=task|timer` のときだけ繋ぐ。
+    /// 門は `os_integration::reveal_inject_nested_loop` の 1 実装 = 本番の GUI では何も繋がない）。
+    ///
+    /// 偽の `activateFileViewerSelectingURLs:`（`platform::finder_reveal`）が入れ子のイベントループの
+    /// 中から gpui へ再入する口を、この GUI の App へ繋ぐ。`Task` は前景タスクを 1 本積み（本番の
+    /// .ips と同じ形）、`Timer` は run loop のタイマーの callout から同期で App を借りる（窓の
+    /// コールバック等の再入と同じ形）。どちらも `AsyncApp::update_entity` の `borrow_mut()` を通るので、
+    /// AppKit を App の借用の内側で呼ぶ形（`TAKO_3014_LEGACY=1`）なら本番と同じ
+    /// `RefCell already borrowed` で落ち、借用の外なら借りられた（`ok=1`）と記録の口へ書く
+    fn install_reveal_reentry_probe(cx: &mut Context<Self>) {
+        use tako_control::platform::os_integration::{self as os, RevealReentry};
+        if os::reveal_inject_nested_loop().is_none() {
+            return;
+        }
+        let weak = cx.entity().downgrade();
+        let async_cx = cx.to_async();
+        os::set_reveal_reentry_probe(Box::new(move |kind| match kind {
+            RevealReentry::Task => {
+                let weak = weak.clone();
+                async_cx
+                    .spawn(async move |cx| {
+                        let ok = weak.update(cx, |_, _| ()).is_ok();
+                        os::note_reveal_reentry(RevealReentry::Task, ok);
+                    })
+                    .detach();
+            }
+            RevealReentry::Timer => {
+                let mut cx = async_cx.clone();
+                let ok = weak.update(&mut cx, |_, _| ()).is_ok();
+                os::note_reveal_reentry(RevealReentry::Timer, ok);
+            }
+        }));
+    }
+
     /// Web ビューのページが先取りした tako の打鍵を配る常駐タスク（#2948）。
     ///
     /// Windows の WebView2 は、ページがキー入力の宛先のあいだの打鍵を `AcceleratorKeyPressed` で
@@ -28643,9 +28712,19 @@ impl PreviewHost for TakoApp {
         }
         // OS 監視の初期化に失敗したプロセスで ON を報告しない。
         let effective = enabled && self.preview_file_watcher.is_some();
-        if self.preview_reload.set_enabled(effective) {
+        // #3016: 既に ON でも `on` は同期し直す（無かった親が戻った dir をその場で付け直す口）
+        let resync = effective && !crate::preview_watch::issue3016_legacy();
+        if self.preview_reload.set_enabled(effective) || resync {
             self.sync_preview_watches();
         }
+    }
+
+    fn preview_watch_status(&self) -> tako_core::PreviewWatchStatus {
+        // OFF のあいだは監視していないので空（同期が空の集合を渡している）
+        self.preview_file_watcher
+            .as_ref()
+            .map(preview_watch::PreviewFileWatcher::status)
+            .unwrap_or_default()
     }
 
     fn preview_cache_stats(&self) -> tako_core::PreviewCacheStats {
@@ -30197,6 +30276,10 @@ impl SystemHost for TakoApp {
     fn update_status(&self) -> serde_json::Value {
         update_checker::update_status_json()
     }
+    /// #3018: IPC / MCP の status は background で答える（brew の子を UI スレッドで待たない。同期の腕と 1 実装）
+    fn update_status_job(&self) -> Option<tako_control::UpdateQueryJob> {
+        Some(Box::new(update_checker::update_status_json))
+    }
     fn open_update_window(&mut self) {
         self.pending_update_open = true;
     }
@@ -30233,96 +30316,55 @@ impl SystemHost for TakoApp {
         };
     }
     fn update_check(&self, channel: Option<&str>) -> serde_json::Value {
-        let ch = channel.and_then(|s| s.parse::<update_checker::Channel>().ok());
-        let format_info = |info: &update_checker::UpdateInfo| {
-            serde_json::json!({
-                "version": info.version,
-                "channel": info.channel.label(),
-                "download_url": info.download_url,
-                // 自分の環境向けにどの配布物を掴んだか（#595）
-                "asset_name": info.asset_name,
-            })
-        };
-        match ch {
-            Some(specific) => match update_checker::check_channel(specific) {
-                Ok(Some(info)) => {
-                    let mut j = format_info(&info);
-                    j["available"] = serde_json::json!(true);
-                    j
-                }
-                Ok(None) => serde_json::json!({ "available": false, "channel": specific.label() }),
-                Err(e) => {
-                    // `error` と `error_message` は同じ表示言語で組む（読むのは 1 回。#608 / #2365）
-                    let lang = tako_core::i18n::lang();
-                    let mut json = serde_json::json!({
-                        "available": false,
-                        "channel": specific.label(),
-                        "error": e.to_json_in(lang),
-                    });
-                    json["error_message"] = serde_json::Value::String(e.text_in(lang));
-                    json
-                }
-            },
-            None => match update_checker::check_all_channels() {
-                Ok(updates) => {
-                    let mut json = serde_json::json!({ "available": updates.stable.is_some() || updates.test.is_some() });
-                    if let Some(ref s) = updates.stable {
-                        json["stable"] = format_info(s);
-                    }
-                    if let Some(ref t) = updates.test {
-                        json["test"] = format_info(t);
-                    }
-                    if let Some(ref note) = updates.rate_limit_note {
-                        json["rate_limit_note"] = serde_json::Value::String(note.clone());
-                    }
-                    json
-                }
-                Err(e) => {
-                    let lang = tako_core::i18n::lang();
-                    let mut json = serde_json::json!({
-                        "available": false,
-                        "error": e.to_json_in(lang),
-                    });
-                    json["error_message"] = serde_json::Value::String(e.text_in(lang));
-                    json
-                }
-            },
-        }
+        update_checker::update_check_json(channel)
     }
+    /// #3018: IPC / MCP の check は background で答える（`gh auth token` と GitHub API を UI スレッドで待たない）
+    fn update_check_job(&self, channel: Option<&str>) -> Option<tako_control::UpdateQueryJob> {
+        let channel = channel.map(str::to_string);
+        Some(Box::new(move || {
+            update_checker::update_check_json(channel.as_deref())
+        }))
+    }
+    // #3023: 同期の腕（A/B の `TAKO_3023_LEGACY=1`・`TAKO_OFFLOAD=0`）も background の仕事と同じ本体
+    // （`update_checker::apply_job`）を通り、Windows のインストーラーへの引き渡しも同じ着地を通る
     fn update_apply(&mut self, channel: Option<&str>) -> Result<serde_json::Value, String> {
-        // 断り（チャンネル・確認の失敗・新しい版が無い）は枠と中身を同じ表示言語で組む（#2365）
-        let info = update_checker::update_target(channel)?;
-        // 差し替えの手段（#1042）や brew の結果は message に載る。dispatch が捨てると
-        // CLI / MCP からは「何が起きたか」が一切見えないので通す
-        let applied = update_checker::perform_update(&info)?;
-        let mut json = serde_json::json!({
-            "updated": true,
-            "version": info.version,
-            "channel": info.channel.label(),
-            "install_method": update_checker::detect_install_method().label(),
-            "message": applied.message,
-        });
-        self.hand_over_to_installer(&applied.restart, &mut json)?;
-        Ok(json)
+        let applied = update_checker::apply_job(tako_control::UpdateApplyKind::Apply, channel);
+        self.land_update_applied(applied)
     }
     fn update_apply_zip(&mut self, channel: Option<&str>) -> Result<serde_json::Value, String> {
-        let info = update_checker::update_target(channel)?;
-        let applied = update_checker::perform_update_zip(&info)?;
-        Ok(serde_json::json!({
-            "updated": true,
-            "version": info.version,
-            "channel": info.channel.label(),
-            "install_method": "zip (fallback)",
-            "message": applied.message,
-        }))
+        let applied = update_checker::apply_job(tako_control::UpdateApplyKind::ApplyZip, channel);
+        self.land_update_applied(applied)
     }
     fn update_repair(&mut self) -> Result<serde_json::Value, String> {
-        let msg = update_checker::repair_brew()?;
-        Ok(serde_json::json!({
-            "repaired": true,
-            "message": msg,
-            "install_method": update_checker::detect_install_method_full().label(),
+        let applied = update_checker::apply_job(tako_control::UpdateApplyKind::Repair, None);
+        self.land_update_applied(applied)
+    }
+    /// #3023: IPC / MCP の適用系は background で答える（確認・判別・ダウンロードと展開・brew を UI スレッドで待たない）
+    fn update_apply_job(
+        &self,
+        kind: tako_control::UpdateApplyKind,
+        channel: Option<&str>,
+    ) -> Option<tako_control::UpdateApplyJob> {
+        let channel = channel.map(str::to_string);
+        Some(Box::new(move || {
+            update_checker::apply_job(kind, channel.as_deref())
         }))
+    }
+    /// #3023: Windows の `apply` の着地（layout の保存と書き手の flush → インストーラーの起動 → 終了の予約）
+    fn update_hand_over(
+        &mut self,
+        hand_over: tako_control::UpdateHandOver,
+    ) -> Result<serde_json::Value, String> {
+        let tako_control::UpdateHandOver { reply, payload } = hand_over;
+        let pending = payload
+            .downcast::<update_checker::PendingHandOver>()
+            .map_err(|_| update_checker::UpdateRefusal::HandOverLost)?;
+        let update_checker::PendingHandOver { restart, slot } = *pending;
+        let mut json = reply;
+        self.hand_over_to_installer(&restart, &mut json)?;
+        // 札（適用を 1 本ずつ）はインストーラーを起こし終えてから返す
+        drop(slot);
+        Ok(json)
     }
 
     fn pane_log_config(&self) -> tako_core::pane_log::PaneLogConfig {
@@ -34344,6 +34386,12 @@ mod self_test {
     mod preview_reveal_2247;
     #[cfg(feature = "visual-test")]
     use preview_reveal_2247::preview_reveal_visual;
+    /// #3014: 「Finder で表示」をクリックのハンドラと同じ段から押し、AppKit の入れ子のイベントループで
+    /// gpui の前景タスクが走っても落ちないか（visual-test `reveal-nested-3014`）
+    #[cfg(feature = "visual-test")]
+    mod reveal_nested_3014;
+    #[cfg(feature = "visual-test")]
+    use reveal_nested_3014::reveal_nested_visual;
     /// #1956: 検出表の第 2 波を実のサーバで起こし、波線とホバーのカードを撮る（visual-test `lsp-servers`）
     #[cfg(feature = "visual-test")]
     mod lsp_servers_1956;
@@ -50869,6 +50917,11 @@ mod self_test {
                     preview_reveal_visual(any, window, cx).await;
                     visual_exit(0);
                 }
+                // #3014: クリックのハンドラと同じ段から押しても AppKit の入れ子のループで落ちないか（注入）
+                "reveal-nested-3014" => {
+                    reveal_nested_visual(any, window, cx).await;
+                    visual_exit(0);
+                }
                 // #1684: 実の rust-analyzer で右クリック → 項目 → 定義へ移動（無ければ SKIPPED）
                 "lsp-context-menu-real" => {
                     lsp_context_menu_real_visual(any, window, cx).await;
@@ -51117,7 +51170,8 @@ mod self_test {
                          syntax-alias / extra-syntax / net-resume / setup-deps-2433 / \
                          background-drawer / show-command-caller / tasks-input / preview-memory / \
                          workspace-search-1694 / workspace-replace-2045 / paste-guard / bracket-match / enter-1759 / \
-                         changelog-offload / changelog-expand / tasks-launch-2182 / palette-alias / preview-reveal-2247）"
+                         changelog-offload / changelog-expand / tasks-launch-2182 / palette-alias / preview-reveal-2247 / \
+                         reveal-nested-3014）"
                     );
                     // 窓とペインはもう開いている = 成功の出口と同じ後片付けを通す（#2491）
                     visual_exit(1);

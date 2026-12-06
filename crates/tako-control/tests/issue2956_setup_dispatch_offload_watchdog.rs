@@ -97,6 +97,12 @@ const PARTIAL: &[(&str, &str)] = &[
         "器の後片付けのうち、ソケット指定の servers を除く形（A/B の門つき）",
     ),
     ("TreeFolder", "git の状態（`action` = git-status）だけ"),
+    (
+        "Update",
+        "状態と確認（`action` = status / check = #3018）と適用系（apply / apply-zip / repair = #3023。\
+         Windows の apply のインストーラーへの引き渡しだけ UI の着地）。それぞれ A/B の門つき。画面・通知カードの\
+         操作は UI スレッドのまま",
+    ),
     ("UserTask", "`user_task_offloads` が出すと決めた action だけ"),
     (
         "WorkspaceSearch",

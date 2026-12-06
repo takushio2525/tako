@@ -287,6 +287,11 @@ pub struct PeerGuardState {
     /// 通った印。無い = 名前は全部パスから引けた（または #2773 以前の daemon）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_from_roster_at: Option<u64>,
+    /// 接続元の pid をソケット表で引けず、nettop で引いて通した最初の時刻（UNIX 秒。#3010）。
+    /// ソケット表が呼び手自身のソケットしか返さない環境（macOS 27）で serve の中継元が検証を通った印。
+    /// 無い = pid は全部ソケット表から引けた（または #3010 以前の daemon）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_from_nettop_at: Option<u64>,
     /// 起動時の自己疎通（#1038）が接続元検証で断られた理由コード（#2786）。serve の中継元（tailscale
     /// デーモン）を信じられていない = スマホからの要求も全部 403 になる。後で serve 経由の接続が検証を
     /// 通ったら下ろす。無い = 断られていない（または #2786 以前の daemon）
@@ -944,6 +949,8 @@ struct PeerRejectState {
     last: Option<(&'static str, u64)>,
     /// 実行ファイル名を在籍表から引いて通した最初の時刻（#2773）
     roster_name_at: Option<u64>,
+    /// 接続元の pid を nettop で引いて通した最初の時刻（#3010）
+    nettop_pid_at: Option<u64>,
     /// 起動時の自己疎通が接続元検証で断られた理由コードと時刻（#2786）。後で serve 経由の接続が
     /// 検証を通ったら下ろす
     self_check: Option<(&'static str, u64)>,
@@ -1067,6 +1074,36 @@ impl DaemonCtx {
         write_peer_guard(&self.peer_guard_state());
     }
 
+    /// 接続元の pid をソケット表で引けず nettop で引いて通したことを記録する（#3010）。
+    ///
+    /// ソケット表が呼び手自身のソケットしか返さない環境（macOS 27）では**全リクエスト**がここを通るので、
+    /// 記録するのは daemon ごとに最初の 1 回だけ（`persist.log` の 1 行と status の時刻）。
+    /// 残すのは引き元の語だけで、接続元の pid・名前・ヘッダの中身は載せない
+    fn record_nettop_pid(&self) {
+        let at = now_epoch_secs();
+        let first = {
+            let mut st = self
+                .peer_rejects
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let first = st.nettop_pid_at.is_none();
+            if first {
+                st.nettop_pid_at = Some(at);
+            }
+            first
+        };
+        if !first {
+            return;
+        }
+        crate::diag::persist_log(&format!(
+            "remote 接続元検証: 接続元の pid をソケット表で引けず nettop で引いて通した pid_from={} endpoint_kind={}\
+             （ソケット表が自分のソケットしか返さない環境。この daemon では以後記録しない）",
+            local_endpoint::PeerLookup::Nettop.code(),
+            self.endpoint.kind_str()
+        ));
+        write_peer_guard(&self.peer_guard_state());
+    }
+
     /// 起動時の自己疎通が接続元検証で断られたことを残す（#2786）。status の
     /// `peer_verification.self_check_rejected` と persist.log の 1 行。**daemon は止めない**
     fn record_self_check_peer_reject(&self, reject: local_endpoint::PeerReject) {
@@ -1107,12 +1144,18 @@ impl DaemonCtx {
 
     /// status へ出す接続元検証の状態（#841）
     fn peer_guard_state(&self) -> PeerGuardState {
-        let (total, last, roster_name_at, self_check) = {
+        let (total, last, roster_name_at, nettop_pid_at, self_check) = {
             let st = self
                 .peer_rejects
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (st.total, st.last, st.roster_name_at, st.self_check)
+            (
+                st.total,
+                st.last,
+                st.roster_name_at,
+                st.nettop_pid_at,
+                st.self_check,
+            )
         };
         PeerGuardState {
             enforced: matches!(self.endpoint, local_endpoint::Endpoint::Loopback(_))
@@ -1122,6 +1165,7 @@ impl DaemonCtx {
             last_code: last.map(|(c, _)| c.to_string()),
             last_at: last.map(|(_, at)| at),
             name_from_roster_at: roster_name_at,
+            pid_from_nettop_at: nettop_pid_at,
             self_check_rejected: self_check.map(|(c, _)| c.to_string()),
             self_check_rejected_at: self_check.map(|(_, at)| at),
         }
@@ -1195,13 +1239,17 @@ fn forwarded_identity(
     if matches!(trust, local_endpoint::PeerTrust::Trusted { .. }) {
         ctx.record_peer_trusted();
     }
-    if matches!(
-        trust,
-        local_endpoint::PeerTrust::Trusted {
-            name_from: local_endpoint::ImageNameSource::Roster
+    if let local_endpoint::PeerTrust::Trusted {
+        name_from,
+        pid_from,
+    } = trust
+    {
+        if name_from == local_endpoint::ImageNameSource::Roster {
+            ctx.record_roster_name();
         }
-    ) {
-        ctx.record_roster_name();
+        if pid_from == local_endpoint::PeerLookup::Nettop {
+            ctx.record_nettop_pid();
+        }
     }
     Ok((forwarded, header_value(request, "x-forwarded-host")))
 }
@@ -9233,6 +9281,61 @@ esac
             !log.contains("test-admin-token"),
             "管理トークンは診断ログへ出さない"
         );
+        std::env::remove_var("TAKO_REMOTE_STATE_DIR");
+    }
+
+    /// #3010: 接続元の pid をソケット表で引けず nettop で引いて通したことは、daemon ごとに
+    /// **最初の 1 回だけ** persist.log の 1 行と status の `pid_from_nettop_at` に残る（macOS 27 では
+    /// 全リクエストがここを通るので、毎回は書かない）。拒否の件数には数えない
+    #[test]
+    fn issue3010_nettopで引いて通したことは最初の1回だけ記録する() {
+        // env を書き換えるので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(issue3010_nettopで引いて通したことは最初の1回だけ記録する)
+        {
+            return;
+        }
+        let _env = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tako_core::test_residue::ScratchDir::new("3010-nettop-pid");
+        std::env::set_var("TAKO_REMOTE_STATE_DIR", dir.as_os_str());
+        std::env::remove_var("TAKO_841_LEGACY");
+        let ctx = DaemonCtx {
+            registry: Mutex::new(DeviceRegistry::open(&dir).expect("レジストリ")),
+            ts_cli: "tailscale".to_string(),
+            admin_token: "test-admin-token".to_string(),
+            tmux_socket: "tako-test-3010".to_string(),
+            ws_connections: Mutex::new(HashMap::new()),
+            base_url: "https://example.tail0000.ts.net".to_string(),
+            expected_host: "example.tail0000.ts.net".to_string(),
+            endpoint: local_endpoint::Endpoint::Loopback(40001),
+            peer_rejects: Mutex::new(PeerRejectState::default()),
+            shutdown: Arc::new(AtomicBool::new(false)),
+        };
+        const LINE: &str =
+            "remote 接続元検証: 接続元の pid をソケット表で引けず nettop で引いて通した pid_from=nettop";
+        let lines = || {
+            crate::diag::persist_log_path()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .unwrap_or_default()
+                .matches(LINE)
+                .count()
+        };
+        let before = lines();
+        assert_eq!(ctx.peer_guard_state().pid_from_nettop_at, None);
+
+        ctx.record_nettop_pid();
+        let first = read_peer_guard().expect("接続元検証の状態ファイル");
+        let at = first
+            .pid_from_nettop_at
+            .expect("nettop で引いて通した時刻が status に出る");
+        assert_eq!(first.rejected, 0, "通したのは拒否ではない");
+        assert_eq!(first.name_from_roster_at, None, "名前の引き元とは別の印");
+        assert_eq!(lines(), before + 1, "persist.log に 1 行残る");
+
+        ctx.record_nettop_pid();
+        ctx.record_nettop_pid();
+        let again = read_peer_guard().expect("接続元検証の状態ファイル");
+        assert_eq!(again.pid_from_nettop_at, Some(at), "最初の時刻のまま");
+        assert_eq!(lines(), before + 1, "2 回目以降は書かない");
         std::env::remove_var("TAKO_REMOTE_STATE_DIR");
     }
 

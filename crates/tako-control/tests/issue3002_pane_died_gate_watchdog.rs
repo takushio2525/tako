@@ -14,11 +14,12 @@
 //! ## ここで止めるもの（逆戻りは file:line を名指して落とす）
 //!
 //! 1. `crates/tako-core/src/tmux_backend.rs` の製品コードで `kill-pane` を書く行は、どれも門
-//!    `if -F '#{pane_dead}' { kill-pane }` の形（A/B の腕 `if ungated {` の中だけは修正前の素の `kill-pane`）
-//! 2. `fn pane_died_conf` の書き出しの条件は、A/B の腕の外で `#{pane_dead}` を頭に組む
-//!    （生きている器の名前で書き出さない）
+//!    `if -F '#{pane_dead}' { kill-pane }` の形（#2985 の回収の tmux の argv は、`kill-pane` の直前の要素が
+//!    門 `"#{pane_dead}"`）。A/B の腕 `if ungated {` の中だけは修正前の素の `kill-pane`
+//! 2. 書き出しの条件（`fn dump_condition` = フックと #2985 の回収の 1 実装）は、A/B の腕の外で
+//!    `#{pane_dead}` を頭に組む（生きている器の名前で書き出さない）。フック（`fn pane_died_conf`）はそれを使う
 //! 3. A/B のゲート（`TAKO_3002_LEGACY`）を読むのは製品コードに 1 か所（`tmux_backend::issue3002_legacy`）
-//! 4. 上の検査が、門を外した注入（4 通り）を file:line で名指すこと
+//! 4. 上の検査が、門を外した注入（5 通り）を file:line で名指すこと
 //!
 //! ## 相方
 //!
@@ -102,26 +103,33 @@ fn block_end(src: &str, open: usize) -> Option<usize> {
     None
 }
 
-/// `fn pane_died_conf` の本体と、その中の A/B の腕（`if ungated {` の then 側）の範囲（バイト位置）
-struct ConfFn {
+/// 関数の本体と、その中の A/B の腕（`if ungated {` の then 側）の範囲（バイト位置）
+struct FnView {
     head: usize,
     body: (usize, usize),
-    ab_arm: Option<(usize, usize)>,
+    ab_arms: Vec<(usize, usize)>,
 }
 
-fn conf_fn(src: &str) -> Option<ConfFn> {
-    let head = src.find("pub fn pane_died_conf(")?;
-    let end = block_end(src, head)?;
+/// `head`（`fn 名前(` の字面）で始まる関数を読む。無ければ None
+fn fn_view(src: &str, head: &str) -> Option<FnView> {
+    let at = src.find(head)?;
+    let end = block_end(src, at)?;
     // 引数の並びの後ろの本体の `{`（引数の型に `{` は無い）
-    let open = head + src[head..].find(") -> String {")? + ") -> String ".len();
-    let ab_arm = src[open..end].find("if ungated {").and_then(|i| {
-        let at = open + i;
-        block_end(src, at).map(|e| (at, e))
-    });
-    Some(ConfFn {
-        head,
+    let open = at + src[at..].find(") -> String {")? + ") -> String ".len();
+    let mut ab_arms = Vec::new();
+    let mut from = open;
+    while let Some(i) = src[from..end].find("if ungated {") {
+        let arm = from + i;
+        let Some(arm_end) = block_end(src, arm) else {
+            break;
+        };
+        ab_arms.push((arm, arm_end));
+        from = arm_end;
+    }
+    Some(FnView {
+        head: at,
         body: (open, end),
-        ab_arm,
+        ab_arms,
     })
 }
 
@@ -129,53 +137,76 @@ fn conf_fn(src: &str) -> Option<ConfFn> {
 fn offenders(raw: &str) -> Vec<String> {
     let src = product_view(raw, TMUX_BACKEND);
     let mut out = Vec::new();
-    let Some(conf) = conf_fn(&src) else {
-        return vec![format!(
-            "{TMUX_BACKEND}: `pub fn pane_died_conf(… ) -> String {{` が無い（改名・形を変えたなら番犬も追うこと）"
-        )];
-    };
-    if conf.ab_arm.is_none() {
-        out.push(format!(
-            "{TMUX_BACKEND}:{}（fn pane_died_conf）に A/B の腕 `if ungated {{` が無い（TAKO_3002_LEGACY=1 で修正前の形へ戻せない。形を変えたなら番犬も追うこと）",
-            line_at(&src, conf.head)
-        ));
+    let conf = fn_view(&src, "pub fn pane_died_conf(");
+    let cond = fn_view(&src, "fn dump_condition(");
+    for (name, view) in [("pane_died_conf", &conf), ("dump_condition", &cond)] {
+        match view {
+            None => out.push(format!(
+                "{TMUX_BACKEND}: `fn {name}(… ) -> String {{` が無い（改名・形を変えたなら番犬も追うこと）"
+            )),
+            Some(v) if v.ab_arms.is_empty() => out.push(format!(
+                "{TMUX_BACKEND}:{}（fn {name}）に A/B の腕 `if ungated {{` が無い（TAKO_3002_LEGACY=1 で修正前の形へ戻せない。形を変えたなら番犬も追うこと）",
+                line_at(&src, v.head)
+            )),
+            Some(_) => {}
+        }
     }
-    let in_ab_arm = |at: usize| conf.ab_arm.is_some_and(|(s, e)| s <= at && at <= e);
+    let in_ab_arm = |at: usize| {
+        [&conf, &cond]
+            .into_iter()
+            .flatten()
+            .any(|v| v.ab_arms.iter().any(|&(s, e)| s <= at && at <= e))
+    };
 
-    // 1. kill-pane を書く行はどれも門の形
+    // 1. kill-pane を書く行はどれも門の形（フックの字面 = 同じ行の門 / tmux の argv = 直前の要素の門）
     let mut offset = 0usize;
+    let mut prev_line = "";
     for line in src.split_inclusive('\n') {
         let kills = line.matches("kill-pane").count();
         if kills > 0 && !in_ab_arm(offset) {
             let gated: usize = GATED_KILL.iter().map(|g| line.matches(g).count()).sum();
-            if gated < kills {
+            let argv_gated = kills == 1 && prev_line.contains("\"#{pane_dead}\"");
+            if gated < kills && !argv_gated {
                 out.push(format!(
-                    "{TMUX_BACKEND}:{}: 門の無い `kill-pane`（{}）= フックの文脈が別の器へ取り直されたとき、生きている器のペインを閉じる。`if -F '#{{pane_dead}}' {{ kill-pane }}` の形にすること（#3002）",
+                    "{TMUX_BACKEND}:{}: 門の無い `kill-pane`（{}）= フックの文脈が別の器へ取り直されたとき、生きている器のペインを閉じる。`if -F '#{{pane_dead}}' {{ kill-pane }}` の形（argv なら直前の要素を `\"#{{pane_dead}}\"` の門）にすること（#3002）",
                     line_at(&src, offset),
                     line.trim()
                 ));
             }
         }
-        offset += line.len();
-    }
-
-    // 2. 書き出しの条件の頭は #{pane_dead}（A/B の腕の外）
-    let (s, e) = conf.body;
-    let mut gated_dump = false;
-    let mut offset = s;
-    for line in src[s..e].split_inclusive('\n') {
-        if !in_ab_arm(offset) && DUMP_GATE.iter().any(|g| line.contains(g)) {
-            gated_dump = true;
+        if !line.trim().is_empty() {
+            prev_line = line;
         }
         offset += line.len();
     }
-    if !gated_dump {
-        // 名指すのはフックの書き出しの `if -F` の行（無ければ fn の行）
-        let at = src[s..e].find("  if -F '").map_or(conf.head, |i| s + i);
-        out.push(format!(
-            "{TMUX_BACKEND}:{}（fn pane_died_conf）: 書き出しの条件の頭に `#{{pane_dead}}` が無い = フックの文脈が別の生きている器へ取り直されたとき、その器の名前で書き出す。A/B の腕の外で `#{{&&:#{{pane_dead}},…}}` と組むこと（#3002）",
-            line_at(&src, at)
-        ));
+
+    // 2. 書き出しの条件の頭は #{pane_dead}（`fn dump_condition` の A/B の腕の外）・フックはそれを使う
+    if let Some(v) = &cond {
+        let (s, e) = v.body;
+        let mut gated_dump = false;
+        let mut offset = s;
+        for line in src[s..e].split_inclusive('\n') {
+            if !in_ab_arm(offset) && DUMP_GATE.iter().any(|g| line.contains(g)) {
+                gated_dump = true;
+            }
+            offset += line.len();
+        }
+        if !gated_dump {
+            out.push(format!(
+                "{TMUX_BACKEND}:{}（fn dump_condition）: 書き出しの条件の頭に `#{{pane_dead}}` が無い = フックの文脈が別の生きている器へ取り直されたとき、その器の名前で書き出す。A/B の腕の外で `#{{&&:#{{pane_dead}},…}}` と組むこと（#3002）",
+                line_at(&src, v.head)
+            ));
+        }
+    }
+    if let Some(v) = &conf {
+        let (s, e) = v.body;
+        if !src[s..e].contains("dump_condition(") {
+            let at = src[s..e].find("  if -F '").map_or(v.head, |i| s + i);
+            out.push(format!(
+                "{TMUX_BACKEND}:{}（fn pane_died_conf）: 書き出しの条件を `dump_condition(` から取っていない = 書き出しの条件の頭の門（#{{pane_dead}}）を通らない（#3002）",
+                line_at(&src, at)
+            ));
+        }
     }
     out
 }
@@ -232,8 +263,13 @@ fn 門を外した注入を名指す() {
         ),
         (
             "A/B の腕の外（既定の腕）で素の kill-pane を選ぶ",
-            "            PANE_DIED_KILL,\n",
-            "            \"kill-pane\",\n",
+            "    } else {\n        PANE_DIED_KILL\n    };",
+            "    } else {\n        \"kill-pane\"\n    };",
+        ),
+        (
+            "フックが書き出しの条件を 1 実装から取らない",
+            "    let dump_if = dump_condition(ungated);",
+            "    let dump_if = String::from(\"1\");",
         ),
         (
             "書き出しの条件から #{pane_dead} を外す",
@@ -248,15 +284,22 @@ fn 門を外した注入を名指す() {
         );
         let injected = raw.replacen(from, to, 1);
         let hits = offenders(&injected);
-        // 名指す行は注入した行（`to` の 1 行目が在る行）か、書き出しの if -F の行
+        // 名指す行は注入した行（注入の中で `kill-pane` を持つ行。無ければ最初の空でない行）か、
+        // 書き出しの条件の行。位置は差し替えの起点から数える（同じ字面が他に在っても取り違えない）
         let line_of_to = {
-            let first = to.lines().find(|l| !l.trim().is_empty()).unwrap_or(to);
-            let at = injected.find(first).expect("注入した字面");
-            injected[..at].matches('\n').count() + 1
+            let at = raw.find(from).expect("注入の起点");
+            let target = to
+                .lines()
+                .position(|l| l.contains("kill-pane"))
+                .or_else(|| to.lines().position(|l| !l.trim().is_empty()))
+                .unwrap_or(0);
+            raw[..at].matches('\n').count() + 1 + target
         };
         let named_line = hits.iter().any(|h| {
             h.starts_with(&format!("{TMUX_BACKEND}:{line_of_to}:"))
-                || (what.contains("書き出し") && h.contains("書き出しの条件の頭"))
+                || (what.contains("書き出し")
+                    && h.starts_with(&format!("{TMUX_BACKEND}:"))
+                    && h.contains("書き出しの条件"))
         });
         assert!(
             named_line,
