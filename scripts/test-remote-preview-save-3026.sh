@@ -249,7 +249,7 @@ set_flags() {
 }
 reset_remote() {
   printf '%s\n' "$ORIGINAL" > "$FAKE_DIR/remote$REMOTE_FILE"
-  rm -f "$FAKE_DIR/put.log"
+  rm -f "${FAKE_DIR:?}/put.log"
 }
 # 段の最初に 1 回だけリモートフォルダを開く
 open_folder() {

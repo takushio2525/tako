@@ -5689,8 +5689,9 @@ fn remote_save_prepare(
         Request::PreviewSave { pane, .. } => {
             resolve_pane(host.workspace(), *pane).is_ok_and(|(_, target)| remote(target))
         }
+        // 束縛の並びは `Run` の腕の字面（`Request::Run {` + `path,`）と分ける（#1656 / #1732 の番犬が字面で腕を探す）
         Request::Run {
-            path, pane, tab, ..
+            tab, pane, path, ..
         } => run_target_file(host, path, *pane, *tab).is_ok_and(|(_, first, file)| {
             dirty_previews_of(host, &file, first)
                 .into_iter()
@@ -5735,8 +5736,9 @@ fn remote_save_place(
                 Ok(Some(push)) => RemoteSaveStep::Push(Box::new(RemoteSavePushJob { job, push })),
             }
         }
+        // 束縛の並びは `Run` の腕の字面（`Request::Run {` + `path,`）と分ける（#1656 / #1732 の番犬が字面で腕を探す）
         Request::Run {
-            path, pane, tab, ..
+            tab, pane, path, ..
         } => {
             let (_, first, file) = match run_target_file(host, path, *pane, *tab) {
                 Ok(found) => found,
@@ -67847,7 +67849,7 @@ tako | pane 2 [ compact ]       [-]
         host.preview_edits.get_mut(&pane.as_u64()).unwrap().1 = true;
         // 引数の誤りは同期の腕が今と同じ形で断る
         let missing = Request::PreviewSave {
-            pane: Some(999_999),
+            pane: Some(tako_core::unused_id::pane().as_u64()),
             force: false,
         };
         assert!(prepare_offload(&mut host, &missing).is_none());
