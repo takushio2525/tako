@@ -20150,6 +20150,7 @@ fn reply_note_table() -> Vec<(ReplyNote, String)> {
                 max_jobs: "3".into(),
                 reserve_gb: "3.6".into(),
                 swap_guard_gb: "4".into(),
+                swap_growth: None,
                 max_wait_min: "120".into(),
                 jobserver: "on".into(),
                 configured: None,
@@ -20159,9 +20160,24 @@ fn reply_note_table() -> Vec<(ReplyNote, String)> {
         ),
         (
             ReplyNote::QueueLimits(Box::new(tako_control::reply_note::QueueLimitsFields {
+                max_jobs: "3".into(),
+                reserve_gb: "3.6".into(),
+                swap_guard_gb: "2".into(),
+                swap_growth: Some(("256".into(), "120".into())),
+                max_wait_min: "30".into(),
+                jobserver: "on".into(),
+                configured: None,
+            })),
+            "同時 3 件・予約 3.6 GB・swap の警戒線 2 GB（直近 120 秒で 256 MB 以上増えたら待つ）・\
+             待ちの上限 30 分・cargo の札 on（すべて機に合わせた既定）"
+                .into(),
+        ),
+        (
+            ReplyNote::QueueLimits(Box::new(tako_control::reply_note::QueueLimitsFields {
                 max_jobs: "2".into(),
                 reserve_gb: "3.6".into(),
                 swap_guard_gb: "4".into(),
+                swap_growth: None,
                 max_wait_min: "120".into(),
                 jobserver: "-".into(),
                 configured: Some("max_jobs=2".into()),
@@ -20448,6 +20464,7 @@ fn reply_note_table() -> Vec<(ReplyNote, String)> {
                 compressed: "2.0 GB".into(),
                 available: "15.9 GB".into(),
                 swap: Some(("1.0 GB".into(), "2.0 GB".into())),
+                swap_growth: None,
                 pressure: Some("normal".into()),
             })),
             "メモリ 20.1 GB / 36.0 GB（app 10.0 GB・wired 3.0 GB・圧縮 2.0 GB・空き 15.9 GB）  \
@@ -20462,7 +20479,24 @@ fn reply_note_table() -> Vec<(ReplyNote, String)> {
                 wired: "3.0 GB".into(),
                 compressed: "2.0 GB".into(),
                 available: "15.9 GB".into(),
+                swap: Some(("9.8 GB".into(), "11.0 GB".into())),
+                swap_growth: Some(("0".into(), "118".into())),
+                pressure: Some("normal".into()),
+            })),
+            "メモリ 20.1 GB / 36.0 GB（app 10.0 GB・wired 3.0 GB・圧縮 2.0 GB・空き 15.9 GB）  \
+             swap 9.8 GB / 11.0 GB（直近 118 秒で +0 MB）  メモリ圧 normal"
+                .into(),
+        ),
+        (
+            ReplyNote::QueueMemoryLine(Box::new(tako_control::reply_note::QueueMemoryLineFields {
+                used: "20.1 GB".into(),
+                total: "36.0 GB".into(),
+                app: "10.0 GB".into(),
+                wired: "3.0 GB".into(),
+                compressed: "2.0 GB".into(),
+                available: "15.9 GB".into(),
                 swap: None,
+                swap_growth: None,
                 pressure: None,
             })),
             "メモリ 20.1 GB / 36.0 GB（app 10.0 GB・wired 3.0 GB・圧縮 2.0 GB・空き 15.9 GB）".into(),
@@ -22635,6 +22669,11 @@ fn queueの理由の種類はどれも英語の文を持つ() {
         WaitReason::PressureCritical,
         WaitReason::PressureWarn,
         WaitReason::Swap { used_mb: 4096 },
+        WaitReason::SwapGrowth {
+            used_mb: 10240,
+            grew_mb: 3072,
+            span_s: 40,
+        },
         WaitReason::MaxJobs {
             running: 3,
             unmanaged: 1,
@@ -22658,6 +22697,7 @@ fn queueの理由の種類はどれも英語の文を持つ() {
             | WaitReason::PressureCritical
             | WaitReason::PressureWarn
             | WaitReason::Swap { .. }
+            | WaitReason::SwapGrowth { .. }
             | WaitReason::MaxJobs { .. }
             | WaitReason::Memory { .. }
             | WaitReason::Ahead

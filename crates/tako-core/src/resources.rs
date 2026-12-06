@@ -164,6 +164,74 @@ pub struct MachineStats {
     pub load: Option<[f64; 3]>,
     /// 論理 CPU 数
     pub cpus: u32,
+    /// swap の使用の直近の増え方（#3015。採る側が [`SwapTrend`] で数える。推移を持たない採取では `None`）
+    pub swap_growth: Option<SwapGrowth>,
+}
+
+// ===== swap の増え方（#3015）=====
+
+/// swap の増え方を見る窓（秒）。順番待ちと agent の起動待ちは「この窓の中で警戒の量以上増えた」で止める
+/// （`queue::DEFAULT_SWAP_GROWTH_MB`）。macOS の swap はページを読み戻すまで減らないので、使用の絶対量では
+/// 一度膨らんだ機がずっと止まる（#3015）。窓の長さの根拠は設計書 §9.9
+pub const SWAP_GROWTH_WINDOW_SECS: u64 = 120;
+
+/// swap の使用の直近の増え方（#3015）。窓の中で最も少なかった観測から、最後の観測までに増えた量
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SwapGrowth {
+    /// 増えた量（MiB。窓の中の最小 → 最後の観測。減っている・平らなら 0）
+    pub grew_mb: u64,
+    /// 増えた間の秒数（最小だった観測 → 最後の観測。増えていなければ 0）
+    pub span_s: u64,
+    /// 見た長さ（秒。窓の中の最も古い観測 → 最後の観測。観測が 1 回だけ = 比べる前の値が無いなら 0）
+    pub observed_s: u64,
+}
+
+/// swap の使用の推移（#3015）。採る側が観測のたびに [`SwapTrend::observe`] で足し、窓より古い観測は捨てる。
+/// 時刻は採る側の単調ミリ秒（壁時計の巻き戻りに影響されない）
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SwapTrend {
+    /// (単調ミリ秒, 使用 MiB)。古い順
+    samples: std::collections::VecDeque<(u64, u64)>,
+}
+
+impl SwapTrend {
+    /// 観測を 1 つ足し、`window_ms` より古い観測を捨てる。最後の観測より前の時刻で来た観測（背景の採取と
+    /// 接続のスレッドの採り直しが時刻を採ってから錠を取る順で入れ替わる）は、最後の観測と同じ時刻として足す
+    /// （推移は捨てない = 入れ替わりのたびに増加を見失わない）
+    pub fn observe(&mut self, now_ms: u64, used_mb: u64, window_ms: u64) {
+        let now_ms = self
+            .samples
+            .back()
+            .map_or(now_ms, |(at, _)| now_ms.max(*at));
+        self.samples.push_back((now_ms, used_mb));
+        let oldest = now_ms.saturating_sub(window_ms);
+        while self.samples.front().is_some_and(|(at, _)| *at < oldest) {
+            self.samples.pop_front();
+        }
+    }
+
+    /// 最後の観測の時点の増え方。観測が無ければ `None`。窓の中で最も少なかった観測（同じ値なら新しい方 =
+    /// 増えた間を短く見る）から最後の観測までの差で、減っていれば 0
+    pub fn growth(&self) -> Option<SwapGrowth> {
+        let &(last_ms, last_mb) = self.samples.back()?;
+        let &(first_ms, _) = self.samples.front()?;
+        let mut low = (first_ms, u64::MAX);
+        for &(at, mb) in &self.samples {
+            if mb <= low.1 {
+                low = (at, mb);
+            }
+        }
+        let grew_mb = last_mb.saturating_sub(low.1);
+        Some(SwapGrowth {
+            grew_mb,
+            span_s: if grew_mb > 0 {
+                last_ms.saturating_sub(low.0) / 1000
+            } else {
+                0
+            },
+            observed_s: last_ms.saturating_sub(first_ms) / 1000,
+        })
+    }
 }
 
 // ===== プロセス =====

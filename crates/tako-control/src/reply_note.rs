@@ -2891,20 +2891,28 @@ impl ReplyNote {
                     .unwrap_or_default()
             ),
             (Self::QueueLimits(f), Ja) => {
-                let QueueLimitsFields { max_jobs, reserve_gb, swap_guard_gb, max_wait_min, jobserver, configured } = f.as_ref();
+                let QueueLimitsFields { max_jobs, reserve_gb, swap_guard_gb, swap_growth, max_wait_min, jobserver, configured } = f.as_ref();
                 format!(
-                "同時 {max_jobs} 件・予約 {reserve_gb} GB・swap の警戒線 {swap_guard_gb} GB・\
+                "同時 {max_jobs} 件・予約 {reserve_gb} GB・swap の警戒線 {swap_guard_gb} GB{}・\
                  待ちの上限 {max_wait_min} 分・cargo の札 {jobserver}（{}）",
+                swap_growth
+                    .as_ref()
+                    .map(|(mb, secs)| format!("（直近 {secs} 秒で {mb} MB 以上増えたら待つ）"))
+                    .unwrap_or_default(),
                 configured
                     .as_ref()
                     .map_or_else(|| "すべて機に合わせた既定".to_string(), |c| format!("設定: {c}"))
             )
             }
             (Self::QueueLimits(f), En) => {
-                let QueueLimitsFields { max_jobs, reserve_gb, swap_guard_gb, max_wait_min, jobserver, configured } = f.as_ref();
+                let QueueLimitsFields { max_jobs, reserve_gb, swap_guard_gb, swap_growth, max_wait_min, jobserver, configured } = f.as_ref();
                 format!(
-                "concurrent {max_jobs} job(s), reserve {reserve_gb} GB, swap guard {swap_guard_gb} GB, \
+                "concurrent {max_jobs} job(s), reserve {reserve_gb} GB, swap guard {swap_guard_gb} GB{}, \
                  max wait {max_wait_min} min, cargo tokens {jobserver} ({})",
+                swap_growth
+                    .as_ref()
+                    .map(|(mb, secs)| format!(" (waits when it grows {mb} MB or more within {secs} s)"))
+                    .unwrap_or_default(),
                 configured.as_ref().map_or_else(
                     || "all defaults for this machine".to_string(),
                     |c| format!("configured: {c}")
@@ -3264,11 +3272,15 @@ impl ReplyNote {
                 None => "machine: unavailable".into(),
             },
             (Self::QueueMemoryLine(f), Ja) => {
-                let QueueMemoryLineFields { used, total, app, wired, compressed, available, swap, pressure } = f.as_ref();
+                let QueueMemoryLineFields { used, total, app, wired, compressed, available, swap, swap_growth, pressure } = f.as_ref();
                 format!(
-                "メモリ {used} / {total}（app {app}・wired {wired}・圧縮 {compressed}・空き {available}）{}{}",
+                "メモリ {used} / {total}（app {app}・wired {wired}・圧縮 {compressed}・空き {available}）{}{}{}",
                 swap.as_ref()
                     .map(|(u, t)| format!("  swap {u} / {t}"))
+                    .unwrap_or_default(),
+                swap_growth
+                    .as_ref()
+                    .map(|(mb, secs)| format!("（直近 {secs} 秒で +{mb} MB）"))
                     .unwrap_or_default(),
                 pressure
                     .as_ref()
@@ -3277,12 +3289,16 @@ impl ReplyNote {
             )
             }
             (Self::QueueMemoryLine(f), En) => {
-                let QueueMemoryLineFields { used, total, app, wired, compressed, available, swap, pressure } = f.as_ref();
+                let QueueMemoryLineFields { used, total, app, wired, compressed, available, swap, swap_growth, pressure } = f.as_ref();
                 format!(
                 "memory {used} / {total} (app {app}, wired {wired}, compressed {compressed}, \
-                 available {available}){}{}",
+                 available {available}){}{}{}",
                 swap.as_ref()
                     .map(|(u, t)| format!("  swap {u} / {t}"))
+                    .unwrap_or_default(),
+                swap_growth
+                    .as_ref()
+                    .map(|(mb, secs)| format!(" (+{mb} MB in the last {secs} s)"))
                     .unwrap_or_default(),
                 pressure
                     .as_ref()
@@ -4426,6 +4442,8 @@ pub struct QueueLimitsFields {
     pub max_jobs: String,
     pub reserve_gb: String,
     pub swap_guard_gb: String,
+    /// swap の増加の警戒（#3015）: (量 MB, 窓 秒)。旧い GUI・A/B（`TAKO_3015_LEGACY=1` = 絶対量）は `None`
+    pub swap_growth: Option<(String, String)>,
     pub max_wait_min: String,
     pub jobserver: String,
     pub configured: Option<String>,
@@ -4497,6 +4515,8 @@ pub struct QueueMemoryLineFields {
     pub compressed: String,
     pub available: String,
     pub swap: Option<(String, String)>,
+    /// swap の直近の増え方（#3015）: (増えた MB, 見た秒数)。推移が無い（CLI 単独・旧い GUI・観測 1 回目）は `None`
+    pub swap_growth: Option<(String, String)>,
     pub pressure: Option<String>,
 }
 
@@ -4560,6 +4580,10 @@ fn wait_reason_en(code: Option<&str>) -> String {
             "memory pressure warn (one at a time after the running jobs finish)".into()
         }
         Some("swap") => "swap in use (one at a time after the running jobs finish)".into(),
+        Some("swap_growth") => {
+            "swap is growing (one at a time after the running jobs finish, until it stops growing)"
+                .into()
+        }
         Some("max_jobs") => "the concurrent job limit is reached".into(),
         Some("memory") => "not enough free memory".into(),
         Some("ahead") => "behind jobs queued earlier".into(),
