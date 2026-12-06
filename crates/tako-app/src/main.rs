@@ -42245,20 +42245,16 @@ mod self_test {
                 app.open_settings_window_impl(Some(SettingsTab::Profiles), cx);
             })
             .ok();
-        let mut settings = None;
-        for _ in 0..40 {
-            settings = window
-                .update(cx, |app, _, _| app.settings_window_handle)
-                .ok()
-                .flatten();
-            if settings.is_some() {
-                break;
-            }
-            cx.background_executor()
-                .timer(Duration::from_millis(100))
-                .await;
-        }
-        let Some(settings) = settings else {
+        let budget = state_wait_budget(Duration::from_secs(15), machine_busy());
+        let opened = wait_for_app_state(window, cx, "#3028 設定ウィンドウ", budget, |app| {
+            app.settings_window_handle.is_some()
+        })
+        .await;
+        let settings = window
+            .update(cx, |app, _, _| app.settings_window_handle)
+            .ok()
+            .flatten();
+        let (true, Some(settings)) = (opened, settings) else {
             fail("visual-test #3028: 設定ウィンドウが開かない");
         };
         if !wait_profiles_landed(settings, cx, "#3028 開いた直後").await {
@@ -42305,14 +42301,16 @@ mod self_test {
                 view.st_profiles_commit(ProfileField::Model, "m3028-a", cx);
                 view.st_profiles_pick_effort("low", cx);
                 view.st_profiles_commit(ProfileField::Model, "m3028-b", cx);
-                view.st_profiles_commit(ProfileField::CtxThreshold, "70", cx);
-                view.st_profiles_commit(ProfileField::TabNaming, "t3028-final", cx);
+                view.st_profiles_commit(ProfileField::CtxThreshold, "58", cx);
+                view.st_profiles_commit(ProfileField::WorkerModel, "w3028-final", cx);
                 view.st_profiles_detail()
             })
             .ok()
             .flatten();
         judge(
-            field(&right_after, "model") == "m3028-b" && field(&right_after, "ctx_threshold") == 70,
+            field(&right_after, "model") == "m3028-b"
+                && field(&right_after, "ctx_threshold") == 58
+                && field(&right_after, "worker_model") == "w3028-final",
             "② 書いた直後（着地の前）からフォームは書いた値を出す（次の操作が古い値から組まれない）",
         );
         judge(
@@ -42327,8 +42325,8 @@ mod self_test {
         let want = [
             ("model", serde_json::json!("m3028-b")),
             ("effort", serde_json::json!("low")),
-            ("ctx_threshold", serde_json::json!(70)),
-            ("tab_naming_convention", serde_json::json!("t3028-final")),
+            ("ctx_threshold", serde_json::json!(58)),
+            ("worker_model", serde_json::json!("w3028-final")),
         ];
         judge(
             want.iter().all(|(k, v)| field(&yaml, k) == *v),

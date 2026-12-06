@@ -362,10 +362,18 @@ run_cli_seq() {
     if [ "$cargs" = "-" ]; then
       # 人向けの行を出す action は応答を比べず、書いた結果（YAML）を比べる。書き込みは同じ dispatch を通す
       case "$margs" in
-        *'"add"'*) out=$(env -i PATH=/usr/bin:/bin HOME="$D" TAKO_ISOLATED=1 TAKO_DATA_DIR="$D/data" TAKO_DISCOVERY_DIR="$D/disc" \
-          TAKO_ORCHESTRATOR_DIR="$D/orch" TAKO_LANG=ja "$TMP/newbin/tako" orchestrator projects add \
-          --key "$(printf '%s' "$margs" | jq -r '.key')" --cwd "$(printf '%s' "$margs" | jq -r '.cwd // empty' | sed "s|__WORK__|$TMP/work|")" \
-          --description "$(printf '%s' "$margs" | jq -r '.description // ""')" 2>&1) ;;
+        *'"add"'*)
+          # MCP の引数に無い cwd は CLI でも渡さない（`--cwd ""` は空のパスとして通ってしまう）
+          if printf '%s' "$margs" | jq -e 'has("cwd")' > /dev/null; then
+            out=$(env -i PATH=/usr/bin:/bin HOME="$D" TAKO_ISOLATED=1 TAKO_DATA_DIR="$D/data" TAKO_DISCOVERY_DIR="$D/disc" \
+              TAKO_ORCHESTRATOR_DIR="$D/orch" TAKO_LANG=ja "$TMP/newbin/tako" orchestrator projects add \
+              --key "$(printf '%s' "$margs" | jq -r '.key')" --cwd "$(printf '%s' "$margs" | jq -r '.cwd' | sed "s|__WORK__|$TMP/work|")" \
+              --description "$(printf '%s' "$margs" | jq -r '.description // ""')" 2>&1)
+          else
+            out=$(env -i PATH=/usr/bin:/bin HOME="$D" TAKO_ISOLATED=1 TAKO_DATA_DIR="$D/data" TAKO_DISCOVERY_DIR="$D/disc" \
+              TAKO_ORCHESTRATOR_DIR="$D/orch" TAKO_LANG=ja "$TMP/newbin/tako" orchestrator projects add \
+              --key "$(printf '%s' "$margs" | jq -r '.key')" 2>&1)
+          fi ;;
         *'"remove"'*) out=$(env -i PATH=/usr/bin:/bin HOME="$D" TAKO_ISOLATED=1 TAKO_DATA_DIR="$D/data" TAKO_DISCOVERY_DIR="$D/disc" \
           TAKO_ORCHESTRATOR_DIR="$D/orch" TAKO_LANG=ja "$TMP/newbin/tako" orchestrator projects remove \
           --key "$(printf '%s' "$margs" | jq -r '.key')" 2>&1) ;;
