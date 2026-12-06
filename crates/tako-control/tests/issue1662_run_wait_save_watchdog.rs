@@ -406,6 +406,13 @@ fn runは走らせる前に未保存の編集を保存し再生ボタンも同�
         text.contains("host.save_preview(pane, false).map_err(") && text.contains("})?;"),
         "{DISPATCH}:{at}: save_previews_before_run が保存の失敗で止まっていない（古い内容を走らせる）"
     );
+    // #3026: 選び方は `dirty_previews_of`（実行の前の保存の段と 1 実装）へ切り出した。呼んでいることと中身を 2 段で見る
+    assert!(
+        text.contains("dirty_previews_of(host, file, first)"),
+        "{DISPATCH}:{at}: save_previews_before_run が保存するプレビューを `dirty_previews_of` で選んでいない"
+    );
+    let (body, at) = fn_body(DISPATCH, &src, "fn dirty_previews_of(");
+    let text = joined(&body);
     assert!(
         text.contains("preview_edit_state(pane)") && text.contains("p == file"),
         "{DISPATCH}:{at}: 保存するプレビューを「そのファイル + 未保存」で選んでいない"

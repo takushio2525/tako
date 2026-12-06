@@ -929,9 +929,12 @@ fn reason_index(r: &Reason) -> usize {
         Reason::AttachCwdUnknown => 363,
         // #2841: キーの案内で答えるダイアログで、案内の綴りを送れるキー名へ読めない選択肢
         Reason::ChoiceKeyUnreadable(_) => 364,
+        // #3026: SSH 先のプレビューの保存の段（実行の前の保存の巡の上限・押し出しの最中に閉じられた）
+        Reason::SaveBeforeRunRounds { .. } => 365,
+        Reason::PreviewClosedDuringSave { .. } => 366,
     }
 }
-const REASON_VARIANTS: usize = 365;
+const REASON_VARIANTS: usize = 367;
 
 /// 全バリアントの見本（値は ASCII。英語側の検査で値の日本語を拾わないため）
 fn reason_samples() -> Vec<Reason> {
@@ -1592,6 +1595,12 @@ fn reason_samples() -> Vec<Reason> {
         Reason::QueueArbiterOffline,
         Reason::AttachCwdUnknown,
         Reason::ChoiceKeyUnreadable("stay in auto mode".into()),
+        Reason::SaveBeforeRunRounds { pane: 7, rounds: 8 },
+        Reason::PreviewClosedDuringSave {
+            pane: 7,
+            label: "host:/srv/a.txt".into(),
+            error: "timed out".into(),
+        },
     ]
 }
 
@@ -2038,6 +2047,10 @@ const REASON_OLD_JA: [&str; REASON_VARIANTS] = [
     // #2841: 新しい理由（#2365 より前の文は無いので今の日本語）
     "選択肢「stay in auto mode」の確定キーを画面の案内から送れるキー名へ読めないため応答を中止した\
      （キーは送っていません。手動で応答してください）",
+    // #3026: 新しい理由（#2365 より前の文は無いので今の日本語）
+    "実行前の保存の途中も編集が続いたので、8 回で保存を打ち切り実行しない（pane 7）。編集を止めてから走らせ直す",
+    "保存の途中でプレビュー（ペイン 7）が閉じられた。host:/srv/a.txt への書き戻しは失敗した\
+     （書きたかった内容は手元に退避した。`tako remote-folder push` で再試行できる）: timed out",
 ];
 
 /// [`REASON_OLD_JA`] の旧文。引き継ぎの材料が無い断りは、dispatch の固定文の後ろに tako-core の雛形
@@ -18836,9 +18849,11 @@ fn reply_note_index(n: &ReplyNote) -> usize {
         // #2912: claude の起動の行で渡す tako の MCP の設定ファイルを書けない / 置き場が無い
         ReplyNote::McpLaunchUnwritable(_) => 343,
         ReplyNote::McpLaunchNoDataDir => 344,
+        // #3026: SSH 先のプレビューの押し出しの最中にペインが閉じられた（書き戻しは済んだ）
+        ReplyNote::PreviewClosedDuringSave { .. } => 345,
     }
 }
-const REPLY_NOTE_VARIANTS: usize = 345;
+const REPLY_NOTE_VARIANTS: usize = 346;
 
 /// 見本の Remote Control の理由・次の一手（中身は `claude_remote` の日英の `Note`）
 const RC_REASON: tako_core::platform::support::Note =
@@ -21431,6 +21446,14 @@ fn reply_note_table() -> Vec<(ReplyNote, String)> {
             "tako の MCP を起動の行で渡す設定ファイルの置き場が無いので、今回は claude の設定 dir の\
              登録に頼って起動する（登録が無ければ tako のツールが出ない）: データディレクトリを特定できない"
                 .into(),
+        ),
+        // #3026: 新しい注記（#2365 より前の文は無いので今の日本語）
+        (
+            ReplyNote::PreviewClosedDuringSave {
+                pane: 7,
+                label: "host:/srv/a.txt".into(),
+            },
+            "保存の途中でプレビュー（ペイン 7）が閉じられた。host:/srv/a.txt への書き戻しは済んでいる".into(),
         ),
     ]
 }
