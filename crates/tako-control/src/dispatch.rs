@@ -7570,6 +7570,12 @@ pub enum OffloadJob {
     /// UI スレッドで待たない。本体は同期の腕と同じ [`dispatch_orchestrator_ledger`]
     /// （workspace に触らないのでそのまま background から応答する）
     OrchestratorLedger(Box<LedgerParams>),
+    /// orchestrator の設定の要求（#3028。`tako_orchestrator_projects` / `tako_orchestrator_profiles` /
+    /// `tako_orchestrator_accounts` の全 action）。projects.yaml（本番 47 KB・93 件）・profiles/*.yaml（list は 1 件ずつ
+    /// 解釈して起動の計画と警告を組む）・accounts.yaml の読み書きを UI スレッドで待たない（本番の
+    /// `dispatch:OrchestratorProjects` が 15 時間に 161 回・最大 98ms、profiles 101 件の list で 356ms）。本体は同期の腕と
+    /// 同じ [`orchestrator_config_reply`]（workspace に触らないのでそのまま background から応答する）
+    OrchestratorConfig(Box<Request>),
     /// worker の状態の追跡キーの解決と画面の採取（#2646。[`WorkerStatusJob`]）。レジストリ
     /// （workers.yaml）の読みと端末のロックを UI スレッドで待たない。worker 指定でペインがまだ
     /// 決まっていなければ、解決の後に [`OffloadContinuation::WorkerStatusSeed`] で UI スレッドへ戻す
@@ -8661,6 +8667,17 @@ pub fn prepare_offload(
                 limit: *limit,
             }))))
         }
+        // #3028: orchestrator の設定（projects.yaml・profiles/*.yaml・accounts.yaml）の読み書きを UI スレッドで待たない
+        // （本番の `dispatch:OrchestratorProjects` が 15 時間に 161 回・最大 98ms。profiles 101 件の list は 356ms）。
+        // 読み取りも書き込みも写すのは要求だけ（host に触らない）。書き込みはファイルごとの錠の下の read-modify-write
+        // なので、並んで走っても消えない。A/B の `TAKO_3028_LEGACY=1` は修正前と同じ `None` = UI スレッドで同期に答える
+        config @ (Request::OrchestratorProjects { .. }
+        | Request::OrchestratorProfiles { .. }
+        | Request::OrchestratorAccounts { .. })
+            if !orchestrator_config_offload_legacy() =>
+        {
+            Some(Ok(OffloadJob::OrchestratorConfig(Box::new(config.clone()))))
+        }
         // #2203: `show` は同じ段・期間・絞り込みで右パネルの usage ビューを開いてから、答えは同じ
         // background のジョブで返す（UI スレッドで行うのは引数の確かめと画面の段を置くことだけ）
         Request::Sessions {
@@ -9573,6 +9590,8 @@ impl OffloadJob {
             // #2646: 同期の腕（`Request::OrchestratorLedger`）と同じ本体・同じ応答・同じ断り。台帳の書き込みは
             // ファイルのロック（`Ledger::mutate_typed`）で 1 本ずつになる
             OffloadJob::OrchestratorLedger(params) => dispatch_orchestrator_ledger(*params),
+            // #3028: 同期の腕（`Request::OrchestratorProjects` / `Profiles` / `Accounts`）と同じ本体・同じ応答・同じ断り
+            OffloadJob::OrchestratorConfig(request) => orchestrator_config_reply(*request),
             // #3017: 同期の腕（`dispatch_orchestrator_self`）と同じ組む段・同じ応答・同じ断り
             OffloadJob::OrchestratorSelf(seed) => seed.finish(),
             OffloadJob::Workers {
@@ -10774,6 +10793,154 @@ pub fn self_offload_legacy() -> bool {
         std::env::var(SELF_OFFLOAD_LEGACY_ENV).ok().as_deref(),
         Some("1" | "true" | "on")
     )
+}
+
+/// A/B: #3028 前へ戻す（MCP の `tako_orchestrator_projects` / `tako_orchestrator_profiles` /
+/// `tako_orchestrator_accounts` の YAML の読み書きを UI スレッドの同期の腕で済ませ、設定画面の
+/// プロファイルのタブの読み直しも UI スレッドで待つ）
+pub const CONFIG_OFFLOAD_LEGACY_ENV: &str = "TAKO_3028_LEGACY";
+
+/// orchestrator の設定（projects.yaml・profiles/*.yaml・accounts.yaml）の要求を background へ出さず、修正前と
+/// 同じく UI スレッドで待つか（#3028 の A/B。**門はここ 1 か所**。設定画面のプロファイルのタブも同じ門を読む）。
+/// 要求のたびに読む（テストが `run_alone!` の子で切り替えられるよう、値を覚えない）
+pub fn orchestrator_config_offload_legacy() -> bool {
+    matches!(
+        std::env::var(CONFIG_OFFLOAD_LEGACY_ENV).ok().as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// orchestrator の設定の要求（`OrchestratorProjects` / `OrchestratorProfiles` / `OrchestratorAccounts`）の応答（#3028）。
+///
+/// 同期の腕（`dispatch_inner`）・background のジョブ（[`OffloadJob::OrchestratorConfig`]）・設定画面の
+/// プロファイルのタブの読み直し（background）が通る **1 実装**。host に触らない（ファイルの読み書きだけ）。
+/// 書き込みはどれもファイルごとの錠（`config_io::lock_exclusive_typed` = プロセスをまたいでもスレッドを
+/// またいでも 1 本ずつ）の下の read-modify-write なので、background で並んで走っても片方が消えない
+/// （CLI は手元で同じ関数を呼ぶので、GUI と CLI の並びも同じ錠で守られている）。
+/// この 3 つ以外の要求は受けない（呼び手は 3 つのどれかだけを渡す）
+pub fn orchestrator_config_reply(request: Request) -> Result<Value, DispatchError> {
+    match request {
+        Request::OrchestratorProjects {
+            action,
+            key,
+            cwd,
+            description,
+            servers,
+        } => match action.as_str() {
+            // #2412: worker へ持ち込む MCP の設定
+            "mcp" | "mcp_add" | "mcp_remove" => {
+                dispatch_orchestrator_projects_mcp(&action, key, servers)
+            }
+            _ => dispatch_orchestrator_projects(&action, key, cwd, description),
+        },
+        Request::OrchestratorProfiles {
+            action,
+            name,
+            kind,
+            from,
+            projects,
+            clear_projects,
+            master_agent,
+            clear_master_agent,
+            model,
+            worker_model,
+            effort,
+            worker_effort,
+            clear_model,
+            clear_worker_model,
+            worker_agent,
+            clear_worker_agent,
+            agent,
+            agent_model,
+            clear_agent_model,
+            agent_effort,
+            clear_agent_effort,
+            agent_skip_permissions,
+            agent_args,
+            worker_model_policy,
+            tab_naming_convention,
+            env_set,
+            env_unset,
+            master_account,
+            clear_master_account,
+            worker_account,
+            clear_worker_account,
+            ctx_threshold,
+            clear_ctx_threshold,
+            auto_handoff,
+            clear_auto_handoff,
+            limit_resume,
+            clear_limit_resume,
+            bypass_sandbox,
+            remote_control,
+            cwd,
+            clear_cwd,
+        } => dispatch_orchestrator_profiles(ProfilesParams {
+            action,
+            name,
+            kind,
+            from,
+            projects,
+            clear_projects,
+            cwd,
+            clear_cwd,
+            master_agent,
+            clear_master_agent,
+            model,
+            worker_model,
+            effort,
+            worker_effort,
+            clear_model,
+            clear_worker_model,
+            worker_agent,
+            clear_worker_agent,
+            agent,
+            agent_model,
+            clear_agent_model,
+            agent_effort,
+            clear_agent_effort,
+            agent_skip_permissions,
+            worker_model_policy,
+            agent_args,
+            tab_naming_convention,
+            env_set,
+            env_unset,
+            master_account,
+            clear_master_account,
+            worker_account,
+            clear_worker_account,
+            ctx_threshold,
+            clear_ctx_threshold,
+            auto_handoff,
+            clear_auto_handoff,
+            limit_resume,
+            clear_limit_resume,
+            bypass_sandbox,
+            remote_control,
+        }),
+        // #504: アカウントレジストリの CRUD
+        Request::OrchestratorAccounts {
+            action,
+            name,
+            config_dir,
+            inherit,
+            description,
+            default_model,
+            default_effort,
+        } => dispatch_orchestrator_accounts(
+            &action,
+            name.as_deref(),
+            config_dir.as_deref(),
+            inherit,
+            description.as_deref(),
+            default_model.as_deref(),
+            default_effort.as_deref(),
+        ),
+        other => unreachable!(
+            "orchestrator_config_reply は projects / profiles / accounts だけを受ける: {}",
+            other.kind_name()
+        ),
+    }
 }
 
 /// **#2646 の検出力の注入**（`TAKO_2646_INJECT_IO_MS=<ms>`）: orchestrator 系のファイルの読み書きの段
@@ -13944,19 +14111,11 @@ fn dispatch_inner(
             Ok(resp)
         }
 
-        Request::OrchestratorProjects {
-            action,
-            key,
-            cwd,
-            description,
-            servers,
-        } => match action.as_str() {
-            // #2412: worker へ持ち込む MCP の設定
-            "mcp" | "mcp_add" | "mcp_remove" => {
-                dispatch_orchestrator_projects_mcp(&action, key, servers)
-            }
-            _ => dispatch_orchestrator_projects(&action, key, cwd, description),
-        },
+        // #3028: projects / profiles / accounts は host に触らない（YAML の読み書きだけ）。GUI の IPC / MCP は
+        // `prepare_offload` が background へ出す（UI スレッドで待たない）。ここ（A/B と `dispatch` の直呼び）も同じ 1 実装
+        request @ (Request::OrchestratorProjects { .. }
+        | Request::OrchestratorProfiles { .. }
+        | Request::OrchestratorAccounts { .. }) => orchestrator_config_reply(request),
 
         // #1453: 走っている master を専用プロファイルへその場で寄せる
         Request::OrchestratorAdopt {
@@ -13965,111 +14124,6 @@ fn dispatch_inner(
             caller_role,
             caller_pid,
         } => dispatch_orchestrator_adopt(host, &name, pane, caller_role.as_deref(), caller_pid),
-
-        Request::OrchestratorProfiles {
-            action,
-            name,
-            kind,
-            from,
-            projects,
-            clear_projects,
-            master_agent,
-            clear_master_agent,
-            model,
-            worker_model,
-            effort,
-            worker_effort,
-            clear_model,
-            clear_worker_model,
-            worker_agent,
-            clear_worker_agent,
-            agent,
-            agent_model,
-            clear_agent_model,
-            agent_effort,
-            clear_agent_effort,
-            agent_skip_permissions,
-            agent_args,
-            worker_model_policy,
-            tab_naming_convention,
-            env_set,
-            env_unset,
-            master_account,
-            clear_master_account,
-            worker_account,
-            clear_worker_account,
-            ctx_threshold,
-            clear_ctx_threshold,
-            auto_handoff,
-            clear_auto_handoff,
-            limit_resume,
-            clear_limit_resume,
-            bypass_sandbox,
-            remote_control,
-            cwd,
-            clear_cwd,
-        } => dispatch_orchestrator_profiles(ProfilesParams {
-            action,
-            name,
-            kind,
-            from,
-            projects,
-            clear_projects,
-            cwd,
-            clear_cwd,
-            master_agent,
-            clear_master_agent,
-            model,
-            worker_model,
-            effort,
-            worker_effort,
-            clear_model,
-            clear_worker_model,
-            worker_agent,
-            clear_worker_agent,
-            agent,
-            agent_model,
-            clear_agent_model,
-            agent_effort,
-            clear_agent_effort,
-            agent_skip_permissions,
-            worker_model_policy,
-            agent_args,
-            tab_naming_convention,
-            env_set,
-            env_unset,
-            master_account,
-            clear_master_account,
-            worker_account,
-            clear_worker_account,
-            ctx_threshold,
-            clear_ctx_threshold,
-            auto_handoff,
-            clear_auto_handoff,
-            limit_resume,
-            clear_limit_resume,
-            bypass_sandbox,
-            remote_control,
-        }),
-
-        // #504: アカウントレジストリの CRUD
-        Request::OrchestratorAccounts {
-            action,
-            name,
-            config_dir,
-            inherit,
-            description,
-            default_model,
-            default_effort,
-        } => dispatch_orchestrator_accounts(
-            &action,
-            name.as_deref(),
-            config_dir.as_deref(),
-            inherit,
-            description.as_deref(),
-            default_model.as_deref(),
-            default_effort.as_deref(),
-        ),
 
         // #666: AI コマンド提案カード
         Request::ShowCommand {
@@ -50790,6 +50844,294 @@ tako | pane 2 [ compact ]       [-]
         assert_eq!(result["handoff_exists"].as_bool(), Some(false));
         assert!(result["handoff_format"].is_null(), "{result}");
         assert!(result["handoff_sections"].is_null(), "{result}");
+    }
+
+    // --- #3028: orchestrator の設定（projects / profiles / accounts）を UI スレッドで待たない ---
+
+    /// `tako_orchestrator_profiles` の要求（#3028 のテスト用。指定しない項目は MCP の既定と同じ）
+    fn issue3028_profiles(
+        action: &str,
+        name: Option<&str>,
+        model: Option<&str>,
+        env_set: Option<Vec<String>>,
+    ) -> Request {
+        Request::OrchestratorProfiles {
+            action: action.into(),
+            name: name.map(String::from),
+            kind: None,
+            from: None,
+            projects: None,
+            clear_projects: false,
+            cwd: None,
+            clear_cwd: false,
+            master_agent: None,
+            clear_master_agent: false,
+            model: model.map(String::from),
+            worker_model: None,
+            effort: None,
+            worker_effort: None,
+            clear_model: false,
+            clear_worker_model: false,
+            worker_agent: None,
+            clear_worker_agent: false,
+            agent: None,
+            agent_model: None,
+            clear_agent_model: false,
+            agent_effort: None,
+            clear_agent_effort: false,
+            agent_skip_permissions: None,
+            agent_args: None,
+            worker_model_policy: None,
+            tab_naming_convention: None,
+            env_set,
+            env_unset: None,
+            master_account: None,
+            clear_master_account: false,
+            worker_account: None,
+            clear_worker_account: false,
+            ctx_threshold: None,
+            clear_ctx_threshold: false,
+            auto_handoff: None,
+            clear_auto_handoff: false,
+            limit_resume: None,
+            clear_limit_resume: false,
+            bypass_sandbox: None,
+            remote_control: None,
+        }
+    }
+
+    fn issue3028_accounts(action: &str, name: Option<&str>, inherit: Option<bool>) -> Request {
+        Request::OrchestratorAccounts {
+            action: action.into(),
+            name: name.map(String::from),
+            config_dir: None,
+            inherit,
+            description: None,
+            default_model: None,
+            default_effort: None,
+        }
+    }
+
+    fn issue3028_projects(action: &str, key: Option<&str>, servers: &[&str]) -> Request {
+        Request::OrchestratorProjects {
+            action: action.into(),
+            key: key.map(String::from),
+            cwd: None,
+            description: None,
+            servers: servers.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// 読み取り・書き込み・断りの並び。書き込みは 2 回撃っても同じ応答になる形（set・add の上書き・mcp の足し引き）
+    fn issue3028_requests(profile: &str, account: &str) -> Vec<Request> {
+        vec![
+            issue3028_profiles("list", None, None, None),
+            issue3028_profiles("show", Some(profile), None, None),
+            issue3028_profiles("set", Some(profile), Some("m-3028"), None),
+            issue3028_profiles("show", Some("_tako_3028_nope_"), None, None),
+            issue3028_profiles("bogus", None, None, None),
+            issue3028_accounts("add", Some(account), Some(true)),
+            issue3028_accounts("list", None, None),
+            issue3028_accounts("show", Some(account), None),
+            issue3028_accounts("add", Some(account), None),
+            issue3028_accounts("remove", Some("_tako_3028_nope_"), None),
+            issue3028_projects("list", None, &[]),
+            issue3028_projects("mcp", Some(TEST_PROJECT), &[]),
+            issue3028_projects("mcp_add", Some(TEST_PROJECT), &["t3028srv"]),
+            issue3028_projects("mcp_remove", Some(TEST_PROJECT), &["t3028srv"]),
+            issue3028_projects("remove", Some("_tako_3028_nope_"), &[]),
+            issue3028_projects("add", Some("_tako_3028_nope_"), &[]),
+        ]
+    }
+
+    /// 後片付け（隔離先の置き場だけ）
+    fn issue3028_cleanup(profile: &str, account: &str) {
+        let _ = dispatch_orchestrator_profiles(ProfilesParams {
+            action: "delete".into(),
+            name: Some(profile.into()),
+            ..Default::default()
+        });
+        let _ =
+            dispatch_orchestrator_accounts("remove", Some(account), None, None, None, None, None);
+    }
+
+    /// 受け入れ条件 1 / 2 の核: 3 つの要求は読み取りも書き込みも断りも準備（UI スレッド）で要求を写すだけの
+    /// background のジョブになり、同じ状態から撃った並びの応答は同期の腕（修正前の形）とバイト一致する
+    #[test]
+    fn issue3028_設定の要求はbackgroundから同期の腕と同じ応答を返す() {
+        let profile = "_tako_3028_st_";
+        let account = "_tako_3028_acc_";
+        // 並びを撃つ前の状態を揃える（プロファイルは作り直し・アカウントは消す。mcp は並びの中で足して引く）
+        let reset = || {
+            issue3028_cleanup(profile, account);
+            dispatch_orchestrator_profiles(ProfilesParams {
+                action: "create".into(),
+                name: Some(profile.into()),
+                ..Default::default()
+            })
+            .expect("テスト用のプロファイルを作れる");
+        };
+        with_test_project(|| {
+            let mut host = MockHost::new();
+            reset();
+            let mut offloaded = Vec::new();
+            for request in issue3028_requests(profile, account) {
+                let job = match prepare_offload(&mut host, &request) {
+                    Some(Ok(job)) => job,
+                    Some(Err(e)) => panic!("{request:?} の準備が断った（断りは background の応答で返す）: {e:?}"),
+                    None => panic!("dispatch.rs の prepare_offload が {request:?} を UI スレッドの同期の腕で答えている（#3028）"),
+                };
+                assert!(
+                    matches!(job, OffloadJob::OrchestratorConfig(_)),
+                    "{request:?} が別のジョブになっている"
+                );
+                match job.run_staged() {
+                    OffloadOutcome::Reply(reply) => offloaded.push(format!("{reply:?}")),
+                    OffloadOutcome::OnUi(_) => {
+                        panic!("{request:?} の続きを UI スレッドへ戻している（#3028）")
+                    }
+                }
+            }
+            reset();
+            let synced: Vec<String> = issue3028_requests(profile, account)
+                .into_iter()
+                .map(|request| format!("{:?}", dispatch(&mut host, request, PaneOrigin::Mcp)))
+                .collect();
+            issue3028_cleanup(profile, account);
+            assert_eq!(offloaded.len(), synced.len());
+            for (i, (a, b)) in offloaded.iter().zip(&synced).enumerate() {
+                assert_eq!(a, b, "{i} 番目の要求の background の応答が同期の腕と違う");
+            }
+            // 断りも含めて並びが空振りしていない（成功と断りの両方がある）
+            assert!(synced.iter().any(|r| r.starts_with("Ok(")));
+            assert!(synced.iter().any(|r| r.starts_with("Err(")));
+        });
+    }
+
+    /// #3028 の A/B: `TAKO_3028_LEGACY=1` は 3 つの要求を修正前と同じく同期の腕（UI スレッド）で答える
+    #[test]
+    fn issue3028_legacyは設定の要求を同期の腕で答える() {
+        if tako_core::run_alone!(issue3028_legacyは設定の要求を同期の腕で答える) {
+            return;
+        }
+        let mut host = MockHost::new();
+        let requests = [
+            issue3028_profiles("list", None, None, None),
+            issue3028_accounts("list", None, None),
+            issue3028_projects("list", None, &[]),
+            issue3028_profiles("set", Some("_tako_3028_ab_"), Some("x"), None),
+        ];
+        std::env::set_var(CONFIG_OFFLOAD_LEGACY_ENV, "1");
+        for request in &requests {
+            assert!(
+                prepare_offload(&mut host, request).is_none(),
+                "A/B なのに {request:?} を background へ出している"
+            );
+        }
+        std::env::remove_var(CONFIG_OFFLOAD_LEGACY_ENV);
+        for request in &requests {
+            assert!(
+                matches!(
+                    prepare_offload(&mut host, request),
+                    Some(Ok(OffloadJob::OrchestratorConfig(_)))
+                ),
+                "門を閉じたのに {request:?} を background へ出していない"
+            );
+        }
+    }
+
+    /// 受け入れ条件 3 の境界: background で並んで走る書き込み（修正前は UI スレッドで直列だった）が 1 つも消えない。
+    /// 同じプロファイルへ別々の項目の set を 8 本・別々のアカウントの add を 8 本、同時に background のジョブで回す
+    #[test]
+    fn issue3028_並ぶ書き込みは1つも消えない() {
+        let profile = "_tako_3028_conc_";
+        with_test_project(|| {
+            let mut host = MockHost::new();
+            let _ = dispatch_orchestrator_profiles(ProfilesParams {
+                action: "create".into(),
+                name: Some(profile.into()),
+                ..Default::default()
+            });
+            let mut jobs = Vec::new();
+            for i in 0..8 {
+                for request in [
+                    issue3028_profiles(
+                        "set",
+                        Some(profile),
+                        None,
+                        Some(vec![format!("T3028_P{i}=v{i}")]),
+                    ),
+                    issue3028_accounts("add", Some(&format!("_tako_3028_c{i}_")), Some(true)),
+                ] {
+                    match prepare_offload(&mut host, &request) {
+                        Some(Ok(job)) => jobs.push(job),
+                        _ => panic!("{request:?} が background のジョブにならない"),
+                    }
+                }
+            }
+            let replies: Vec<Result<Value, DispatchError>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = jobs
+                    .into_iter()
+                    .map(|job| {
+                        scope.spawn(move || match job.run_staged() {
+                            OffloadOutcome::Reply(reply) => reply,
+                            OffloadOutcome::OnUi(_) => panic!("UI スレッドへ戻った"),
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let shown = dispatch_orchestrator_profiles(ProfilesParams {
+                action: "show".into(),
+                name: Some(profile.into()),
+                ..Default::default()
+            })
+            .expect("並んだ書き込みの後もプロファイルは読める");
+            let accounts =
+                dispatch_orchestrator_accounts("list", None, None, None, None, None, None)
+                    .expect("並んだ書き込みの後も accounts.yaml は読める");
+            let env_keys: Vec<String> = shown["env"]
+                .as_object()
+                .map(|m| {
+                    m.keys()
+                        .filter(|k| k.starts_with("T3028_P"))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let added: Vec<String> = accounts["accounts"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x["name"].as_str())
+                        .filter(|n| n.starts_with("_tako_3028_c"))
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for i in 0..8 {
+                let _ = dispatch_orchestrator_accounts(
+                    "remove",
+                    Some(&format!("_tako_3028_c{i}_")),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            issue3028_cleanup(profile, "_tako_3028_none_");
+            assert!(
+                replies.iter().all(Result::is_ok),
+                "並んだ書き込みが断った: {replies:?}"
+            );
+            assert_eq!(
+                env_keys.len(),
+                8,
+                "同じプロファイルへの set が消えた: {env_keys:?}"
+            );
+            assert_eq!(added.len(), 8, "accounts add が消えた: {added:?}");
+        });
     }
 
     // --- #3017: orchestrator self の読みを UI スレッドで待たない ---

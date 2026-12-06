@@ -2194,6 +2194,21 @@ lid-guard.json が使う）:
   読みから書き終わりまで錠の内側。番犬は `issue2646_orchestrator_offload_watchdog.rs` の 5 節、A/B は `TAKO_3017_LEGACY=1`、
   内訳は `TAKO_PERF_VERBOSE=1` の span 統計の `self:*`（background では `bg:self:*`）、実経路は
   `scripts/test-self-offload-3017.sh`（FR-2.26.10）
+- **orchestrator の設定（projects / profiles / accounts）の読み書きも UI スレッドで待たない**（#3028）: 本番の perf.log
+  （12/05 06:46Z〜21:20Z）で `dispatch:OrchestratorProjects` が 161 回（平均 41ms・最大 98ms。projects.yaml は 47 KB・93 件）
+  専有していた（#2646 の対象外だった）。MCP の `tako_orchestrator_projects` / `profiles` / `accounts` は host に触らないので、
+  `prepare_offload` が門つきの 1 つの腕で要求を写して `OffloadJob::OrchestratorConfig` にし、`run_reply` と同期の腕
+  （`dispatch_inner`）は同じ `orchestrator_config_reply` で答える（読み取り・書き込み・断りの全 action）。書き込みはファイル
+  ごとの錠（`config_io::lock_exclusive_typed` = flock / LockFileEx。スレッドをまたいでも 1 本ずつ）の下の read-modify-write
+  なので、background で並んで走っても片方が消えない（CLI は手元で同じ関数を呼ぶので GUI と CLI の並びも同じ錠）。
+  設定画面のプロファイルのタブは list / show / accounts / projects の 4 本を `load_profiles` の background
+  （`load_profiles_snapshot` + `orchestrator_config_reply`）で読み、着地で種別・一覧・選択・詳細・選択肢を**まとめて**映す
+  （待つ間は前の状態のまま = チップだけ新しくフォームは前のプロファイル、にならない。世代 `load_seq` が進んでいれば古い答えは
+  捨てる。書き込みの後の読み直しは、着地を待っているチップ・種別の行き先 `pending` を引き継いで取り消さない）。
+  書き込み（set / create / copy / delete）は UI スレッドの同期のまま（プロファイル 1 件の read-modify-write。続けて押した
+  項目が押した順に当たる）で、set の応答（`show` と同じ形）を詳細へその場で映す（着地の前の次の操作が古い値から組まれない）。
+  番犬は `issue2646_orchestrator_offload_watchdog.rs` の 6 節、A/B は `TAKO_3028_LEGACY=1`（設定画面も同じ門）、
+  実経路は `scripts/test-orchestrator-config-offload-3028.sh`（visual-test の節 `profiles-3028` を含む。FR-2.26.11）
 - **ペインの close の worker レジストリへの記録も UI スレッドで書かない**（#2657）: 明示 close の記録
   （`mark_closed_by_origin`）は workers.yaml を読んで YAML を解釈し、上限の無い flock を取り、書き出して世代バックアップを回し
   `sync_all`（macOS は F_FULLFSYNC）まで行う。#2618 の段 1 の実測では器の worker の close の専有の 9 割以上がこれで、裾は
