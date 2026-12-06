@@ -197,6 +197,41 @@ pub trait SessionHost {
 // TmuxHost — tmux バックエンド永続化 + ビュー + スクロール（10 メソッド）
 // ---------------------------------------------------------------------------
 
+/// 器のペインのスクロールの問い合わせ（#3027）。background で 1 回だけ走らせる仕事で、
+/// スクロール実体の解決（未解決のときだけ `tako_core::scroll::resolve_target`）と
+/// `tako_core::scroll_mirror::history_state` を回す
+pub type MirrorScrollQueryJob = Box<dyn FnOnce() -> MirrorScrollProbe + Send>;
+
+/// [`TmuxHost::backend_scroll_prepare`] の答え（#3027）
+pub struct MirrorScrollPrepared {
+    /// 受付の札（ペインの受付順。着地はこの順に位置を当てる）
+    pub ticket: u64,
+    /// background で走らせる問い合わせ
+    pub query: MirrorScrollQueryJob,
+}
+
+/// 問い合わせの答え（#3027。[`MirrorScrollQueryJob`] が返す）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirrorScrollProbe {
+    /// 解決したスクロール実体（準備の段で解決済みなら写しのまま）
+    pub target: tako_core::scroll::ScrollTarget,
+    /// 履歴行数とマウス要求の状態。器が答えない・セッションが消えた・上限で打ち切ったときは None
+    pub state: Option<tako_core::scroll_mirror::HistoryState>,
+}
+
+/// [`TmuxHost::backend_scroll_land`] へ渡す 1 本ぶん（#3027）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirrorScrollLanded {
+    /// 準備の段で配った札
+    pub ticket: u64,
+    /// 絶対位置（0 = 最下部）
+    pub to: Option<usize>,
+    /// 相対行数（正 = 遡る）
+    pub delta: Option<i32>,
+    /// 問い合わせの答え
+    pub probe: MirrorScrollProbe,
+}
+
 pub trait TmuxHost {
     /// tmux バックエンド永続化（Phase 5.5 / FR-5）の現在状態
     fn tmux_persist_enabled(&self) -> bool {
@@ -233,12 +268,43 @@ pub trait TmuxHost {
     /// バックエンドペインの表示スクロール（ローカルミラー方式 #159）。
     /// `to` = 絶対位置（0 = 最下部）/ `delta` = 相対行数（正 = 遡る）のどちらか一方。
     /// 戻り値は (クランプ後の表示位置, 履歴行数)。UI を持たない実装では None
-    /// （= バックエンドのスクロール表示は不可）
+    /// （= バックエンドのスクロール表示は不可）。
+    ///
+    /// **器の問い合わせをその場で待つ同期の口**（#3027）。GUI の IPC の受け口は
+    /// [`Self::backend_scroll_prepare`] → background → [`Self::backend_scroll_land`] の段を通り、
+    /// ここへ来るのは段を持たない host・`TAKO_OFFLOAD=0`・A/B の `TAKO_3027_LEGACY=1`・直呼び（セルフテスト）
     fn backend_scroll_view(
         &mut self,
         _pane: PaneId,
         _to: Option<usize>,
         _delta: Option<i32>,
+    ) -> Option<(usize, usize)> {
+        None
+    }
+    /// 器のペインのスクロールの準備（#3027。**UI スレッド**の段）。
+    ///
+    /// 器への問い合わせは起こさない。受付の札を配って要求（`to` / `delta`）を受付順の列へ積み、
+    /// 問い合わせ（スクロール実体の解決 + `history_state`）の材料を写した 1 回きりの仕事を返す。
+    /// 仕事は background で走らせ、答えを [`Self::backend_scroll_land`] へ渡す。
+    /// 既定は None（段を持たない host = 同期の腕 [`Self::backend_scroll_view`] へ倒れる）
+    fn backend_scroll_prepare(
+        &mut self,
+        _pane: PaneId,
+        _to: Option<usize>,
+        _delta: Option<i32>,
+    ) -> Option<MirrorScrollPrepared> {
+        None
+    }
+    /// 器のペインのスクロールの着地（#3027。**UI スレッド**の段）。
+    ///
+    /// 問い合わせの答えを反映し、**受付順に**位置を当てる: 自分より前の札でまだ当てていない要求があれば
+    /// 受付順に先に当て（その答えは各自の着地まで覚える）、最後に自分を当てる（background の終わる順が
+    /// 受付と入れ替わっても、相対の `delta` が積まれる順は変わらない）。戻り値は
+    /// [`Self::backend_scroll_view`] と同じ (クランプ後の表示位置, 履歴行数)。既定は None
+    fn backend_scroll_land(
+        &mut self,
+        _pane: PaneId,
+        _landed: MirrorScrollLanded,
     ) -> Option<(usize, usize)> {
         None
     }

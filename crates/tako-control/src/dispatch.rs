@@ -7427,6 +7427,11 @@ pub enum OffloadJob {
     /// Windows の `apply` のインストーラーへの引き渡しだけを UI スレッドの着地
     /// （[`OffloadContinuation::UpdateHandOver`]）へ戻す
     UpdateApply(crate::host::UpdateApplyJob),
+    /// 器のペインへの CLI / MCP のスクロール（#3027）。準備の段（UI）で検査と受付（札・材料の写し）を済ませ、
+    /// ここ（background）で器への問い合わせ（スクロール実体の解決 = `list-panes` + `list-sessions`、
+    /// `history_state` = `display-message`）を待つ。位置の反映は UI スレッドの着地
+    /// （[`OffloadContinuation::MirrorScroll`]）へ戻す
+    MirrorScroll(Box<MirrorScrollJob>),
     /// 選択肢ダイアログへの応答（#2639）。届き方（[`crate::reach::DialogAccess`]）は UI スレッドで解決し、
     /// 応答の手順（[`respond_via`]）は番号キー / Enter の後に 400ms ずつの固定の待ちを挟むので background で回す
     /// （本番の `dispatch:OrchestratorRespond` 401〜414ms）。画面のグリッドは PTY の I/O スレッドが更新するので
@@ -7811,6 +7816,8 @@ pub enum OffloadContinuation {
     /// 更新の適用の着地（#3023。Windows の `apply` = インストーラーへの引き渡し）。host の
     /// [`crate::host::SystemHost::update_hand_over`] が layout の保存・起動・終了の予約を行う
     UpdateHandOver(Box<crate::host::UpdateHandOver>),
+    /// 器のペインのスクロールの着地（#3027。[`mirror_scroll_land`] = 受付順に位置を当てて応答する）
+    MirrorScroll(Box<MirrorScrollLanding>),
 }
 
 impl OffloadContinuation {
@@ -7838,6 +7845,8 @@ impl OffloadContinuation {
             Self::SendAttached(_) => false,
             // #2961: 同期の腕の判定（`Request::SleepGuard`）と同じ = 設定と OS だけ（幾何に触らない）
             Self::SleepGuardOs(_) => false,
+            // #3027: 同期の腕の判定（`Request::Scroll`）と同じ = 表示位置だけ（ポーリングで撃たれても描かない = #786）
+            Self::MirrorScroll(_) => false,
             // #1510: 押す（ペインを開く・master を起こす）ときだけタブが増える
             Self::Welcome(landing) => landing.probe_for == WelcomeProbeFor::Next,
             // #2086: 同期の腕と同じ判定（返答だけが真 = master を起こすとタブが増える）
@@ -7957,6 +7966,8 @@ pub fn finish_offload(
         OffloadContinuation::UpdateHandOver(hand_over) => host
             .update_hand_over(*hand_over)
             .map_err(DispatchError::Operation),
+        // #3027: 受付順に位置を当てて応答する（同期の腕と同じ応答の形）
+        OffloadContinuation::MirrorScroll(landing) => mirror_scroll_land(host, *landing),
     }
 }
 
@@ -8603,6 +8614,13 @@ pub fn prepare_offload(
             host.update_apply_job(kind, channel.as_deref())
                 .map(|job| Ok(OffloadJob::UpdateApply(job)))
         }
+        // #3027: 器のペインへの CLI / MCP のスクロールは、器への問い合わせ（スクロール実体の解決 = 上限 5 秒 ×
+        // `list-panes` + `list-sessions`、`history_state` = 上限 5 秒）を UI スレッドで待たない。ここ（UI）では
+        // 検査と受付（札・材料の写し）だけを行い、問い合わせは background、位置の反映は着地（UI）。
+        // 器なしのペインは tmux を待たないので同期の腕のまま。段を持たない host と A/B の `TAKO_3027_LEGACY=1` は同期の腕
+        Request::Scroll { pane, to, delta } if !tako_core::scroll::issue3027_legacy() => {
+            mirror_scroll_prepare(host, *pane, *to, *delta)
+        }
         // #2639: ダイアログへの応答は番号キー / Enter の後に 400ms ずつ待つので、UI スレッドでは届き方の
         // 解決（同期の腕と同じ `respond_access`。届かない断りもここで同じ形に返る）だけを行い、応答の手順は
         // background で回す。A/B の `TAKO_2639_LEGACY=1` は同期の腕
@@ -8839,6 +8857,107 @@ pub fn issue3023_legacy() -> bool {
 fn update_status_reply(mut status: Value, window_open: bool) -> Value {
     status["window_open"] = json!(window_open);
     status
+}
+
+/// `Scroll` の検査（同期の腕と準備の段の 1 実装。#3027）。ペインの解決・端末の有無・`to` / `delta` の片方だけ
+/// （順も修正前の同期の腕と同じ = 同じ要求には同じ断りを返す）
+fn scroll_check(
+    host: &dyn ControlHost,
+    pane: Option<u64>,
+    to: Option<u64>,
+    delta: Option<i32>,
+) -> Result<PaneId, DispatchError> {
+    let (_, target) = resolve_pane(host.workspace(), pane)?;
+    host.session(target)
+        .ok_or(DispatchError::NoSession(target.as_u64()))?;
+    if matches!((to, delta), (Some(_), Some(_)) | (None, None)) {
+        return Err(Reason::ScrollToOrDelta.invalid());
+    }
+    Ok(target)
+}
+
+/// `Scroll` の応答（同期の腕と着地の 1 実装。#3027）
+fn scroll_reply(pane: PaneId, offset: usize, history: usize) -> Value {
+    json!({
+        "pane": pane.as_u64(),
+        "offset": offset,
+        "history": history,
+    })
+}
+
+/// 器のペインのスクロールの準備（#3027。**UI スレッド**）。検査は同期の腕と同じ [`scroll_check`]（断りは
+/// そのまま返す）。器なしのペイン（tmux を待たない）と段を持たない host は `None` = 同期の腕。
+/// 器への問い合わせはここでは起こさない（host が受付の札と材料の写しだけを返す）
+fn mirror_scroll_prepare(
+    host: &mut dyn ControlHost,
+    pane: Option<u64>,
+    to: Option<u64>,
+    delta: Option<i32>,
+) -> Option<Result<OffloadJob, DispatchError>> {
+    let target = match scroll_check(host, pane, to, delta) {
+        Ok(target) => target,
+        Err(e) => return Some(Err(e)),
+    };
+    if !host.is_mirror_scroll_pane(target) {
+        return None;
+    }
+    let to = to.map(|t| t as usize);
+    let prepared = host.backend_scroll_prepare(target, to, delta)?;
+    Some(Ok(OffloadJob::MirrorScroll(Box::new(MirrorScrollJob {
+        pane: target,
+        ticket: prepared.ticket,
+        to,
+        delta,
+        query: prepared.query,
+    }))))
+}
+
+/// 器のペインのスクロールの background の仕事（#3027。[`OffloadJob::MirrorScroll`]）
+pub struct MirrorScrollJob {
+    pane: PaneId,
+    ticket: u64,
+    to: Option<usize>,
+    delta: Option<i32>,
+    query: crate::host::MirrorScrollQueryJob,
+}
+
+impl MirrorScrollJob {
+    /// 器への問い合わせ（**background**）。host が写した材料で解決 + `history_state` を回す
+    fn run(self) -> MirrorScrollLanding {
+        let probe = (self.query)();
+        MirrorScrollLanding {
+            pane: self.pane,
+            landed: crate::host::MirrorScrollLanded {
+                ticket: self.ticket,
+                to: self.to,
+                delta: self.delta,
+                probe,
+            },
+        }
+    }
+}
+
+/// 器のペインのスクロールの着地の材料（#3027。[`OffloadContinuation::MirrorScroll`]）
+pub struct MirrorScrollLanding {
+    pane: PaneId,
+    landed: crate::host::MirrorScrollLanded,
+}
+
+/// 器のペインのスクロールの着地（#3027。**UI スレッド**）。問い合わせの最中にペインが閉じられていれば
+/// 理由つきで断る（`PaneNotFound`。host の受付の列はペインと一緒に片付く）。位置は host が受付順に当てる
+/// （[`crate::host::TmuxHost::backend_scroll_land`]）。修正前の同期の腕と同じタグで測る
+/// （perf.log の `dispatch:Scroll` を続けて比べられる）
+fn mirror_scroll_land(
+    host: &mut dyn ControlHost,
+    landing: MirrorScrollLanding,
+) -> Result<Value, DispatchError> {
+    let _span = crate::diag::perf_span("dispatch:Scroll");
+    let MirrorScrollLanding { pane, landed } = landing;
+    let (_, target) = resolve_pane(host.workspace(), Some(pane.as_u64()))?;
+    let (offset, history) = host
+        .backend_scroll_land(target, landed)
+        .ok_or_else(|| Reason::MirrorScrollUnsupported.operation())?;
+    Ok(scroll_reply(target, offset, history))
 }
 
 /// #2956 の A/B の env（`1` = 修正前と同じく `SetupBootstrap` / `SetupModels` を UI スレッドの同期の腕で答える）
@@ -9303,6 +9422,10 @@ impl OffloadJob {
                     done: sleep_guard_os_run(os),
                 })),
             ),
+            // #3027: 器への問い合わせ（解決 + history_state）はここ（background）。位置の反映は UI スレッドの着地
+            OffloadJob::MirrorScroll(job) => {
+                OffloadOutcome::OnUi(OffloadContinuation::MirrorScroll(Box::new(job.run())))
+            }
             OffloadJob::LspGoto(job) => {
                 OffloadOutcome::OnUi(OffloadContinuation::LspGoto(Box::new(job.run())))
             }
@@ -9680,6 +9803,9 @@ impl OffloadJob {
             OffloadJob::UpdateApply(_) => Err(DispatchError::Operation(
                 "更新の適用は run_staged で走らせる（Windows のインストーラーへの引き渡しに UI スレッドの続きが要る）"
                     .into(),
+            )),
+            OffloadJob::MirrorScroll(_) => Err(DispatchError::Operation(
+                "器のペインのスクロールは run_staged で走らせる（位置の反映に UI スレッドの続きが要る）".into(),
             )),
         }
     }
@@ -11685,27 +11811,22 @@ fn dispatch_inner(
             }))
         }
         Request::Scroll { pane, to, delta } => {
-            let (_, target) = resolve_pane(host.workspace(), pane)?;
-            let session = host
-                .session(target)
-                .ok_or(DispatchError::NoSession(target.as_u64()))?;
-            if matches!((to, delta), (Some(_), Some(_)) | (None, None)) {
-                return Err(Reason::ScrollToOrDelta.invalid());
-            }
+            let target = scroll_check(host, pane, to, delta)?;
             // バックエンドペイン（Phase 5.5）・TmuxOpen ビューペイン（#181）の
             // スクロールバックは tmux 側にあり、表示はホスト UI のローカルミラー
             // （#159。UI のホイール / スクロールバーと同じ層。開発不変条件）。
-            // 旧 copy-mode 駆動は廃止した（行単位 + tmux 往復 + キー飲まれの 3 制約のため）
+            // 旧 copy-mode 駆動は廃止した（行単位 + tmux 往復 + キー飲まれの 3 制約のため）。
+            // #3027: GUI の IPC の受け口は `prepare_offload` → `OffloadJob::MirrorScroll`（器を UI スレッドで
+            // 待たない）。ここへ来るのは段を持たない host・`TAKO_OFFLOAD=0`・A/B の `TAKO_3027_LEGACY=1`・直呼び
             if host.is_mirror_scroll_pane(target) {
                 let (offset, history) = host
                     .backend_scroll_view(target, to.map(|t| t as usize), delta)
                     .ok_or_else(|| Reason::MirrorScrollUnsupported.operation())?;
-                return Ok(json!({
-                    "pane": target.as_u64(),
-                    "offset": offset,
-                    "history": history,
-                }));
+                return Ok(scroll_reply(target, offset, history));
             }
+            let session = host
+                .session(target)
+                .ok_or(DispatchError::NoSession(target.as_u64()))?;
             match (to, delta) {
                 (Some(offset), None) => session.scroll_to(offset as usize),
                 (None, Some(lines)) => session.scroll_display(lines),
@@ -33101,6 +33222,18 @@ mod tests {
         update_apply_sync_calls: usize,
         /// #3023: 着地（`update_hand_over`）が呼ばれた回数
         update_hand_over_calls: usize,
+        /// #3027: 器のペインのスクロールの代役。器が答える履歴行数（問い合わせの答え）
+        mirror_scroll_history: usize,
+        /// #3027: 段（`backend_scroll_prepare` / `backend_scroll_land`）を渡すか（偽 = 段を持たない host）
+        mirror_scroll_staged: bool,
+        /// #3027: ペインごとの表示位置
+        mirror_scroll_pos: std::collections::HashMap<u64, usize>,
+        /// #3027: 同期の口（`backend_scroll_view`）が呼ばれた回数
+        mirror_scroll_view_calls: usize,
+        /// #3027: 器への問い合わせ（background の仕事）が走った回数。仕事の中で数える = 準備では増えない
+        mirror_scroll_queries: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// #3027: 次の受付の札
+        mirror_scroll_next_ticket: u64,
     }
 
     /// #1908: ファイルツリーの代役（見えている行・選択・開閉の記録）
@@ -33232,7 +33365,64 @@ mod tests {
                 update_apply_hand_over: None,
                 update_apply_sync_calls: 0,
                 update_hand_over_calls: 0,
+                mirror_scroll_history: 0,
+                mirror_scroll_staged: false,
+                mirror_scroll_pos: std::collections::HashMap::new(),
+                mirror_scroll_view_calls: 0,
+                mirror_scroll_queries: Default::default(),
+                mirror_scroll_next_ticket: 0,
             }
+        }
+
+        /// #3027: 準備（製品の `mirror_scroll_prepare_ipc` の代役）。器のペインでなければ None
+        fn mock_scroll_prepare(
+            &mut self,
+            pane: PaneId,
+        ) -> Option<crate::host::MirrorScrollPrepared> {
+            self.backend_sessions.get(&pane.as_u64())?;
+            let ticket = self.mirror_scroll_next_ticket;
+            self.mirror_scroll_next_ticket += 1;
+            let history = self.mirror_scroll_history;
+            let runs = self.mirror_scroll_queries.clone();
+            Some(crate::host::MirrorScrollPrepared {
+                ticket,
+                query: Box::new(move || {
+                    runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    crate::host::MirrorScrollProbe {
+                        target: tako_core::scroll::ScrollTarget::Backend {
+                            socket: "tako-mock".into(),
+                            session: "tako-3027".into(),
+                        },
+                        state: Some(tako_core::scroll_mirror::HistoryState {
+                            history,
+                            mouse: false,
+                            sgr: true,
+                        }),
+                    }
+                }),
+            })
+        }
+
+        /// #3027: 着地（製品の `land_ipc_scroll` の位置の計算と同じクランプ）
+        fn mock_scroll_land(
+            &mut self,
+            pane: PaneId,
+            landed: crate::host::MirrorScrollLanded,
+        ) -> Option<(usize, usize)> {
+            let history = landed.probe.state.map(|s| s.history).unwrap_or(0);
+            let current = self
+                .mirror_scroll_pos
+                .get(&pane.as_u64())
+                .copied()
+                .unwrap_or(0) as i64;
+            let goal = match (landed.to, landed.delta) {
+                (Some(t), None) => t as i64,
+                (None, Some(d)) => current + i64::from(d),
+                _ => current,
+            }
+            .clamp(0, history as i64) as usize;
+            self.mirror_scroll_pos.insert(pane.as_u64(), goal);
+            Some((goal, history))
         }
 
         fn toggle_pin(&mut self, group: bool, id: u64, pinned: Option<bool>) {
@@ -33351,6 +33541,45 @@ mod tests {
     impl TmuxHost for MockHost {
         fn backend_session(&self, pane: PaneId) -> Option<String> {
             self.backend_sessions.get(&pane.as_u64()).cloned()
+        }
+        /// #3027: 製品と同じく準備 → 問い合わせ → 着地をその場で通す（段を渡すかに関わらない）
+        fn backend_scroll_view(
+            &mut self,
+            pane: PaneId,
+            to: Option<usize>,
+            delta: Option<i32>,
+        ) -> Option<(usize, usize)> {
+            self.mirror_scroll_view_calls += 1;
+            let crate::host::MirrorScrollPrepared { ticket, query } =
+                self.mock_scroll_prepare(pane)?;
+            let probe = query();
+            self.mock_scroll_land(
+                pane,
+                crate::host::MirrorScrollLanded {
+                    ticket,
+                    to,
+                    delta,
+                    probe,
+                },
+            )
+        }
+        fn backend_scroll_prepare(
+            &mut self,
+            pane: PaneId,
+            _to: Option<usize>,
+            _delta: Option<i32>,
+        ) -> Option<crate::host::MirrorScrollPrepared> {
+            if !self.mirror_scroll_staged {
+                return None;
+            }
+            self.mock_scroll_prepare(pane)
+        }
+        fn backend_scroll_land(
+            &mut self,
+            pane: PaneId,
+            landed: crate::host::MirrorScrollLanded,
+        ) -> Option<(usize, usize)> {
+            self.mock_scroll_land(pane, landed)
         }
         fn backend_capabilities(&self) -> tako_core::backend::BackendCapabilities {
             self.backend_caps
@@ -62362,6 +62591,212 @@ tako | pane 2 [ compact ]       [-]
             json!({ "available": false, "window_open": false })
         );
         assert_eq!(host.update_sync_calls.get(), 2);
+    }
+
+    /// #3027: 器のペインを持つ代役（PTY は眠るだけ = ログインシェルを起こさない）
+    #[cfg(unix)]
+    fn i3027_mirror_host(staged: bool) -> (MockHost, u64) {
+        let mut host = MockHost::new();
+        let pane = host.root_pane();
+        let (session, _rx) =
+            TerminalSession::spawn(80, 24, i2415_session_options()).expect("PTY を張れる");
+        host.sessions.insert(pane, session);
+        host.backend_sessions.insert(pane, "tako-3027".into());
+        host.mirror_scroll_history = 100;
+        host.mirror_scroll_staged = staged;
+        (host, pane)
+    }
+
+    /// #3027: 準備 → background → 着地を受け口と同じ順に通す
+    #[cfg(unix)]
+    fn i3027_drive(host: &mut MockHost, job: OffloadJob) -> Result<Value, DispatchError> {
+        match job.run_staged() {
+            OffloadOutcome::OnUi(next) => {
+                assert!(
+                    !next.changes_layout(),
+                    "スクロールの着地で描き直している（#786）"
+                );
+                match land_offload(host, next, PaneOrigin::Cli) {
+                    OffloadLanding::Done(result) => result,
+                    _ => panic!("スクロールの着地がもう一巡を求めた"),
+                }
+            }
+            OffloadOutcome::Reply(_) => panic!("器のペインのスクロールを着地させずに答えている"),
+        }
+    }
+
+    /// #3027: 器のペインへの `Scroll` は段を渡す host なら background の仕事になり、準備では器に聞かない
+    /// （同期の口も呼ばない）。着地の応答は同期の腕と同じ（delta の正負・先頭 / 末尾を越える値・`to`）
+    #[cfg(unix)]
+    #[test]
+    fn issue3027_器のペインのscrollは準備で器に聞かずbackgroundから着地する() {
+        let scroll = |pane: u64, to: Option<u64>, delta: Option<i32>| Request::Scroll {
+            pane: Some(pane),
+            to,
+            delta,
+        };
+        let (mut staged, staged_pane) = i3027_mirror_host(true);
+        let (mut sync, sync_pane) = i3027_mirror_host(false);
+        let ops: &[(Option<u64>, Option<i32>)] = &[
+            (None, Some(3)),
+            (None, Some(-1)),
+            (None, Some(100_000)),
+            (None, Some(-100_000)),
+            (Some(50), None),
+            (Some(999_999), None),
+            (None, Some(7)),
+            (Some(0), None),
+        ];
+        let queries = |host: &MockHost| {
+            host.mirror_scroll_queries
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+        for (i, (to, delta)) in ops.iter().copied().enumerate() {
+            let before = queries(&staged);
+            let job = match prepare_offload(&mut staged, &scroll(staged_pane, to, delta)) {
+                Some(Ok(job @ OffloadJob::MirrorScroll(_))) => job,
+                _ => panic!("{i} 本目（to={to:?} delta={delta:?}）が background の仕事にならない"),
+            };
+            assert_eq!(
+                queries(&staged),
+                before,
+                "準備で器に聞いた（UI スレッドで待つ）"
+            );
+            assert_eq!(staged.mirror_scroll_view_calls, 0, "準備で同期の口を呼んだ");
+            let offloaded = i3027_drive(&mut staged, job).expect("着地が答える");
+            assert_eq!(
+                queries(&staged),
+                before + 1,
+                "問い合わせは background の仕事で 1 回"
+            );
+            // 段を持たない host = 同期の腕（同期の口を 1 回）
+            assert!(prepare_offload(&mut sync, &scroll(sync_pane, to, delta)).is_none());
+            let direct = dispatch(&mut sync, scroll(sync_pane, to, delta), PaneOrigin::Cli)
+                .expect("同期の腕が答える");
+            assert_eq!(sync.mirror_scroll_view_calls, i + 1);
+            assert_eq!(offloaded["pane"], json!(staged_pane));
+            assert_eq!(direct["pane"], json!(sync_pane));
+            for key in ["offset", "history"] {
+                assert_eq!(
+                    offloaded[key], direct[key],
+                    "{i} 本目（to={to:?} delta={delta:?}）の {key} が同期の腕と違う"
+                );
+            }
+            assert_eq!(
+                offloaded.as_object().map(|o| o.len()),
+                Some(3),
+                "欄が増減した: {offloaded}"
+            );
+        }
+        assert_eq!(staged.mirror_scroll_view_calls, 0);
+    }
+
+    /// #3027: 断りは同期の腕と同じ（準備の段がそのまま返す）。器なしのペインは同期の腕のまま。
+    /// 問い合わせの最中に閉じたペインの着地は理由つきで断る
+    #[cfg(unix)]
+    #[test]
+    fn issue3027_断りと器なしのペインと閉じたペインの着地() {
+        let scroll = |pane: u64, to: Option<u64>, delta: Option<i32>| Request::Scroll {
+            pane: Some(pane),
+            to,
+            delta,
+        };
+        let (mut staged, pane) = i3027_mirror_host(true);
+        let (mut sync, sync_pane) = i3027_mirror_host(false);
+        // to と delta の両方 / どちらも無い / 居ないペイン
+        for (case, (p_staged, p_sync), to, delta) in [
+            ("両方", (pane, sync_pane), Some(1), Some(1)),
+            ("どちらも無い", (pane, sync_pane), None, None),
+            ("居ないペイン", (987_654, 987_654), None, Some(1)),
+        ] {
+            let prepared = match prepare_offload(&mut staged, &scroll(p_staged, to, delta)) {
+                Some(Err(e)) => e.to_string(),
+                _ => panic!("{case}: 準備が断らない"),
+            };
+            let direct = dispatch(&mut sync, scroll(p_sync, to, delta), PaneOrigin::Cli)
+                .expect_err("同期の腕が断る")
+                .to_string();
+            assert_eq!(prepared, direct, "{case}: 断りが同期の腕と違う");
+        }
+        assert_eq!(
+            staged
+                .mirror_scroll_queries
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "断る要求で器に聞いた"
+        );
+
+        // 器なしのペイン（器のセッションを持たない）は同期の腕（tmux を待たない）
+        let (mut plain, plain_pane) = i3027_mirror_host(true);
+        plain.backend_sessions.clear();
+        assert!(prepare_offload(&mut plain, &scroll(plain_pane, None, Some(3))).is_none());
+
+        // 問い合わせの最中にペインを閉じる: 着地は panic せず理由つきで断る
+        let extra = split(&mut staged, pane);
+        let (session, _rx) =
+            TerminalSession::spawn(80, 24, i2415_session_options()).expect("PTY を張れる");
+        staged.sessions.insert(extra, session);
+        staged
+            .backend_sessions
+            .insert(extra, "tako-3027-extra".into());
+        let job = match prepare_offload(&mut staged, &scroll(extra, None, Some(3))) {
+            Some(Ok(job)) => job,
+            _ => panic!("分けた器のペインが background の仕事にならない"),
+        };
+        let OffloadOutcome::OnUi(next) = job.run_staged() else {
+            panic!("着地させずに答えている");
+        };
+        dispatch(
+            &mut staged,
+            Request::Close {
+                pane: Some(extra),
+                force: true,
+                caller_role: None,
+                caller_pane: None,
+            },
+            PaneOrigin::Cli,
+        )
+        .expect("close が通る");
+        match land_offload(&mut staged, next, PaneOrigin::Cli) {
+            OffloadLanding::Done(Err(DispatchError::PaneNotFound(id))) => assert_eq!(id, extra),
+            OffloadLanding::Done(other) => {
+                panic!("閉じたペインの着地が理由つきで断らない: {other:?}")
+            }
+            _ => panic!("閉じたペインの着地がもう一巡を求めた"),
+        }
+        assert!(
+            !staged.mirror_scroll_pos.contains_key(&extra),
+            "閉じたペインへ位置を当てた"
+        );
+    }
+
+    /// #3027 の A/B: `TAKO_3027_LEGACY=1` は修正前と同じく同期の腕（UI スレッドで器を待つ）
+    #[cfg(unix)]
+    #[test]
+    fn issue3027_legacyはscrollを同期の腕で答える() {
+        // env を書き換えるので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(issue3027_legacyはscrollを同期の腕で答える) {
+            return;
+        }
+        let (mut host, pane) = i3027_mirror_host(true);
+        let req = Request::Scroll {
+            pane: Some(pane),
+            to: None,
+            delta: Some(5),
+        };
+        assert!(matches!(
+            prepare_offload(&mut host, &req),
+            Some(Ok(OffloadJob::MirrorScroll(_)))
+        ));
+        std::env::set_var(tako_core::scroll::ISSUE3027_LEGACY_ENV, "1");
+        assert!(tako_core::scroll::issue3027_legacy());
+        assert!(
+            prepare_offload(&mut host, &req).is_none(),
+            "A/B なのに background へ出している"
+        );
+        let out = dispatch(&mut host, req, PaneOrigin::Cli).expect("同期の腕が答える");
+        assert_eq!(out, json!({ "pane": pane, "offset": 5, "history": 100 }));
+        assert_eq!(host.mirror_scroll_view_calls, 1, "同期の口で答えていない");
     }
 
     /// #2630 の A/B: `TAKO_2630_LEGACY=1` は修正前と同じく同期の腕（UI スレッドで待つ）。

@@ -16,6 +16,21 @@
 
 use crate::tmux::run_tmux;
 
+/// #3027 の A/B の env（`1` = 修正前と同じく、器のペインへの CLI / MCP のスクロールを UI スレッドの同期の腕で
+/// 答え（対象の解決 [`resolve_target`] と `scroll_mirror::history_state` を UI スレッドで待つ）、
+/// 対象の解決の `list-panes`（`tmux_backend::pane_facts`）を上限なしで待つ）
+pub const ISSUE3027_LEGACY_ENV: &str = "TAKO_3027_LEGACY";
+
+/// #3027 の A/B が立っているか（**門はここ 1 か所**。tako-control の `prepare_offload` と
+/// `tmux_backend::pane_facts` がここを見る）。要求のたびに読む（テストが `run_alone!` の子で
+/// 切り替えられるよう、値を覚えない）
+pub fn issue3027_legacy() -> bool {
+    matches!(
+        std::env::var(ISSUE3027_LEGACY_ENV).ok().as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
 /// ペインのスクロール実体（どのサーバーのどのセッションがスクロールバックを持つか）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScrollTarget {

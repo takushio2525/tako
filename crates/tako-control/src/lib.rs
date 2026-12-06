@@ -172,7 +172,8 @@ pub use dispatch::{
 };
 pub use health_text::{ContainerLimitNote, HealthText};
 pub use host::{
-    cleanup_tmux_servers_default, ChangelogDiffTarget, OrphanCleanupPlan, PreviewConflict,
+    cleanup_tmux_servers_default, ChangelogDiffTarget, MirrorScrollLanded, MirrorScrollPrepared,
+    MirrorScrollProbe, MirrorScrollQueryJob, OrphanCleanupPlan, PreviewConflict,
     PreviewFormatSource, PreviewGotoSource, PreviewHost, PreviewLineTarget, PreviewPushLanding,
     RemoteHost, RemotePreviewPush, RemotePreviewPushed, RemoteStartJob, RemoteStatusJob,
     RemoteStopJob, SessionHost, SystemHost, TmuxCleanupJob, TmuxHost, UiStateHost, UpdateApplied,
