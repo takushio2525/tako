@@ -2254,6 +2254,15 @@ lid-guard.json が使う）:
   tako-app の `apply_stale_binary_scan` が読んでいた起動時のバイナリの版は背景の走査が読んで運ぶ（`StaleScanResult::running_version`）。
   #2961 の番犬の `KNOWN` は空になった。グラフの外の tako-app の着地は番犬の `TAKO_APP_UI_LANDINGS` が本文で見る。
   状態の照会は今の claude の版を覚えから使う（#2966。`stale_status_versions`）（FR-2.14.29）
+- **会話ログの末尾（`tako_remote_messages`）も UI スレッドで会話ファイルを読まない**（#3032）: `RemoteMessages` は会話の所在の走査
+  （設定 dir ごとの `projects/` の `read_dir`）と、会話ファイルの全行の読み + 全行の JSON の解析（`normalize_lines`）を行う。準備の段
+  （UI）は要求の値（`session_id` / `tail`）だけを写して `OffloadJob::RemoteMessages` を作り、`run_reply` と同期の腕が同じ
+  `remote_messages_reply` で答える（応答の JSON と日英の断りは修正前とバイト一致。断りの言語は全体の設定なのでどのスレッドで組んでも同じ）。
+  スマホ（remote daemon）の `/api/sessions/<id>/messages` は daemon のプロセスで同じ `read_messages_typed` を呼ぶので元から GUI を止めない。
+  末尾だけを読む最適化は入れていない（`normalize_lines` はキューの印・連続する通知の集約・同じ requestId の統合を前の行から持ち越す
+  畳み込みで、窓の境界で応答が変わりうる）。A/B は `TAKO_3032_LEGACY=1`（門は `remote_messages_offload_legacy()` の 1 か所）・番犬
+  `issue3032_remote_messages_offload_watchdog`（#2956 の葉は外部プロセスだけなので、この要求に絞ってファイルの読みを葉にする）・
+  実経路 `scripts/test-remote-messages-offload-3032.sh`（FR-2.14.34）
 - **MCP の登録とリモートフォルダの外部コマンドは上限つきで待つ**（#2967 / #2973）: #2961 で UI スレッドからは出したが、background の待ち自体に上限が無かった（返らない CLI で応答と setup の書き込みの錠が止まる）。エージェント CLI の書き込み（`claude mcp remove` / `add`・`codex mcp list` / `add`・`agy mcp add`）は門番 `agent_probe::command_with_timeout`（組み立て済みの `Command` = cwd を持てる・名札を呼び手が決める = 実体のパスを載せない。上限 `probe_timeout`・孫まで止める）、ssh / sftp は `remote_fs::spawn_capture` が `probe::wait_with_timeout` で待つ（上限は `remote_timeout` 30 秒・`ssh -O` 5 秒・転送は大きさから）。打ち切りは `SetupRefusal::ClaudeMcpTimedOut` / `AgentMcpError::TimedOut` / `RemoteErrorKind::NoResponse` で理由と次の一手を返す。番犬 `issue2967_unbounded_cli_wait_watchdog.rs` が入口から辿って上限なしの `.output()` / `.wait_with_output()` を名指す（FR-2.14.30）
 - **リモートフォルダの自動復帰の見張りも UI スレッドで ssh を待たない**（#2976）: 定期の tick の `drive_remote_recovery` は積み込みだけ（判定の最中の印の無いホストを選び、ホストごとの背景の仕事を切り離して投げる）。生死の判定 `remote_fs::liveness`（ログインシェルで ssh を引き `ssh -O check`）は背景の `judge_remote_host`、着地 `land_remote_liveness` が修正前と同じ判断の 1 実装 `advance_recovery` で進める。同じホストの判定は重ねない。tako-app の着地なので番犬 #2956 の `TAKO_APP_UI_LANDINGS` が本文で見る（FR-2.14.31）
 - **照会 1 回の中では `ps` / `tmux list-panes -a` を 1 回だけ起こす**（#1968）: 状態照会は
