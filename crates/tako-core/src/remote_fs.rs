@@ -2371,6 +2371,135 @@ pub fn save_file(
     })
 }
 
+// --- 同じリモートファイルへの書き戻しの順番（#3026） ------------------------------
+//
+// 書き戻し（[`save_file`]）は ssh / sftp を待つので UI スレッドの外で走る。GUI の ⌘S・自動保存（背景の押し出し）と
+// CLI / MCP の保存（#3026 で背景の段へ移した）が同じファイルへ重なると、2 本の転送が並んで走り、
+// **新しい本文の書き戻しが先に終わったとき古い本文が後から被さる**（競合検知の基準 = 開いた時点の記録も
+// 同じ取り合いになり、先に書いた側の変更を「外での変更」と読む）。
+//
+// そこで同じ（ホスト, パス）への書き戻しは**札の順に 1 本ずつ**走らせる。札は押し出す本文を写したのと
+// 同じ時点（UI スレッド）で取るので、札の順 = 本文の新しさの順。最後に書かれるのは常に最後に写した本文になる
+
+/// 前の札が 1 歩も進まないまま、ここまで待ったら諦める（漏れた札で後ろが永久に待たないための保険）。
+/// 前の書き戻し 1 本の上限（接続・素性・取得・転送・後片付けのバッチ）の和なので、正常な前の札では届かない
+fn push_turn_stall_budget() -> Duration {
+    remote_timeout() * 4 + transfer_timeout(MAX_PREVIEW_BYTES) * 2
+}
+
+/// 1 つのファイルの札の行列（`next` = 次に配る番号・`serving` = 書いてよい番号・`done_early` = 順番より先に
+/// 落とされた札）
+#[derive(Default)]
+struct PushLane {
+    next: u64,
+    serving: u64,
+    done_early: std::collections::BTreeSet<u64>,
+}
+
+fn push_lanes() -> &'static (
+    Mutex<std::collections::HashMap<(String, String), PushLane>>,
+    std::sync::Condvar,
+) {
+    static LANES: std::sync::OnceLock<(
+        Mutex<std::collections::HashMap<(String, String), PushLane>>,
+        std::sync::Condvar,
+    )> = std::sync::OnceLock::new();
+    LANES.get_or_init(Default::default)
+}
+
+/// 同じリモートファイルへの書き戻しの順番札（#3026）。[`push_ticket`] で取り、[`PushTicket::wait_turn`] で
+/// 自分の番を待ってから [`save_file`] を呼ぶ。**札を落とした（書き終えた・使わずに捨てた）ところで次の札の番になる**
+#[derive(Debug)]
+pub struct PushTicket {
+    key: (String, String),
+    seq: u64,
+}
+
+/// 札を取る（**UI スレッドで、押し出す本文を写すのと同じ時点で**呼ぶ。待たない・I/O しない）
+pub fn push_ticket(host: &str, path: &str) -> PushTicket {
+    let key = (host.to_string(), path.to_string());
+    let (lanes, _) = push_lanes();
+    let mut lanes = lanes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lane = lanes.entry(key.clone()).or_default();
+    let seq = lane.next;
+    lane.next += 1;
+    PushTicket { key, seq }
+}
+
+impl PushTicket {
+    /// 自分の番（前の札がすべて落とされた）まで待つ（**UI スレッドで呼ばない**）。前の札が
+    /// [`push_turn_stall_budget`] のあいだ 1 歩も進まなければ [`RemoteErrorKind::NoResponse`] で諦める
+    pub fn wait_turn(&self) -> Result<(), RemoteError> {
+        self.wait_turn_within(push_turn_stall_budget())
+    }
+
+    /// [`Self::wait_turn`] の上限を呼び手が決める形（単体テストが短い上限で諦めを確かめる）
+    pub fn wait_turn_within(&self, stall: Duration) -> Result<(), RemoteError> {
+        let (lanes, turn) = push_lanes();
+        let mut guard = lanes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut last_serving = None;
+        let mut deadline = Instant::now() + stall;
+        loop {
+            let Some(lane) = guard.get(&self.key) else {
+                // 自分の札が生きている間は行列が消えない（消えていたら番を待つ相手もいない）
+                return Ok(());
+            };
+            if lane.serving == self.seq {
+                return Ok(());
+            }
+            // 前の札が進んだら待ちの上限を数え直す（行列が長いだけで諦めない）
+            if last_serving != Some(lane.serving) {
+                last_serving = Some(lane.serving);
+                deadline = Instant::now() + stall;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(RemoteError::new(
+                    RemoteErrorKind::NoResponse,
+                    format!("{}:{}", self.key.0, self.key.1),
+                    format!(
+                        "同じファイルへの前の書き戻しが {} 秒進まない（順番を待つのを諦めた）",
+                        stall.as_secs()
+                    ),
+                ));
+            }
+            guard = turn
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+impl Drop for PushTicket {
+    fn drop(&mut self) {
+        let (lanes, turn) = push_lanes();
+        let mut lanes = lanes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(lane) = lanes.get_mut(&self.key) {
+            if lane.serving == self.seq {
+                lane.serving += 1;
+                while lane.done_early.remove(&lane.serving) {
+                    lane.serving += 1;
+                }
+            } else {
+                // 順番より先に落とされた（使わずに捨てた）札は、番が来たところで飛ばす
+                lane.done_early.insert(self.seq);
+            }
+            if lane.serving == lane.next {
+                lanes.remove(&self.key);
+            }
+        }
+        drop(lanes);
+        turn.notify_all();
+    }
+}
+
 /// リモートの現在の内容を一時ファイルへ落とす（競合検知用。キャッシュは汚さない）
 fn fetch_to_temp(host: &str, path: &str) -> Result<PathBuf, RemoteError> {
     let target = format!("{host}:{path}");
@@ -4107,5 +4236,88 @@ drwx******    1 -        -           49152 Aug 23 22:34 dev
         let b = temp_token();
         assert_ne!(a, b, "同じ名前が 2 回出た: {a}");
         assert!(a.starts_with(&format!("{}-", std::process::id())), "{a}");
+    }
+
+    /// 札の行列（テストごとに別のファイル名 = 並んで走るテストの行列と混ざらない）
+    fn lane_len(host: &str, path: &str) -> Option<(u64, u64)> {
+        let (lanes, _) = push_lanes();
+        let lanes = lanes.lock().unwrap();
+        lanes
+            .get(&(host.to_string(), path.to_string()))
+            .map(|l| (l.serving, l.next))
+    }
+
+    /// #3026: 同じファイルへの書き戻しは札を取った順に 1 本ずつ（後から取った札が先に待ち始めても追い越さない）
+    #[test]
+    fn issue3026_同じファイルの書き戻しは札の順に走る() {
+        let host = "issue3026-order";
+        let path = "/srv/a.txt";
+        let tickets: Vec<PushTicket> = (0..4).map(|_| push_ticket(host, path)).collect();
+        let order = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let mut handles = Vec::new();
+        // 後ろの札から先に待たせる（スレッドの起きる順に頼らない）
+        for (i, ticket) in tickets.into_iter().enumerate().rev() {
+            let order = order.clone();
+            handles.push(std::thread::spawn(move || {
+                ticket.wait_turn().expect("番が来る");
+                order.lock().unwrap().push(i);
+                // 書き戻しの間（札を持っている間）に次の札が入り込まないことを見る窓
+                std::thread::sleep(Duration::from_millis(20));
+                drop(ticket);
+            }));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), vec![0, 1, 2, 3]);
+        assert_eq!(lane_len(host, path), None, "済んだ行列が残っている");
+    }
+
+    /// #3026: 使わずに捨てた札（転送の前に落とされたジョブ）で後ろが待ち続けない
+    #[test]
+    fn issue3026_使わずに捨てた札は飛ばす() {
+        let host = "issue3026-skip";
+        let path = "/srv/b.txt";
+        let first = push_ticket(host, path);
+        let second = push_ticket(host, path);
+        let third = push_ticket(host, path);
+        // 順番より先に 2 枚目を捨てる → 1 枚目が済めば 3 枚目の番
+        drop(second);
+        assert_eq!(lane_len(host, path), Some((0, 3)));
+        let waiter = std::thread::spawn(move || {
+            third
+                .wait_turn_within(Duration::from_secs(5))
+                .map(|()| third)
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        first.wait_turn().expect("先頭はすぐ番");
+        drop(first);
+        let third = waiter.join().unwrap().expect("捨てた札を飛ばして番が来る");
+        drop(third);
+        assert_eq!(lane_len(host, path), None);
+        // 別のファイルの札は互いに待たない
+        let x = push_ticket(host, "/srv/x.txt");
+        let y = push_ticket(host, "/srv/y.txt");
+        y.wait_turn_within(Duration::from_millis(1))
+            .expect("別のファイルの札は待たない");
+        drop((x, y));
+    }
+
+    /// #3026: 前の札が進まないまま上限を過ぎたら諦める（漏れた札で後ろが永久に待たない）
+    #[test]
+    fn issue3026_前の札が進まなければ上限で諦める() {
+        let host = "issue3026-stall";
+        let path = "/srv/c.txt";
+        let stuck = push_ticket(host, path);
+        let next = push_ticket(host, path);
+        let err = next
+            .wait_turn_within(Duration::from_millis(150))
+            .expect_err("前が進まないので諦める");
+        assert_eq!(err.kind, RemoteErrorKind::NoResponse);
+        assert!(err.detail.contains("前の書き戻し"), "{}", err.detail);
+        drop(next);
+        drop(stuck);
+        assert_eq!(lane_len(host, path), None);
     }
 }

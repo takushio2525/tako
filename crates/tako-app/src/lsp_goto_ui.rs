@@ -265,6 +265,9 @@ impl TakoApp {
                     | OffloadContinuation::RemoteFolderClose(_) => None,
                     // 定義ジャンプの問い合わせからは来ない（#2961 のスリープ防止の着地）
                     OffloadContinuation::SleepGuardOs(_) => None,
+                    // 定義ジャンプの問い合わせからは来ない（#3026 の SSH 先のプレビューの保存の段）
+                    OffloadContinuation::RemoteSavePlace(_)
+                    | OffloadContinuation::RemoteSavePushed(_) => None,
                 };
                 self.land_lsp_goto(next, menu, cx);
             }

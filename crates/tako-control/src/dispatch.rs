@@ -20,6 +20,7 @@ use tako_core::{
 };
 
 use crate::health_text::{ContainerLimitNote, HealthText};
+use crate::host::PreviewPushLanding;
 use crate::orchestrator::ConfigError;
 use crate::os_refusal::OsRefusal;
 use crate::protocol::{error_code, Direction, FileOpKind, PreviewModeWire, Request};
@@ -953,6 +954,19 @@ pub enum Reason {
     /// `実行前の保存に失敗したので実行しない（pane <pane>: <error>）`
     SaveBeforeRunFailed {
         pane: u64,
+        error: String,
+    },
+    /// `実行前の保存の途中も編集が続いたので、<rounds> 回で保存を打ち切り実行しない（pane <pane>）…`（#3026。
+    /// SSH 先のプレビューを背景で押し出す巡の上限）
+    SaveBeforeRunRounds {
+        pane: u64,
+        rounds: u8,
+    },
+    /// `保存の途中でプレビュー（ペイン <pane>）が閉じられた。<label> への書き戻しは失敗した（…）: <error>`
+    /// （#3026。SSH 先のプレビューの押し出しの最中にペインが閉じられた・別のファイルへ差し替わった）
+    PreviewClosedDuringSave {
+        pane: u64,
+        label: String,
         error: String,
     },
     /// `ファイルを読めない（<path>: <error>）`
@@ -2928,6 +2942,22 @@ impl Reason {
             (Self::SaveBeforeRunFailed { pane, error }, En) => {
                 format!("saving before the run failed, so it was not run (pane {pane}: {error})")
             }
+            (Self::SaveBeforeRunRounds { pane, rounds }, Ja) => format!(
+                "実行前の保存の途中も編集が続いたので、{rounds} 回で保存を打ち切り実行しない\
+                 （pane {pane}）。編集を止めてから走らせ直す"
+            ),
+            (Self::SaveBeforeRunRounds { pane, rounds }, En) => format!(
+                "editing went on while saving before the run, so saving stopped after {rounds} \
+                 rounds and the file was not run (pane {pane}). Stop editing and run it again"
+            ),
+            (Self::PreviewClosedDuringSave { pane, label, error }, Ja) => format!(
+                "保存の途中でプレビュー（ペイン {pane}）が閉じられた。{label} への書き戻しは失敗した\
+                 （書きたかった内容は手元に退避した。`tako remote-folder push` で再試行できる）: {error}"
+            ),
+            (Self::PreviewClosedDuringSave { pane, label, error }, En) => format!(
+                "the preview (pane {pane}) was closed while saving. Writing back to {label} failed \
+                 (the content is kept locally; retry with `tako remote-folder push`): {error}"
+            ),
             (Self::FileUnreadable { path, error }, Ja) => {
                 format!("ファイルを読めない（{path}: {error}）")
             }
@@ -5549,7 +5579,17 @@ fn preview_save(
     target: PaneId,
     force: bool,
 ) -> Result<Value, DispatchError> {
-    if let Err(message) = host.save_preview(target, force) {
+    let saved = host.save_preview(target, force);
+    preview_save_reply(host, target, saved)
+}
+
+/// 保存の結果から応答を組む（同期の保存 [`preview_save`] と、#3026 の背景の段の着地 [`remote_save_land`] の 1 実装）
+fn preview_save_reply(
+    host: &mut dyn ControlHost,
+    target: PaneId,
+    saved: Result<(), String>,
+) -> Result<Value, DispatchError> {
+    if let Err(message) = saved {
         // #1659: 外部変更で断られたなら抜け方を添える。リモートの競合（#1833）は添えない
         // （読み直し・差分はローカルの写しが相手。断りの文が強制保存を案内している）
         return Err(match host.preview_conflict(target) {
@@ -5569,6 +5609,308 @@ fn preview_save(
         out["remote"] = remote;
     }
     Ok(out)
+}
+
+// --- SSH 先のプレビューの保存の段（#3026） ---------------------------------------------
+//
+// SSH 先のファイルのプレビューの保存（`PreviewSave`・`Run` の実行の前の保存）は、リモートへの書き戻し
+// （ensure_master の ssh・stat / get / put / rename の sftp）を待つ。同期の腕は UI スレッドで待っていたので、
+// その間 GUI の画面もすべての IPC も止まった（返らない sftp で `dispatch:PreviewSave` 20081ms）。
+// GUI の ⌘S・自動保存は前から背景で押し出している（tako-app の `push_preview_remote_async`）。ここでは CLI / MCP の
+// 経路を 準備（UI）→ 転送（background）→ 着地（UI）に分ける:
+//
+// - 準備（[`remote_save_prepare`]。host を変えない）: SSH 先のプレビューの保存なら要求を写して UI の段へ回す
+// - UI の段（[`remote_save_place`]）: ローカルの写しへ保存し、押し出す本文と宛先を写して順番札を取る
+//   （[`crate::host::PreviewHost::save_preview_place`]）
+// - 転送（[`crate::host::RemotePreviewPush::run`]。background）: 札の番を待って ssh / sftp を待つ
+// - 着地（[`remote_save_land`]）: 結果をペインへ反映し（保存済みの印・競合の帯・失敗の退避）、今と同じ JSON で応答する
+//
+// 同じファイルへの保存が重なっても古い本文が後から書き戻されないのは、札（`remote_fs::PushTicket`）を本文を写した
+// のと同じ UI の段で取り、書き戻しを札の順に 1 本ずつ走らせるため（GUI の背景の押し出しも同じ札を取る）
+
+/// #3026 の A/B の env（`1` = 修正前と同じく、SSH 先のファイルのプレビューの保存（`PreviewSave`・`Run` の
+/// 実行の前の保存）を UI スレッドの同期の腕で答える = ssh / sftp を UI スレッドで待つ）
+pub const REMOTE_SAVE_OFFLOAD_LEGACY_ENV: &str = "TAKO_3026_LEGACY";
+
+/// #3026 の段へ出さず、修正前と同じく UI スレッドで待つか（**門はここ 1 か所**）。
+/// 要求のたびに読む（テストが `run_alone!` の子で切り替えられるよう、値を覚えない）
+pub fn remote_save_offload_legacy() -> bool {
+    matches!(
+        std::env::var(REMOTE_SAVE_OFFLOAD_LEGACY_ENV)
+            .ok()
+            .as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// 1 回の実行の前の保存で段を何巡まで回すか（#3026）。1 巡で SSH 先のプレビューを 1 枚押し出すので、同じファイルを
+/// 映す SSH 先のプレビューの枚数と、押し出しの間に入った編集のぶん。超えたら走らせずに理由を返す（UI で待たない）
+const MAX_RUN_SAVE_ROUNDS: u8 = 8;
+
+/// SSH 先のプレビューの保存の段（#3026）。`request` は `PreviewSave` か `Run`
+pub struct RemoteSaveJob {
+    request: Request,
+    /// `Run` の実行の前の保存で、前の巡までに保存したペイン（応答の `saved_panes` へ載せる）
+    saved: Vec<PaneId>,
+    /// 押し出した巡の数（`Run` の上限 [`MAX_RUN_SAVE_ROUNDS`]）
+    round: u8,
+}
+
+/// 押し出しの段（background。[`OffloadJob::RemoteSavePush`]）
+pub struct RemoteSavePushJob {
+    job: RemoteSaveJob,
+    push: crate::host::RemotePreviewPush,
+}
+
+/// 押し出しの着地へ運ぶもの（[`OffloadContinuation::RemoteSavePushed`]）
+pub struct RemoteSavePushedLanding {
+    job: RemoteSaveJob,
+    pushed: crate::host::RemotePreviewPushed,
+}
+
+/// UI の段・着地の結末
+enum RemoteSaveStep {
+    Done(Result<Value, DispatchError>),
+    Push(Box<RemoteSavePushJob>),
+}
+
+/// 準備（#3026。`prepare_offload` から呼ぶ。host を変えない）。SSH 先のプレビューの保存なら要求を写して UI の段へ
+/// 回す。それ以外（ローカルのファイル・未保存の SSH 先のプレビューが無い実行・引数の誤り）は `None` = 同期の腕
+/// （断りも同期の腕が今と同じ形で返す）
+fn remote_save_prepare(
+    host: &dyn ControlHost,
+    request: &Request,
+) -> Option<Result<OffloadJob, DispatchError>> {
+    if remote_save_offload_legacy() {
+        return None;
+    }
+    let remote = |pane: PaneId| host.preview_remote_state(pane).is_some();
+    let wanted = match request {
+        Request::PreviewSave { pane, .. } => {
+            resolve_pane(host.workspace(), *pane).is_ok_and(|(_, target)| remote(target))
+        }
+        Request::Run {
+            path, pane, tab, ..
+        } => run_target_file(host, path, *pane, *tab).is_ok_and(|(_, first, file)| {
+            dirty_previews_of(host, &file, first)
+                .into_iter()
+                .any(remote)
+        }),
+        _ => false,
+    };
+    wanted.then(|| {
+        Ok(OffloadJob::RemoteSavePlace(Box::new(RemoteSaveJob {
+            request: request.clone(),
+            saved: Vec::new(),
+            round: 0,
+        })))
+    })
+}
+
+/// UI の段（#3026）。`PreviewSave` はローカルの写しへ保存して押し出しを写す。`Run` は未保存のプレビューを前から
+/// 保存し（ローカルのファイルはその場で）、SSH 先のものに当たったらそこで押し出しへ出す。未保存のプレビューが
+/// 無くなった巡で `Run` の腕を dispatch する（その腕の保存は空振りし、巡で保存したペインを `saved_panes` へ載せる）
+fn remote_save_place(
+    host: &mut dyn ControlHost,
+    job: RemoteSaveJob,
+    origin: PaneOrigin,
+) -> RemoteSaveStep {
+    match &job.request {
+        // 腕の字面は dispatch_inner の `{ pane, force }` と分ける（#1659 の番犬が字面で探す）
+        Request::PreviewSave {
+            pane,
+            force: overwrite,
+        } => {
+            let force = *overwrite;
+            let target = match resolve_pane(host.workspace(), *pane) {
+                Ok((_, target)) => target,
+                Err(e) => return RemoteSaveStep::Done(Err(e)),
+            };
+            match host.save_preview_place(target, force) {
+                Err(message) => {
+                    RemoteSaveStep::Done(preview_save_reply(host, target, Err(message)))
+                }
+                // 押し出しが要らなくなった（準備の後にローカルのファイルへ差し替わった）= 保存はここで済んだ
+                Ok(None) => RemoteSaveStep::Done(preview_save_reply(host, target, Ok(()))),
+                Ok(Some(push)) => RemoteSaveStep::Push(Box::new(RemoteSavePushJob { job, push })),
+            }
+        }
+        Request::Run {
+            path, pane, tab, ..
+        } => {
+            let (_, first, file) = match run_target_file(host, path, *pane, *tab) {
+                Ok(found) => found,
+                Err(e) => return RemoteSaveStep::Done(Err(e)),
+            };
+            let RemoteSaveJob {
+                request,
+                mut saved,
+                round,
+            } = job;
+            for pane in dirty_previews_of(host, &file, first) {
+                if round >= MAX_RUN_SAVE_ROUNDS && host.preview_remote_state(pane).is_some() {
+                    return RemoteSaveStep::Done(Err(Reason::SaveBeforeRunRounds {
+                        pane: pane.as_u64(),
+                        rounds: round,
+                    }
+                    .operation()));
+                }
+                match host.save_preview_place(pane, false) {
+                    Err(error) => {
+                        return RemoteSaveStep::Done(Err(Reason::SaveBeforeRunFailed {
+                            pane: pane.as_u64(),
+                            error,
+                        }
+                        .operation()))
+                    }
+                    Ok(None) => saved.push(pane),
+                    Ok(Some(push)) => {
+                        return RemoteSaveStep::Push(Box::new(RemoteSavePushJob {
+                            job: RemoteSaveJob {
+                                request,
+                                saved,
+                                round: round + 1,
+                            },
+                            push,
+                        }))
+                    }
+                }
+            }
+            RemoteSaveStep::Done(with_run_presaved(&saved, || {
+                dispatch(host, request, origin)
+            }))
+        }
+        other => RemoteSaveStep::Done(Err(DispatchError::Operation(format!(
+            "SSH 先のプレビューの保存の段へ来た要求ではない: {}",
+            other.kind_name()
+        )))),
+    }
+}
+
+/// 着地（#3026）。押し出しの結果をペインへ反映し（[`crate::host::PreviewHost::land_preview_push`]）、`PreviewSave` は
+/// 同期の腕と同じ応答を組む。`Run` は失敗なら走らせずに断り、通れば次の巡（[`remote_save_place`]）へ進む
+fn remote_save_land(
+    host: &mut dyn ControlHost,
+    landing: RemoteSavePushedLanding,
+    origin: PaneOrigin,
+) -> RemoteSaveStep {
+    let RemoteSavePushedLanding { mut job, pushed } = landing;
+    let landed = host.land_preview_push(&pushed);
+    let pane = pushed.pane;
+    match (&job.request, landed) {
+        (Request::PreviewSave { .. }, PreviewPushLanding::Applied(saved)) => {
+            RemoteSaveStep::Done(preview_save_reply(host, pane, saved))
+        }
+        (Request::PreviewSave { .. }, PreviewPushLanding::Gone) => {
+            RemoteSaveStep::Done(remote_save_gone_reply(&pushed))
+        }
+        (Request::Run { .. }, landed) => {
+            let failed = match landed {
+                PreviewPushLanding::Applied(saved) => saved.err(),
+                PreviewPushLanding::Gone => {
+                    remote_save_gone_reply(&pushed).err().map(|e| e.to_string())
+                }
+            };
+            if let Some(error) = failed {
+                return RemoteSaveStep::Done(Err(Reason::SaveBeforeRunFailed {
+                    pane: pane.as_u64(),
+                    error,
+                }
+                .operation()));
+            }
+            job.saved.push(pane);
+            remote_save_place(host, job, origin)
+        }
+        (other, _) => RemoteSaveStep::Done(Err(DispatchError::Operation(format!(
+            "SSH 先のプレビューの保存の段へ来た要求ではない: {}",
+            other.kind_name()
+        )))),
+    }
+}
+
+/// 転送の間にプレビューが閉じられた・別のファイルへ差し替わったときの応答（#3026）。ペインの状態は読めないので、
+/// 押し出しの結果だけから組む。書けていれば `saved: true` と理由の注記（`pane_closed`）、書けなければ理由つきの断り
+/// （書きたかった内容は着地が退避済み = `tako remote-folder push` で再試行できる）
+fn remote_save_gone_reply(
+    pushed: &crate::host::RemotePreviewPushed,
+) -> Result<Value, DispatchError> {
+    let label = pushed.remote.label();
+    match &pushed.result {
+        Ok(report) => Ok(json!({
+            "pane": pushed.pane.as_u64(),
+            "saved": true,
+            "pane_closed": true,
+            "note": ReplyNote::PreviewClosedDuringSave {
+                pane: pushed.pane.as_u64(),
+                label: label.clone(),
+            }
+            .to_string(),
+            "remote": {
+                "host": pushed.remote.host,
+                "path": pushed.remote.path,
+                "label": label,
+                "state": "saved",
+                "bytes": report.bytes,
+                "conflict_checked": report.verified,
+            },
+        })),
+        Err(error) => Err(Reason::PreviewClosedDuringSave {
+            pane: pushed.pane.as_u64(),
+            label,
+            error: crate::host::RemotePreviewPushed::failure_message(error),
+        }
+        .operation()),
+    }
+}
+
+/// 段の結末を受け口へ渡す形にする（#3026）。押し出しは host を変えた（ローカルへ保存した・押し出し中の印）ので、
+/// 受け口に後処理（描き直し）をさせてから background へ出す = `Settled`
+fn remote_save_landing(step: RemoteSaveStep) -> OffloadLanding {
+    match step {
+        RemoteSaveStep::Done(result) => OffloadLanding::Done(result),
+        RemoteSaveStep::Push(job) => {
+            OffloadLanding::Settled(Box::new(OffloadJob::RemoteSavePush(job)))
+        }
+    }
+}
+
+/// もう一巡を出せない直の呼び手（[`finish_offload`]）は、UI の段から着地までを同じスレッドで順に通す（#3026）
+fn remote_save_drive(
+    host: &mut dyn ControlHost,
+    mut step: RemoteSaveStep,
+    origin: PaneOrigin,
+) -> Result<Value, DispatchError> {
+    loop {
+        match step {
+            RemoteSaveStep::Done(result) => return result,
+            RemoteSaveStep::Push(push) => {
+                let RemoteSavePushJob { job, push } = *push;
+                let pushed = push.run();
+                step = remote_save_land(host, RemoteSavePushedLanding { job, pushed }, origin);
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// 段（実行の前の保存の巡）で保存済みのペイン（#3026）。`Run` の腕の [`save_previews_before_run`] が応答の
+    /// `saved_panes` の先頭へ並べる（巡で保存したペインはもう未保存でないので、腕の保存は空振りする）
+    static RUN_PRESAVED: std::cell::RefCell<Vec<PaneId>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [`RUN_PRESAVED`] を置いて `f` を走らせる（抜けるときに前の値へ戻す）
+fn with_run_presaved<T>(saved: &[PaneId], f: impl FnOnce() -> T) -> T {
+    struct Restore(Vec<PaneId>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = std::mem::take(&mut self.0);
+            RUN_PRESAVED.with(|cell| *cell.borrow_mut() = previous);
+        }
+    }
+    let previous =
+        RUN_PRESAVED.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), saved.to_vec()));
+    let _restore = Restore(previous);
+    f()
 }
 
 // --- 名前の変更（#1686）-------------------------------------------------------
@@ -7229,6 +7571,13 @@ pub enum OffloadJob {
     ClosePlace(Box<Request>),
     /// close の記録の段（#2657。[`CloseRecord::finish`]）。worker レジストリへ closed を書き終わってから応答する
     CloseRecord(Box<CloseRecord>),
+    /// SSH 先のプレビューの保存の UI の段へ戻す一巡（#3026）。準備（`prepare_offload`）は host を変えない約束なので、
+    /// ローカルへの保存と押し出しの写しは着地（[`OffloadContinuation::RemoteSavePlace`] → [`remote_save_place`]）で行う。
+    /// background では何も待たない
+    RemoteSavePlace(Box<RemoteSaveJob>),
+    /// SSH 先のプレビューの押し出し（#3026。ensure_master の ssh・stat / get / put / rename の sftp）。
+    /// UI スレッドで待たない。結果の反映と応答は着地（[`OffloadContinuation::RemoteSavePushed`]）
+    RemoteSavePush(Box<RemoteSavePushJob>),
 }
 
 /// 何のために「次にやること」を確かめるか（#1510）
@@ -7440,6 +7789,11 @@ pub enum OffloadContinuation {
     RemoteFolderClose(Box<RemoteFolderArgs>),
     /// スリープ防止の OS への操作の着地（#2961。[`sleep_guard_os_land`] = 設定の書き込みと応答）
     SleepGuardOs(Box<SleepGuardOsLanding>),
+    /// SSH 先のプレビューの保存の UI の段（#3026。[`remote_save_place`]）。続きの押し出しは background
+    /// （[`OffloadJob::RemoteSavePush`]）
+    RemoteSavePlace(Box<RemoteSaveJob>),
+    /// 押し出しの着地（#3026。[`remote_save_land`]）
+    RemoteSavePushed(Box<RemoteSavePushedLanding>),
 }
 
 impl OffloadContinuation {
@@ -7476,6 +7830,11 @@ impl OffloadContinuation {
             Self::Probed(probed) => crate::protocol::changes_layout(&probed.request),
             // #2657: close の UI の段は同期の腕と同じ判定（ペインを閉じる = 描き直す）
             Self::ClosePlace(request) => crate::protocol::changes_layout(request),
+            // #3026: 同期の腕と同じ判定（保存は幾何に触らない・実行はペインを作る）
+            Self::RemoteSavePlace(job) => crate::protocol::changes_layout(&job.request),
+            Self::RemoteSavePushed(landing) => {
+                crate::protocol::changes_layout(&landing.job.request)
+            }
             _ => true,
         }
     }
@@ -7567,6 +7926,15 @@ pub fn finish_offload(
         OffloadContinuation::SleepGuardOs(landing) => {
             let SleepGuardOsLanding { os, done } = *landing;
             sleep_guard_os_land(os, done)
+        }
+        // #3026: もう一巡を出せない直の呼び手は、UI の段・押し出し・着地を同じスレッドで順に通す
+        OffloadContinuation::RemoteSavePlace(job) => {
+            let step = remote_save_place(host, *job, origin);
+            remote_save_drive(host, step, origin)
+        }
+        OffloadContinuation::RemoteSavePushed(landing) => {
+            let step = remote_save_land(host, *landing, origin);
+            remote_save_drive(host, step, origin)
         }
     }
 }
@@ -7942,8 +8310,14 @@ pub fn prepare_offload(
         ),
         // #1683: 保存時整形が ON のときだけ整形を挟む（OFF なら `None` = 従来どおり同期で保存）
         // 腕の字面は dispatch_inner の `{ pane, force }` と分ける（#1659 の番犬が字面で探す）
+        // #3026: SSH 先のプレビュー（保存時整形は挟まない）は ssh / sftp を UI スレッドで待たない段へ回す
+        // （A/B の `TAKO_3026_LEGACY=1` は修正前と同じく `None` = 同期の腕）
         Request::PreviewSave { force, pane } => lsp_format_on_save_prepare(host, *pane, *force)
-            .map(|job| job.map(|job| OffloadJob::LspFormat(Box::new(job)))),
+            .map(|job| job.map(|job| OffloadJob::LspFormat(Box::new(job))))
+            .or_else(|| remote_save_prepare(host, request)),
+        // #3026: 実行の前の保存（#1662）に未保存の SSH 先のプレビューがあれば、同じ段で押し出してから走らせる
+        // （無ければ `None` = 同期の腕。`Run` は先取り（#1984）の要るものを持たない）
+        Request::Run { .. } if !remote_save_offload_legacy() => remote_save_prepare(host, request),
         // #1682: 準備（引数の検査）は UI スレッド、問い合わせは background
         Request::LspCompletion {
             pane,
@@ -8857,6 +9231,18 @@ impl OffloadJob {
             OffloadJob::RemoteFolderCloseMasters(closed) => {
                 OffloadOutcome::Reply(Ok(remote_folder_close_masters(*closed)))
             }
+            // #3026: 何も待たずに保存の UI の段へ戻す（ローカルへの保存と押し出しの写しは着地だけ）
+            OffloadJob::RemoteSavePlace(job) => {
+                OffloadOutcome::OnUi(OffloadContinuation::RemoteSavePlace(job))
+            }
+            // #3026: 待つのはここ（background）。結果の反映と応答は UI スレッドの着地
+            OffloadJob::RemoteSavePush(push) => {
+                let RemoteSavePushJob { job, push } = *push;
+                let pushed = push.run();
+                OffloadOutcome::OnUi(OffloadContinuation::RemoteSavePushed(Box::new(
+                    RemoteSavePushedLanding { job, pushed },
+                )))
+            }
             // #2961: 待つのはここ（background）。設定の書き込みと応答は UI スレッドの着地
             OffloadJob::SleepGuardOs(os) => OffloadOutcome::OnUi(
                 OffloadContinuation::SleepGuardOs(Box::new(SleepGuardOsLanding {
@@ -9213,6 +9599,12 @@ impl OffloadJob {
                 "tako mod の続きは run_staged で走らせる（置き場の写しと描き直しに UI スレッドの続きが要る）"
                     .into(),
             )),
+            OffloadJob::RemoteSavePlace(_) | OffloadJob::RemoteSavePush(_) => {
+                Err(DispatchError::Operation(
+                    "SSH 先のプレビューの保存の段は run_staged で走らせる（ペインへの反映に UI スレッドの続きが要る）"
+                        .into(),
+                ))
+            }
             OffloadJob::RemoteFolder(_)
             | OffloadJob::RemoteFolderCloseMasters(_)
             | OffloadJob::SleepGuardOs(_) => {
@@ -9921,6 +10313,17 @@ pub fn land_offload(
                 )),
                 Err(e) => OffloadLanding::Done(Err(e)),
             }
+        }
+        // #3026: ローカルへの保存と押し出しの写し（UI）。押し出しは host を変えたので `Settled` で background へ。
+        // UI スレッドに残る段も修正前と同じタグで測る（perf.log の `dispatch:PreviewSave` / `dispatch:Run` を続けて比べられる）
+        OffloadContinuation::RemoteSavePlace(job) => {
+            let _span = crate::diag::perf_span(format!("dispatch:{}", job.request.kind_name()));
+            remote_save_landing(remote_save_place(host, *job, origin))
+        }
+        OffloadContinuation::RemoteSavePushed(landing) => {
+            let _span =
+                crate::diag::perf_span(format!("dispatch:{}", landing.job.request.kind_name()));
+            remote_save_landing(remote_save_land(host, *landing, origin))
         }
         // #2663: 置き場の写しだけ（UI）。修正前と同じタグで測る（perf.log の `dispatch:Mod` を続けて比べられる）
         OffloadContinuation::Mod(landing) => {
@@ -15402,37 +15805,8 @@ fn dispatch_inner(
                 return Err(Reason::AutoCloseValue(ac.to_string()).invalid());
             }
 
-            let (tab_id, target) = if let Some(tab_raw) = tab {
-                let tid = find_tab(host.workspace(), tab_raw)?;
-                let focused = host
-                    .workspace()
-                    .get_tab(tid)
-                    .expect("find_tab で存在確認済み")
-                    .tree()
-                    .focused();
-                (tid, focused)
-            } else {
-                resolve_pane(host.workspace(), pane)?
-            };
-
-            // パス解決（OpenFile と同一: 相対パスは対象ペインの cwd 基準 + canonicalize）
-            let mut resolved = PathBuf::from(&path);
-            if resolved.is_relative() {
-                if let Some(cwd) = host.session(target).and_then(|s| s.cwd()) {
-                    resolved = cwd.join(resolved);
-                }
-            }
-            // 解決は境界（B26）を通す（保存・応答・子プロセスへ渡る値。#970）
-            let resolved = tako_core::platform::path::canonicalize(&resolved).map_err(|e| {
-                Reason::CannotOpenFile {
-                    path: path.clone(),
-                    error: e.to_string(),
-                }
-                .operation()
-            })?;
-            if !resolved.is_file() {
-                return Err(Reason::NotAFile(resolved.display().to_string()).operation());
-            }
+            // 対象ペインとファイルの解決（#3026 の実行の前の保存の段と 1 実装）
+            let (tab_id, target, resolved) = run_target_file(host, &path, pane, tab)?;
 
             // #1662: 未保存の編集を先に保存する（再生ボタン / `tako run` / MCP `tako_run` の
             // 1 実装）。宣言（`tako:run:`）の書き換えも効くよう、先頭を読むより前に置く
@@ -16771,6 +17145,66 @@ pub fn auto_close_run_panes(host: &mut dyn ControlHost) -> Vec<PaneId> {
         .collect()
 }
 
+/// `Run` の対象ペインとファイルの解決（`Run` の腕と #3026 の実行の前の保存の段の 1 実装）。
+///
+/// ペインは `tab` 指定ならそのタブのフォーカス、無ければ `pane`（省略は呼び出し元）。パスは OpenFile と同一
+/// （相対パスは対象ペインの cwd 基準 + canonicalize）で、通常のファイルでなければ断る
+fn run_target_file(
+    host: &dyn ControlHost,
+    path: &str,
+    pane: Option<u64>,
+    tab: Option<u64>,
+) -> Result<(TabId, PaneId, PathBuf), DispatchError> {
+    let (tab_id, target) = if let Some(tab_raw) = tab {
+        let tid = find_tab(host.workspace(), tab_raw)?;
+        let focused = host
+            .workspace()
+            .get_tab(tid)
+            .expect("find_tab で存在確認済み")
+            .tree()
+            .focused();
+        (tid, focused)
+    } else {
+        resolve_pane(host.workspace(), pane)?
+    };
+    let mut resolved = PathBuf::from(path);
+    if resolved.is_relative() {
+        if let Some(cwd) = host.session(target).and_then(|s| s.cwd()) {
+            resolved = cwd.join(resolved);
+        }
+    }
+    // 解決は境界（B26）を通す（保存・応答・子プロセスへ渡る値。#970）
+    let resolved = tako_core::platform::path::canonicalize(&resolved).map_err(|e| {
+        Reason::CannotOpenFile {
+            path: path.to_string(),
+            error: e.to_string(),
+        }
+        .operation()
+    })?;
+    if !resolved.is_file() {
+        return Err(Reason::NotAFile(resolved.display().to_string()).operation());
+    }
+    Ok((tab_id, target, resolved))
+}
+
+/// そのファイルを表示している**未保存の**プレビュー（起点のペインが先・残りはペイン ID 順）。
+/// [`save_previews_before_run`] と #3026 の実行の前の保存の段の 1 実装
+fn dirty_previews_of(host: &dyn ControlHost, file: &Path, first: PaneId) -> Vec<PaneId> {
+    let mut panes: Vec<PaneId> = host.workspace().all_pane_ids().into_iter().collect();
+    panes.sort_by_key(|p| (*p != first, p.as_u64()));
+    panes
+        .into_iter()
+        .filter(|&pane| {
+            host.preview_edit_state(pane)
+                .is_some_and(|(_, dirty)| dirty)
+                && host.preview_state(pane).is_some_and(|(path, _)| {
+                    tako_core::platform::path::canonicalize(Path::new(&path))
+                        .is_ok_and(|p| p == file)
+                })
+        })
+        .collect()
+}
+
 /// 実行の前に、そのファイルを表示している**未保存の**プレビューを保存する（#1662）。
 ///
 /// 再生ボタン・`tako run`・MCP `tako_run` はすべて dispatch `Run` のここを通る
@@ -16783,19 +17217,7 @@ fn save_previews_before_run(
     file: &Path,
     first: PaneId,
 ) -> Result<Vec<PaneId>, DispatchError> {
-    let mut panes: Vec<PaneId> = host.workspace().all_pane_ids().into_iter().collect();
-    panes.sort_by_key(|p| (*p != first, p.as_u64()));
-    let dirty: Vec<PaneId> = panes
-        .into_iter()
-        .filter(|&pane| {
-            host.preview_edit_state(pane)
-                .is_some_and(|(_, dirty)| dirty)
-                && host.preview_state(pane).is_some_and(|(path, _)| {
-                    tako_core::platform::path::canonicalize(Path::new(&path))
-                        .is_ok_and(|p| p == file)
-                })
-        })
-        .collect();
+    let dirty = dirty_previews_of(host, file, first);
     for &pane in &dirty {
         host.save_preview(pane, false).map_err(|e| {
             Reason::SaveBeforeRunFailed {
@@ -16805,7 +17227,14 @@ fn save_previews_before_run(
             .operation()
         })?;
     }
-    Ok(dirty)
+    // #3026: 段（SSH 先のプレビューを背景で押し出す巡）で保存済みのペインを先に並べる（巡の順 = 保存した順）
+    let mut saved = RUN_PRESAVED.with(|cell| cell.borrow().clone());
+    for pane in dirty {
+        if !saved.contains(&pane) {
+            saved.push(pane);
+        }
+    }
+    Ok(saved)
 }
 
 /// `list` の `run` 欄（#1657。実行ペインでなければ null）。GUI のバッジと同じ値
@@ -32248,6 +32677,13 @@ mod tests {
         preview_changelog_diffs: std::collections::HashMap<(u64, String), Vec<tako_core::DiffHunk>>,
         /// #1659: 外部変更の競合（GUI の `EditState::conflict` の代役）
         preview_conflicts: std::collections::HashMap<u64, crate::host::PreviewConflict>,
+        /// #3026: SSH 先のファイルのプレビュー（GUI の `preview_remote_origins` の代役）
+        preview_remotes: std::collections::HashMap<u64, tako_core::remote_fs::RemoteRef>,
+        /// #3026: 書き戻しの状態（GUI の `preview_remote_push` の代役 = `preview_remote_state` の `state` ほか）
+        remote_push_states: std::collections::HashMap<u64, Value>,
+        /// #3026: 同期の押し出し（`save_preview`）が当てる結果（ssh / sftp の代わり。`None` は書けた）
+        remote_push_canned:
+            Option<Result<tako_core::remote_fs::SaveReport, tako_core::remote_fs::RemoteError>>,
         /// #1681: `show_lsp_hover` が出したカード（ペイン・位置・本文）。GUI の `LspHoverUi::card` の代役
         hover_cards: Vec<(u64, tako_core::lsp::completion::At, String)>,
         collapsed: std::collections::HashSet<u64>,
@@ -32442,6 +32878,9 @@ mod tests {
                 preview_changelogs: std::collections::HashMap::new(),
                 preview_changelog_diffs: std::collections::HashMap::new(),
                 preview_conflicts: std::collections::HashMap::new(),
+                preview_remotes: std::collections::HashMap::new(),
+                remote_push_states: std::collections::HashMap::new(),
+                remote_push_canned: None,
                 hover_cards: Vec::new(),
                 collapsed: std::collections::HashSet::new(),
                 pins: Vec::new(),
@@ -32750,6 +33189,22 @@ mod tests {
     }
 
     impl UiStateHost for MockHost {
+        /// #3026: SSH 先のプレビューの代役（GUI の `preview_remote_state_json` の形の一部）
+        fn preview_remote_state(&self, pane: PaneId) -> Option<Value> {
+            let remote = self.preview_remotes.get(&pane.as_u64())?;
+            let mut out = json!({
+                "host": remote.host,
+                "path": remote.path,
+                "label": remote.label(),
+                "state": "idle",
+            });
+            if let Some(state) = self.remote_push_states.get(&pane.as_u64()) {
+                for (key, value) in state.as_object().into_iter().flatten() {
+                    out[key] = value.clone();
+                }
+            }
+            Some(out)
+        }
         fn limit_resume_default(&self) -> bool {
             self.limit_resume_all
         }
@@ -33001,6 +33456,96 @@ mod tests {
         fn queue_clipboard_copy(&mut self, text: String) -> bool {
             self.clipboard.push(text);
             true
+        }
+    }
+
+    impl MockHost {
+        /// 保存のローカルの部分（#3026 で `save_preview` から切り出した。中身は前と同じ）
+        fn mock_save_local(&mut self, pane: PaneId, force: bool) -> Result<(), String> {
+            let real = self.preview_real_files;
+            let edit = self
+                .preview_edits
+                .get_mut(&pane.as_u64())
+                .ok_or_else(|| "編集セッションがない".to_string())?;
+            if real {
+                let result = if force {
+                    edit.2.save_overwrite()
+                } else {
+                    edit.2.save()
+                };
+                let state = match &result {
+                    Err(tako_core::TextEditError::ExternalChanged) => {
+                        Some(tako_core::DiskState::Changed)
+                    }
+                    Err(tako_core::TextEditError::ExternalDeleted) => {
+                        Some(tako_core::DiskState::Deleted)
+                    }
+                    _ => None,
+                };
+                edit.1 = edit.2.dirty();
+                match (result, state) {
+                    (Ok(()), _) => {
+                        self.preview_conflicts.remove(&pane.as_u64());
+                        return Ok(());
+                    }
+                    (Err(error), Some(state)) => {
+                        self.preview_conflicts.insert(
+                            pane.as_u64(),
+                            crate::host::PreviewConflict {
+                                state,
+                                notices: 1,
+                                autosave_paused: false,
+                                remote: false,
+                            },
+                        );
+                        return Err(error.to_string());
+                    }
+                    (Err(error), None) => return Err(error.to_string()),
+                }
+            }
+            edit.1 = false;
+            Ok(())
+        }
+
+        /// 同期の押し出しが当てる結果（#3026。決めていなければ書けた形）
+        fn mock_push_result(
+            &self,
+            _remote: &tako_core::remote_fs::RemoteRef,
+        ) -> Result<tako_core::remote_fs::SaveReport, tako_core::remote_fs::RemoteError> {
+            self.remote_push_canned
+                .clone()
+                .unwrap_or(Ok(tako_core::remote_fs::SaveReport {
+                    bytes: 0,
+                    atomic: true,
+                    mode_restored: None,
+                    stat: None,
+                    verified: true,
+                }))
+        }
+        /// 押し出しの結果を反映する（#3026。GUI の `apply_remote_push_result` の代役 = 状態と失敗の文）
+        fn mock_apply_push(
+            &mut self,
+            pane: PaneId,
+            _remote: &tako_core::remote_fs::RemoteRef,
+            result: Result<tako_core::remote_fs::SaveReport, tako_core::remote_fs::RemoteError>,
+        ) -> Result<(), String> {
+            match result {
+                Ok(report) => {
+                    self.remote_push_states.insert(
+                        pane.as_u64(),
+                        json!({ "state": "saved", "bytes": report.bytes, "conflict_checked": report.verified }),
+                    );
+                    Ok(())
+                }
+                Err(error) => {
+                    let message = crate::host::RemotePreviewPushed::failure_message(&error);
+                    self.remote_push_states.insert(
+                        pane.as_u64(),
+                        json!({ "state": "failed", "kind": error.kind.as_str(), "error": message }),
+                    );
+                    Err(message)
+                }
+            }
         }
     }
 
@@ -33504,49 +34049,58 @@ mod tests {
             Ok(state.2.redo())
         }
         fn save_preview(&mut self, pane: PaneId, force: bool) -> Result<(), String> {
-            let real = self.preview_real_files;
-            let edit = self
-                .preview_edits
-                .get_mut(&pane.as_u64())
-                .ok_or_else(|| "編集セッションがない".to_string())?;
-            if real {
-                let result = if force {
-                    edit.2.save_overwrite()
-                } else {
-                    edit.2.save()
-                };
-                let state = match &result {
-                    Err(tako_core::TextEditError::ExternalChanged) => {
-                        Some(tako_core::DiskState::Changed)
-                    }
-                    Err(tako_core::TextEditError::ExternalDeleted) => {
-                        Some(tako_core::DiskState::Deleted)
-                    }
-                    _ => None,
-                };
-                edit.1 = edit.2.dirty();
-                match (result, state) {
-                    (Ok(()), _) => {
-                        self.preview_conflicts.remove(&pane.as_u64());
-                        return Ok(());
-                    }
-                    (Err(error), Some(state)) => {
-                        self.preview_conflicts.insert(
-                            pane.as_u64(),
-                            crate::host::PreviewConflict {
-                                state,
-                                notices: 1,
-                                autosave_paused: false,
-                                remote: false,
-                            },
-                        );
-                        return Err(error.to_string());
-                    }
-                    (Err(error), None) => return Err(error.to_string()),
+            self.mock_save_local(pane, force)?;
+            // #3026: SSH 先のプレビューの代役 = 同期の押し出し（GUI の `push_preview_remote_sync`）。決めておいた結果を当てる
+            match self.preview_remotes.get(&pane.as_u64()).cloned() {
+                Some(remote) => {
+                    let result = self.mock_push_result(&remote);
+                    self.mock_apply_push(pane, &remote, result)
                 }
+                None => Ok(()),
             }
-            edit.1 = false;
-            Ok(())
+        }
+        /// #3026: GUI と同じ形（ローカルへ保存してから、SSH 先なら本文と宛先を写して札を取る）
+        fn save_preview_place(
+            &mut self,
+            pane: PaneId,
+            force: bool,
+        ) -> Result<Option<crate::host::RemotePreviewPush>, String> {
+            self.mock_save_local(pane, force)?;
+            let Some(remote) = self.preview_remotes.get(&pane.as_u64()).cloned() else {
+                return Ok(None);
+            };
+            let bytes = self
+                .preview_edits
+                .get(&pane.as_u64())
+                .map(|edit| edit.2.text().as_bytes().to_vec())
+                .unwrap_or_default();
+            let ticket = tako_core::remote_fs::push_ticket(&remote.host, &remote.path);
+            self.remote_push_states
+                .insert(pane.as_u64(), json!({ "state": "uploading" }));
+            Ok(Some(crate::host::RemotePreviewPush {
+                pane,
+                remote,
+                bytes: std::sync::Arc::new(bytes),
+                force,
+                ticket,
+            }))
+        }
+        /// #3026: GUI と同じ形（同じペインが同じ SSH 先を映していれば反映・そうでなければ `Gone`）
+        fn land_preview_push(
+            &mut self,
+            pushed: &crate::host::RemotePreviewPushed,
+        ) -> crate::host::PreviewPushLanding {
+            let pane = pushed.pane;
+            if !self.previews.contains_key(&pane.as_u64())
+                || self.preview_remotes.get(&pane.as_u64()) != Some(&pushed.remote)
+            {
+                return crate::host::PreviewPushLanding::Gone;
+            }
+            crate::host::PreviewPushLanding::Applied(self.mock_apply_push(
+                pane,
+                &pushed.remote,
+                pushed.result.clone(),
+            ))
         }
         fn revert_preview(&mut self, pane: PaneId) -> Result<(), String> {
             let edit = self
@@ -66831,6 +67385,394 @@ tako | pane 2 [ compact ]       [-]
         assert_eq!(legacy["status"], "stalled", "旧: {legacy}");
         assert_eq!(legacy["idle_despite_primary_busy"], false, "旧: {legacy}");
         drop(tree);
+    }
+
+    // --- #3026: SSH 先のプレビューの保存の段 ----------------------------------------------
+
+    /// #3026 の見本: 実在するファイルを開いた SSH 先のプレビュー（編集中・未保存）。置き場はスコープで消える
+    fn issue3026_host(tag: &str) -> (MockHost, PaneId, tako_core::test_residue::ScratchDir) {
+        let dir = tako_core::test_residue::ScratchDir::new(&format!("dispatch-3026-{tag}"));
+        let file = dir.path().join("hello.sh");
+        std::fs::write(&file, "# tako:run: echo run-3026\n").unwrap();
+        let mut host = MockHost::new();
+        let pane = host.ws.active_tab().tree().focused();
+        host.previews.insert(
+            pane.as_u64(),
+            (file.display().to_string(), PreviewModeWire::Code),
+        );
+        host.preview_remotes.insert(
+            pane.as_u64(),
+            tako_core::remote_fs::RemoteRef::new("fakehost3026", "/home/testuser/hello.sh"),
+        );
+        host.apply_preview_text(pane, "# tako:run: echo edited-3026\n".into())
+            .unwrap();
+        (host, pane, dir)
+    }
+
+    fn issue3026_file(host: &MockHost, pane: PaneId) -> String {
+        host.previews[&pane.as_u64()].0.clone()
+    }
+
+    fn issue3026_run(path: &str, pane: PaneId) -> Request {
+        Request::Run {
+            path: path.to_string(),
+            pane: Some(pane.as_u64()),
+            tab: None,
+            profile: None,
+            command: None,
+            direction: None,
+            ratio: None,
+            auto_close: None,
+            focus: None,
+            new_pane: None,
+        }
+    }
+
+    fn issue3026_ok() -> Result<tako_core::remote_fs::SaveReport, tako_core::remote_fs::RemoteError>
+    {
+        Ok(tako_core::remote_fs::SaveReport {
+            bytes: 30,
+            atomic: true,
+            mode_restored: Some("644".into()),
+            stat: None,
+            verified: true,
+        })
+    }
+
+    fn issue3026_err(
+        kind: tako_core::remote_fs::RemoteErrorKind,
+    ) -> Result<tako_core::remote_fs::SaveReport, tako_core::remote_fs::RemoteError> {
+        Err(tako_core::remote_fs::RemoteError::new(
+            kind,
+            "fakehost3026:/home/testuser/hello.sh",
+            "detail-3026",
+        ))
+    }
+
+    /// 段を IPC の受け口と同じ順で通す（準備 → background（UI の段へ戻る）→ 着地 → 押し出し → 着地）。
+    /// 押し出しは ssh / sftp の代わりに札の番だけ通して `result` を当てる。`between` は押し出しの最中（UI の段の後・
+    /// 着地の前）に host へ起きること。返すのは応答・押し出した本文の列・押し出しの最中の書き戻しの状態
+    fn issue3026_staged(
+        host: &mut MockHost,
+        request: Request,
+        result: Result<tako_core::remote_fs::SaveReport, tako_core::remote_fs::RemoteError>,
+        mut between: impl FnMut(&mut MockHost, PaneId),
+    ) -> (
+        Result<Value, DispatchError>,
+        Vec<Vec<u8>>,
+        Vec<Option<Value>>,
+    ) {
+        let job = match prepare_offload(host, &request) {
+            Some(Ok(job)) => job,
+            Some(Err(e)) => panic!("準備が断った: {e}"),
+            None => panic!("段へ回っていない: {request:?}"),
+        };
+        assert!(
+            matches!(job, OffloadJob::RemoteSavePlace(_)),
+            "準備は UI の段へ戻すだけ（host を変えない）"
+        );
+        let OffloadOutcome::OnUi(next) = job.run_staged() else {
+            panic!("UI の段へ戻っていない");
+        };
+        let mut landed = land_offload(host, next, PaneOrigin::Mcp);
+        let mut pushed_bodies = Vec::new();
+        let mut states = Vec::new();
+        loop {
+            match landed {
+                OffloadLanding::Done(reply) => return (reply, pushed_bodies, states),
+                OffloadLanding::Again(_) => panic!("もう一巡は出さない"),
+                OffloadLanding::Settled(job) => {
+                    let OffloadJob::RemoteSavePush(push) = *job else {
+                        panic!("押し出しの段でない");
+                    };
+                    let RemoteSavePushJob { job, push } = *push;
+                    pushed_bodies.push(push.bytes.to_vec());
+                    states.push(host.preview_remote_state(push.pane));
+                    push.ticket.wait_turn().expect("札の番が来る");
+                    let pushed = crate::host::RemotePreviewPushed {
+                        pane: push.pane,
+                        remote: push.remote.clone(),
+                        bytes: push.bytes.clone(),
+                        result: result.clone(),
+                    };
+                    let pane = push.pane;
+                    drop(push);
+                    between(host, pane);
+                    landed = land_offload(
+                        host,
+                        OffloadContinuation::RemoteSavePushed(Box::new(RemoteSavePushedLanding {
+                            job,
+                            pushed,
+                        })),
+                        PaneOrigin::Mcp,
+                    );
+                }
+            }
+        }
+    }
+
+    /// #3026: 準備は SSH 先のプレビューの保存（と、未保存の SSH 先のプレビューがある実行）だけを段へ回す。
+    /// A/B の `TAKO_3026_LEGACY=1` は修正前と同じく同期の腕（`None`）
+    #[test]
+    fn issue3026_準備はssh先のプレビューの保存だけを段へ回す() {
+        if tako_core::run_alone!(issue3026_準備はssh先のプレビューの保存だけを段へ回す)
+        {
+            return;
+        }
+        std::env::remove_var(REMOTE_SAVE_OFFLOAD_LEGACY_ENV);
+        let (mut host, pane, _dir) = issue3026_host("prepare");
+        let file = issue3026_file(&host, pane);
+        let save = Request::PreviewSave {
+            pane: Some(pane.as_u64()),
+            force: false,
+        };
+        let run = issue3026_run(&file, pane);
+        for request in [&save, &run] {
+            assert!(
+                matches!(
+                    prepare_offload(&mut host, request),
+                    Some(Ok(OffloadJob::RemoteSavePlace(_)))
+                ),
+                "{request:?} が段へ回っていない"
+            );
+        }
+        // 準備は host を変えない（まだ保存していない）
+        assert_eq!(host.preview_edit_state(pane), Some((true, true)));
+        // ローカルのファイルは従来どおり（保存時整形が OFF なら同期の腕）
+        host.preview_remotes.clear();
+        assert!(prepare_offload(&mut host, &save).is_none());
+        assert!(prepare_offload(&mut host, &run).is_none());
+        // 未保存の SSH 先のプレビューが無い実行は同期の腕（保存が要らない）
+        host.preview_remotes.insert(
+            pane.as_u64(),
+            tako_core::remote_fs::RemoteRef::new("fakehost3026", "/home/testuser/hello.sh"),
+        );
+        host.preview_edits.get_mut(&pane.as_u64()).unwrap().1 = false;
+        assert!(prepare_offload(&mut host, &run).is_none());
+        host.preview_edits.get_mut(&pane.as_u64()).unwrap().1 = true;
+        // 引数の誤りは同期の腕が今と同じ形で断る
+        let missing = Request::PreviewSave {
+            pane: Some(999_999),
+            force: false,
+        };
+        assert!(prepare_offload(&mut host, &missing).is_none());
+
+        std::env::set_var(REMOTE_SAVE_OFFLOAD_LEGACY_ENV, "1");
+        assert!(remote_save_offload_legacy());
+        assert!(
+            prepare_offload(&mut host, &save).is_none(),
+            "A/B なのに段へ回した"
+        );
+        assert!(prepare_offload(&mut host, &run).is_none());
+    }
+
+    /// #3026: 段の応答（save / overwrite / 失敗 / 競合）は同期の腕（修正前の形）と JSON で一致し、押し出すのは
+    /// 保存した本文。押し出しの最中は書き戻しの状態が「押し出し中」になっている
+    #[test]
+    fn issue3026_段の応答は同期の腕と一致する() {
+        use tako_core::remote_fs::RemoteErrorKind;
+        let cases = [
+            (false, issue3026_ok()),
+            (true, issue3026_ok()),
+            (false, issue3026_err(RemoteErrorKind::NoResponse)),
+            (false, issue3026_err(RemoteErrorKind::Conflict)),
+            (true, issue3026_err(RemoteErrorKind::PermissionDenied)),
+        ];
+        for (force, result) in cases {
+            let request = |pane: PaneId| Request::PreviewSave {
+                pane: Some(pane.as_u64()),
+                force,
+            };
+            let (mut synced, sync_pane, _sync_dir) = issue3026_host("sync");
+            synced.remote_push_canned = Some(result.clone());
+            let want = dispatch(&mut synced, request(sync_pane), PaneOrigin::Mcp);
+
+            let (mut staged, pane, _dir) = issue3026_host("staged");
+            let (got, bodies, states) =
+                issue3026_staged(&mut staged, request(pane), result.clone(), |_, _| {});
+            let label = format!("force={force} result={:?}", result.as_ref().map(|_| ()));
+            // ペイン ID は全体の連番（host ごとに違う）なので伏せて突き合わせる
+            let norm = |reply: Result<Value, DispatchError>| match reply {
+                Ok(mut v) => {
+                    v["pane"] = Value::Null;
+                    format!("Ok({v})")
+                }
+                Err(e) => format!("Err({e:?})"),
+            };
+            assert_eq!(norm(got), norm(want), "{label}: 段の応答が同期の腕と違う");
+            assert_eq!(
+                bodies,
+                vec![b"# tako:run: echo edited-3026\n".to_vec()],
+                "{label}"
+            );
+            assert_eq!(states.len(), 1);
+            assert_eq!(states[0].as_ref().unwrap()["state"], "uploading", "{label}");
+            assert_eq!(
+                staged.preview_remote_state(pane),
+                synced.preview_remote_state(sync_pane),
+                "{label}: 書き戻しの状態が同期の腕と違う"
+            );
+            assert_eq!(
+                staged.preview_edit_state(pane),
+                synced.preview_edit_state(sync_pane),
+                "{label}"
+            );
+        }
+    }
+
+    /// #3026: 押し出しの最中にプレビューが閉じられても panic せず、理由つきで返す
+    /// （書けていれば `pane_closed` の注記つきで保存済み・書けなければ閉じられた理由と押し出しの失敗）
+    #[test]
+    fn issue3026_押し出しの最中に閉じられたら理由つきで返す() {
+        use tako_core::remote_fs::RemoteErrorKind;
+        let close = |host: &mut MockHost, pane: PaneId| {
+            host.previews.remove(&pane.as_u64());
+            host.preview_edits.remove(&pane.as_u64());
+        };
+        let (mut host, pane, _dir) = issue3026_host("closed-ok");
+        let save = Request::PreviewSave {
+            pane: Some(pane.as_u64()),
+            force: false,
+        };
+        let (got, _, _) = issue3026_staged(&mut host, save.clone(), issue3026_ok(), close);
+        let v = got.expect("書けたので保存済みで返る");
+        assert_eq!(v["saved"], true, "{v}");
+        assert_eq!(v["pane_closed"], true, "{v}");
+        assert_eq!(v["pane"], pane.as_u64(), "{v}");
+        assert_eq!(v["remote"]["state"], "saved", "{v}");
+        assert_eq!(v["remote"]["bytes"], 30, "{v}");
+        assert!(
+            v["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("fakehost3026:/home/testuser/hello.sh")),
+            "{v}"
+        );
+
+        let (mut host, pane, _dir) = issue3026_host("closed-err");
+        let save = Request::PreviewSave {
+            pane: Some(pane.as_u64()),
+            force: false,
+        };
+        let (got, _, _) = issue3026_staged(
+            &mut host,
+            save,
+            issue3026_err(RemoteErrorKind::NoResponse),
+            close,
+        );
+        let e = got.expect_err("書けなかったので断る");
+        let text = e.to_string();
+        assert!(
+            text.contains("fakehost3026:/home/testuser/hello.sh"),
+            "{text}"
+        );
+        assert!(text.contains("detail-3026"), "{text}");
+        assert!(
+            text.contains(
+                &Reason::PreviewClosedDuringSave {
+                    pane: pane.as_u64(),
+                    label: "fakehost3026:/home/testuser/hello.sh".into(),
+                    error: String::new(),
+                }
+                .to_string()
+            ),
+            "{text}"
+        );
+        // 閉じたペインの状態は作り直さない（着地は反映せずに抜ける）
+        assert_eq!(
+            host.preview_remote_state(pane).unwrap()["state"],
+            "uploading"
+        );
+    }
+
+    /// #3026: 実行の前の保存も段を通す。押し出してから走らせ、`saved_panes` は同期の腕と同じ。
+    /// 押し出しに失敗したら走らせない（古い内容を走らせない = #1662）
+    #[test]
+    fn issue3026_実行の前の保存も段を通して走らせる() {
+        use tako_core::remote_fs::RemoteErrorKind;
+        let (mut synced, sync_pane, _sync_dir) = issue3026_host("run-sync");
+        synced.remote_push_canned = Some(issue3026_ok());
+        let sync_file = issue3026_file(&synced, sync_pane);
+        let want = dispatch(
+            &mut synced,
+            issue3026_run(&sync_file, sync_pane),
+            PaneOrigin::Mcp,
+        )
+        .expect("同期の腕で走る");
+
+        let (mut host, pane, _dir) = issue3026_host("run");
+        let file = issue3026_file(&host, pane);
+        let panes_before = host.ws.all_pane_ids().len();
+        let (got, bodies, _) = issue3026_staged(
+            &mut host,
+            issue3026_run(&file, pane),
+            issue3026_ok(),
+            |_, _| {},
+        );
+        let v = got.expect("押し出してから走る");
+        assert_eq!(v["saved_panes"], json!([pane.as_u64()]), "{v}");
+        assert_eq!(want["saved_panes"], json!([sync_pane.as_u64()]), "{want}");
+        assert_eq!(v["command"], want["command"]);
+        assert_eq!(bodies, vec![b"# tako:run: echo edited-3026\n".to_vec()]);
+        assert_eq!(
+            host.ws.all_pane_ids().len(),
+            panes_before + 1,
+            "実行ペインが無い"
+        );
+        assert_eq!(host.preview_edit_state(pane), Some((true, false)));
+
+        let (mut host, pane, _dir) = issue3026_host("run-err");
+        let file = issue3026_file(&host, pane);
+        let panes_before = host.ws.all_pane_ids().len();
+        let (got, _, _) = issue3026_staged(
+            &mut host,
+            issue3026_run(&file, pane),
+            issue3026_err(RemoteErrorKind::NoResponse),
+            |_, _| {},
+        );
+        let text = got.expect_err("押し出せなかったので走らせない").to_string();
+        assert!(text.contains("detail-3026"), "{text}");
+        assert!(
+            text.contains(&format!("pane {}", pane.as_u64())),
+            "実行前の保存の断り（#1662 と同じ形）でない: {text}"
+        );
+        assert_eq!(
+            host.ws.all_pane_ids().len(),
+            panes_before,
+            "走らせてしまった"
+        );
+    }
+
+    /// #3026: 押し出しの最中に編集が続く実行は、巡の上限で走らせずに理由を返す（UI スレッドで待たない）
+    #[test]
+    fn issue3026_実行の前の保存は巡の上限で打ち切る() {
+        let (mut host, pane, _dir) = issue3026_host("rounds");
+        let file = issue3026_file(&host, pane);
+        let panes_before = host.ws.all_pane_ids().len();
+        let (got, bodies, _) = issue3026_staged(
+            &mut host,
+            issue3026_run(&file, pane),
+            issue3026_ok(),
+            |host, pane| {
+                host.apply_preview_text(pane, "# tako:run: echo again-3026\n".into())
+                    .unwrap();
+            },
+        );
+        let e = got.expect_err("編集が続くので打ち切る");
+        assert_eq!(
+            e.to_string(),
+            Reason::SaveBeforeRunRounds {
+                pane: pane.as_u64(),
+                rounds: MAX_RUN_SAVE_ROUNDS,
+            }
+            .operation()
+            .to_string()
+        );
+        assert_eq!(bodies.len(), usize::from(MAX_RUN_SAVE_ROUNDS));
+        assert_eq!(
+            host.ws.all_pane_ids().len(),
+            panes_before,
+            "走らせてしまった"
+        );
     }
 }
 

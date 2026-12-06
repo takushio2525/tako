@@ -264,7 +264,8 @@ fn リモートの競合はローカルと同じ口で記録する() {
         "conflict.remote",
         "応答の `conflict` にリモートの印が無い（CLI / MCP が抜け方を選べない）",
     );
-    dispatch.require("preview_save").must_contain(
+    // #3026: 断りの組み立ては同期の保存と背景の段の着地の 1 実装（`preview_save_reply`）へ切り出した
+    dispatch.require("preview_save_reply").must_contain(
         "!conflict.remote",
         "リモートの競合にローカルの抜け方（読み直し・差分 = 写しが相手）を添えている",
     );

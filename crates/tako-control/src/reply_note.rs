@@ -70,6 +70,9 @@ pub enum ReplyNote {
     // ---- プレビュー・編集・ファイルツリー ----
     /// `git 管理外のファイル`（変更履歴を開いたファイルがリポジトリの外）
     ChangelogUntracked,
+    /// `保存の途中でプレビュー（ペイン <pane>）が閉じられた。<label> への書き戻しは済んでいる`（#3026。
+    /// SSH 先のプレビューの押し出しの最中にペインが閉じられた・別のファイルへ差し替わった）
+    PreviewClosedDuringSave { pane: u64, label: String },
     /// `<path>（ディスク）`（ディスクとの差分の見出し）
     DiskDiffDisk(String),
     /// `<path>（編集中）`（ディスクとの差分の見出し）
@@ -1130,6 +1133,12 @@ impl ReplyNote {
         match (self, lang) {
             (Self::ChangelogUntracked, Ja) => "git 管理外のファイル".into(),
             (Self::ChangelogUntracked, En) => "the file is not tracked by git".into(),
+            (Self::PreviewClosedDuringSave { pane, label }, Ja) => format!(
+                "保存の途中でプレビュー（ペイン {pane}）が閉じられた。{label} への書き戻しは済んでいる"
+            ),
+            (Self::PreviewClosedDuringSave { pane, label }, En) => format!(
+                "the preview (pane {pane}) was closed while saving. Writing back to {label} finished"
+            ),
             (Self::DiskDiffDisk(path), Ja) => format!("{path}（ディスク）"),
             (Self::DiskDiffDisk(path), En) => format!("{path} (on disk)"),
             (Self::DiskDiffEditing(path), Ja) => format!("{path}（編集中）"),

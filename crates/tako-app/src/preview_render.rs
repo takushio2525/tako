@@ -5610,11 +5610,12 @@ impl TakoApp {
     ) {
         // 未保存の編集は dispatch `Run` が走らせる前に保存する（#1662。`tako run` /
         // MCP `tako_run` と同じ 1 実装。保存できなければ Err で返り、下の通知欄に出る）
-
-        let result = tako_control::dispatch(
-            self,
+        // #3026: SSH 先のプレビューの未保存の編集は、押し出し（ssh / sftp）を UI スレッドで待たない段を通す
+        // （IPC の受け口と同じ `dispatch_off_ui`。ローカルのファイルは準備が `None` = 従来どおりその場で dispatch する）
+        let path_text = path.to_string_lossy().to_string();
+        self.dispatch_off_ui(
             tako_control::protocol::Request::Run {
-                path: path.to_string_lossy().to_string(),
+                path: path_text.clone(),
                 pane: Some(pane_id.as_u64()),
                 tab: None,
                 profile: None,
@@ -5628,7 +5629,20 @@ impl TakoApp {
                 new_pane: None,
             },
             PaneOrigin::User,
+            cx,
+            move |this, result, cx| this.finish_run_preview_file(pane_id, &path_text, result, cx),
         );
+    }
+
+    /// 再生ボタンの `Run` の後始末（#3026 で `run_preview_file` から切り出した。中身は前と同じ）。
+    /// 段を通った回は着地の後処理（`after_dispatch`）がペインを立て終えているので、ここの 2 つの列は空
+    fn finish_run_preview_file(
+        &mut self,
+        pane_id: PaneId,
+        path: &str,
+        result: Result<serde_json::Value, tako_control::DispatchError>,
+        cx: &mut gpui::Context<Self>,
+    ) {
         match result {
             Ok(_) => {
                 for (pane, options) in std::mem::take(&mut self.pending_attach) {
@@ -5639,7 +5653,7 @@ impl TakoApp {
                             crate::sidebar::NoticeArea::Preview,
                             crate::sidebar::NoticeArm::Issue1422,
                             crate::ui_text::preview::op_run_file(),
-                            Some(&path.to_string_lossy()),
+                            Some(path),
                             &e.to_string(),
                         );
                         self.remove_pane(pane, cx);
