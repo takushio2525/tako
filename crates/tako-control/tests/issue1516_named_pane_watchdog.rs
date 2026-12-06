@@ -276,10 +276,11 @@ fn scan_dispatch(dispatch: &str) -> Vec<Offender> {
         }
     }
 
-    match fn_window(dispatch, "fn dispatch_orchestrator_self(") {
+    // #3017: 応答（`role` と名指しの理由）は組む段 `SelfSeed::finish` が組む
+    match fn_window(dispatch, "impl SelfSeed {") {
         None => push(
             0,
-            "`dispatch_orchestrator_self` が無い（走査が空振り）".into(),
+            "`impl SelfSeed`（self の応答を組む段）が無い（走査が空振り）".into(),
         ),
         Some((at, window)) => {
             let code = code_only(&window);
@@ -343,7 +344,7 @@ fn 走査が空振りしていない() {
         (PROTOCOL, &protocol, "pub fn orchestrator_self_with("),
         (DISPATCH, &dispatch, "fn named_pane("),
         (DISPATCH, &dispatch, "fn resolve_caller_pane("),
-        (DISPATCH, &dispatch, "fn dispatch_orchestrator_self("),
+        (DISPATCH, &dispatch, "impl SelfSeed {"),
     ] {
         let (at, window) = fn_window(src, needle)
             .unwrap_or_else(|| panic!("{rel} に `{needle}` の窓が無い（走査が空振り）"));
@@ -392,7 +393,7 @@ fn 逆戻りを名指しできる() {
     // 注入 5: 応答の `role` が呼び出し元の名乗りだけを見る
     let dispatch_role = replace_in_fn(
         &dispatch,
-        "fn dispatch_orchestrator_self(",
+        "impl SelfSeed {",
         "\"role\": caller_role.or(pane_role.as_deref()),",
         "\"role\": caller_role,",
     );

@@ -26,12 +26,53 @@
 //!    は全部を持ち、起動を積まない（`launch_agent_gated(` は `fn spawn_launch(` だけ）。`run_staged` は記録を済ませてから
 //!    `OffloadContinuation::SpawnLaunch(` を返す = **起動を積むのは記録の後**（送達フローが到達を書くレジストリの
 //!    エントリが先に在る = #790）。同期の腕 `fn dispatch_orchestrator_spawn(` も配置 → 記録 → 積み込みの順に通す
+//! 5. **self（#3017）**: 本番の perf.log（12/05 の約 9.3 時間）で `dispatch:OrchestratorSelf` が 866 回・中央値 67ms・
+//!    最大 646ms メインスレッドを専有し、その記録が perf.log の 95% を占めていた（#2646 の対象外だった）。
+//!    門は `fn self_offload_legacy(`（`"TAKO_3017_LEGACY"` の綴りは定数の 1 か所）。`prepare_offload` の先取りの腕は
+//!    要るものの無い要求を `self_prepare_unprobed(` へ渡し、そこは門の内側で写す段 `self_seed(` を通して
+//!    `OffloadJob::OrchestratorSelf(` を作る。着地 `fn land_probed(` も門の内側で `self_seed(` →
+//!    `OffloadLanding::Again(`（UI で組まない）。写す段
+//!    `fn self_seed(` と同期の腕 `fn dispatch_orchestrator_self(` はファイルを読まず画面を採らない（[`SELF_READERS`]）。
+//!    読みは組む段 `impl SelfSeed {`（host に触らない）に全部あり、`run_reply` は同じ `.finish()` で答える。
+//!    並ぶ self が旧形式の運用メモを同時に移さないよう、`handoff_store::ensure_migrated` は錠の内側で読む
 
 use std::path::{Path, PathBuf};
 
 const DISPATCH: &str = "crates/tako-control/src/dispatch.rs";
+const HANDOFF_STORE: &str = "crates/tako-control/src/orchestrator/handoff_store.rs";
 /// A/B の門の env の綴りを持つ唯一の行
 const GATE_CONST: &str = "pub const ORCHESTRATOR_OFFLOAD_LEGACY_ENV: &str = \"TAKO_2646_LEGACY\";";
+/// #3017 の A/B の門の env の綴りを持つ唯一の行
+const SELF_GATE_CONST: &str = "pub const SELF_OFFLOAD_LEGACY_ENV: &str = \"TAKO_3017_LEGACY\";";
+
+/// self の写す段（UI スレッド）と同期の腕が呼んではいけない読み（#3017）。workers.yaml・transcript・
+/// プロファイルの YAML・引き継ぎファイル・画面の採取は組む段（`impl SelfSeed {`）だけが行う
+const SELF_READERS: [&str; 15] = [
+    "WorkerRegistry",
+    "worker_projects_among(",
+    "worker_projects_in_tab(",
+    "claude_ctx::resolve(",
+    "transcript::",
+    "load_for_display(",
+    "ensure_migrated(",
+    "read_handoff(",
+    "read_project_handoff(",
+    "handoff_path(",
+    "visible_lines(",
+    "lines_and_input(",
+    "std::fs::",
+    ".is_file()",
+    "memo_warning(",
+];
+/// 組む段が持っていなければならない読み（ここへ寄せた = 寄せ先の縛り）
+const SELF_FINISH_READS: [&str; 6] = [
+    "worker_projects_among(",
+    "claude_ctx::resolve(",
+    "load_for_display(",
+    "ensure_migrated(",
+    "read_handoff(",
+    "visible_lines",
+];
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -53,6 +94,12 @@ fn dispatch_code() -> String {
     let src = std::fs::read_to_string(repo_root().join(DISPATCH))
         .unwrap_or_else(|e| panic!("{DISPATCH} を読めない: {e}"));
     code_of(&src, DISPATCH)
+}
+
+fn handoff_store_code() -> String {
+    let src = std::fs::read_to_string(repo_root().join(HANDOFF_STORE))
+        .unwrap_or_else(|e| panic!("{HANDOFF_STORE} を読めない: {e}"));
+    code_of(&src, HANDOFF_STORE)
 }
 
 /// バイト位置の行番号（1 始まり）
@@ -347,6 +394,191 @@ fn scan(d: &str) -> Vec<String> {
     out
 }
 
+/// 5. self（#3017）。`d` = dispatch.rs、`h` = handoff_store.rs（どちらも本番コードだけの眺め）
+fn scan_3017(d: &str, h: &str) -> Vec<String> {
+    let mut out = Vec::new();
+
+    // 門は 1 か所
+    if let Some((start, body)) = body_of(d, "pub fn self_offload_legacy(", &mut out) {
+        if !body.contains("SELF_OFFLOAD_LEGACY_ENV") {
+            out.push(format!(
+                "{DISPATCH}:{} `self_offload_legacy` が門の env（`SELF_OFFLOAD_LEGACY_ENV`）を読んでいない（#3017）",
+                line_at(d, start)
+            ));
+        }
+    }
+    let constant = d.find(SELF_GATE_CONST);
+    if constant.is_none() {
+        out.push(format!(
+            "{DISPATCH}:1 `TAKO_3017_LEGACY` の定数（`{SELF_GATE_CONST}`）が無い（A/B の門。#3017）"
+        ));
+    }
+    for at in all_at(d, "\"TAKO_3017_LEGACY\"") {
+        if constant.is_some_and(|c| (c..c + SELF_GATE_CONST.len()).contains(&at)) {
+            continue;
+        }
+        out.push(format!(
+            "{DISPATCH}:{} `TAKO_3017_LEGACY` を門の外で綴っている。A/B の門は `self_offload_legacy()` の 1 か所（#3017）",
+            line_at(d, at)
+        ));
+    }
+
+    // 準備: 先取りの要らない self（MCP は caller_pid を載せない・名指し・器の無いペイン）も段へ載せる。
+    // 先取りの腕（`probe_needs` の呼び出しは 1 か所 = #1984 の番犬が読む）が要るものの無いときに寄せる
+    if let Some((start, body)) = body_of(d, "pub fn prepare_offload(", &mut out) {
+        if !body.contains("return self_prepare_unprobed(host, request);") {
+            out.push(format!(
+                "{DISPATCH}:{} `prepare_offload` の先取りの腕が、要るものの無い要求を `self_prepare_unprobed` へ渡していない。\
+                 先取りの要らない self（caller_pid の無い MCP・名指し・器の無いペイン）が同期の腕で workers.yaml・transcript を\
+                 UI スレッドで読む（#3017）",
+                line_at(d, start)
+            ));
+        }
+    }
+    if let Some((start, body)) = body_of(d, "fn self_prepare_unprobed(", &mut out) {
+        let line = line_at(d, start);
+        let gate = body.find("self_offload_legacy()");
+        let seed = body.find("self_seed(");
+        if gate.zip(seed).is_none_or(|(g, p)| g >= p) {
+            out.push(format!(
+                "{DISPATCH}:{line} `self_prepare_unprobed` が門（`self_offload_legacy()`）の内側で写す段（`self_seed(`）を\
+                 通していない（#3017）"
+            ));
+        }
+        if !body.contains("OffloadJob::OrchestratorSelf(") {
+            out.push(format!(
+                "{DISPATCH}:{line} `self_prepare_unprobed` が組む段（`OffloadJob::OrchestratorSelf(`）を background へ\
+                 出していない（#3017）"
+            ));
+        }
+    }
+
+    // 着地: 先取りの要る self は写す段だけを UI で行い、組む段を background へ戻す
+    if let Some((start, body)) = body_of(d, "fn land_probed(", &mut out) {
+        let line = line_at(d, start);
+        let gate = body.find("self_offload_legacy()");
+        let seed = body.find("self_seed(");
+        match gate.zip(seed) {
+            Some((g, p)) if g < p => {
+                let tail = &body[p..];
+                let stop = tail.find("spawn_params_of(").unwrap_or(tail.len());
+                let block = &tail[..stop];
+                if !block.contains("OffloadLanding::Again(")
+                    || !block.contains("OffloadJob::OrchestratorSelf(")
+                    || block.contains("finish_offload(")
+                    || block.contains("dispatch(")
+                {
+                    out.push(format!(
+                        "{}:{} `land_probed` の self が写す段の後に組む段を `OffloadLanding::Again(` + \
+                         `OffloadJob::OrchestratorSelf(` で background へ戻していない（UI スレッドで読んで組む。#3017）",
+                        DISPATCH,
+                        line_at(d, start + p)
+                    ));
+                }
+            }
+            _ => out.push(format!(
+                "{DISPATCH}:{line} `land_probed` が門（`self_offload_legacy()`）の内側で self の写す段（`self_seed(`）を\
+                 通していない。先取りの着地で workers.yaml・transcript を UI スレッドで読む（#3017）"
+            )),
+        }
+    }
+
+    // 写す段と同期の腕は読まない（同期の腕は写す段 → 組む段の 1 実装）
+    for sig in ["fn self_seed(", "fn dispatch_orchestrator_self("] {
+        if let Some((start, body)) = body_of(d, sig, &mut out) {
+            for needle in SELF_READERS {
+                for at in all_at(body, needle) {
+                    out.push(format!(
+                        "{DISPATCH}:{} `{sig}` が `{needle}` を呼んでいる。self の写す段（UI スレッド）と同期の腕は\
+                         読まない（workers.yaml・transcript・プロファイル・引き継ぎファイル・画面は組む段 `SelfSeed::finish`。#3017）",
+                        line_at(d, start + at)
+                    ));
+                }
+            }
+        }
+    }
+    if let Some((start, body)) = body_of(d, "fn dispatch_orchestrator_self(", &mut out) {
+        if !body.contains("self_seed(") || !body.contains("SelfSeed::finish") {
+            out.push(format!(
+                "{DISPATCH}:{} 同期の腕（`dispatch_orchestrator_self`）が写す段（`self_seed(`）→ 組む段（`SelfSeed::finish`）を\
+                 通していない（段を書き分けると A/B と既定で中身が変わる。#3017）",
+                line_at(d, start)
+            ));
+        }
+    }
+    if let Some((start, body)) = body_of(d, "impl SelfSeed {", &mut out) {
+        for needle in SELF_FINISH_READS {
+            if !body.contains(needle) {
+                out.push(format!(
+                    "{DISPATCH}:{} 組む段（`SelfSeed::finish`）に `{needle}` が無い（読みの寄せ先。#3017）",
+                    line_at(d, start)
+                ));
+            }
+        }
+        for needle in ["host.", "host:"] {
+            for at in all_at(body, needle) {
+                out.push(format!(
+                    "{DISPATCH}:{} 組む段（`SelfSeed::finish`）が `{needle}` を使っている。この段は background で走る\
+                     （host に触る材料は写す段 `self_seed` で写す。#3017）",
+                    line_at(d, start + at)
+                ));
+            }
+        }
+    }
+    if let Some((start, body)) = body_of(d, "fn tab_pane_ids(", &mut out) {
+        for at in all_at(body, "WorkerRegistry") {
+            out.push(format!(
+                "{DISPATCH}:{} 写す段の `tab_pane_ids` がレジストリを読んでいる（読みは `worker_projects_among`。#3017）",
+                line_at(d, start + at)
+            ));
+        }
+    }
+    if let Some((start, body)) = body_of(d, "fn run_reply(self)", &mut out) {
+        match arm_of(body, "OffloadJob::OrchestratorSelf(", "OffloadJob::") {
+            Some((_, arm)) if arm.contains(".finish()") => {}
+            Some((at, _)) => out.push(format!(
+                "{DISPATCH}:{} `OffloadJob::OrchestratorSelf` が同期の腕と同じ組む段（`.finish()`）で答えていない（#3017）",
+                line_at(d, start + at)
+            )),
+            None => out.push(format!(
+                "{DISPATCH}:{} `run_reply` が `OffloadJob::OrchestratorSelf(` を答えていない（background から応答する。#3017）",
+                line_at(d, start)
+            )),
+        }
+    }
+
+    // 並ぶ self の移行は 1 本ずつ（読みから書き終わりまで錠の内側）
+    match span(h, "pub fn ensure_migrated(") {
+        None => out.push(format!(
+            "{HANDOFF_STORE}:1 `pub fn ensure_migrated(` が無い（走査の空振り。#3017）"
+        )),
+        Some((start, end)) => {
+            let body = &h[start..end];
+            let lock = body.find(".lock()");
+            let read = body.find("read_non_empty(");
+            if lock.zip(read).is_none_or(|(l, r)| l >= r) {
+                out.push(format!(
+                    "{HANDOFF_STORE}:{} `ensure_migrated` が運用メモを錠（`.lock()`）の外で読んでいる。background で並ぶ self が\
+                     同じ断片をプロジェクトの引き継ぎへ二重に追記する（#3017）",
+                    line_at(h, start)
+                ));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn issue3017_selfはメインスレッドで読まない() {
+    let found = scan_3017(&dispatch_code(), &handoff_store_code());
+    assert!(
+        found.is_empty(),
+        "#3017 の配線が欠けている（{} 件）:\n{}",
+        found.len(),
+        found.join("\n")
+    );
+}
+
 #[test]
 fn issue2646_orchestrator系はメインスレッドで待たない() {
     let found = scan(&dispatch_code());
@@ -374,9 +606,20 @@ fn issue2646_走査が空振りしていない() {
         "fn worker_status_seed(",
         "impl WorkerStatusJob {",
         "fn into_ctx(self)",
+        "pub fn self_offload_legacy(",
+        "fn self_prepare_unprobed(",
+        "fn self_seed(",
+        "impl SelfSeed {",
+        "fn dispatch_orchestrator_self(",
+        "fn tab_pane_ids(",
+        "fn worker_projects_among(",
     ] {
         assert!(span(&d, sig).is_some(), "{DISPATCH} の `{sig}` が見えない");
     }
+    assert!(
+        span(&handoff_store_code(), "pub fn ensure_migrated(").is_some(),
+        "{HANDOFF_STORE} の `pub fn ensure_migrated(` が見えない"
+    );
     // 記録の段は本当に記録を持っている（6 つの呼び出しが本番コードに 1 回ずつ見える）
     for needle in [
         "sessions::record_spawn(",
@@ -580,5 +823,142 @@ fn issue2646_注入_門の外でab_envを綴ると名指す() {
         &scan(&d),
         &format!("{DISPATCH}:{line}"),
         "門の外で env を綴る",
+    );
+}
+
+// --- #3017 の注入（修正前の形へ戻すと file:line を名指して落ちる）---
+
+fn scan_3017_with(d: &str) -> Vec<String> {
+    scan_3017(d, &handoff_store_code())
+}
+
+#[test]
+fn issue3017_注入_準備でselfを同期の腕へ回すと名指す() {
+    let base = dispatch_code();
+    let (start, _) = span(&base, "pub fn prepare_offload(").unwrap();
+    let d = inject(
+        &base,
+        "                return self_prepare_unprobed(host, request);",
+        "                return None;",
+        "準備で self を同期の腕へ回す",
+    );
+    assert_named(
+        &scan_3017_with(&d),
+        &format!("{DISPATCH}:{}", line_at(&base, start)),
+        "準備で self を同期の腕へ回す",
+    );
+}
+
+#[test]
+fn issue3017_注入_準備の門を外すと名指す() {
+    let d = inject(
+        &dispatch_code(),
+        "    if self_offload_legacy() {\n        return None;\n    }\n",
+        "",
+        "準備の門を外す",
+    );
+    let line = line_of(&d, "fn self_prepare_unprobed(");
+    assert_named(
+        &scan_3017_with(&d),
+        &format!("{DISPATCH}:{line}"),
+        "準備の門を外す",
+    );
+}
+
+#[test]
+fn issue3017_注入_着地をuiスレッドのdispatchへ戻すと名指す() {
+    let d = inject(
+        &dispatch_code(),
+        "                Ok(seed) => {\n                    OffloadLanding::Again(Box::new(OffloadJob::OrchestratorSelf(Box::new(seed))))\n                }",
+        "                Ok(_seed) => OffloadLanding::Done(finish_offload(host, todo!(), origin)),",
+        "着地を UI の dispatch へ戻す",
+    );
+    let (start, _) = span(&d, "fn land_probed(").unwrap();
+    let line = line_at(&d, start + d[start..].find("self_seed(").unwrap());
+    assert_named(
+        &scan_3017_with(&d),
+        &format!("{DISPATCH}:{line}"),
+        "着地を UI の dispatch へ戻す",
+    );
+}
+
+#[test]
+fn issue3017_注入_写す段でレジストリを読むと名指す() {
+    let d = inject(
+        &dispatch_code(),
+        "        tab_panes: tab_pane_ids(host, tab_id),",
+        "        tab_panes: { let _ = worker_projects_in_tab(host, tab_id); tab_pane_ids(host, tab_id) },",
+        "写す段でレジストリを読む",
+    );
+    let line = line_of(&d, "let _ = worker_projects_in_tab(host, tab_id);");
+    assert_named(
+        &scan_3017_with(&d),
+        &format!("{DISPATCH}:{line}"),
+        "写す段でレジストリを読む",
+    );
+}
+
+#[test]
+fn issue3017_注入_写す段で画面を採ると名指す() {
+    let d = inject(
+        &dispatch_code(),
+        "        screen: host.session(pane_id).map(|session| session.access()),",
+        "        screen: host.session(pane_id).map(|session| { let _ = session.visible_lines(); session.access() }),",
+        "写す段で画面を採る",
+    );
+    let line = line_of(&d, "let _ = session.visible_lines();");
+    assert_named(
+        &scan_3017_with(&d),
+        &format!("{DISPATCH}:{line}"),
+        "写す段で画面を採る",
+    );
+}
+
+#[test]
+fn issue3017_注入_同期の腕でtranscriptを読むと名指す() {
+    let d = inject(
+        &dispatch_code(),
+        "    self_seed(host, pane, caller_role, caller_pid).and_then(SelfSeed::finish)",
+        "    let _ = crate::transcript::last_context_usage(\"x\");\n    self_seed(host, pane, caller_role, caller_pid).and_then(SelfSeed::finish)",
+        "同期の腕で transcript を読む",
+    );
+    let line = line_of(&d, "let _ = crate::transcript::last_context_usage(");
+    assert_named(
+        &scan_3017_with(&d),
+        &format!("{DISPATCH}:{line}"),
+        "同期の腕で transcript を読む",
+    );
+}
+
+#[test]
+fn issue3017_注入_門の外でab_envを綴ると名指す() {
+    let d = inject(
+        &dispatch_code(),
+        "fn land_probed(\n",
+        "fn injected_self_gate() -> bool { std::env::var(\"TAKO_3017_LEGACY\").is_ok() }\n\nfn land_probed(\n",
+        "門の外で env を綴る",
+    );
+    let line = line_of(&d, "fn injected_self_gate()");
+    assert_named(
+        &scan_3017_with(&d),
+        &format!("{DISPATCH}:{line}"),
+        "門の外で env を綴る",
+    );
+}
+
+#[test]
+fn issue3017_注入_移行の錠を外すと名指す() {
+    let h = handoff_store_code();
+    let injected = inject(
+        &h,
+        "    let _serial = MIGRATE_SERIAL\n        .lock()\n        .unwrap_or_else(std::sync::PoisonError::into_inner);\n",
+        "",
+        "移行の錠を外す",
+    );
+    let line = line_of(&injected, "pub fn ensure_migrated(");
+    assert_named(
+        &scan_3017(&dispatch_code(), &injected),
+        &format!("{HANDOFF_STORE}:{line}"),
+        "移行の錠を外す",
     );
 }

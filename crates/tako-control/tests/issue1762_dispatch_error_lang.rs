@@ -8617,11 +8617,8 @@ const PROFILE_REASON_USER_SCOPES: &[(&str, &str, &str)] = &[
         DISPATCH_SRC,
         "fn dispatch_orchestrator_adopt(",
     ),
-    (
-        DISPATCH_PATH,
-        DISPATCH_SRC,
-        "fn dispatch_orchestrator_self(",
-    ),
+    // #3017: self の応答の `warnings` は組む段 `SelfSeed::finish` が組む
+    (DISPATCH_PATH, DISPATCH_SRC, "impl SelfSeed {"),
     (
         DISPATCH_PATH,
         DISPATCH_SRC,
@@ -21835,7 +21832,7 @@ fn 注記を移したdispatchの関数に日本語の固定文が無く旧文も
 
 /// 型で返す注記を応答の文にする口（path, ソース, 頭）。ここで `text_in(Lang::Ja)` に固定すると
 /// 表示言語を無視して日本語の文が応答へ載る（persist.log / stderr の行は日本語のままでよいので外す）。
-/// `self` と引き継ぎ（`dispatch_orchestrator_self` / `dispatch_orchestrator_handoff`）は
+/// `self` と引き継ぎ（`SelfSeed::finish` / `dispatch_orchestrator_handoff`）は
 /// `PROFILE_REASON_USER_SCOPES` が同じ走査で見る
 const NOTE_LANG_FIXED_SCOPES: &[(&str, &str, &str)] = &[
     (
