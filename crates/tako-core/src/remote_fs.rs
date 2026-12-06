@@ -2396,14 +2396,14 @@ struct PushLane {
     done_early: std::collections::BTreeSet<u64>,
 }
 
-fn push_lanes() -> &'static (
+/// 札の行列の置き場（ファイルごとの行列と、番が進んだことを知らせる合図）
+type PushLanes = (
     Mutex<std::collections::HashMap<(String, String), PushLane>>,
     std::sync::Condvar,
-) {
-    static LANES: std::sync::OnceLock<(
-        Mutex<std::collections::HashMap<(String, String), PushLane>>,
-        std::sync::Condvar,
-    )> = std::sync::OnceLock::new();
+);
+
+fn push_lanes() -> &'static PushLanes {
+    static LANES: std::sync::OnceLock<PushLanes> = std::sync::OnceLock::new();
     LANES.get_or_init(Default::default)
 }
 
