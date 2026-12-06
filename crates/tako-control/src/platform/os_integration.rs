@@ -1491,16 +1491,15 @@ mod tests {
         const LAUNCHES: usize = 3;
 
         /// 偽の `open` / `osascript`: 自分の pid を隣のファイルへ 1 行足してすぐ終わる
-        /// （引数は読まない）。戻り値は (偽物, pid の記録)
+        /// （引数は読まない）。戻り値は (偽物, pid の記録)。書く・実行権・空打ち（#2222 = 初回の exec の
+        /// 検査を待ちの外で済ませる。空打ちは本文の前で抜けるので pid の記録には残らない）は 1 実装を通す
         fn fake_launcher(dir: &Path) -> (PathBuf, PathBuf) {
             let script = dir.join("fake-launcher");
             let pids = dir.join("fake-launcher.pids");
-            std::fs::write(
+            tako_core::fake_exec::write_script(
                 &script,
-                format!("#!/bin/sh\necho $$ >> '{}'\n", pids.display()),
-            )
-            .expect("偽物を書ける");
-            tako_core::platform::fs_meta::make_executable(&script).expect("偽物に実行ビット");
+                &format!("#!/bin/sh\necho $$ >> '{}'\n", pids.display()),
+            );
             (script, pids)
         }
 

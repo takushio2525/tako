@@ -35,17 +35,20 @@ fail() { FAIL=$((FAIL+1)); printf '  NG   %s\n' "$1"; }
 # 起動は必ずヘルパ経由（#1490）
 # shellcheck source=lib/isolated-gui.sh
 . "$REPO_ROOT/scripts/lib/isolated-gui.sh"
+# 偽物は作った時点で空打ちする（#2222。初回の exec の検査を待ちの外で済ませる）
+# shellcheck source=lib/fake-exec.sh
+. "$REPO_ROOT/scripts/lib/fake-exec.sh"
 isolated_gui_bins || exit 1
 trap 'stop_isolated_gui' EXIT
 
 # ペインのプロンプトに実ユーザー名・実ホスト名を出さない（#927）
 printf "PROMPT='tako %%1~ %%%% '\nRPROMPT=''\n" > "$TMP/zdot/.zshrc"
 
-# 偽の open: 自分の pid を 1 行足してすぐ終わる（引数は読まない）
+# 偽の open: 自分の pid を 1 行足してすぐ終わる（引数は読まない。空打ちは本文の前で抜ける = 記録に残らない）
 PIDS="$TMP/launched.pids"
 FAKE="$TMP/fake-open"
 printf '#!/bin/sh\necho $$ >> "%s"\n' "$PIDS" > "$FAKE"
-chmod +x "$FAKE"
+fake_exec_warm "$FAKE" || exit 1
 printf 'x\n' > "$TMP/target.txt"
 
 # GUI（$1）の子のうちゾンビの数
@@ -89,7 +92,7 @@ run_arm() {
         TAKO_DATA_DIR="$TMP/data-$arm" TAKO_DISCOVERY_DIR="$TMP/disc-$arm" \
         TAKO_SESSIONS_FILE="$TMP/sessions-$arm.yaml" TAKO_PANE_LOG_DIR="$TMP/panelogs-$arm" \
         TAKO_TMUX_SOCKET="tako-3048-$arm-$$" \
-        TAKO_3048_INJECT_LAUNCHER="$FAKE" TAKO_3048_LEGACY="$legacy" || return $?
+        TAKO_3048_INJECT_LAUNCHER="$FAKE" TAKO_3048_LEGACY="$legacy" || exit $?   # 面を用意できない = 4（未実測）で止まる
     if ! wait_isolated_gui "$TMP/run-$arm.log"; then
         fail "[${arm}] GUI へ繋がらない（ログ: $TMP/run-$arm.log）"
         stop_isolated_gui
@@ -132,7 +135,7 @@ run_arm() {
     stop_isolated_gui
 }
 
-# 起動できなければ止まる（面を用意できない = 終了コード 4 は「未実測」）
+# 腕の中で GUI へ繋がらなければ止まる（起動できないときは run_arm の中で exit 済み）
 run_arm new 0 || exit $?
 run_arm legacy 1 || exit $?
 
