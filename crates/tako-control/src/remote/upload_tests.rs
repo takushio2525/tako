@@ -306,7 +306,7 @@ impl UploadServer {
             .expect("ステータス行");
         let payload = resp.split("\r\n\r\n").nth(1).unwrap_or("");
         let value = serde_json::from_str(payload)
-            .unwrap_or_else(|e| panic!("本文が JSON ではない: {e}: {resp}"));
+            .unwrap_or_else(|_| panic!("本文が JSON ではない: {resp}"));
         (status, value)
     }
 }

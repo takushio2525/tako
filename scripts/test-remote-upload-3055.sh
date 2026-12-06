@@ -33,6 +33,7 @@ unset CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_SESSION_ID CLAUDECODE
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$REPO_ROOT/scripts/lib/queue.sh" # run_heavy = 重い処理を順番待ちへ（#1994）
+. "$REPO_ROOT/scripts/lib/fake-exec.sh" # fake_exec_warm = 作りたてのスタブに実行権を付けて空打ちする（#2222）
 ONLY="${ONLY:-}"
 BEFORE="${BEFORE:-}"
 PASS=0
@@ -112,7 +113,7 @@ case "${1:-}" in
   *) exit 1 ;;
 esac
 FAKE
-chmod +x "$FAKE_TS"
+fake_exec_warm "$FAKE_TS"
 
 # --- 隔離した環境 ---------------------------------------------------------------------------
 export HOME="$TMP/home"

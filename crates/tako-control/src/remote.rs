@@ -7775,10 +7775,10 @@ fn store_upload(
     let staged = tako_core::uploads::stage_bytes(cwd, file_name, data)
         .map_err(|refusal| upload_refusal(&upload_dir, refusal))?;
     // 書いた先が置き場の中か最後に確かめる（traversal の二重の守り。名前は検査済みなので届かない想定）
-    let canonical_dir = upload_dir
-        .canonicalize()
+    // 両辺とも境界 B26（`platform::path::canonicalize`）で解く = Windows の verbatim の有無で食い違わない
+    let canonical_dir = tako_core::platform::path::canonicalize(&upload_dir)
         .map_err(|e| (500, R::UploadPathResolve(e.to_string())))?;
-    if let Ok(canonical_target) = staged.path.canonicalize() {
+    if let Ok(canonical_target) = tako_core::platform::path::canonicalize(&staged.path) {
         if !canonical_target.starts_with(&canonical_dir) {
             let _ = std::fs::remove_file(&staged.path);
             return Err((400, R::UploadTraversal));
