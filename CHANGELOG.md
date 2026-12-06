@@ -10,6 +10,26 @@ change-type tag. Entries without a platform tag apply to every platform.
 
 ## [Unreleased]
 
+## [0.8.45] - 2026-12-07
+
+Nightly patch release (automated). Changes since v0.8.44:
+夜間パッチリリース（自動）。v0.8.44 以降の変更:
+
+- [修正] MCP の残骸の掃除・移行と tako logs list / show のディスクの走査・削除を UI スレッドから外す (#3029) (#3049)
+- [修正] MCP tako_remote_messages の会話ファイルの読みと全行の解析を UI スレッドから外す (#3032) (#3044)
+- [修正] インストーラーと言語サーバの取得を接続 + 無通信の上限で縛り、届き続ける取得を応答の頭から切らない (#3033) (#3043)
+- [修正] MCP と設定画面の orchestrator projects / profiles / accounts の YAML の読み書きを UI スレッドから外す (#3028) (#3041)
+- [修正] 器のペインへの tako scroll / MCP tako_scroll_pane を準備→問い合わせ→着地の段に分け、UI スレッドで tmux を待たない (#3027) (#3039)
+- [修正] SSH 先のプレビューの保存（MCP / CLI・実行の前の保存）で ssh / sftp を UI スレッドで待たない (#3026) (#3038)
+- [修正] agent の起動待ちと順番待ちの swap の判定を、使用の量ではなく直近の増加で止める (#3015) (#3021)
+- [修正] 検証プロセスの tako update apply / apply-zip / repair は門を通らなければ本物に触らない (#3036) (#3040)
+- [修正] orchestrator self の workers.yaml・transcript・引き継ぎの読みを UI スレッドから外す (#3017) (#3030)
+- [修正] tako update（引数なし）を tako update status と同じ要求・出力にする (#3025) (#3037)
+- [修正] tako update apply / apply-zip / repair を background で答え、ダウンロードに接続と無通信の上限を持つ (#3023) (#3035)
+- [修正] verbatim の前置きの判定が多バイト文字の途中で split_at して panic する件を直す (#3031) (#3034)
+- [修正] tako update（status / check）を background で答え、brew / gh / GitHub API の待ちに上限を持つ (#3018) (#3024)
+- [修正] プレビューの監視の同期を、張れない dir だけ外して残りを監視する形にする (#3016) (#3022)
+
 ## [0.8.44] - 2026-12-06
 
 Nightly patch release (automated). Changes since v0.8.43:
