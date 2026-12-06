@@ -1044,6 +1044,7 @@ pub fn parse_report(value: serde_json::Value) -> Result<ModReport, String> {
         clip(place);
     }
     if let Some(cards) = report.renders.as_mut().and_then(|r| r.cards.as_mut()) {
+        // 切り出し安全: cards は `Vec<u64>`（文字列ではない）
         cards.truncate(MAX_RENDERED_CARDS);
     }
     if let Some(press) = &mut report.last_press {

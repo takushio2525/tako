@@ -1633,6 +1633,52 @@ pub trait RemoteHost {
 /// `tako update`（status / check）の本体を UI スレッドの外で走らせる 1 回きりの仕事（#3018）
 pub type UpdateQueryJob = Box<dyn FnOnce() -> Value + Send>;
 
+/// `tako update` の適用系の種類（#3023。`action` = apply / apply-zip / repair）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateApplyKind {
+    /// 配布系統に任せる更新（`apply`）
+    Apply,
+    /// zip で強制的に差し替える更新（`apply-zip`。macOS）
+    ApplyZip,
+    /// broken-brew の修復（`repair`）
+    Repair,
+}
+
+impl UpdateApplyKind {
+    /// `action` の字面から（適用系でなければ `None`）
+    pub fn of(action: &str) -> Option<Self> {
+        match action {
+            "apply" => Some(Self::Apply),
+            "apply-zip" => Some(Self::ApplyZip),
+            "repair" => Some(Self::Repair),
+            _ => None,
+        }
+    }
+}
+
+/// `tako update` の適用系の本体（確認・判別・ダウンロードと展開・brew）を UI スレッドの外で走らせる
+/// 1 回きりの仕事（#3023）
+pub type UpdateApplyJob = Box<dyn FnOnce() -> UpdateApplied + Send>;
+
+/// 適用の仕事の答え（#3023）
+pub enum UpdateApplied {
+    /// そのまま応答する（済んだ・断った。`Err` は利用者へ返す文 = 表示言語）
+    Done(Result<Value, String>),
+    /// UI スレッドの着地が要る（Windows の `apply` = インストーラーへの引き渡し。layout の保存と書き手の
+    /// flush・インストーラーの起動・終了の予約は GUI の状態を書き換える）。着地は
+    /// [`SystemHost::update_hand_over`]
+    HandOver(UpdateHandOver),
+}
+
+/// 着地へ運ぶもの（#3023）
+pub struct UpdateHandOver {
+    /// 着地の前までに組んだ応答（着地が `installer_started` ほかを足す）
+    pub reply: Value,
+    /// 着地で使う中身（仕事を渡した host だけが読む = tako-app の検査済みインストーラーと、適用を 1 本ずつに
+    /// する札）。tako-control は中身を知らない
+    pub payload: Box<dyn std::any::Any + Send>,
+}
+
 pub trait SystemHost {
     /// セカンダリモード（Issue #113: 多重起動の後発。復元・layout 書き込み・persist 切替が
     /// 無効化されている）か。診断用に `tako persist` / MCP の応答へ含める
@@ -1716,6 +1762,24 @@ pub trait SystemHost {
     /// broken-brew の修復（#50）。`brew install --cask --force` で台帳を再締結する
     fn update_repair(&mut self) -> Result<Value, String> {
         Err(crate::HostRefusal::DefaultRepair.into())
+    }
+    /// `update_apply` / `update_apply_zip` / `update_repair` と同じ本体を background で走らせるための仕事（#3023）。
+    ///
+    /// 適用系は更新の確認（`gh auth token` + GitHub API）・配布系統の判別（brew の子 2 本）・適用の本体
+    /// （配布物のダウンロードと展開・`brew upgrade` / `brew install --force`）を待つ。UI スレッドで待つと、
+    /// その間 GUI の画面とすべての IPC が止まる。IPC の受け口は `prepare_offload` でこれを background へ出す。
+    /// `None`（既定）= 同期の腕（`update_apply` ほか）で答える
+    fn update_apply_job(
+        &self,
+        _kind: UpdateApplyKind,
+        _channel: Option<&str>,
+    ) -> Option<UpdateApplyJob> {
+        None
+    }
+    /// 適用の仕事の UI スレッドの着地（#3023。[`UpdateApplied::HandOver`] を返した host だけが呼ばれる）。
+    /// 既定は組んだ応答をそのまま返す（着地の要る仕事を渡さない host）
+    fn update_hand_over(&mut self, hand_over: UpdateHandOver) -> Result<Value, String> {
+        Ok(hand_over.reply)
     }
     /// アップデート専用画面を開く（Issue #616）
     fn open_update_window(&mut self) {}

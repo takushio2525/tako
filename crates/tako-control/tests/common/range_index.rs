@@ -17,6 +17,8 @@
 //! 番犬・テスト側の固定幅の窓（#2043 の `issue2043_byte_window_watchdog`）の判定をここへ移し、
 //! 製品ファイル全体の番犬（#1790 の `issue1790_byte_index_repo_watchdog`）と同じ 1 実装で使う
 //! （どちらの形を数えるかは [`Rule`] で選ぶ）。
+//! 末尾の [`cut_sites`] は同じ受け手の判定で `split_at` / `split_at_mut` / `split_off` / `truncate` の
+//! 「数値の長さで切る」形を判定する（#3031。#1790 の番犬の本番の領域で使う）。
 //! 規約は `.agent/conventions.md`「文字列をバイト位置で切らない」
 
 // 取り込む番犬ごとに使う関数が違う（片方しか使わないファイルがある）
@@ -974,5 +976,245 @@ pub fn sites(raw: &str, code: &str, rule: Rule) -> Vec<Site> {
         });
     }
     out.sort_by_key(|s| s.line);
+    out
+}
+
+// =============================================================== 切る呼び出し（#3031）
+//
+// `split_at(n)` / `split_at_mut(n)` / `split_off(n)` / `truncate(n)` も、受け手が文字列なら
+// `n` が文字の境界でないと panic する（`str::split_at` / `String::split_off` / `String::truncate`）。
+// #3031 は `path.split_at(prefix.len())`（前置きの長さで切ってから一致を見る）が `C:\作業\repo` の
+// 8 バイト目で落ちた。範囲添字と同じく字面から型は読めないので、**数値の長さで切る形**だけを選び、
+// 受け手の宣言の型が `Vec` / スライスなら通す。位置が `find` / `rfind` の答えの変数
+// （`rest.split_at(at)`）は数えない（範囲添字の `[i + 1..]` と同じ既知の穴）。
+
+/// 切る呼び出しのメソッド（`(` まで含めて探す = 境界を確かめる `split_at_checked(` は拾わない）
+pub const CUT_METHODS: [&str; 4] = [".split_at(", ".split_at_mut(", ".split_off(", ".truncate("];
+
+/// 見つけた切る呼び出し 1 つ
+#[derive(Debug, Clone)]
+pub struct CutCall {
+    /// メソッドの手前の `.` の位置（受け手の終わり）
+    pub dot: usize,
+    /// 1 始まりの行番号
+    pub line: usize,
+    /// 括弧の中身（切る位置の式）
+    pub arg: String,
+}
+
+/// 切る呼び出しを出現順に返す。引数が 1 つ（最上位に `,` が無い・空でない）のものだけ
+pub fn cut_calls(code: &str) -> Vec<CutCall> {
+    let bytes = code.as_bytes();
+    let mut hits = Vec::new();
+    for needle in CUT_METHODS {
+        let mut lines = LineCursor::default();
+        for (dot, _) in code.match_indices(needle) {
+            let open = dot + needle.len() - 1;
+            let mut depth = 0i32;
+            let mut close = None;
+            for (i, &c) in bytes.iter().enumerate().skip(open) {
+                match c {
+                    b'[' | b'(' | b'{' => depth += 1,
+                    b']' | b')' | b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(close) = close else { continue };
+            let arg = &code[open + 1..close];
+            if arg.trim().is_empty() || top_level_has(arg, ',') {
+                continue;
+            }
+            hits.push(CutCall {
+                dot,
+                line: lines.line_of(code, dot),
+                arg: arg.to_string(),
+            });
+        }
+    }
+    hits.sort_by_key(|c| c.dot);
+    hits
+}
+
+/// 括弧の外（深さ 0）に `ch` があるか
+fn top_level_has(text: &str, ch: char) -> bool {
+    let mut nest = 0i32;
+    text.chars().any(|c| {
+        match c {
+            '[' | '(' | '{' => nest += 1,
+            ']' | ')' | '}' => nest -= 1,
+            _ => {}
+        }
+        nest == 0 && c == ch
+    })
+}
+
+/// `toks[from]` の `(` に対応する `)` の位置
+fn close_paren(toks: &[Tok], from: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, t) in toks.iter().enumerate().skip(from) {
+        match t {
+            Tok::Punct('(' | '[' | '{') => depth += 1,
+            Tok::Punct(')' | ']' | '}') => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `. len ( )` の字句（長さの呼び出し）
+fn len_call() -> [Tok; 4] {
+    [
+        Tok::Punct('.'),
+        ident("len"),
+        Tok::Punct('('),
+        Tok::Punct(')'),
+    ]
+}
+
+/// `toks` が「`recv` . `names` のどれか ( … ) . len ( )」そのもの（受け手を削った形の長さ）
+fn is_trimmed_len(toks: &[Tok], recv: &[Tok], names: &[&str]) -> bool {
+    let Some(rest) = toks.strip_prefix(recv) else {
+        return false;
+    };
+    let [Tok::Punct('.'), Tok::Ident(name), Tok::Punct('('), ..] = rest else {
+        return false;
+    };
+    if !names.contains(&name.as_str()) {
+        return false;
+    }
+    close_paren(rest, 2).is_some_and(|close| rest[close + 1..] == len_call())
+}
+
+/// 受け手を削った長さ（必ず文字の境界）: `s.trim_end().len()` / `s.trim_end_matches(…).len()`
+/// （末尾を削った残りの長さ）と `s.len() - s.trim_start…(…).len()`（先頭で削った長さ）
+fn is_trim_boundary(arg: &[Tok], recv: &[Tok]) -> bool {
+    if recv.is_empty() {
+        return false;
+    }
+    const END: [&str; 3] = ["trim_end", "trim_end_matches", "trim_ascii_end"];
+    const START: [&str; 3] = ["trim_start", "trim_start_matches", "trim_ascii_start"];
+    if is_trimmed_len(arg, recv, &END) {
+        return true;
+    }
+    let mut head = recv.to_vec();
+    head.extend(len_call());
+    head.push(Tok::Punct('-'));
+    arg.strip_prefix(head.as_slice())
+        .is_some_and(|rest| is_trimmed_len(rest, recv, &START))
+}
+
+/// `len()` から引く・割る（`s.len() - 2` / `n.len() / 2` / `s.len().checked_sub(h)`）
+fn len_arith(arg: &[Tok]) -> bool {
+    arg.windows(4).enumerate().any(|(k, w)| {
+        w[0] == ident("len")
+            && w[1] == Tok::Punct('(')
+            && w[2] == Tok::Punct(')')
+            && (matches!(w[3], Tok::Punct('-' | '/'))
+                || (w[3] == Tok::Punct('.')
+                    && matches!(arg.get(k + 4), Some(Tok::Ident(m))
+                        if m == "saturating_sub" || m == "checked_sub" || m == "wrapping_sub")))
+    })
+}
+
+/// 受け手とは別の値の長さそのもの（`path.split_at(prefix.len())` = #3031 の形）
+fn other_len(arg: &[Tok], recv: &[Tok]) -> bool {
+    let n = arg.len();
+    n >= 5 && arg[n - 4..] == len_call() && arg[..n - 4] != *recv
+}
+
+/// 切る位置の危ない形の名前（危なくなければ `None`）
+fn cut_shape(arg: &[Tok], recv: &[Tok]) -> Option<&'static str> {
+    if is_trim_boundary(arg, recv) {
+        return None;
+    }
+    match arg {
+        [Tok::Num(n)] if *n >= 1 => return Some("数値の位置"),
+        [Tok::Ident(name)] if is_const(name) => return Some("定数の位置"),
+        _ => {}
+    }
+    if has_min(arg) {
+        Some("`.min(` の上限")
+    } else if len_arith(arg) {
+        Some("`len()` から引く・割る")
+    } else if other_len(arg, recv) {
+        Some("別の値の長さ")
+    } else {
+        None
+    }
+}
+
+/// 同じ関数の中で、切る行（0 始まりの `at`）かその手前 5 行以内に `.is_char_boundary(` がある
+/// （境界を確かめてから切る形。`while !s.is_char_boundary(end) { end -= 1 }` の後の `s.truncate(end)`）
+fn checked_above(lines: &[&str], at: usize) -> bool {
+    for k in (at.saturating_sub(5)..=at).rev() {
+        let l = lines.get(k).copied().unwrap_or("");
+        if l.contains(".is_char_boundary(") {
+            return true;
+        }
+        if is_fn_head(l) {
+            return false;
+        }
+    }
+    false
+}
+
+/// 眺め `code` の、数値の長さで切る `split_at` 系の呼び出しをすべて判定する（#3031。
+/// 原文 `raw` は理由コメントと名指しの行に使う）。並びは行の順
+pub fn cut_sites(raw: &str, code: &str) -> Vec<Site> {
+    let raw_lines: Vec<&str> = raw.lines().collect();
+    let code_lines: Vec<&str> = code.lines().collect();
+    let file = FileIndex::new(code);
+    let mut out = Vec::new();
+    for call in cut_calls(code) {
+        let receiver = receiver_before(code, call.dot);
+        let recv = tokens(&receiver);
+        let arg = resolve(code, call.dot, tokens(&call.arg));
+        let Some(shape) = cut_shape(&arg, &recv) else {
+            continue;
+        };
+        let rounded = arg
+            .iter()
+            .any(|t| matches!(t, Tok::Ident(n) if n.ends_with("_char_boundary")))
+            || checked_above(&code_lines, call.line - 1);
+        let bytes = {
+            let head = code[..call.dot].trim_end();
+            head.ends_with("as_bytes()") || head.ends_with("as_bytes_mut()")
+        };
+        // 受け手が `a.b` なら、最後のフィールドの宣言（同じファイルの構造体）も見る
+        let field_vec = receiver
+            .rsplit_once('.')
+            .filter(|(base, _)| *base != "self")
+            .and_then(|(_, last)| file.decl_of(call.line - 1, last, true))
+            .is_some_and(|d| is_vec_type(&d.ty));
+        let verdict = if rounded {
+            Verdict::Rounded
+        } else if has_reason(&raw_lines, call.line) {
+            Verdict::Reason
+        } else if bytes || field_vec || file.is_row_window(call.line - 1, &receiver, None) {
+            Verdict::RowWindow
+        } else {
+            Verdict::Offender
+        };
+        out.push(Site {
+            line: call.line,
+            shape,
+            text: raw_lines
+                .get(call.line - 1)
+                .map(|l| l.trim().to_string())
+                .unwrap_or_default(),
+            verdict,
+        });
+    }
     out
 }

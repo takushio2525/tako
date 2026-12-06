@@ -3663,7 +3663,7 @@ fn catch_up_backend_close(
     let (last_history, last_bytes, anchor) = backend_baseline(manager, pane)?;
     // 増分が無くても、probe の後に伸びた行を揃えで拾う
     let plan = backend_close_plan(&probe, last_history, last_bytes, budget);
-    let mut lines =
+    let mut lines: Vec<String> =
         tako_core::tmux::capture_scrollback_plain(Some(socket), session, plan.lines_to_read())
             .ok()?;
     let screen = lines.split_off(lines.len().checked_sub(height)?);
@@ -16549,6 +16549,9 @@ impl TakoApp {
     /// `updated` は false で、何が起きるかを `installer_started` / `quitting` で返す。
     /// 起こせなければ Err（今の版のまま動き続ける）。macOS（`.app` は差し替え済み）は
     /// 従来どおり CLI / MCP からは起動し直さない
+    ///
+    /// #3023: CLI / MCP の `apply` は background の仕事（`update_checker::apply_job`）が適用まで済ませ、
+    /// ここ（`update_hand_over` の着地）は UI スレッドで layout を書き終えて起こすだけ
     fn hand_over_to_installer(
         &mut self,
         restart: &update_checker::Restart,
@@ -16568,6 +16571,20 @@ impl TakoApp {
         json["quitting"] = true.into();
         json["installer_log"] = prepared.log_path.display().to_string().into();
         Ok(())
+    }
+
+    /// 適用の仕事の答えを同期の腕で受ける（#3023）: 済んだ・断った答えはそのまま、Windows のインストーラーへの
+    /// 引き渡しは background の腕と同じ着地（`update_hand_over`）を通す
+    fn land_update_applied(
+        &mut self,
+        applied: tako_control::UpdateApplied,
+    ) -> Result<serde_json::Value, String> {
+        match applied {
+            tako_control::UpdateApplied::Done(result) => result,
+            tako_control::UpdateApplied::HandOver(hand_over) => {
+                <Self as tako_control::SystemHost>::update_hand_over(self, hand_over)
+            }
+        }
     }
 
     pub(crate) fn open_update_window_impl(&mut self, cx: &mut Context<Self>) {
@@ -30398,40 +30415,46 @@ impl SystemHost for TakoApp {
             update_checker::update_check_json(channel.as_deref())
         }))
     }
+    // #3023: 同期の腕（A/B の `TAKO_3023_LEGACY=1`・`TAKO_OFFLOAD=0`）も background の仕事と同じ本体
+    // （`update_checker::apply_job`）を通り、Windows のインストーラーへの引き渡しも同じ着地を通る
     fn update_apply(&mut self, channel: Option<&str>) -> Result<serde_json::Value, String> {
-        // 断り（チャンネル・確認の失敗・新しい版が無い）は枠と中身を同じ表示言語で組む（#2365）
-        let info = update_checker::update_target(channel)?;
-        // 差し替えの手段（#1042）や brew の結果は message に載る。dispatch が捨てると
-        // CLI / MCP からは「何が起きたか」が一切見えないので通す
-        let applied = update_checker::perform_update(&info)?;
-        let mut json = serde_json::json!({
-            "updated": true,
-            "version": info.version,
-            "channel": info.channel.label(),
-            "install_method": update_checker::detect_install_method().label(),
-            "message": applied.message,
-        });
-        self.hand_over_to_installer(&applied.restart, &mut json)?;
-        Ok(json)
+        let applied = update_checker::apply_job(tako_control::UpdateApplyKind::Apply, channel);
+        self.land_update_applied(applied)
     }
     fn update_apply_zip(&mut self, channel: Option<&str>) -> Result<serde_json::Value, String> {
-        let info = update_checker::update_target(channel)?;
-        let applied = update_checker::perform_update_zip(&info)?;
-        Ok(serde_json::json!({
-            "updated": true,
-            "version": info.version,
-            "channel": info.channel.label(),
-            "install_method": "zip (fallback)",
-            "message": applied.message,
-        }))
+        let applied = update_checker::apply_job(tako_control::UpdateApplyKind::ApplyZip, channel);
+        self.land_update_applied(applied)
     }
     fn update_repair(&mut self) -> Result<serde_json::Value, String> {
-        let msg = update_checker::repair_brew()?;
-        Ok(serde_json::json!({
-            "repaired": true,
-            "message": msg,
-            "install_method": update_checker::detect_install_method_full().label(),
+        let applied = update_checker::apply_job(tako_control::UpdateApplyKind::Repair, None);
+        self.land_update_applied(applied)
+    }
+    /// #3023: IPC / MCP の適用系は background で答える（確認・判別・ダウンロードと展開・brew を UI スレッドで待たない）
+    fn update_apply_job(
+        &self,
+        kind: tako_control::UpdateApplyKind,
+        channel: Option<&str>,
+    ) -> Option<tako_control::UpdateApplyJob> {
+        let channel = channel.map(str::to_string);
+        Some(Box::new(move || {
+            update_checker::apply_job(kind, channel.as_deref())
         }))
+    }
+    /// #3023: Windows の `apply` の着地（layout の保存と書き手の flush → インストーラーの起動 → 終了の予約）
+    fn update_hand_over(
+        &mut self,
+        hand_over: tako_control::UpdateHandOver,
+    ) -> Result<serde_json::Value, String> {
+        let tako_control::UpdateHandOver { reply, payload } = hand_over;
+        let pending = payload
+            .downcast::<update_checker::PendingHandOver>()
+            .map_err(|_| update_checker::UpdateRefusal::HandOverLost)?;
+        let update_checker::PendingHandOver { restart, slot } = *pending;
+        let mut json = reply;
+        self.hand_over_to_installer(&restart, &mut json)?;
+        // 札（適用を 1 本ずつ）はインストーラーを起こし終えてから返す
+        drop(slot);
+        Ok(json)
     }
 
     fn pane_log_config(&self) -> tako_core::pane_log::PaneLogConfig {
