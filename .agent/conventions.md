@@ -5615,11 +5615,21 @@ OS で分岐すると「macOS だけ通る道」が増えて、この等価性�
 - **テストプロセスから外部コマンドを起こさない**（#944 の `claude agents --json` と同型）。
   `update_checker::detect_install_method_full()`（本体は #3018 から `detect_install_method_probed`）の `brew` は空 HOME の実測で
   `~/Library/Caches/Homebrew` に 698 ファイル作っていた
-- **アプリ内更新の zip の差し替え先は検証プロセスでも既定で本物**（`/Applications/tako.app`）。隔離 GUI で
-  `tako update apply` / `apply-zip` を通すときは `TAKO_3023_APP_INSTALL_PATH` で一時 dir の偽の `tako.app` へ向ける
-  （#3023。検証プロセスだけが読む口 = `update_checker::app_install_path()`・本番の GUI では効かない）。向けずに叩くと
-  本物を差し替える。走っている GUI が口を読んでいるかは、偽の brew の台帳に無い状態の `tako update status` の
-  `broken_brew.app_path` で確かめられる（`scripts/test-update-apply-offload-3023.sh` はそれを確かめてからだけ中身のある zip を配る）
+- **検証プロセスのアプリ内更新の適用・修復は、門を通らなければ機械に触らない**（#3036。門は
+  `update_checker::machine_gate` の 1 実装・本番の GUI では常に開いている）。通す理由は操作ごと:
+  - zip の差し替え（`apply` の zip 経路・`apply-zip`）: 差し替え先が一時ディレクトリの**中**。隔離 GUI を
+    `TAKO_3023_APP_INSTALL_PATH` で一時 dir の偽の `tako.app` へ向けて起こす（#3023。検証プロセスだけが読む口 =
+    `update_checker::app_install_path()`）。付け忘れ・空・本物（`/Applications/tako.app`）・一時 dir そのものを指すと
+    取得の前に日英で断る（修正前は本物を差し替えた）
+  - `brew upgrade --cask`（`apply` の Homebrew 経路）・`brew install --cask --force`（`repair`）: GUI が PATH で引く
+    brew の実体（シンボリックリンクは辿る）が一時ディレクトリの中。偽の brew を GUI の PATH の先頭に置いて起こす。
+    本物の Homebrew・PATH に無いときは断る（修正前は repair が本物の brew を打った）
+  - Windows のインストーラー（`apply` の Windows 経路）: 偽物の口が無いので検証プロセスでは取得も起動もしない
+  - 「一時ディレクトリの中」は `claude_mod_install::write_guard` の判定（実体のパスが `temp_dir()` / `/tmp` の配下・
+    `..` を含まない）。A/B は `TAKO_3036_LEGACY=1`（本物に触るので実経路では叩かない）・番犬
+    `issue3036_verification_update_gate_watchdog`
+  - 走っている GUI が口を読んでいるかは、偽の brew の台帳に無い状態の `tako update status` の
+    `broken_brew.app_path` で確かめられる（`scripts/test-update-apply-offload-3023.sh` はそれを確かめてからだけ中身のある zip を配る）
 - **器を直に起こす e2e は検証用の env を自分で持ち込む**（`tmux -L … new-session` を
   `Command::new` で叩く形）。tako の spawn 経路を通らないので自動では届かない
 - A/B は `TAKO_1253_LEGACY=1`（旧挙動を同一バイナリで再現）。番犬は
