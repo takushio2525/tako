@@ -26,6 +26,7 @@ unset TAKO_SOCKET TAKO_TOKEN TAKO_PANE_ID TAKO_TAB_ID TAKO_ORCHESTRATOR_ROLE
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$REPO_ROOT/scripts/lib/queue.sh" # run_heavy = 重い処理を順番待ちへ（#1994）
+. "$REPO_ROOT/scripts/lib/fake-exec.sh" # fake_exec_warm = 作りたてのスタブを空打ちしてから使う（#2222）
 PASS=0
 FAIL=0
 pass() { PASS=$((PASS + 1)); echo "  [OK] $1"; }
@@ -79,7 +80,7 @@ cat >"$FAKE_SHELL" <<SH
 while [ \$# -gt 0 ]; do case "\$1" in -l|-i|--login) shift ;; *) break ;; esac; done
 PATH="$TMP/bin:/usr/bin:/bin" exec /bin/sh "\$@"
 SH
-chmod +x "$FAKE_SHELL"
+fake_exec_warm "$FAKE_SHELL"
 if [ -n "$CACHED" ] && [ "${NODE_MAJOR:-0}" -ge 20 ]; then
   command cp -f "$CACHED" "$BODY"
   WANT_OK="installed"
@@ -151,7 +152,7 @@ PY
 # 偽の配布元を起こす（mode chunks gap）。BASE に向け先を残す
 start_server() {
   stop_server
-  rm -f "$TMP/port"
+  rm -f "${TMP:?}/port"
   : >"$TMP/server.log"
   python3 -I "$TMP/fake.py" "$1" "$BODY" "$TMP/port" "$TMP/server.log" "$2" "$3" >/dev/null 2>&1 &
   SERVER_PID=$!
