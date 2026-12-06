@@ -113,9 +113,30 @@ const SECRET_WRITERS: &[SecretWriter] = &[
     SecretWriter {
         rel: "crates/tako-control/src/remote.rs",
         signature: "\nfn handle_upload(",
+        calls: &["store_upload("],
+        forbidden: CFG_OR_RAW_MODE,
+        what: "スマホからの受け取り（書くのは store_upload を通した添付の 1 実装。#3055）",
+    },
+    SecretWriter {
+        rel: "crates/tako-control/src/remote.rs",
+        signature: "\nfn store_upload(",
+        calls: &["tako_core::uploads::stage_bytes("],
+        forbidden: RAW_WRITES,
+        what: "スマホからの受け取りの書き手（CLI / MCP の添付と同じ uploads の 1 実装。#3055）",
+    },
+    SecretWriter {
+        rel: "crates/tako-control/src/remote.rs",
+        signature: "\nfn store_upload_legacy(",
         calls: &["save_received_file("],
         forbidden: CFG_OR_RAW_MODE,
-        what: "スマホからの受け取り（書くのは save_received_file の 1 か所）",
+        what: "スマホからの受け取りの修正前の書き方（#3055 の A/B の腕）",
+    },
+    SecretWriter {
+        rel: "crates/tako-core/src/uploads.rs",
+        signature: "\nfn write_new(",
+        calls: &["private_file::create_new("],
+        forbidden: RAW_WRITES,
+        what: "添付の写し（スマホの添付とファイルの添付の書き手。#2743 / #3055）",
     },
     SecretWriter {
         rel: "crates/tako-core/src/tmux_backend.rs",
@@ -548,19 +569,19 @@ pub(crate) fn write_to(path: &Path, info: &ControlInfo) -> io::Result<()> {
     );
     assert_eq!(found[0].1, "load_or_create_salt");
 
-    // ④ 受け取りが素の OpenOptions へ戻る
+    // ④ 受け取りが素の OpenOptions へ戻る（#3055 から書くのは store_upload）
     let remote = code(REMOTE);
     let upload = remote.replacen(
-        "    if let Err(e) = save_received_file(&target_path, &file_data) {",
-        "    let _ = std::fs::OpenOptions::new().write(true).open(&target_path);\n    if let Err(e) = save_received_file(&target_path, &file_data) {",
+        "    let staged = tako_core::uploads::stage_bytes(cwd, file_name, data)",
+        "    let _ = std::fs::OpenOptions::new().write(true).open(&upload_dir);\n    let staged = tako_core::uploads::stage_bytes(cwd, file_name, data)",
         1,
     );
     assert_ne!(
         upload, remote,
-        "④ の足場（handle_upload の書き込み）が見つからない"
+        "④ の足場（store_upload の書き込み）が見つからない"
     );
     assert!(
-        fails(&|| check_secret_writer(&upload, writer(REMOTE, "\nfn handle_upload("))),
+        fails(&|| check_secret_writer(&upload, writer(REMOTE, "\nfn store_upload("))),
         "④ 受け取りの素の OpenOptions を見逃した"
     );
 
