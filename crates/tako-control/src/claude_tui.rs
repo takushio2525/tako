@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
+use crate::config_io::AgentConfigWrite;
 use crate::orchestrator::agent::TrustWriteError;
 
 // --- 画面状態の検出（純関数） ---
@@ -1094,30 +1095,29 @@ pub fn ensure_bypass_accepted_in(config_dir: Option<&str>) -> Result<bool, Strin
 }
 
 fn ensure_bypass_accepted_at(path: &Path) -> Result<bool, String> {
-    let mut root: serde_json::Value = match std::fs::read_to_string(path) {
-        Ok(s) => serde_json::from_str(&s).map_err(|e| {
-            format!(
-                "{} を解釈できない: {}",
-                path.display(),
-                tako_core::load_issue::json_error_reason(&e)
-            )
-        })?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(e) => return Err(format!("{} を読めない: {e}", path.display())),
-    };
-    let obj = root
-        .as_object_mut()
-        .ok_or_else(|| format!("{} のトップレベルがオブジェクトでない", path.display()))?;
-    if obj
-        .get("bypassPermissionsModeAccepted")
-        .and_then(|v| v.as_bool())
-        == Some(true)
-    {
-        return Ok(true);
-    }
-    obj.insert("bypassPermissionsModeAccepted".into(), json!(true));
+    ensure_bypass_accepted_with(path, &AgentConfigWrite::from_env())
+}
 
-    write_claude_json(path, &root).map_err(|e| e.text_in(tako_core::i18n::Lang::Ja))?;
+/// [`ensure_bypass_accepted_at`] の書き方（A/B の腕と注入）を引数で受ける版（#3045）。
+/// 断りの文は日本語（stderr の診断だけに載る）
+fn ensure_bypass_accepted_with(path: &Path, w: &AgentConfigWrite<'_>) -> Result<bool, String> {
+    write_claude_json(path, w, |root| {
+        let obj = root
+            .as_object_mut()
+            .ok_or_else(|| TrustWriteError::TopLevelNotObject {
+                path: path.display().to_string(),
+            })?;
+        if obj
+            .get("bypassPermissionsModeAccepted")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            return Ok(false);
+        }
+        obj.insert("bypassPermissionsModeAccepted".into(), json!(true));
+        Ok(true)
+    })
+    .map_err(|e| e.text_in(tako_core::i18n::Lang::Ja))?;
     Ok(true)
 }
 
@@ -1182,84 +1182,94 @@ fn ensure_trusted_at(path: &Path, cwd: &str) -> Result<bool, TrustWriteError> {
 
 /// 鍵の組（[`claude_project_keys`]）をすべて信頼済みにする。どれも済んでいれば書かない
 fn ensure_keys_trusted_at(path: &Path, keys: &[String]) -> Result<bool, TrustWriteError> {
+    ensure_keys_trusted_with(path, keys, &AgentConfigWrite::from_env())
+}
+
+/// [`ensure_keys_trusted_at`] の書き方（A/B の腕と注入）を引数で受ける版（#3045）
+fn ensure_keys_trusted_with(
+    path: &Path,
+    keys: &[String],
+    w: &AgentConfigWrite<'_>,
+) -> Result<bool, TrustWriteError> {
     let shown = || path.display().to_string();
-    let mut root: serde_json::Value = match std::fs::read_to_string(path) {
-        Ok(s) => serde_json::from_str(&s).map_err(|e| TrustWriteError::Parse {
-            path: shown(),
-            reason: tako_core::load_issue::JsonReason::of(&e),
-        })?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(e) => {
-            return Err(TrustWriteError::Read {
-                path: shown(),
-                error: e.to_string(),
-            })
-        }
-    };
-    let obj = root
-        .as_object_mut()
-        .ok_or_else(|| TrustWriteError::TopLevelNotObject { path: shown() })?;
-    let projects = obj
-        .entry("projects")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or_else(|| TrustWriteError::FieldNotObject {
-            path: shown(),
-            field: "projects".to_string(),
-        })?;
-    let mut changed = false;
-    for key in keys {
-        let entry = projects
-            .entry(key.clone())
+    write_claude_json(path, w, |root| {
+        let obj = root
+            .as_object_mut()
+            .ok_or_else(|| TrustWriteError::TopLevelNotObject { path: shown() })?;
+        let projects = obj
+            .entry("projects")
             .or_insert_with(|| json!({}))
             .as_object_mut()
             .ok_or_else(|| TrustWriteError::FieldNotObject {
                 path: shown(),
-                field: format!("projects.{key}"),
+                field: "projects".to_string(),
             })?;
-        if entry
-            .get("hasTrustDialogAccepted")
-            .and_then(|v| v.as_bool())
-            == Some(true)
-        {
-            continue; // 既に信頼済み
+        let mut changed = false;
+        for key in keys {
+            let entry = projects
+                .entry(key.clone())
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| TrustWriteError::FieldNotObject {
+                    path: shown(),
+                    field: format!("projects.{key}"),
+                })?;
+            if entry
+                .get("hasTrustDialogAccepted")
+                .and_then(|v| v.as_bool())
+                == Some(true)
+            {
+                continue; // 既に信頼済み
+            }
+            entry.insert("hasTrustDialogAccepted".into(), json!(true));
+            changed = true;
         }
-        entry.insert("hasTrustDialogAccepted".into(), json!(true));
-        changed = true;
-    }
-    if !changed {
-        return Ok(true); // どの鍵も既に信頼済み（書き込み不要）
-    }
-
-    write_claude_json(path, &root)?;
+        // どの鍵も既に信頼済みなら false（書き込み不要）
+        Ok(changed)
+    })?;
     Ok(true)
 }
 
-/// `.claude.json` を原子的に置き換える（claude 本体も読み書きするファイルなので
-/// 一時ファイル + rename）。**置き場が無ければ作る**。
+/// `.claude.json` を読み、`edit` で直して置き換える（read-modify-write）。`edit` は直したら `true`、
+/// 直すものが無ければ `false`（= 書かない）を返す。無いファイルは `{}` から組む。
+/// **置き場が無ければ作る**（書くと決まったときだけ）。
 ///
 /// 実ユーザーの `~/.claude` は claude 自身が作るので普段は在るが、まっさらな環境
 /// （claude を一度も起動していない / config dir を明示した初回）では**無い**。
 /// 作らないと rename が NotFound で落ち、事前信頼が黙って効かない
-/// （#944 の検証で判明。codex / agy の `ensure_*_trusted_at` は元から作っていた）
-fn write_claude_json(path: &Path, root: &serde_json::Value) -> Result<(), TrustWriteError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| TrustWriteError::DirCreateAt {
-            dir: parent.display().to_string(),
-            error: e.to_string(),
-        })?;
-    }
-    let tmp = path.with_extension("json.tako-tmp");
-    let serialized = serde_json::to_string_pretty(root)
-        .map_err(|e| TrustWriteError::Serialize(e.to_string()))?;
-    std::fs::write(&tmp, serialized).map_err(|e| TrustWriteError::Write {
-        path: tmp.display().to_string(),
-        error: e.to_string(),
-    })?;
-    std::fs::rename(&tmp, path).map_err(|e| TrustWriteError::Replace {
-        path: path.display().to_string(),
-        error: e.to_string(),
+/// （#944 の検証で判明。codex / agy の `ensure_*_trusted_at` は元から作っていた）。
+///
+/// claude 本体も読み書きするファイルなので、書き込み（書き込みごとに固有の一時ファイル・sync_all・
+/// mode の引き継ぎ・tako の中の錠・置き換える直前の読み直し）は共通の書き手
+/// [`crate::config_io::update_agent_config`] の 1 実装を通す（#3045。前は固定の tmp 名・錠なし・
+/// fsync なしで、並べた spawn が同じ `.claude.json` を壊しえた）
+fn write_claude_json(
+    path: &Path,
+    w: &AgentConfigWrite<'_>,
+    mut edit: impl FnMut(&mut serde_json::Value) -> Result<bool, TrustWriteError>,
+) -> Result<bool, TrustWriteError> {
+    crate::config_io::update_agent_config_with(path, w, |text| {
+        let mut root: serde_json::Value = match text {
+            Some(s) => serde_json::from_str(s).map_err(|e| TrustWriteError::Parse {
+                path: path.display().to_string(),
+                reason: tako_core::load_issue::JsonReason::of(&e),
+            })?,
+            None => json!({}),
+        };
+        if !edit(&mut root)? {
+            return Ok(None);
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| TrustWriteError::DirCreateAt {
+                dir: parent.display().to_string(),
+                error: e.to_string(),
+            })?;
+        }
+        let serialized = serde_json::to_string_pretty(&root)
+            .map_err(|e| TrustWriteError::Serialize(e.to_string()))?;
+        Ok(Some(serialized))
     })
+    .map_err(|e| TrustWriteError::from_config_write(path, e))
 }
 
 // --- tmux 経由の送達確認つき配送 ---
@@ -2225,6 +2235,153 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(root["bypassPermissionsModeAccepted"], true);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- #3045: `.claude.json` の書き込みは共通の書き手（config_io::update_agent_config）を通る ---
+
+    use crate::config_io::agent_config_testing::{assert_no_tmp, assert_sandboxed, Rendezvous};
+    use tako_core::test_residue::ScratchDir;
+
+    /// 受け入れ条件 1（claude）: master が worker を並べて spawn すると、2 本の記録の段が同じ `.claude.json` へ
+    /// 同時に事前信頼を書く。長い鍵と短い鍵（中身の大きさが違う）を窓で出会わせても、両方の信頼が残る。
+    /// 腕は env（`TAKO_3045_LEGACY=1` で修正前 = 片方が ENOENT か片方の鍵が消えてここが落ちる）
+    #[test]
+    fn issue3045_並べたspawnの事前信頼が同じclaude_jsonを壊さない() {
+        let dir = ScratchDir::new("issue3045-claude-concurrent");
+        let path = dir.join(".claude.json");
+        assert_sandboxed(&path);
+        std::fs::write(&path, r#"{"installMethod":"brew","projects":{}}"#).unwrap();
+        let long_key = format!("/work/{}", "long-".repeat(4000));
+        let short_key = "/w".to_string();
+        let env = AgentConfigWrite::from_env();
+        let meet = Rendezvous::new(Duration::from_millis(500));
+        let hook = || meet.meet();
+        let results: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = [&long_key, &short_key]
+                .into_iter()
+                .map(|key| {
+                    let (path, hook, legacy) = (&path, &hook, env.legacy);
+                    s.spawn(move || {
+                        let w = AgentConfigWrite {
+                            legacy,
+                            delay: None,
+                            hook: Some(hook),
+                        };
+                        ensure_keys_trusted_with(path, std::slice::from_ref(key), &w)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(
+            results.iter().all(|r| r.is_ok()),
+            "並べた事前信頼の片方が断られた: {results:?}"
+        );
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap())
+                .expect(".claude.json が JSON として読める");
+        for key in [&long_key, &short_key] {
+            assert_eq!(
+                root["projects"][key.as_str()]["hasTrustDialogAccepted"],
+                true,
+                "並べた片方の信頼（鍵 {} 文字）が消えた",
+                key.len()
+            );
+        }
+        assert_eq!(root["installMethod"], "brew", "無関係のキーを保つ");
+        assert_no_tmp(&dir);
+    }
+
+    /// 受け入れ条件 2（claude）: 事前信頼を読んだ後・置き換える前に claude 本体が足したプロジェクトを消さない
+    #[test]
+    fn issue3045_事前信頼の書き込みがclaude本体の書き込みを消さない() {
+        let dir = ScratchDir::new("issue3045-claude-lost-update");
+        let path = dir.join(".claude.json");
+        assert_sandboxed(&path);
+        std::fs::write(&path, r#"{"projects":{}}"#).unwrap();
+        let fired = std::sync::atomic::AtomicBool::new(false);
+        let claude_writes = || {
+            if fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let mut root: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            root["projects"]["/claude/own"] = json!({"allowedTools": ["Bash"]});
+            std::fs::write(&path, serde_json::to_string(&root).unwrap()).unwrap();
+        };
+        let env = AgentConfigWrite::from_env();
+        let w = AgentConfigWrite {
+            legacy: env.legacy,
+            delay: env.delay,
+            hook: Some(&claude_writes),
+        };
+        assert_eq!(
+            ensure_keys_trusted_with(&path, &["/tako/worker".to_string()], &w),
+            Ok(true)
+        );
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            root["projects"]["/tako/worker"]["hasTrustDialogAccepted"],
+            true
+        );
+        assert_eq!(
+            root["projects"]["/claude/own"]["allowedTools"],
+            json!(["Bash"]),
+            "claude 本体が窓で書いたプロジェクトが消えた（lost update）: {root}"
+        );
+    }
+
+    /// 受け入れ条件 4（claude）: 既に信頼済み・既に承認済みなら `.claude.json` を置き換えない
+    #[test]
+    fn issue3045_既に信頼済みならclaude_jsonを置き換えない() {
+        let dir = ScratchDir::new("issue3045-claude-untouched");
+        let path = dir.join(".claude.json");
+        assert_sandboxed(&path);
+        std::fs::write(
+            &path,
+            r#"{"bypassPermissionsModeAccepted":true,"projects":{"/done":{"hasTrustDialogAccepted":true}}}"#,
+        )
+        .unwrap();
+        let past = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        let w = AgentConfigWrite::from_env();
+        assert_eq!(
+            ensure_keys_trusted_with(&path, &["/done".to_string()], &w),
+            Ok(true)
+        );
+        assert_eq!(ensure_bypass_accepted_with(&path, &w), Ok(true));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            past,
+            "既に信頼済み・承認済みなのに .claude.json を置き換えた"
+        );
+        assert_no_tmp(&dir);
+    }
+
+    /// 受け入れ条件 3（claude・unix）: 0600 の `.claude.json` は事前信頼と Bypass の承認を書いても 0600 のまま
+    #[cfg(unix)]
+    #[test]
+    fn issue3045_0600のclaude_jsonは書いても0600のまま() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = ScratchDir::new("issue3045-claude-mode");
+        let path = dir.join(".claude.json");
+        assert_sandboxed(&path);
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let w = AgentConfigWrite::from_env();
+        assert_eq!(
+            ensure_keys_trusted_with(&path, &["/work".to_string()], &w),
+            Ok(true)
+        );
+        assert_eq!(ensure_bypass_accepted_with(&path, &w), Ok(true));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, ".claude.json が {mode:o} へ広がった");
     }
 
     // --- codex / agy の実採取画面（Issue #120。0.144.1 / 1.1.0 の tmux capture-pane より） ---

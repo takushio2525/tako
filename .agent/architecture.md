@@ -1838,6 +1838,15 @@ lid-guard.json が使う）:
   ローテーション（本体 → .bak.1 は copy。rename だと本体不在の瞬間が生まれるため）。
   内容不変の save は書き込みもバックアップ回転もしない
 - 読み取り側はロック不要（rename により常に完全なスナップショットが見える）
+- **利用者のエージェントの設定ファイル**（#3045）: 事前信頼と Bypass Permissions の事前承認が書く claude の
+  `.claude.json`・codex の `config.toml`・agy の `settings.json` は `update_agent_config` を通す。
+  本体（claude / codex / agy）も読み書きするファイルなので `<path>.lock` の flock は置かない（本体の錠と
+  衝突しうる名前を作らない）。代わりに書き込みごとに固有の tmp 名（`<名前>.tako.tmp.<pid>.<連番>`）+
+  `sync_all` + 元の permissions の引き継ぎ（無ければ `private_file::create_new` = 本人だけ）+ パスごとの
+  プロセス内の錠（spawn の記録の段は GPUI の背景スレッドプールで並ぶ）+ 置き換える直前の読み直し
+  （変わっていたら読み直した中身から組み直す。5 回続けば書かずに断る = 本体の書き込みを消さない）。
+  修正前は固定の `<名前>.tako-tmp`・錠なし・fsync なし・umask の 0644 で、並べた spawn が `.claude.json` を
+  壊しえた。A/B `TAKO_3045_LEGACY=1`・番犬 `issue3045_agent_config_write_watchdog`
 
 **プロセス間で共有する記録には所有者（pid + 起動時刻）も要る**（#1373）。
 原子書き込みは「壊れた内容を読ませない」までしか守らないので、

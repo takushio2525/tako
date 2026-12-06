@@ -597,13 +597,14 @@ fn 本物の口へ植えた回帰を名指せる() {
             "e.to_string()",
         ),
         // rustfmt が折った位置引数（`"…{}",\n e\n)`）も拾う（#2365 で projects.yaml・ledger.yaml・workers.yaml の
-        // 口と移行の記録の理由（projects.yaml の読み直し）が型の断りへ移ったので、同じ形の残る
-        // `.claude.json` の承認の印の口へ植える）
+        // 口と移行の記録の理由（projects.yaml の読み直し）が型の断りへ移り、#3045 で `.claude.json` の承認の印の口も
+        // 共通の書き手の型の理由（`TrustWriteError::Parse`）へ移ったので、claude の書き手（`write_claude_json`）の
+        // 型の理由を、その口の修正前の形 = 折った位置引数の素の文言へ戻して植える）
         (
             "crates/tako-control/src/claude_tui.rs",
-            "path.display(),\n                tako_core::load_issue::json_error_reason(&e)\n            )",
-            "path.display(),\n                e\n            )",
-            "\n                e",
+            "reason: tako_core::load_issue::JsonReason::of(&e),",
+            "reason: format!(\n                    \"{} を解釈できない: {}\",\n                    path.display(),\n                    e\n                ),",
+            "\n                    e",
         ),
     ] {
         let mut injected = base.clone();

@@ -467,7 +467,10 @@ worker_agents:               # エージェント別の worker 設定（任意�
   信頼ダイアログ自体を出さない。書けなかった場合もダイアログ検出 → Enter 承諾でフォールバック。
   書き先は worker に渡る env 計画から決める（`orchestrator::agent::ensure_trusted_in`）: claude の config dir は
   アカウント指定の `CLAUDE_CONFIG_DIR`（#558）、codex の `CODEX_HOME` は worker の MCP と同じ
-  `worker_mcp::codex_home_for`（プロファイルの env → tako の `CODEX_HOME` → `~/.codex`。相対は worker の cwd から。#2816）
+  `worker_mcp::codex_home_for`（プロファイルの env → tako の `CODEX_HOME` → `~/.codex`。相対は worker の cwd から。#2816）。
+  書き込みは共通の書き手 `config_io::update_agent_config`（書き込みごとに固有の tmp 名・`sync_all`・元の mode の
+  引き継ぎ・パスごとの錠・置き換える直前の読み直し。#3045）なので、worker を並べて spawn しても同じ
+  `.claude.json` を壊さず、本体が直前に書いた設定も消さない（FR-2.30.14）
 - **タスク振り分け**: `worker_model_policy: delegate` + `delegate_guidance` に
   「軽い調査は codex (gpt-5.6-luna)、重実装は claude」等と書くと、master がタスクごとに
   agent / model を選んで spawn する（system prompt に Available Worker Agents 一覧が注入される）
