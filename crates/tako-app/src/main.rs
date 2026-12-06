@@ -40638,6 +40638,37 @@ mod self_test {
         !focused_contains(window, cx, forbidden)
     }
 
+    /// 設定画面のプロファイルのタブの読み直しの着地を待つ（#3028）。読み（list / show / accounts / projects）は
+    /// background なので、種別の切替・選択・タブの表示・書き込みの後は、着地を待ってから一覧・詳細を読む。
+    /// 上限まで来なければ偽（診断の 1 行つき）
+    async fn wait_profiles_landed(
+        settings: WindowHandle<settings_window::SettingsWindow>,
+        cx: &mut AsyncApp,
+        label: &str,
+    ) -> bool {
+        let timeout = state_wait_budget(Duration::from_secs(15), machine_busy());
+        let started = std::time::Instant::now();
+        loop {
+            if settings
+                .update(cx, |view, _, _| !view.st_profiles_loading())
+                .unwrap_or(false)
+            {
+                return true;
+            }
+            if started.elapsed() >= timeout {
+                println!(
+                    "TAKO_SELF_TEST_STATE_TIMEOUT: label={label:?} waited={:.1}s {}",
+                    started.elapsed().as_secs_f32(),
+                    env_line()
+                );
+                return false;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(20))
+                .await;
+        }
+    }
+
     /// **アプリの状態を時間ではなく状態で待つ**（#796 の作法を状態読みへ拡張。#1073）。
     ///
     /// なぜ要るか: シェル統合由来の状態（cwd / コマンド実行状態）は、**器が OSC を
@@ -42257,6 +42288,267 @@ mod self_test {
             .await;
     }
 
+    /// #3028: 設定画面のプロファイルのタブの読み直しが UI スレッドを止めず（background → 着地）、項目を待たずに
+    /// 続けて変えても書き込みが消えない・古い答えで戻らない・押した行き先が書き込みの後の読み直しで取り消されない
+    /// ことを、製品と同じ内部経路（チップ・入力欄の確定・タブの表示・削除の確認）で確かめる。
+    ///
+    /// 合成データ（default + q001〜q100 ほか）は `scripts/test-orchestrator-config-offload-3028.sh` が
+    /// `TAKO_ORCHESTRATOR_DIR` に置く。A/B（`TAKO_3028_LEGACY=1` = 読みがその場で映る修正前の形）でも回し、
+    /// 形の違う段（選択・種別がその場で映るか）は A/B の期待値で見る
+    #[cfg(feature = "visual-test")]
+    async fn profiles_3028_visual(window: WindowHandle<TakoApp>, cx: &mut AsyncApp) {
+        use crate::settings_window::profiles::ProfileField;
+        use crate::settings_window::SettingsTab;
+        use tako_control::dispatch::{dispatch_orchestrator_profiles, ProfilesParams};
+        use tako_control::orchestrator::ProfileKind;
+
+        let legacy = tako_control::dispatch::orchestrator_config_offload_legacy();
+        let mut failures: Vec<String> = Vec::new();
+        let mut judge = |ok: bool, what: &str| {
+            println!("[visual 3028] {} {what}", if ok { "OK" } else { "NG" });
+            if !ok {
+                failures.push(what.to_string());
+            }
+        };
+        // YAML の実値（CLI / MCP と同じ dispatch の 1 実装で読む）
+        let show = |name: &str| {
+            dispatch_orchestrator_profiles(ProfilesParams {
+                action: "show".into(),
+                name: Some(name.to_string()),
+                ..Default::default()
+            })
+            .ok()
+        };
+        let field = |v: &Option<serde_json::Value>, key: &str| {
+            v.as_ref()
+                .map(|v| v[key].clone())
+                .unwrap_or(serde_json::Value::Null)
+        };
+
+        window
+            .update(cx, |app, _, cx| {
+                app.open_settings_window_impl(Some(SettingsTab::Profiles), cx);
+            })
+            .ok();
+        let budget = state_wait_budget(Duration::from_secs(15), machine_busy());
+        let opened = wait_for_app_state(window, cx, "#3028 設定ウィンドウ", budget, |app| {
+            app.settings_window_handle.is_some()
+        })
+        .await;
+        let settings = window
+            .update(cx, |app, _, _| app.settings_window_handle)
+            .ok()
+            .flatten();
+        let (true, Some(settings)) = (opened, settings) else {
+            fail("visual-test #3028: 設定ウィンドウが開かない");
+        };
+        if !wait_profiles_landed(settings, cx, "#3028 開いた直後").await {
+            fail("visual-test #3028: 開いた直後の読み直しが着地しない");
+        }
+        let names = settings
+            .update(cx, |view, _, _| view.st_profiles_names())
+            .unwrap_or_default();
+        if names.len() < 101
+            || !["q005", "q006", "q007", "q008"]
+                .iter()
+                .all(|n| names.contains(&n.to_string()))
+        {
+            fail("visual-test #3028: 合成データが無い（scripts/test-orchestrator-config-offload-3028.sh から回す）");
+        }
+        println!("TAKO_3028_VISUAL: legacy={legacy} profiles={}", names.len());
+
+        // ① 読み直しは UI スレッドで待たない（タブを開き直した直後はまだ着地していない）。A/B はその場で映る
+        let (ui_ms, loading_after) = settings
+            .update(cx, |view, _, cx| {
+                let started = std::time::Instant::now();
+                view.set_tab(SettingsTab::General, cx);
+                view.set_tab(SettingsTab::Profiles, cx);
+                (started.elapsed().as_millis(), view.st_profiles_loading())
+            })
+            .unwrap_or((0, legacy));
+        println!("TAKO_3028_VISUAL: reopen ui_ms={ui_ms} loading_after={loading_after}");
+        judge(
+            loading_after != legacy,
+            "① タブを開き直した直後は background で読んでいる（A/B はその場で読み終わっている）",
+        );
+        judge(
+            wait_profiles_landed(settings, cx, "#3028 ① の着地").await,
+            "① 読み直しが着地する",
+        );
+
+        // ② 表示中のプロファイルの項目を、着地を待たずに 5 回続けて変える（同じ項目を 2 回も含む）
+        settings
+            .update(cx, |view, _, cx| view.st_profiles_select("q005", cx))
+            .ok();
+        wait_profiles_landed(settings, cx, "#3028 ② q005 を選ぶ").await;
+        let right_after = settings
+            .update(cx, |view, _, cx| {
+                view.st_profiles_commit(ProfileField::Model, "m3028-a", cx);
+                view.st_profiles_pick_effort("low", cx);
+                view.st_profiles_commit(ProfileField::Model, "m3028-b", cx);
+                view.st_profiles_commit(ProfileField::CtxThreshold, "58", cx);
+                view.st_profiles_commit(ProfileField::WorkerModel, "w3028-final", cx);
+                view.st_profiles_detail()
+            })
+            .ok()
+            .flatten();
+        judge(
+            field(&right_after, "model") == "m3028-b"
+                && field(&right_after, "ctx_threshold") == 58
+                && field(&right_after, "worker_model") == "w3028-final",
+            "② 書いた直後（着地の前）からフォームは書いた値を出す（次の操作が古い値から組まれない）",
+        );
+        judge(
+            wait_profiles_landed(settings, cx, "#3028 ② の着地").await,
+            "② 読み直しが着地する",
+        );
+        let yaml = show("q005");
+        let form = settings
+            .update(cx, |view, _, _| view.st_profiles_detail())
+            .ok()
+            .flatten();
+        let want = [
+            ("model", serde_json::json!("m3028-b")),
+            ("effort", serde_json::json!("low")),
+            ("ctx_threshold", serde_json::json!(58)),
+            ("worker_model", serde_json::json!("w3028-final")),
+        ];
+        judge(
+            want.iter().all(|(k, v)| field(&yaml, k) == *v),
+            "② 5 回の書き込みが 1 つも消えず、同じ項目は後の値（YAML）",
+        );
+        judge(
+            want.iter().all(|(k, v)| field(&form, k) == *v),
+            "② 着地の後のフォームも同じ値（古い値へ戻らない）",
+        );
+
+        // ③ 先に頼んだ読み直し（書き込みの前に読み始めた = 古い答え）は、後の書き込みの読み直しに負けて映らない
+        let dropped_before = settings
+            .update(cx, |view, _, _| view.st_profiles_stale_dropped())
+            .unwrap_or(0);
+        settings
+            .update(cx, |view, _, cx| {
+                view.set_tab(SettingsTab::General, cx);
+                view.set_tab(SettingsTab::Profiles, cx);
+                view.st_profiles_commit(ProfileField::Model, "m3028-c", cx);
+            })
+            .ok();
+        judge(
+            wait_profiles_landed(settings, cx, "#3028 ③ の着地").await,
+            "③ 読み直しが着地する",
+        );
+        let (form_c, dropped_after) = settings
+            .update(cx, |view, _, _| {
+                (view.st_profiles_detail(), view.st_profiles_stale_dropped())
+            })
+            .unwrap_or((None, dropped_before));
+        println!("TAKO_3028_VISUAL: stale_dropped {dropped_before} -> {dropped_after}");
+        judge(
+            field(&show("q005"), "model") == "m3028-c" && field(&form_c, "model") == "m3028-c",
+            "③ 書き込みの前に読み始めた答えで古い値へ戻らない（YAML とフォームが m3028-c）",
+        );
+        judge(
+            if legacy {
+                dropped_after == dropped_before
+            } else {
+                dropped_after > dropped_before
+            },
+            "③ 古い読み直しの答えは映さずに捨てた（A/B は読みが同期なので捨てるものが無い）",
+        );
+
+        // ④ チップを押した直後（着地の前）に項目を変えても、押した行き先は書き込みの後の読み直しで取り消されない。
+        //    書き込みは押した時点で表示していたプロファイルへ当たる（A/B は選択がその場で映るので q006 へ当たる）
+        let q006_before = field(&show("q006"), "model");
+        settings
+            .update(cx, |view, _, cx| {
+                view.st_profiles_select("q006", cx);
+                view.st_profiles_commit(ProfileField::Model, "m3028-d", cx);
+            })
+            .ok();
+        judge(
+            wait_profiles_landed(settings, cx, "#3028 ④ の着地").await,
+            "④ 読み直しが着地する",
+        );
+        let (current, form_d) = settings
+            .update(cx, |view, _, _| {
+                (view.st_profiles_current(), view.st_profiles_detail())
+            })
+            .unwrap_or(((ProfileKind::Master, None), None));
+        judge(
+            current == (ProfileKind::Master, Some("q006".to_string()))
+                && field(&form_d, "name") == "q006",
+            "④ 押したプロファイル（q006）が選ばれ、フォームもその詳細",
+        );
+        let (written_to, untouched) = if legacy {
+            ("q006", "q005")
+        } else {
+            ("q005", "q006")
+        };
+        judge(
+            field(&show(written_to), "model") == "m3028-d"
+                && field(&show(untouched), "model")
+                    == if legacy {
+                        serde_json::json!("m3028-c")
+                    } else {
+                        q006_before.clone()
+                    },
+            "④ 書き込みは押した時点で表示していたプロファイルへ当たり、もう一方は変わらない",
+        );
+
+        // ⑤ 種別の切替を押した直後（着地の前）に、表示中の一覧のチップを押す = 後の操作が勝つ（修正後だけの形。
+        //    A/B は切替がその場で映り、master のチップは押せない）
+        if !legacy {
+            settings
+                .update(cx, |view, _, cx| {
+                    view.st_profiles_set_kind(ProfileKind::Solo, cx);
+                    view.st_profiles_select("q007", cx);
+                })
+                .ok();
+            wait_profiles_landed(settings, cx, "#3028 ⑤ の着地").await;
+            let current = settings
+                .update(cx, |view, _, _| view.st_profiles_current())
+                .unwrap_or((ProfileKind::Solo, None));
+            judge(
+                current == (ProfileKind::Master, Some("q007".to_string())),
+                "⑤ 後から押したチップ（master の q007）が勝つ",
+            );
+        }
+
+        // ⑥ 削除の確認の直後に消えたプロファイルは一覧から外れ、先頭が選ばれる
+        settings
+            .update(cx, |view, _, cx| {
+                view.st_profiles_request_delete("q008");
+                view.st_profiles_confirm_delete(cx);
+            })
+            .ok();
+        judge(
+            wait_profiles_landed(settings, cx, "#3028 ⑥ の着地").await,
+            "⑥ 読み直しが着地する",
+        );
+        let (names, current) = settings
+            .update(cx, |view, _, _| {
+                (view.st_profiles_names(), view.st_profiles_current())
+            })
+            .unwrap_or_default();
+        judge(
+            !names.contains(&"q008".to_string())
+                && show("q008").is_none()
+                && current.1 == names.first().cloned(),
+            "⑥ 消したプロファイルは YAML からも一覧からも消え、先頭が選ばれる",
+        );
+
+        settings
+            .update(cx, |_, window, _| window.remove_window())
+            .ok();
+        window
+            .update(cx, |app, _, _| app.settings_window_handle = None)
+            .ok();
+        if !failures.is_empty() {
+            fail(&format!("visual-test #3028: {}", failures.join(" / ")));
+        }
+        println!("TAKO_3028_VISUAL: all ok");
+    }
+
     /// #738: 設定画面「プロファイル」タブのフォームが崩れないか。
     ///
     /// 見るのは**実際に描かれた矩形**（絶対配置 canvas で記録した実測値）で、
@@ -42430,6 +42722,10 @@ mod self_test {
             view.set_tab(SettingsTab::Profiles, cx);
             view.st_profiles_select(PROFILE, cx);
         });
+        // #3028: 選択は読み直し（background）の着地で映る。撮る前に待つ
+        if !wait_profiles_landed(settings, cx, "visual-test #738 の選択").await {
+            fail("visual-test #738: プロファイルの読み直しが着地しない");
+        }
 
         let set_theme = |mode: &'static str, cx: &mut AsyncApp| {
             let _ = window.update(cx, |app, _, cx| {
@@ -50729,6 +51025,11 @@ mod self_test {
                 "" => {}
                 "profiles" => {
                     profiles_form_visual(window, cx).await;
+                    visual_exit(0);
+                }
+                // #3028: 設定画面のプロファイルのタブの読み直し（background → 着地）と続けての書き込み
+                "profiles-3028" => {
+                    profiles_3028_visual(window, cx).await;
                     visual_exit(0);
                 }
                 "chat-table" => {
@@ -85635,29 +85936,45 @@ mod self_test {
 
                 // (a) master 側だけに作り、solo 側の一覧に出ないことを見る
                 let created = fire(req("create", "master", Some(probe)), cx).is_some();
-                let (master_has, solo_has) = settings
-                    .update(cx, |view, _, cx| {
-                        view.st_profiles_set_kind(ProfileKind::Master, cx);
-                        let m = view.st_profiles_names().contains(&probe.to_string());
-                        view.st_profiles_set_kind(ProfileKind::Solo, cx);
-                        let s = view.st_profiles_names().contains(&probe.to_string());
-                        view.st_profiles_set_kind(ProfileKind::Master, cx);
-                        (m, s)
-                    })
-                    .unwrap_or((false, true));
+                // #3028: 読み直しは background なので、種別を切り替えるたびに着地を待ってから一覧を読む
+                let set_kind = |kind: ProfileKind, cx: &mut AsyncApp| {
+                    settings
+                        .update(cx, |view, _, cx| view.st_profiles_set_kind(kind, cx))
+                        .ok();
+                };
+                let names_have_probe = |cx: &mut AsyncApp| {
+                    settings
+                        .update(cx, |view, _, _| {
+                            view.st_profiles_names().contains(&probe.to_string())
+                        })
+                        .unwrap_or(false)
+                };
+                set_kind(ProfileKind::Master, cx);
+                let landed_m = wait_profiles_landed(settings, cx, "#721 master の一覧").await;
+                let master_has = names_have_probe(cx);
+                set_kind(ProfileKind::Solo, cx);
+                let landed_s = wait_profiles_landed(settings, cx, "#721 solo の一覧").await;
+                let solo_has = !landed_s || names_have_probe(cx);
+                set_kind(ProfileKind::Master, cx);
+                let landed_back = wait_profiles_landed(settings, cx, "#721 master へ戻す").await;
                 check(
-                    created && master_has && !solo_has,
+                    created && landed_m && landed_back && master_has && !solo_has,
                     "プロファイルタブ: master / solo の一覧が分かれる (#721)",
                 );
 
                 // (b) 入力欄・チップからの保存が yaml へ届き、show と一致する
                 settings
+                    .update(cx, |view, _, cx| view.st_profiles_select(probe, cx))
+                    .ok();
+                // #3028: 選択は読み直しの着地で映るので、待ってから選んだプロファイルの項目を変える
+                wait_profiles_landed(settings, cx, "#721 選択").await;
+                settings
                     .update(cx, |view, _, cx| {
-                        view.st_profiles_select(probe, cx);
                         view.st_profiles_commit(ProfileField::Model, "st721-model", cx);
                         view.st_profiles_pick_effort("low", cx);
                     })
                     .ok();
+                wait_profiles_landed(settings, cx, "#721 保存の後の読み直し").await;
                 let shown = fire(req("show", "master", Some(probe)), cx);
                 let roundtrip = shown
                     .as_ref()
@@ -85719,6 +86036,7 @@ mod self_test {
                             );
                         })
                         .ok();
+                    wait_profiles_landed(settings, cx, "#1002 候補の保存の後の読み直し").await;
                 }
                 let after_pick = fire(req("show", "master", Some(probe)), cx)
                     .and_then(|v| v["model"].as_str().map(String::from));
@@ -85766,6 +86084,7 @@ mod self_test {
                         })
                         .ok();
                 }
+                wait_profiles_landed(settings, cx, "#1119 起動フォルダの保存").await;
                 let cwd_saved = show_cwd(cx);
                 let cwd_form = settings
                     .update(cx, |view, _, _| {
@@ -85780,6 +86099,7 @@ mod self_test {
                         view.st_profiles_commit(ProfileField::Cwd, "", cx);
                     })
                     .ok();
+                wait_profiles_landed(settings, cx, "#1119 起動フォルダの解除").await;
                 let cwd_cleared = show_cwd(cx);
                 // ③ 存在しないパスは保存されず、CLI / MCP と同じ理由が message に出る。
                 // 期待文言は**同じ dispatch を直接叩いて**作る（テストに文言を直書きしない）
@@ -85805,6 +86125,7 @@ mod self_test {
                         })
                         .ok();
                 }
+                wait_profiles_landed(settings, cx, "#1119 弾かれた起動フォルダ").await;
                 let gui_message = settings
                     .update(cx, |view, _, _| view.st_profiles_message())
                     .ok()
@@ -85842,14 +86163,20 @@ mod self_test {
                     }
                     fire(r, cx).is_some()
                 };
-                let followed = settings
+                settings
                     .update(cx, |view, _, cx| {
                         // タブ表示のたびに読み直す経路（set_tab → refresh_tab_status）
                         view.set_tab(settings_window::SettingsTab::General, cx);
                         view.set_tab(settings_window::SettingsTab::Profiles, cx);
-                        view.st_profiles_names().contains(&copy.to_string())
                     })
-                    .unwrap_or(false);
+                    .ok();
+                // #3028: 読み直しは background。着地を待ってから一覧を読む
+                let followed = wait_profiles_landed(settings, cx, "#721 外部変更の再表示").await
+                    && settings
+                        .update(cx, |view, _, _| {
+                            view.st_profiles_names().contains(&copy.to_string())
+                        })
+                        .unwrap_or(false);
                 check(
                     copied && followed,
                     "プロファイルタブ: 外部からの変更が再表示で反映される (#721)",
@@ -85869,9 +86196,14 @@ mod self_test {
                     }
                     fire(r, cx).is_some()
                 };
-                let shows_warnings = settings
-                    .update(cx, |view, _, cx| {
-                        view.st_profiles_select(probe, cx);
+                settings
+                    .update(cx, |view, _, cx| view.st_profiles_select(probe, cx))
+                    .ok();
+                // #3028: 選んだプロファイルの詳細は読み直しの着地で映る
+                let landed_d = wait_profiles_landed(settings, cx, "#721 警告の再表示").await;
+                let shows_warnings = landed_d
+                    && settings
+                    .update(cx, |view, _, _| {
                         view.st_profiles_detail()
                             .and_then(|d| {
                                 d["warnings"].as_array().map(|w| {
@@ -85892,20 +86224,32 @@ mod self_test {
                 );
 
                 // (e) 削除は 1 回目で消えない（確認つき）。2 回目で実際に消える
-                let (survives_first, gone_after_confirm) = settings
+                settings
                     .update(cx, |view, _, cx| {
                         view.st_profiles_request_delete(copy);
                         view.set_tab(settings_window::SettingsTab::General, cx);
                         view.set_tab(settings_window::SettingsTab::Profiles, cx);
-                        let still_there = view.st_profiles_names().contains(&copy.to_string());
-                        view.st_profiles_request_delete(copy);
-                        view.st_profiles_confirm_delete(cx);
-                        (
-                            still_there,
-                            !view.st_profiles_names().contains(&copy.to_string()),
-                        )
                     })
-                    .unwrap_or((false, false));
+                    .ok();
+                // #3028: 一覧は読み直しの着地で映る（確認の 1 回目では消えていないことを着地の後に見る）
+                let landed_e1 = wait_profiles_landed(settings, cx, "#721 削除の確認の前").await;
+                let survives_first = landed_e1
+                    && settings
+                        .update(cx, |view, _, cx| {
+                            let still_there =
+                                view.st_profiles_names().contains(&copy.to_string());
+                            view.st_profiles_request_delete(copy);
+                            view.st_profiles_confirm_delete(cx);
+                            still_there
+                        })
+                        .unwrap_or(false);
+                let landed_e2 = wait_profiles_landed(settings, cx, "#721 削除の後").await;
+                let gone_after_confirm = landed_e2
+                    && settings
+                        .update(cx, |view, _, _| {
+                            !view.st_profiles_names().contains(&copy.to_string())
+                        })
+                        .unwrap_or(false);
                 check(
                     survives_first && gone_after_confirm,
                     "プロファイルタブ: 削除は確認を経てから実行される (#721)",
