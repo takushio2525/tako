@@ -378,7 +378,7 @@ fn ショートカットの永続は冪等で正本が1つ() {
     );
     // 保存 → 読み直しで同じ（版数フィールドが落ちると移行機構が版を読めない）
     let path = dir.join("shortcuts.json");
-    file.save_to(&path).expect("書ける");
+    tako_control::data_files::save_remote_shortcuts_to(&path, &file).expect("書ける");
     let back = ShortcutsFile::load_from(&path);
     assert_eq!(back.user_shortcuts().len(), 1, "読み直しで件数が変わった");
     let text = std::fs::read_to_string(&path).expect("読める");

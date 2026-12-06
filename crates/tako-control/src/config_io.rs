@@ -23,6 +23,12 @@
 //! すべてここを経由すること。読み取り側はロック不要（rename により常に
 //! 完全なスナップショットが見えるため）。
 //!
+//! **tako 自身のデータファイル**（settings.json / layout.json / recent.json / remote/shortcuts.json）は
+//! [`write_data_file`] で書き、読んで変えて書く口は [`lock_data_file`]（上限つきの錠）を取ってから読む（#3046）。
+//! 以前は各モジュールが固定の `<名前>.json.tmp` か本体への直書きで、fsync も錠もなかった（GUI と CLI の
+//! 保存が重なると片方の変更が消え、電源断の後に 0 バイトが残りえた）。
+//! 番犬 `crates/tako-control/tests/issue3046_data_file_writer_watchdog.rs`
+//!
 //! **利用者のエージェントの設定ファイル**（claude の `.claude.json`・codex の `config.toml`・
 //! agy の `settings.json`）へ書くとき（事前信頼・Bypass Permissions の事前承認）は
 //! [`update_agent_config`] を通す（#3045）。claude / codex / agy 本体も同じファイルを読み書きするので、
@@ -55,6 +61,47 @@ pub fn lock_exclusive(target: &Path) -> Result<ConfigLock, String> {
 
 /// [`lock_exclusive`] の本体。断りを型で返す（文は [`LockError::text_in`] で言語を選んで引く）
 pub fn lock_exclusive_typed(target: &Path) -> Result<ConfigLock, LockError> {
+    let (lock_path, file) = open_lock_file(target)?;
+    file.lock().map_err(|e| LockError::Acquire {
+        path: lock_path.display().to_string(),
+        error: e.to_string(),
+    })?;
+    Ok(ConfigLock { _file: file })
+}
+
+/// [`lock_exclusive_typed`] の上限つき版（#3046）。`wait` のあいだに取れなければ `Ok(None)`。
+/// 待つあいだは短い間隔で `try_lock` を打ち直す（UI スレッドから呼ぶ書き手が、錠を持ったまま止まった
+/// 別プロセスに付き合って無期限に止まらないようにする）
+pub fn lock_exclusive_within(
+    target: &Path,
+    wait: std::time::Duration,
+) -> Result<Option<ConfigLock>, LockError> {
+    use std::time::{Duration, Instant};
+    let (lock_path, file) = open_lock_file(target)?;
+    let deadline = Instant::now() + wait;
+    let mut pause = Duration::from_millis(2);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(ConfigLock { _file: file })),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(LockError::Acquire {
+                    path: lock_path.display().to_string(),
+                    error: e.to_string(),
+                })
+            }
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(pause.min(left));
+        pause = (pause * 2).min(Duration::from_millis(20));
+    }
+}
+
+/// `<target>.lock` を開く（無ければ作る）。錠の 2 つの口が共有する
+fn open_lock_file(target: &Path) -> Result<(PathBuf, File), LockError> {
     let lock_path = sibling_with_suffix(target, ".lock");
     if let Some(parent) = lock_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| LockError::CreateDir(e.to_string()))?;
@@ -68,11 +115,7 @@ pub fn lock_exclusive_typed(target: &Path) -> Result<ConfigLock, LockError> {
             path: lock_path.display().to_string(),
             error: e.to_string(),
         })?;
-    file.lock().map_err(|e| LockError::Acquire {
-        path: lock_path.display().to_string(),
-        error: e.to_string(),
-    })?;
-    Ok(ConfigLock { _file: file })
+    Ok((lock_path, file))
 }
 
 /// 排他ロックを取れなかった理由（`error` は OS のエラー文。言語に依らずそのまま載せる）
@@ -135,6 +178,12 @@ pub fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
 
 /// [`atomic_write`] の本体。断りを型で返す（文は [`WriteError::text_in`] で言語を選んで引く）
 pub fn atomic_write_typed(path: &Path, content: &str) -> Result<(), WriteError> {
+    atomic_write_in_window(path, content, &|| {})
+}
+
+/// 書き出しの本体（#1313 / #3046）。`window` は一時ファイルを書き終えて `sync_all` した後・rename の前に
+/// 呼ぶ注入（本番は何もしない。[`write_data_file`] が A/B と窓の注入を渡す）
+fn atomic_write_in_window(path: &Path, content: &str, window: &dyn Fn()) -> Result<(), WriteError> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -164,6 +213,7 @@ pub fn atomic_write_typed(path: &Path, content: &str) -> Result<(), WriteError> 
             error: e.to_string(),
         });
     }
+    window();
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         WriteError::Rename {
@@ -255,6 +305,25 @@ impl WriteError {
 impl std::fmt::Display for WriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.text_in(tako_core::i18n::lang()))
+    }
+}
+
+impl WriteError {
+    /// OS のエラー文だけを `io::Error` に包む（#3046）。`io::Error` を返してきた口（settings.json / layout.json /
+    /// recent.json / remote/shortcuts.json）が、共通の書き手へ寄せた後も修正前（素の `io::Error` = 言語に依らない
+    /// OS の文）と同じ文を返すのに使う（枠の文は呼び手が表示言語で付ける）
+    pub fn into_os_io_error(self) -> std::io::Error {
+        match self {
+            Self::NoParent(_) => std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                self.text_in(tako_core::i18n::Lang::Ja),
+            ),
+            Self::CreateDir(error)
+            | Self::TmpWrite { error, .. }
+            | Self::Rename { error, .. }
+            | Self::BackupShift { error, .. }
+            | Self::BackupCreate { error, .. } => std::io::Error::other(error),
+        }
     }
 }
 
@@ -378,6 +447,158 @@ fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(suffix);
     path.with_file_name(name)
+}
+
+// ------------------------------------------- tako 自身のデータファイル（#3046）
+
+/// #3046 の A/B。`TAKO_3046_LEGACY=1` で、settings.json / layout.json / recent.json /
+/// remote/shortcuts.json の書き手を修正前の書き方（[`LegacyShape`] の形・fsync なし・錠なし）へ戻す。
+/// **検証プロセスでだけ読む**（`tako_core::paths::is_verification_process`。本番の GUI は env があっても修正後のまま）
+pub const DATA_FILE_LEGACY_ENV: &str = "TAKO_3046_LEGACY";
+
+/// #3046 の窓を広げる注入（ミリ秒）。一時ファイルを書き終えた後・置き換える前でこの時間だけ止まる
+/// （read-modify-write の口は錠を持ったまま止まる）。**検証プロセスでだけ読む**
+pub const DATA_FILE_WINDOW_ENV: &str = "TAKO_3046_WINDOW_MS";
+
+/// データファイルの read-modify-write の錠（`<path>.lock`）を待つ上限（#3046）。
+///
+/// 錠を持つのは tako のプロセス（GUI のスレッド・CLI・remote daemon・`tako migrate`）が読んで書く間だけで、
+/// 長くても書き出しの `sync_all` の分（数 ms〜数十 ms）。GUI の UI スレッドからも取るので、錠を持ったまま
+/// 止まったプロセス（SIGSTOP など）に付き合って無期限に止まらないよう上限を置く。超えたら
+/// [`lock_data_file`] が persist.log へ 1 行残して錠なしで進む（= 修正前と同じ書き方で、それより悪くはしない）
+pub const DATA_FILE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// 修正前の書き方の形（[`DATA_FILE_LEGACY_ENV`] の旧アームだけが使う）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyShape {
+    /// 拡張子を `json.tmp` に替えた**固定の名前**へ書いて rename（settings.json / layout.json）
+    FixedTmp,
+    /// 本体へ直に `std::fs::write`（切り詰めてから書く。recent.json / remote/shortcuts.json）
+    Direct,
+}
+
+/// [`write_data_file`] / [`lock_data_file`] の書き方（A/B と注入）。本番は [`DataFileWrite::from_env`]
+#[derive(Default)]
+pub struct DataFileWrite<'a> {
+    /// 修正前の書き方（[`DATA_FILE_LEGACY_ENV`]）
+    pub legacy: bool,
+    /// 窓で止まる時間（[`DATA_FILE_WINDOW_ENV`]）
+    pub delay: Option<std::time::Duration>,
+    /// 窓で呼ぶ注入（テストが「別の書き手」を差し込む口）
+    pub hook: Option<&'a (dyn Fn() + Sync)>,
+}
+
+impl DataFileWrite<'static> {
+    /// env から決める（検証プロセスでだけ読む。本番は既定 = 修正後・注入なし）
+    pub fn from_env() -> Self {
+        if !tako_core::paths::is_verification_process() {
+            return Self::default();
+        }
+        Self {
+            legacy: std::env::var_os(DATA_FILE_LEGACY_ENV).is_some_and(|v| !v.is_empty()),
+            delay: std::env::var(DATA_FILE_WINDOW_ENV)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|ms| *ms > 0)
+                .map(std::time::Duration::from_millis),
+            hook: None,
+        }
+    }
+}
+
+impl DataFileWrite<'_> {
+    /// 窓（一時ファイルを書き終えた後・置き換える前）
+    fn window(&self) {
+        if let Some(delay) = self.delay {
+            std::thread::sleep(delay);
+        }
+        if let Some(hook) = self.hook {
+            hook();
+        }
+    }
+}
+
+/// tako 自身のデータファイル（settings.json / layout.json / recent.json / remote/shortcuts.json）を
+/// 丸ごと書き出す口（#3046）。書き方は [`atomic_write`] と同じ 1 実装（書き込みごとに固有の tmp 名・
+/// `sync_all` してから rename）で、A/B の旧アーム（`legacy`）だけが `shape` の形で書く。
+///
+/// 読んで変えて書く呼び手は、この前に [`lock_data_file`] を取ってから読む（読む口は各モジュールの
+/// `mutate` 系。番犬 `crates/tako-control/tests/issue3046_data_file_writer_watchdog.rs`）
+pub fn write_data_file(
+    path: &Path,
+    content: &str,
+    shape: LegacyShape,
+    w: &DataFileWrite<'_>,
+) -> Result<(), WriteError> {
+    if w.legacy {
+        return write_data_file_legacy(path, content, shape, w);
+    }
+    atomic_write_in_window(path, content, &|| w.window())
+}
+
+/// #3046 より前の書き方（A/B の旧アーム）。fsync も錠もない
+fn write_data_file_legacy(
+    path: &Path,
+    content: &str,
+    shape: LegacyShape,
+    w: &DataFileWrite<'_>,
+) -> Result<(), WriteError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| WriteError::CreateDir(e.to_string()))?;
+    }
+    match shape {
+        LegacyShape::FixedTmp => {
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, content).map_err(|e| WriteError::TmpWrite {
+                path: tmp.display().to_string(),
+                error: e.to_string(),
+            })?;
+            w.window();
+            std::fs::rename(&tmp, path).map_err(|e| WriteError::Rename {
+                from: tmp.display().to_string(),
+                to: path.display().to_string(),
+                error: e.to_string(),
+            })
+        }
+        LegacyShape::Direct => {
+            w.window();
+            std::fs::write(path, content).map_err(|e| WriteError::TmpWrite {
+                path: path.display().to_string(),
+                error: e.to_string(),
+            })
+        }
+    }
+}
+
+/// データファイルの read-modify-write の錠（#3046）。`<path>.lock` の flock を [`DATA_FILE_LOCK_WAIT`] まで待つ。
+/// GUI と CLI・remote daemon・`tako migrate` のどれが読んで書いても直列になる（flock は同じプロセスの
+/// 別スレッドも直列にする）。取れなければ（上限を超えた・錠のファイルを作れない）理由を persist.log へ
+/// 1 行残し、錠なしで進む。A/B の旧アームは取らない。
+///
+/// **錠の内側で同じファイルの錠を取り直さない**（同じスレッドでも別の open になるので、上限まで待ってしまう）
+pub fn lock_data_file(path: &Path, w: &DataFileWrite<'_>) -> Option<ConfigLock> {
+    if w.legacy {
+        return None;
+    }
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    match lock_exclusive_within(path, DATA_FILE_LOCK_WAIT) {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => {
+            crate::diag::persist_log(&format!(
+                "{file} の錠を {} ms で取れないので錠なしで書く（#3046）: {}",
+                DATA_FILE_LOCK_WAIT.as_millis(),
+                path.display()
+            ));
+            None
+        }
+        Err(e) => {
+            crate::diag::persist_log(&format!(
+                "{file} の錠を取れないので錠なしで書く（#3046）: {}",
+                e.text_in(tako_core::i18n::Lang::Ja)
+            ));
+            None
+        }
+    }
 }
 
 // ------------------------------------------- 利用者のエージェントの設定ファイル（#3045）

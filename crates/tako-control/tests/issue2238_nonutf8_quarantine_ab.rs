@@ -79,11 +79,9 @@ fn stash_lines(dir: &Path, head: &str) -> Vec<String> {
         .collect()
 }
 
-/// CLI `tako telemetry off` と同じ手順（読み → 書き換え → 保存）
+/// CLI `tako telemetry off` と同じ手順（錠の内側で読み → 書き換え → 保存。#3046）
 fn telemetry_off() {
-    let mut settings = tako_control::settings::load();
-    settings.telemetry = false;
-    tako_control::settings::save(&settings).expect("保存できる");
+    tako_control::settings::mutate(|s| s.telemetry = false).expect("保存できる");
 }
 
 /// CLI `tako run-config <file> --args …` / MCP `tako_run_defaults` の本体で引数を保存する

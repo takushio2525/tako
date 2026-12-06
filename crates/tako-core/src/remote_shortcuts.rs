@@ -220,26 +220,9 @@ impl ShortcutsFile {
         }
     }
 
-    /// 既定の置き場へ書く
-    pub fn save(&self) -> std::io::Result<()> {
-        let Some(path) = shortcuts_path() else {
-            return Err(std::io::Error::other("data dir を解決できない"));
-        };
-        self.save_to(&path)
-    }
-
-    /// 指定パスへ書く。親ディレクトリとファイルは本人だけにする（`remote/` と同じ基準。unix は
-    /// 0700 / 0600、Windows は継承を切った本人 + SYSTEM の DACL = 境界 `platform::private_file`・#2581）
-    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-            let _ = crate::platform::private_file::restrict_dir(parent);
-        }
-        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(path, json)?;
-        let _ = crate::platform::private_file::restrict(path);
-        Ok(())
-    }
+    // 書く口は tako-control の `data_files::try_mutate_remote_shortcuts`（GUI と remote daemon の 2 プロセスが
+    // 書くので錠の内側で読み・変え・書く）と `data_files::save_remote_shortcuts_to`（#3046）。core は共通の書き手
+    // `config_io` を呼べないので、ここには置かない（本人だけにする境界 `platform::private_file` も向こうで通す）
 
     /// 登録分だけを返す（既定は含まない）
     pub fn user_shortcuts(&self) -> &[Shortcut] {
@@ -671,7 +654,13 @@ mod tests {
         let mut file = ShortcutsFile::default();
         file.add(&a, Some("A"), 10).expect("足せる");
         file.add(&b, Some("B"), 20).expect("足せる");
-        file.save_to(&path).expect("書ける");
+        // 書く口は tako-control の `data_files`（#3046）。ここは直列化と読み戻しの往復だけを見る
+        std::fs::create_dir_all(path.parent().expect("親がある")).expect("作れる");
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&file).expect("直列化できる"),
+        )
+        .expect("書ける");
         let back = ShortcutsFile::load_from(&path);
         assert_eq!(back.version, CURRENT_VERSION);
         let names: Vec<&str> = back.shortcuts.iter().map(|s| s.name.as_str()).collect();

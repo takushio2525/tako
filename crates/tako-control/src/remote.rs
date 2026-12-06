@@ -11329,9 +11329,11 @@ esac
         let remote_dir = loose_dir("remote");
         let shortcuts = remote_dir.join("remote_shortcuts.json");
         loose_file(&shortcuts, "{}");
-        tako_core::remote_shortcuts::ShortcutsFile::default()
-            .save_to(&shortcuts)
-            .expect("shortcuts を書ける");
+        crate::data_files::save_remote_shortcuts_to(
+            &shortcuts,
+            &tako_core::remote_shortcuts::ShortcutsFile::default(),
+        )
+        .expect("shortcuts を書ける");
 
         // スマホから受け取ったファイル（新しく作る・同じ名前を上書きする）
         let uploads = loose_dir("cwd").join(".tako-remote-uploads");

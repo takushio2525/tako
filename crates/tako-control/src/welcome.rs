@@ -111,9 +111,13 @@ pub fn is_first_launch() -> bool {
 /// 「以後出さない」を永続化する
 pub fn mark_dismissed() -> io::Result<PathBuf> {
     crate::settings::set_carry_welcome_guided(false);
-    let mut settings = crate::settings::load();
-    settings.welcome_dismissed = true;
-    crate::settings::save(&settings)
+    crate::settings::mutate(|s| s.welcome_dismissed = true)?;
+    saved_path()
+}
+
+/// 書いた settings.json の置き場（書けたなら必ず決まっている。応答に載せる）
+fn saved_path() -> io::Result<PathBuf> {
+    crate::settings::settings_path().ok_or_else(|| crate::config_io::DataDirUnresolved.io_error())
 }
 
 /// 初回起動（settings.json がまだ無い）の GUI で、ほかの設定の保存にも導線の印を載せる（#2879）。
@@ -128,20 +132,22 @@ pub fn carry_guided_on_first_launch() {
 /// 導線を始めた印を書く（#2879。最初のボタンを押したとき）。既に立っていれば書かない。
 /// setup の CLI が後から settings.json を書いても、読んでから書くので印は残る
 pub fn mark_guided() -> io::Result<()> {
-    let mut settings = crate::settings::load();
-    if settings.welcome_guided {
-        return Ok(());
-    }
-    settings.welcome_guided = true;
-    crate::settings::save(&settings).map(|_| ())
+    // 既に立っていれば書かない（`Err` = 書き戻さない。錠の内側で読んだ値で決める = #3046）
+    crate::settings::try_mutate(|s| {
+        if s.welcome_guided {
+            return Err(());
+        }
+        s.welcome_guided = true;
+        Ok(())
+    })
+    .map(|_| ())
 }
 
 /// 導線を始めた印を残す（初回起動。#1510）。**settings.json はここで初めてできる**
 /// （起動処理は settings を読むだけで書かないので、初回の判定はこの前に済ませておく）
 pub fn begin_onboarding() -> io::Result<PathBuf> {
-    let mut settings = crate::settings::load();
-    settings.welcome_onboarding = true;
-    crate::settings::save(&settings)
+    crate::settings::mutate(|s| s.welcome_onboarding = true)?;
+    saved_path()
 }
 
 /// 導線を終える（master を起動した。#1510 / #2879）。以後の起動ではバナーを出さない
@@ -149,10 +155,17 @@ pub fn finish_onboarding() -> io::Result<PathBuf> {
     crate::settings::set_carry_welcome_guided(false);
     let path = crate::settings::settings_path()
         .ok_or_else(|| io::Error::other("設定の置き場が決まらない"))?;
-    match finished_settings(&crate::settings::load(), path.exists()) {
-        Some(settings) => crate::settings::save(&settings),
-        None => Ok(path),
-    }
+    // ファイルの有無も錠の内側で見る（読んだ後に有無を見るのは修正前と同じ順。#3046）。
+    // 内側の `Err` は「書く必要が無かった」で、書いた場合と同じく成功（置き場を返す）
+    let _written_or_not_needed =
+        crate::settings::try_mutate(|s| match finished_settings(s, path.exists()) {
+            Some(done) => {
+                *s = done;
+                Ok(())
+            }
+            None => Err(()),
+        })?;
+    Ok(path)
 }
 
 /// 導線を終えた settings（**純関数**。書く必要が無ければ None）。どちらの形の印も倒す。
