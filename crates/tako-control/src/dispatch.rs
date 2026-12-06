@@ -63732,13 +63732,16 @@ tako | pane 2 [ compact ]       [-]
                 i,
             );
         }
+        // 閉じたペイン（ログだけが残る）と載っていないペインの ID は採番器から取る（決め打ちの ID は実在しうる = #1868）
+        let closed = tako_core::unused_id::pane().as_u64();
+        let missing = tako_core::unused_id::pane().as_u64();
         write(
-            "20200101-000100_tab9_pane7777_old.log",
+            &format!("20200101-000100_tab9_pane{closed}_old.log"),
             "old 1\nold 2\n",
             30,
         );
         write(
-            "20200101-000200_tab9_pane7777_new.log",
+            &format!("20200101-000200_tab9_pane{closed}_new.log"),
             "new 1\nnew 2\nnew 3\n",
             40,
         );
@@ -63753,8 +63756,8 @@ tako | pane 2 [ compact ]       [-]
         };
         for request in [
             logs("list", None, None),
-            logs("read", Some(7777), None),
-            logs("read", Some(4242), None),
+            logs("read", Some(closed), None),
+            logs("read", Some(missing), None),
             logs("read", None, None),
             logs("read", None, Some("30290000-dead")),
         ] {
@@ -63768,7 +63771,7 @@ tako | pane 2 [ compact ]       [-]
         }
         let list = issue3029_offloaded(&mut host, &logs("list", None, None)).unwrap();
         assert_eq!(list["files"].as_array().map(Vec::len), Some(22));
-        let read = issue3029_offloaded(&mut host, &logs("read", Some(7777), None)).unwrap();
+        let read = issue3029_offloaded(&mut host, &logs("read", Some(closed), None)).unwrap();
         assert_eq!(
             read["content"], "new 2\nnew 3",
             "新しい方の末尾を読んでいない"
@@ -63814,7 +63817,7 @@ tako | pane 2 [ compact ]       [-]
             },
             Request::Logs {
                 action: "read".into(),
-                pane: Some(7777),
+                pane: Some(tako_core::unused_id::pane().as_u64()),
                 session_id: None,
                 lines: None,
                 enabled: None,
