@@ -270,6 +270,8 @@ impl TakoApp {
                     | OffloadContinuation::RemoteSavePushed(_) => None,
                     // 定義ジャンプの問い合わせからは来ない（#3023 の更新の適用の着地）
                     OffloadContinuation::UpdateHandOver(_) => None,
+                    // 定義ジャンプの問い合わせからは来ない（#3027 の器のペインのスクロールの着地）
+                    OffloadContinuation::MirrorScroll(_) => None,
                 };
                 self.land_lsp_goto(next, menu, cx);
             }

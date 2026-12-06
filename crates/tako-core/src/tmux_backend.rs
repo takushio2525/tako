@@ -1260,18 +1260,34 @@ pub fn parse_pane_facts(line: &str) -> PaneFacts {
 /// 待ち合わせ先（`<pane>@p<pid>.osc`）を決める材料で、**同じ 1 回の呼び出しで**採る
 /// （器へのプロセス起動を増やさない）。
 /// `list-panes` を使う（`display-message -p` はクライアント無しだと空を返す）。
-/// セッション未作成・tmux 不在では既定値（呼び出し側がリトライする）
+/// セッション未作成・tmux 不在・**器が上限（[`crate::tmux::TMUX_QUERY_TIMEOUT`]）までに答えない**ときは
+/// 既定値（呼び出し側がリトライする / tty 無しとして劣化する）。
+///
+/// 待ちは上限つきの [`crate::tmux::run_tmux`] を通す（#3027。修正前は上限なしの `output()` で、
+/// 器が詰まるとスクロールの対象の解決（[`crate::scroll::resolve_target`]）ごと返らなかった）。
+/// 呼び手（起動直後の pid / tty の採取の繰り返し・スクロールの対象の解決・セルフテスト）はどれも
+/// 既定値を「まだ取れない」として扱う。A/B の `TAKO_3027_LEGACY=1` だけ修正前の上限なしで待つ
 pub fn pane_facts(socket: &str, session: &str) -> PaneFacts {
-    let Ok(output) = crate::tmux::tmux_command(Some(socket))
-        .args([
-            "list-panes",
-            "-t",
-            &crate::tmux::exact_target(session),
-            "-F",
-            "#{pane_tty}\t#{pane_pid}",
-        ])
-        .output()
-    else {
+    let target = crate::tmux::exact_target(session);
+    let args = [
+        "list-panes",
+        "-t",
+        target.as_str(),
+        "-F",
+        "#{pane_tty}\t#{pane_pid}",
+    ];
+    if crate::scroll::issue3027_legacy() {
+        return pane_facts_legacy(socket, &args);
+    }
+    match crate::tmux::run_tmux(Some(socket), &args) {
+        Ok(stdout) => parse_pane_facts(stdout.lines().next().unwrap_or("")),
+        Err(_) => PaneFacts::default(),
+    }
+}
+
+/// #3027 の A/B の腕（修正前と同じ上限なしの `output()`）。製品の既定の経路では呼ばれない
+fn pane_facts_legacy(socket: &str, args: &[&str]) -> PaneFacts {
+    let Ok(output) = crate::tmux::tmux_command(Some(socket)).args(args).output() else {
         return PaneFacts::default();
     };
     if !output.status.success() {
