@@ -5591,8 +5591,10 @@ OS で分岐すると「macOS だけ通る道」が増えて、この等価性�
 claude の `.claude.json`・codex の `config.toml`・agy の `settings.json` は本体も読み書きする
 **利用者のファイル**なので、tako が書くとき（事前信頼・Bypass Permissions の事前承認）は
 `config_io::update_agent_config`（テストが腕と注入を渡す口は `update_agent_config_with`）を通す。
-`std::fs::write(<固定の tmp>)` → `rename` を書き手に直書きしない（並べた spawn が同じ tmp を奪い合い、
-`.claude.json` が「どちらでもない中身」になるか ENOENT で落ちる。fsync も mode の引き継ぎも無い）。
+`std::fs::write(<固定の tmp>)` → `rename` を書き手に直書きしない（並べた spawn が同じ元の中身から組んで同じ tmp を
+奪い合い、片方の信頼が消えるか `.claude.json` が「どちらでもない中身」になる。unix は後の 1 本の rename が
+ENOENT で断られ、Windows は std の rename が開いたハンドルで置き換えるので 2 本とも成功して見える。
+fsync も mode の引き継ぎも無い）。
 
 - 組み立て（`edit`）は今の中身を受けて「書く中身」か「書かなくてよい」（`None`）を返す。読み直しで
   組み直すときにもう一度呼ばれるので、副作用は置き場の dir を作るような冪等なものだけにする

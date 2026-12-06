@@ -803,23 +803,27 @@ mod tests {
     use std::time::Duration;
     use tako_core::test_residue::ScratchDir;
 
-    /// 大きさの違う JSON（`who` で書き手を見分ける）
-    fn json_of_size(pad: usize, who: &str) -> String {
-        format!("{{\"pad\":\"{}\",\"who\":\"{who}\"}}", "x".repeat(pad))
+    /// 並べて書く 2 本（鍵の名前と、足す値の大きさ。大きさを変えて書き終わる時刻をずらす）
+    const CONCURRENT_WRITERS: [(&str, usize); 2] = [("long", 64 * 1024), ("short", 16)];
+
+    /// 読んだ中身へ `who` の鍵を `pad` 文字の値で足す組み立て（並べた spawn の事前信頼と同じ
+    /// 読む → 足す → 書くの形）。読んだ中身が JSON として読めなければ断る
+    fn add_padded_key(text: Option<&str>, who: &str, pad: usize) -> Result<Option<String>, ()> {
+        let mut root: serde_json::Value =
+            serde_json::from_str(text.unwrap_or("{}")).map_err(|_| ())?;
+        root[who] = serde_json::json!("x".repeat(pad));
+        Ok(Some(serde_json::to_string(&root).unwrap()))
     }
 
-    /// `contents` の 2 本を別スレッドから同時に書く。窓で出会わせる（修正前は同じ tmp を奪い合う形が必ず起きる）
-    fn write_concurrently(
-        path: &Path,
-        legacy: bool,
-        contents: [&str; 2],
-    ) -> Vec<Result<bool, AgentConfigError<()>>> {
+    /// `CONCURRENT_WRITERS` の 2 本を別スレッドから同時に書く。2 本とも読んで一時ファイルへ書いた後の窓で
+    /// 出会わせる（修正前は 2 本とも元の中身から組み、同じ tmp を奪い合う形が必ず起きる）
+    fn write_concurrently(path: &Path, legacy: bool) -> Vec<Result<bool, AgentConfigError<()>>> {
         let meet = Rendezvous::new(Duration::from_millis(500));
         let hook = || meet.meet();
         std::thread::scope(|s| {
-            let handles: Vec<_> = contents
+            let handles: Vec<_> = CONCURRENT_WRITERS
                 .iter()
-                .map(|content| {
+                .map(|&(who, pad)| {
                     let hook = &hook;
                     s.spawn(move || {
                         let w = AgentConfigWrite {
@@ -827,9 +831,7 @@ mod tests {
                             delay: None,
                             hook: Some(hook),
                         };
-                        update_agent_config_with(path, &w, |_| {
-                            Ok::<_, ()>(Some(content.to_string()))
-                        })
+                        update_agent_config_with(path, &w, |text| add_padded_key(text, who, pad))
                     })
                 })
                 .collect();
@@ -837,52 +839,59 @@ mod tests {
         })
     }
 
-    /// 受け入れ条件 1: 同じ `.claude.json` へ 2 本が違う大きさの中身で同時に書いても、両方が成功し、
-    /// どちらか一方の完全な JSON が残る。腕は env（`TAKO_3045_LEGACY=1` で修正前 = ここが落ちる）
+    /// 2 本の鍵が両方とも書いた大きさのまま残った、完全な JSON か
+    fn both_keys_kept(now: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(now).is_ok_and(|root| {
+            CONCURRENT_WRITERS
+                .iter()
+                .all(|&(who, pad)| root[who].as_str().map(str::len) == Some(pad))
+        })
+    }
+
+    /// 受け入れ条件 1: 同じ `.claude.json` へ 2 本が違う大きさの鍵を同時に足しても、両方が成功し、
+    /// 両方の鍵が残った完全な JSON になる。腕は env（`TAKO_3045_LEGACY=1` で修正前 = ここが落ちる）
     #[test]
     fn issue3045_同じ設定ファイルへ同時に書いても壊れない() {
         let dir = ScratchDir::new("issue3045-concurrent");
         let path = dir.join(".claude.json");
         assert_sandboxed(&path);
         std::fs::write(&path, "{}").unwrap();
-        let long = json_of_size(64 * 1024, "long");
-        let short = json_of_size(16, "short");
-        let results = write_concurrently(
-            &path,
-            AgentConfigWrite::from_env().legacy,
-            [long.as_str(), short.as_str()],
-        );
+        let results = write_concurrently(&path, AgentConfigWrite::from_env().legacy);
         let now = std::fs::read_to_string(&path).unwrap();
         assert!(
             results.iter().all(|r| r.is_ok()),
             "同時に書いた片方が断られた（固定の tmp を奪い合って rename が ENOENT）: {results:?}"
         );
         assert!(
-            now == long || now == short,
-            "どちらの書き手の中身でもないものが残った（{} バイト）",
+            both_keys_kept(&now),
+            "同時に書いた片方の鍵が消えたか、完全な JSON でない（{} バイト）",
             now.len()
         );
-        serde_json::from_str::<serde_json::Value>(&now).expect("完全な JSON として読める");
         assert_no_tmp(&dir);
     }
 
-    /// 番犬自身の検査: 修正前の腕は同じ注入で必ず壊れる（= 上の検査の窓が本物）
+    /// 番犬自身の検査: 修正前の腕は同じ注入で必ず壊れる（= 上の検査の窓が本物）。2 本とも同じ元の中身から
+    /// 組むので、残るのは片方の鍵だけになる。壊れ方の見え方は OS で違う。unix の rename は名前で引くので、
+    /// 後の 1 本が ENOENT で断られる。Windows の std の rename は元のファイルを開いてから置き換えるので、
+    /// 2 本とも開いた後なら 2 本とも成功する（Windows CI で `[Ok(true), Ok(true)]` を観測した）
     #[test]
     fn issue3045_修正前の腕は同時の書き込みで壊れる() {
         let dir = ScratchDir::new("issue3045-concurrent-legacy");
         let path = dir.join(".claude.json");
         assert_sandboxed(&path);
         std::fs::write(&path, "{}").unwrap();
-        let long = json_of_size(64 * 1024, "long");
-        let short = json_of_size(16, "short");
-        let results = write_concurrently(&path, true, [long.as_str(), short.as_str()]);
+        let results = write_concurrently(&path, true);
         let now = std::fs::read_to_string(&path).unwrap();
-        let enoent = results
-            .iter()
-            .any(|r| matches!(r, Err(AgentConfigError::Rename(_))));
         assert!(
-            enoent || (now != long && now != short),
-            "修正前の腕なのに壊れなかった（注入の窓が効いていない）: {results:?}"
+            !both_keys_kept(&now),
+            "修正前の腕なのに 2 本の鍵が両方残った（注入の窓が効いていない）: {results:?}"
+        );
+        #[cfg(unix)]
+        assert!(
+            results
+                .iter()
+                .any(|r| matches!(r, Err(AgentConfigError::Rename(_)))),
+            "unix の修正前の腕は後の 1 本の rename が ENOENT で断られるはず: {results:?}"
         );
     }
 
