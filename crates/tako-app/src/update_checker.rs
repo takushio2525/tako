@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use tako_control::download_limits::{DownloadLimits, IdleCap};
 use tako_core::i18n::Lang;
 use tako_core::platform::release_assets::{self, Arch};
 use tako_core::platform::support::Platform;
@@ -2391,25 +2392,15 @@ impl Drop for StagingDir<'_> {
 /// 取得（`installer_update::CONNECT_TIMEOUT`）と同じ 30 秒
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// 無通信の上限（#3023）: 接続の後、受け取りの 1 回の待ちで 1 バイトも届かない時間がこれを超えたら打ち切る
-/// （応答の頭と本文のどちらも）。**全体の時間では切らない** = 大きな配布物・遅い回線でも、届き続けている限り待つ。
-/// 60 秒は TCP の再送の間隔が 1 → 2 → 4 → … 32 秒と延びて 6 回目までに積む約 63 秒に合わせた（それより長く
-/// 何も届かない接続は、相手か経路が落ちている）。Wi-Fi の切り替えや数秒の詰まりは十分に待つ
-const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// 無通信の上限（#3023）。正本は `tako_control::download_limits::IDLE_TIMEOUT`（インストーラーと言語サーバの取得と
+/// 同じ値。#3033）
+const DOWNLOAD_IDLE_TIMEOUT: Duration = tako_control::download_limits::IDLE_TIMEOUT;
 
 /// 検証専用: ダウンロードの 2 つの上限（接続・無通信）を秒で上書きする（[`verification_env`] の門の内側でだけ読む =
 /// 本番の GUI では効かない。止まった取得の打ち切りを実経路で短い上限で確かめるため）
 const DOWNLOAD_TIMEOUT_OVERRIDE_ENV: &str = "TAKO_3023_DOWNLOAD_TIMEOUT_SECS";
 
-/// ダウンロードの上限（#3023）
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DownloadLimits {
-    /// 接続の上限（[`DOWNLOAD_CONNECT_TIMEOUT`]）
-    connect: Duration,
-    /// 無通信の上限（[`DOWNLOAD_IDLE_TIMEOUT`]）
-    idle: Duration,
-}
-
+/// ダウンロードの上限（#3023。型と無通信の上限の transport [`IdleCap`] は tako-control と 1 実装 = #3033）
 fn download_limits() -> DownloadLimits {
     let raw = verification_env(DOWNLOAD_TIMEOUT_OVERRIDE_ENV);
     DownloadLimits {
@@ -2418,110 +2409,20 @@ fn download_limits() -> DownloadLimits {
     }
 }
 
-/// 受け取りの待ちに無通信の上限を被せる transport（#3023）。
-///
-/// ureq の上限はどれも段の期限（応答の頭の上限を付けると、本文の受け取りも頭を受け取った時刻からの期限で
-/// 切られる）で、「届いている限り待つ」を表せない。TCP の上に被せ、受け取りの 1 回の待ちを `idle` までに縮める
-/// （期限が無い・`idle` より遠いときだけ）。縮めた待ちが切れたら ureq は `Timeout::RecvBody` を返す
-/// （本文の上限 `timeout_recv_body` は設定しないので、この理由で切れるのは無通信だけ）。
-/// ureq の `unversioned::transport`（semver の約束の外）を使う。Cargo.lock の版で固定し、形が変わればビルドが落ちる
-#[derive(Debug)]
-struct IdleCap {
-    idle: Duration,
-}
-
-impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Connector<In>
-    for IdleCap
-{
-    type Out = IdleCapTransport<In>;
-
-    fn connect(
-        &self,
-        _details: &ureq::unversioned::transport::ConnectionDetails,
-        chained: Option<In>,
-    ) -> Result<Option<Self::Out>, ureq::Error> {
-        Ok(chained.map(|inner| IdleCapTransport {
-            inner,
-            idle: self.idle,
-        }))
-    }
-}
-
-/// [`IdleCap`] が被せた transport
-#[derive(Debug)]
-struct IdleCapTransport<T> {
-    inner: T,
-    idle: Duration,
-}
-
-/// 受け取りの 1 回の待ちを `idle` までに縮める（期限が無い・`idle` より遠いときだけ）
-fn cap_idle(
-    timeout: ureq::unversioned::transport::NextTimeout,
-    idle: Duration,
-) -> ureq::unversioned::transport::NextTimeout {
-    if timeout.after.is_not_happening() || *timeout.after > idle {
-        ureq::unversioned::transport::NextTimeout {
-            after: ureq::unversioned::transport::time::Duration::Exact(idle),
-            reason: ureq::Timeout::RecvBody,
-        }
-    } else {
-        timeout
-    }
-}
-
-impl<T: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Transport
-    for IdleCapTransport<T>
-{
-    fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
-        self.inner.buffers()
-    }
-
-    fn transmit_output(
-        &mut self,
-        amount: usize,
-        timeout: ureq::unversioned::transport::NextTimeout,
-    ) -> Result<(), ureq::Error> {
-        self.inner.transmit_output(amount, timeout)
-    }
-
-    fn await_input(
-        &mut self,
-        timeout: ureq::unversioned::transport::NextTimeout,
-    ) -> Result<bool, ureq::Error> {
-        self.inner.await_input(cap_idle(timeout, self.idle))
-    }
-
-    fn is_open(&mut self) -> bool {
-        self.inner.is_open()
-    }
-}
-
 /// 配布物を `dest` へ取る（#3023: 接続の上限と無通信の上限つき。全体の時間では切らない）。
 /// 打ち切りは理由と次の一手つきの断り（[`UpdateRefusal::DownloadConnectTimedOut`] /
 /// [`UpdateRefusal::DownloadStalled`]）。A/B（`TAKO_3023_LEGACY=1`）は修正前と同じく上限なし
 fn download_zip(url: &str, dest: &Path) -> Result<(), UpdateRefusal> {
-    use ureq::unversioned::transport::{
-        ConnectProxyConnector, Connector as _, RustlsConnector, TcpConnector,
-    };
     if tako_control::dispatch::issue3023_legacy() {
         return download_zip_legacy(url, dest);
     }
     let limits = download_limits();
-    // 既定の繋ぎ（CONNECT プロキシ → TCP → TLS）の TCP の上に無通信の上限を被せる
-    let connector =
-        ().chain(ConnectProxyConnector::default())
-            .chain(TcpConnector::default())
-            .chain(IdleCap { idle: limits.idle })
-            .chain(RustlsConnector::default());
     let config = ureq::Agent::config_builder()
         .timeout_resolve(Some(limits.connect))
         .timeout_connect(Some(limits.connect))
         .build();
-    let agent = ureq::Agent::with_parts(
-        config,
-        connector,
-        ureq::unversioned::resolver::DefaultResolver::default(),
-    );
+    // 既定の繋ぎ（CONNECT プロキシ → TCP → TLS）の TCP の上に無通信の上限を被せる
+    let agent = IdleCap { idle: limits.idle }.agent(config);
     let mut body = agent
         .get(url)
         .header("User-Agent", &format!("tako/{CURRENT_VERSION}"))
@@ -2552,15 +2453,14 @@ fn download_refusal(error: ureq::Error, limits: DownloadLimits) -> UpdateRefusal
 }
 
 /// ureq の打ち切りの理由から断りを組む（#3023）。無通信（[`IdleCap`] が縮めた待ち = `RecvBody`）と、それ以外
-/// （名前の解決・接続の期限）を分ける
+/// （名前の解決・接続の期限）を分ける（分け方はインストーラーと言語サーバの取得と 1 実装 = #3033）
 fn timeout_refusal(timeout: ureq::Timeout, limits: DownloadLimits) -> UpdateRefusal {
-    match timeout {
-        ureq::Timeout::RecvBody => UpdateRefusal::DownloadStalled {
-            waited_secs: limits.idle.as_secs(),
-        },
-        _ => UpdateRefusal::DownloadConnectTimedOut {
-            waited_secs: limits.connect.as_secs(),
-        },
+    use tako_control::download_limits::Stop;
+    match limits.stop(timeout) {
+        Stop::Stalled { waited_secs } => UpdateRefusal::DownloadStalled { waited_secs },
+        Stop::ConnectTimedOut { waited_secs } => {
+            UpdateRefusal::DownloadConnectTimedOut { waited_secs }
+        }
     }
 }
 
@@ -4061,9 +3961,11 @@ mod tests {
             I::Io(_) => 7,
             I::Launch(_) => 8,
             I::NotInstalled => 9,
+            I::ConnectTimedOut { .. } => 10,
+            I::Stalled { .. } => 11,
         }
     }
-    const INSTALLER_ERROR_VARIANTS: usize = 10;
+    const INSTALLER_ERROR_VARIANTS: usize = 12;
 
     const PAGE: &str = "https://github.com/takushio2525/tako/releases/tag/v99.0.0";
 
@@ -4104,6 +4006,15 @@ mod tests {
             (
                 I::NotInstalled,
                 "この tako はインストーラーで入れた場所から動いていない（ポータブル版・開発ビルド）ため、アプリ内では更新できない。リリースページから同じ形式の配布物を取り直してください",
+            ),
+            // #3033 で足した断り（#2365 より前の文は無い = いまの日本語を固定する）
+            (
+                I::ConnectTimedOut { waited_secs: 30 },
+                "インストーラーのダウンロードを打ち切った: 配布元へ 30 秒以内に接続できなかった。回線を確かめてから、もう一度更新してください",
+            ),
+            (
+                I::Stalled { waited_secs: 60 },
+                "インストーラーのダウンロードを打ち切った: 60 秒のあいだ 1 バイトも届かなかった（途中のファイルは消した）。回線を確かめてから、もう一度更新してください",
             ),
         ]
     }
@@ -4880,40 +4791,10 @@ mod tests {
         );
     }
 
-    /// #3023: 受け取りの待ちは期限が無い・遠いときだけ無通信の上限まで縮め、理由は無通信（RecvBody）
+    /// #3023: 無通信（`RecvBody`）と、それ以外（名前の解決・接続）の打ち切りを分けて言う（待ちを縮める
+    /// transport の単体テストは共有の `tako_control::download_limits` 側 = #3033）
     #[test]
-    fn issue3023_受け取りの待ちを無通信の上限まで縮める() {
-        use ureq::unversioned::transport::{time::Duration as UDuration, NextTimeout};
-        let idle = Duration::from_secs(5);
-        let capped = cap_idle(
-            NextTimeout {
-                after: UDuration::NotHappening,
-                reason: ureq::Timeout::Global,
-            },
-            idle,
-        );
-        assert_eq!(*capped.after, idle);
-        assert_eq!(capped.reason, ureq::Timeout::RecvBody);
-        let far = cap_idle(
-            NextTimeout {
-                after: UDuration::Exact(Duration::from_secs(30)),
-                reason: ureq::Timeout::Connect,
-            },
-            idle,
-        );
-        assert_eq!((*far.after, far.reason), (idle, ureq::Timeout::RecvBody));
-        // 近い期限（接続の上限）はそのまま = 接続の打ち切りは接続の理由で返る
-        let near = cap_idle(
-            NextTimeout {
-                after: UDuration::Exact(Duration::from_secs(2)),
-                reason: ureq::Timeout::Connect,
-            },
-            idle,
-        );
-        assert_eq!(
-            (*near.after, near.reason),
-            (Duration::from_secs(2), ureq::Timeout::Connect)
-        );
+    fn issue3023_打ち切りの理由は無通信と接続を分ける() {
         let limits = DownloadLimits {
             connect: Duration::from_secs(30),
             idle: Duration::from_secs(60),
