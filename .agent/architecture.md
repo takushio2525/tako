@@ -4726,11 +4726,19 @@ A/B は `TAKO_1038_LEGACY=1`（UDS 固定 + 自己疎通チェック無し = #10
 
 | 口 | unix | Windows |
 |---|---|---|
-| `adopt_upgraded_socket(local, peer)` | 開いている fd（`/dev/fd`）を `getsockname` / `getpeername` で 4 つ組と突き合わせ、`F_DUPFD_CLOEXEC` で複製を返す（期限・受信の待ちはソケットに付くので箱の側にも効く） | **None**。ハンドルを列挙する口が無く、総当たりで Winsock を呼ぶとソケットでない同期ハンドル（読み待ちのパイプ）で I/O の錠を待って固まりうる |
+| `adopt_upgraded_socket(local, peer)` | 開いている fd（`/dev/fd`）を `getsockname` / `getpeername` で 4 つ組と突き合わせ、`F_DUPFD_CLOEXEC` で複製を返す（期限・受信の待ちはソケットに付くので箱の側にも効く）。複製した後に 4 つ組を確かめ直す（突き合わせから複製までに別のスレッドが fd 番号を閉じて開き直しうる。#3056） | **None**。ハンドルを列挙する口が無く、総当たりで Winsock を呼ぶとソケットでない同期ハンドル（読み待ちのパイプ）で I/O の錠を待って固まりうる |
 | `bind` の待ち受けの送信の期限 | **当てない**。macOS は受け入れた接続が受け継がない（実測・単体テスト `issue3047_macosは待ち受けの送信の期限を受け継がない`） | 待ち受けに `SO_SNDTIMEO` を当て、受け入れた接続が受け継ぐ（単体テスト `issue3047_windowsは…受け継ぐ`） |
 
 引き当てられない接続（Windows・UDS）は、送り出しが書き手を別スレッドへ出して書けたバイト数の進みを
 見張る（`remote_ws_feed::forward_detached`）。購読キューの上限・つなぎ直しの扱いを含む全体は FR-6.29。
+
+**`/ws` 以外の HTTP 応答の送信の期限（#3056）**: unix は待ち受けの期限が受け入れた接続へ届かないので、
+`/ws` 以外の要求は**要求の頭で**同じ口 `adopt_upgraded_socket` を引き、受け入れた接続へ送信の期限
+（`remote_http_send::HTTP_SEND_STALL` = `WS_WRITE_STALL` の 30 秒）を当ててからハンドラへ渡す
+（`remote_http_send::serve`。`remote.rs` の `dispatch_one` の `/ws` 以外の枝）。tiny_http は書き込みが失敗しても
+接続を閉じないので、応答の送り口 `remote_http_send::respond`（daemon の応答の書き手はすべてここを通る）が
+期限切れを拾い、`serve` が引き当てたソケットを `shutdown` で畳む。Windows は待ち受けから受け継いだ期限で
+もとから戻る（引き当てない = 畳む口は無い）。UDS は 4 つ組が無く引き当てられない（既知の制約）。全体は FR-6.30。
 
 ### remote の秘密のファイルの置き場（境界 B32。#1632 / #2581）
 
