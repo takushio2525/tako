@@ -1737,11 +1737,22 @@ impl PaneMapping {
 
 /// ペインごとの共有 broadcaster。1 つの capture ループを共有し、複数 WS クライアントへ配信する。
 /// subscriber はデバイス ID つきで登録し、revoke 時に該当デバイスの接続だけを
-/// 即時切断できる（#283 受け入れ条件: revoke 即時反映）
+/// 即時切断できる（#283 受け入れ条件: revoke 即時反映）。
+///
+/// 購読ごとのキューは**上限つき**（`remote_ws_feed::FEED_QUEUE_CAP`。#3047）。送り出しが追いつかずに
+/// 溢れた購読は差分を捨てて「init 待ち」になり、broadcaster が次の採取でその購読へだけ新しい init を送る
 struct PaneBroadcaster {
-    subscribers: Vec<(String, std::sync::mpsc::Sender<String>)>,
+    subscribers: Vec<WsSubscriber>,
     /// 最新の init メッセージ。新規 subscriber に即送するためキャッシュする
     last_init: Option<String>,
+}
+
+/// 購読 1 本（#3047）
+struct WsSubscriber {
+    device_id: String,
+    /// PWA のタブごとの印（`/ws?client=`）。同じ端末・同じ印の購読が来たら、つなぎ直しとして前の購読を外す
+    client: Option<String>,
+    tx: crate::remote_ws_feed::FeedTx,
 }
 
 impl PaneBroadcaster {
@@ -1752,38 +1763,88 @@ impl PaneBroadcaster {
         }
     }
 
-    /// 新しい subscriber を登録し、受信チャンネルを返す。
-    /// キャッシュ済みの init があれば即座に送信する（画面変化がない間に
-    /// サブスクライブした subscriber が init を受け取れないのを防ぐ）
-    fn subscribe(&mut self, device_id: &str) -> std::sync::mpsc::Receiver<String> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        if let Some(ref init) = self.last_init {
-            let _ = tx.send(init.clone());
+    /// 新しい subscriber を登録し、受け取り口を返す。
+    /// キャッシュ済みの init があれば即座に積む（画面変化がない間に
+    /// サブスクライブした subscriber が init を受け取れないのを防ぐ）。
+    ///
+    /// 同じ端末・同じ `client`（印なし同士を含む）の購読があれば、つなぎ直しとして**前の購読を外す**（#3047。
+    /// 前の送り出しは受け取り口が閉じたのを見てすぐ抜け、接続を閉じる）。A/B の旧アームは外さない
+    fn subscribe(
+        &mut self,
+        device_id: &str,
+        client: Option<&str>,
+        cfg: &crate::remote_ws_feed::FeedConfig,
+    ) -> crate::remote_ws_feed::FeedRx {
+        if !cfg.legacy {
+            self.cancel_where(|s| s.device_id == device_id && s.client.as_deref() == client);
         }
-        self.subscribers.push((device_id.to_string(), tx));
+        let (tx, rx) = crate::remote_ws_feed::feed(cfg);
+        if let Some(ref init) = self.last_init {
+            tx.push_init(init);
+        }
+        self.subscribers.push(WsSubscriber {
+            device_id: device_id.to_string(),
+            client: client.map(str::to_string),
+            tx,
+        });
         rx
     }
 
-    /// 指定デバイスの subscriber を除去する（Sender の drop で受信側が
-    /// Disconnected を検知し、WS 転送スレッドが即座に接続を閉じる）
+    /// 指定デバイスの subscriber を除去する（送り口の `cancel` で受け取り側が
+    /// Disconnected を検知し、WS 転送スレッドが即座に接続を閉じる。積んであった画面は渡さない = #3047）
     fn drop_device(&mut self, device_id: &str) {
-        self.subscribers.retain(|(id, _)| id != device_id);
+        self.cancel_where(|s| s.device_id == device_id);
     }
 
-    /// 全 subscriber にメッセージを配信。切断済みの subscriber は除去する
+    /// 条件に合う購読を外す（#3047。送り口の `cancel` = 送り出しは積んであった分を待たずに抜ける）
+    fn cancel_where(&mut self, mut gone: impl FnMut(&WsSubscriber) -> bool) {
+        let (out, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.subscribers)
+            .into_iter()
+            .partition(|s| gone(s));
+        self.subscribers = keep;
+        for s in out {
+            s.tx.cancel();
+        }
+    }
+
+    /// 全 subscriber にメッセージを配信。切断済みの subscriber は除去する。
+    /// init 待ち（溢れた）の購読には差分を積まない（`FeedTx::push`）
     fn broadcast(&mut self, msg: &str) {
         self.subscribers
-            .retain(|(_, tx)| tx.send(msg.to_string()).is_ok());
+            .retain(|s| s.tx.push(msg) != crate::remote_ws_feed::Push::Closed);
     }
 
     /// init メッセージをキャッシュして全 subscriber に配信する
     fn broadcast_init(&mut self, msg: &str) {
         self.last_init = Some(msg.to_string());
-        self.broadcast(msg);
+        self.subscribers
+            .retain(|s| s.tx.push_init(msg) != crate::remote_ws_feed::Push::Closed);
     }
 
+    /// 溢れて init を待っている購読があるか（#3047。broadcaster が新しい init を作るかを決める）
+    fn needs_resync(&self) -> bool {
+        self.subscribers.iter().any(|s| s.tx.awaiting_init())
+    }
+
+    /// init を待っている購読へだけ新しい init を積む（#3047）。ほかの購読は差分のまま
+    fn resync(&mut self, msg: &str) {
+        self.last_init = Some(msg.to_string());
+        self.subscribers.retain(|s| {
+            if s.tx.awaiting_init() {
+                s.tx.push_init(msg) != crate::remote_ws_feed::Push::Closed
+            } else {
+                !s.tx.is_closed()
+            }
+        });
+    }
+
+    /// 生きている購読の数。送り出しが抜けて受け取り口を落とした購読は数えない
+    /// （= 送り出しが抜けた時点で購読は外れる。次の配信で一覧からも消える）
     fn subscriber_count(&self) -> usize {
-        self.subscribers.len()
+        self.subscribers
+            .iter()
+            .filter(|s| !s.tx.is_closed())
+            .count()
     }
 }
 
@@ -1809,12 +1870,11 @@ fn get_or_create_broadcaster(
     map: &BroadcasterMap,
     pane: &str,
     device_id: &str,
+    client: Option<&str>,
     tmux_socket: &str,
     shutdown: Arc<AtomicBool>,
-) -> (
-    Arc<Mutex<PaneBroadcaster>>,
-    std::sync::mpsc::Receiver<String>,
-) {
+    cfg: &crate::remote_ws_feed::FeedConfig,
+) -> (Arc<Mutex<PaneBroadcaster>>, crate::remote_ws_feed::FeedRx) {
     let mut map_guard = map.lock().unwrap();
     let broadcaster = map_guard
         .entry(pane.to_string())
@@ -1833,7 +1893,10 @@ fn get_or_create_broadcaster(
             bc
         })
         .clone();
-    let rx = broadcaster.lock().unwrap().subscribe(device_id);
+    let rx = broadcaster
+        .lock()
+        .unwrap()
+        .subscribe(device_id, client, cfg);
     (broadcaster, rx)
 }
 
@@ -1888,23 +1951,54 @@ fn broadcaster_loop(
             }
         };
 
+        // 溢れて init を待っている購読がいれば（#3047）、この回は履歴入りで 1 回だけ採り、ほかの購読への
+        // 差分とその購読への init を**同じ採取から**組む（採取が 2 回だと、間に流れた行がその購読の履歴で
+        // 重なるか抜ける）
+        let resync = !need_init && broadcaster.lock().unwrap().needs_resync();
+        let mut resync_init: Option<String> = None;
+
         let msg = if need_init {
             match ws_snapshot(tmux_socket, &target, WS_INIT_HISTORY) {
                 Ok(full) => {
-                    let payload = json!({
-                        "type": "init",
-                        "history": full.history(),
-                        "screen": full.screen(),
-                        "cursor": { "x": full.cursor_x, "y": full.cursor_y },
-                        "size": { "cols": full.cols, "rows": full.rows },
-                    })
-                    .to_string();
+                    let payload = ws_init_payload(&full);
                     prev = Some(WsPrevState {
                         history_size: full.history_size,
                         size: (full.cols, full.rows),
                         screen_hash: full.screen_hash(),
                     });
                     Some(payload)
+                }
+                Err(e) => {
+                    let msg = json!({ "type": "error", "message": e }).to_string();
+                    broadcaster.lock().unwrap().broadcast(&msg);
+                    if let Some(map) = map_weak.upgrade() {
+                        map.lock().unwrap().remove(pane);
+                    }
+                    break;
+                }
+            }
+        } else if resync {
+            match ws_snapshot(tmux_socket, &target, WS_INIT_HISTORY) {
+                Ok(full) => {
+                    let p = prev.as_mut().unwrap();
+                    let need = full.history_size.saturating_sub(p.history_size) as usize;
+                    if full.history_size < p.history_size
+                        || need > full.history_lines
+                        || need as u64 > WS_INIT_HISTORY
+                        || (full.cols, full.rows) != p.size
+                    {
+                        // 差分で追えない = 次の回で全員へ init（init を待っている購読もそこで戻る）
+                        prev = None;
+                        None
+                    } else {
+                        resync_init = Some(ws_init_payload(&full));
+                        let hash = full.screen_hash();
+                        let update = (need > 0 || hash != p.screen_hash)
+                            .then(|| ws_pushed_update_payload(&full, need));
+                        p.history_size = full.history_size;
+                        p.screen_hash = hash;
+                        update
+                    }
                 }
                 Err(e) => {
                     let msg = json!({ "type": "error", "message": e }).to_string();
@@ -1929,13 +2023,7 @@ fn broadcaster_loop(
                             prev = None;
                             None
                         } else {
-                            let payload = json!({
-                                "type": "update",
-                                "pushed": full.lines[full.history_lines - need..full.history_lines],
-                                "screen": full.screen(),
-                                "cursor": { "x": full.cursor_x, "y": full.cursor_y },
-                            })
-                            .to_string();
+                            let payload = ws_pushed_update_payload(&full, need);
                             p.history_size = full.history_size;
                             p.screen_hash = full.screen_hash();
                             Some(payload)
@@ -1981,8 +2069,35 @@ fn broadcaster_loop(
             broadcaster.lock().unwrap().broadcast(&keepalive);
             last_sent = std::time::Instant::now();
         }
+        // 溢れた購読へだけ新しい init（ほかの購読は上の差分のまま。#3047）
+        if let Some(init) = resync_init {
+            broadcaster.lock().unwrap().resync(&init);
+        }
         std::thread::sleep(WS_POLL_INTERVAL);
     }
+}
+
+/// init の本文（履歴 + 現画面 + カーソル + 大きさ）
+fn ws_init_payload(full: &PaneSnapshot) -> String {
+    json!({
+        "type": "init",
+        "history": full.history(),
+        "screen": full.screen(),
+        "cursor": { "x": full.cursor_x, "y": full.cursor_y },
+        "size": { "cols": full.cols, "rows": full.rows },
+    })
+    .to_string()
+}
+
+/// 押し出し行つきの update の本文（`need` 行 = 前回から履歴へ押し出された行）
+fn ws_pushed_update_payload(full: &PaneSnapshot, need: usize) -> String {
+    json!({
+        "type": "update",
+        "pushed": full.lines[full.history_lines - need..full.history_lines],
+        "screen": full.screen(),
+        "cursor": { "x": full.cursor_x, "y": full.cursor_y },
+    })
+    .to_string()
 }
 
 /// Tailscale setup の不足項目を列挙した起動拒否エラーを組み立てる。
@@ -5376,10 +5491,11 @@ fn read_json_body(request: &mut tiny_http::Request) -> Result<Value, String> {
 // このチャンネルは読み取り専用で、**ペインのサイズ・表示状態には一切影響を与えない**
 // （PC 非破壊の絶対原則。旧実装の cols/rows 自動リサイズは廃止）。
 // 操作系（input / close / resize）は既存 REST を使う設計（プッシュ専用の一方向）。
-// tiny_http の upgrade が返すソケットは read タイムアウトを設定できないため、
-// 接続後にクライアントからの受信を待つ設計にはできない（受信待ちでスレッドが
-// 永久ブロックする）。認証をハンドシェイクの HTTP ヘッダで完結させることで
-// 接続後の read を不要にしている。
+// tiny_http の upgrade が返すソケットは中身の見えない箱で、そのままでは read タイムアウトを
+// 設定できないため、接続後にクライアントからの受信を**待つ**設計にはしない。認証は
+// ハンドシェイクの HTTP ヘッダで完結させている。受信は Close / Ping を拾うためだけに、
+// 送り出しの合間に短い待ちで読む（#3047。ソケットを接続の 4 つ組から引き当てられたときだけ =
+// unix のループバック TCP。書き込みの期限・購読キューの上限とあわせて `remote_ws_feed` 参照）。
 
 /// WS サブプロトコル名。ブラウザの WebSocket API は任意ヘッダを付けられないため、
 /// クライアントは `new WebSocket(url, ["tako-remote", "token.<TOKEN>"])` の
@@ -7820,12 +7936,25 @@ fn handle_ws_v2(
             tiny_http::Header::from_bytes(&b"Sec-WebSocket-Protocol"[..], WS_PROTOCOL.as_bytes())
                 .expect("固定ヘッダ"),
         );
+    // upgrade で箱に入る前に、接続の 4 つ組の相手側を控える（#3047。送り出しが同じソケットを引き当てる）
+    let peer = request.remote_addr().copied();
+    // PWA のタブごとの印（#3047。同じ端末・同じ印のつなぎ直しで前の購読を外す）
+    let client =
+        query_param(&url_full, "client").filter(|c| crate::remote_ws_feed::valid_client_key(c));
+    let feed_cfg = crate::remote_ws_feed::FeedConfig::current();
     let stream = request.upgrade("websocket", response);
 
     // broadcaster に subscribe して WS 配信スレッドを起動（subscriber はデバイス ID つき =
     // revoke 時に disconnect_device_ws で該当デバイスだけ即時切断できる）
-    let (_, rx) =
-        get_or_create_broadcaster(&broadcasters, pane, &device.id, &ctx.tmux_socket, shutdown);
+    let (_, rx) = get_or_create_broadcaster(
+        &broadcasters,
+        pane,
+        &device.id,
+        client.as_deref(),
+        &ctx.tmux_socket,
+        shutdown,
+        &feed_cfg,
+    );
 
     // 接続開始（このデバイスの 1 本目の WS）なら通知 + 監査
     if ctx.ws_connect(&device.id) {
@@ -7843,31 +7972,18 @@ fn handle_ws_v2(
     std::thread::Builder::new()
         .name("tako-remote-ws-forward".into())
         .spawn(move || {
-            use tungstenite::protocol::{Role, WebSocket};
-            let mut ws = WebSocket::from_raw_socket(stream, Role::Server, None);
-
-            // broadcaster からのメッセージを WS クライアントへ中継する
-            loop {
-                match rx.recv_timeout(std::time::Duration::from_secs(30)) {
-                    Ok(msg) => {
-                        if ws.send(tungstenite::Message::text(msg)).is_err() {
-                            break;
-                        }
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        // keepalive
-                        let keepalive = json!({ "type": "keepalive" }).to_string();
-                        if ws.send(tungstenite::Message::text(keepalive)).is_err() {
-                            break;
-                        }
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        // broadcaster の終了 or revoke による切断
-                        break;
-                    }
+            // broadcaster からのメッセージを WS クライアントへ中継する（#3047: 期限つきで書き、受信も読む）。
+            // ループバック TCP なら upgrade 後のソケットを 4 つ組から引き当てて期限と受信の待ちを当てる
+            let sock = match (&ctx_fwd.endpoint, peer) {
+                (local_endpoint::Endpoint::Loopback(port), Some(peer)) if !feed_cfg.legacy => {
+                    local_endpoint::adopt_upgraded_socket(
+                        std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, *port)),
+                        peer,
+                    )
                 }
-            }
-            let _ = ws.close(None);
+                _ => None,
+            };
+            crate::remote_ws_feed::forward(stream, sock, rx, &feed_cfg);
             // 全 WS 切断（このデバイスの最後の 1 本）なら通知 + 監査。
             // 短時間の再接続（ネットワーク揺れ等）で通知が嵐にならないよう、
             // 猶予時間後にまだ切断中の場合のみ通知する（#423）
@@ -14085,3 +14201,7 @@ esac
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// #3047 の配信の購読と送り出しのテスト（実の待ち受けと WebSocket で確かめる）
+#[cfg(test)]
+mod ws_feed_tests;

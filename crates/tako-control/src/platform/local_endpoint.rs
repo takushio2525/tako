@@ -118,13 +118,39 @@ pub fn probe_alive(endpoint: &Endpoint) -> bool {
 }
 
 /// デーモン側の待ち受けを開始する。UDS は同一ユーザーのみ到達できるよう保護する。
-/// 返り値の `Endpoint` が確定した実体（ループバックはここでポートが決まる）
+/// 返り値の `Endpoint` が確定した実体（ループバックはここでポートが決まる）。
+///
+/// Windows のループバック TCP は待ち受けのソケットに**送信の期限**（`remote_ws_feed::listener_send_stall`。
+/// #3047）を当てる。受け入れた接続はこの値を受け継ぐ（単体テスト
+/// `issue3047_windowsは待ち受けの送信の期限を受け入れた接続が受け継ぐ`）ので、upgrade 後のソケットを
+/// 引き当てられない Windows でも、相手が読まなくなった `/ws` への書き込みは期限で戻る。
+/// **unix は当てない**: macOS は受け入れた接続が受け継がない（実測。単体テスト
+/// `issue3047_macosは待ち受けの送信の期限を受け継がない`）ので、upgrade 後に
+/// [`adopt_upgraded_socket`] で引き当てたソケットへ当て直す
 pub fn bind(spec: &EndpointSpec) -> io::Result<(tiny_http::Server, Endpoint)> {
+    bind_with_send_stall(spec, crate::remote_ws_feed::listener_send_stall())
+}
+
+/// [`bind`] の本体（期限を引数で受ける = テストが腕を選べる）
+pub fn bind_with_send_stall(
+    spec: &EndpointSpec,
+    send_stall: Option<Duration>,
+) -> io::Result<(tiny_http::Server, Endpoint)> {
     match spec {
         EndpointSpec::Loopback => {
-            // ポート 0 = OS にエフェメラルポートを選ばせる。バインドは 127.0.0.1 限定
-            let server = tiny_http::Server::http(SocketAddr::from((LOOPBACK, 0)))
-                .map_err(|e| io::Error::other(format!("remote API サーバーを起動できない: {e}")))?;
+            let start_err = |e: &dyn std::fmt::Display| {
+                io::Error::other(format!("remote API サーバーを起動できない: {e}"))
+            };
+            // ポート 0 = OS にエフェメラルポートを選ばせる。バインドは 127.0.0.1 限定。
+            // tiny_http::Server::http と同じ bind をここで行い、期限を当ててから渡す
+            let listener = std::net::TcpListener::bind(SocketAddr::from((LOOPBACK, 0)))
+                .map_err(|e| start_err(&e))?;
+            if let Some(stall) = send_stall {
+                imp::prepare_listener_send_stall(&listener, stall)
+                    .map_err(|e| start_err(&format!("送信の期限を当てられない: {e}")))?;
+            }
+            let server =
+                tiny_http::Server::from_listener(listener, None).map_err(|e| start_err(&e))?;
             let port = server
                 .server_addr()
                 .to_ip()
@@ -137,6 +163,22 @@ pub fn bind(spec: &EndpointSpec) -> io::Result<(tiny_http::Server, Endpoint)> {
             Ok((server, Endpoint::Unix(path.clone())))
         }
     }
+}
+
+/// upgrade した接続のソケットを、接続の 4 つ組（自分 = `local`・相手 = `peer`）から引き当てて**複製**する（#3047）。
+///
+/// tiny_http の `Request::upgrade` はソケットを中身の見えない箱で返すので、そのままでは期限も受信の待ちも
+/// 当てられない。同じ 4 つ組を持つ生きたソケットは 1 つしかない（複製は同じソケット）ので、開いている
+/// ソケットから 4 つ組が一致するものを探して複製する。期限・受信の待ちはソケットに付くので、複製に当てれば
+/// 箱の側の読み書きにも効く。
+///
+/// - unix: 開いている fd を列挙して `getsockname` / `getpeername` で突き合わせ、`F_DUPFD_CLOEXEC` で複製する
+/// - Windows: **引き当てない（None）**。ソケットのハンドルを列挙する口が無く、総当たりで Winsock を呼ぶと
+///   ソケットでない同期ハンドル（読み待ちのパイプ等）で I/O の錠を待って固まりうる。送り出しは書き手を
+///   別スレッドへ出して進みを見張り（`remote_ws_feed::forward`）、相手の Close は次の書き込みの失敗で知る
+/// - UDS: 相手の名前が無く 4 つ組で引き当てられないので、呼び手が呼ばない
+pub fn adopt_upgraded_socket(local: SocketAddr, peer: SocketAddr) -> Option<TcpStream> {
+    imp::adopt_upgraded_socket(local, peer)
 }
 
 /// 組み立て済みの生 HTTP リクエストを送り、応答全体を文字列で返す（クライアント側）。
@@ -437,6 +479,7 @@ fn extra_trusted_names() -> Vec<String> {
 #[cfg(unix)]
 mod imp {
     use super::*;
+    use std::os::unix::io::FromRawFd;
     use std::os::unix::net::UnixStream;
 
     /// macOS の `sun_path` は 104 バイト。余裕を見て 100 で弾く
@@ -454,6 +497,92 @@ mod imp {
         std::fs::set_permissions(endpoint, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| io::Error::other(format!("socket パーミッションの設定に失敗: {e}")))?;
         Ok(server)
+    }
+
+    /// unix は待ち受けに送信の期限を当てない（#3047）。macOS は受け入れた接続が受け継がない
+    /// （実測・単体テスト `issue3047_macosは待ち受けの送信の期限を受け継がない`）ので、upgrade 後に
+    /// [`adopt_upgraded_socket`] で引き当てたソケットへ当てる
+    pub fn prepare_listener_send_stall(
+        _listener: &std::net::TcpListener,
+        _stall: Duration,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// 開いている fd から 4 つ組が一致するソケットを探して複製する（#3047。説明は呼び手）
+    pub fn adopt_upgraded_socket(local: SocketAddr, peer: SocketAddr) -> Option<TcpStream> {
+        for fd in open_fds() {
+            if sock_addr(fd, libc::getsockname) != Some(local)
+                || sock_addr(fd, libc::getpeername) != Some(peer)
+            {
+                continue;
+            }
+            // 4 つ組が一致した = upgrade した接続のソケット（呼び手が箱を持っている間は閉じない）
+            // SAFETY: fcntl(F_DUPFD_CLOEXEC) は新しい fd を返すだけで元の fd に触れない
+            let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+            if dup < 0 {
+                return None;
+            }
+            // SAFETY: dup は今作った自分の fd（所有を TcpStream へ渡す）
+            return Some(unsafe { TcpStream::from_raw_fd(dup) });
+        }
+        None
+    }
+
+    /// 開いている fd の一覧（`/dev/fd` = macOS / Linux。読めなければ 0..1024 を総当たりする）
+    fn open_fds() -> Vec<libc::c_int> {
+        match std::fs::read_dir("/dev/fd") {
+            Ok(rd) => rd
+                .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+                .collect(),
+            Err(_) => (0..1024).collect(),
+        }
+    }
+
+    type SockNameFn =
+        unsafe extern "C" fn(libc::c_int, *mut libc::sockaddr, *mut libc::socklen_t) -> libc::c_int;
+
+    /// fd の自分側 / 相手側の IP アドレス（ソケットでない・IP でない fd は None）
+    fn sock_addr(fd: libc::c_int, name: SockNameFn) -> Option<SocketAddr> {
+        use std::net::{Ipv6Addr, SocketAddrV6};
+        // SAFETY: sockaddr_storage は全ゼロが有効な値。長さを渡して書いてもらうだけ
+        let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        // SAFETY: ss と len は呼び出しの間生きている。fd が閉じていれば EBADF が返るだけ
+        if unsafe {
+            name(
+                fd,
+                (&mut ss as *mut libc::sockaddr_storage).cast(),
+                &mut len,
+            )
+        } != 0
+        {
+            return None;
+        }
+        match libc::c_int::from(ss.ss_family) {
+            libc::AF_INET => {
+                // SAFETY: ss_family が AF_INET なら sockaddr_in として読める
+                let a =
+                    unsafe { &*(&ss as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>() };
+                Some(SocketAddr::from((
+                    Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr)),
+                    u16::from_be(a.sin_port),
+                )))
+            }
+            libc::AF_INET6 => {
+                // SAFETY: ss_family が AF_INET6 なら sockaddr_in6 として読める
+                let a = unsafe {
+                    &*(&ss as *const libc::sockaddr_storage).cast::<libc::sockaddr_in6>()
+                };
+                Some(SocketAddr::V6(SocketAddrV6::new(
+                    Ipv6Addr::from(a.sin6_addr.s6_addr),
+                    u16::from_be(a.sin6_port),
+                    a.sin6_flowinfo,
+                    a.sin6_scope_id,
+                )))
+            }
+            _ => None,
+        }
     }
 
     pub fn request_raw_unix(
@@ -486,6 +615,26 @@ mod imp {
         Err(io::Error::other(UNSUPPORTED))
     }
 
+    /// 待ち受けのソケットへ送信の期限（SO_SNDTIMEO）を当てる（#3047。受け入れた接続が受け継ぐ =
+    /// 単体テスト `issue3047_windowsは待ち受けの送信の期限を受け入れた接続が受け継ぐ`）
+    pub fn prepare_listener_send_stall(
+        listener: &std::net::TcpListener,
+        stall: Duration,
+    ) -> io::Result<()> {
+        use std::os::windows::io::{AsRawSocket, FromRawSocket};
+        // SAFETY: 待ち受けのソケットを借りて SO_SNDTIMEO を当てるだけ（ManuallyDrop で閉じない）。
+        // setsockopt は待ち受けのソケットにもそのまま効く
+        let borrowed = std::mem::ManuallyDrop::new(unsafe {
+            TcpStream::from_raw_socket(listener.as_raw_socket())
+        });
+        borrowed.set_write_timeout(Some(stall))
+    }
+
+    /// Windows は引き当てない（理由は呼び手 `adopt_upgraded_socket` の説明）
+    pub fn adopt_upgraded_socket(_local: SocketAddr, _peer: SocketAddr) -> Option<TcpStream> {
+        None
+    }
+
     pub fn request_raw_unix(
         _endpoint: &Path,
         _request: &str,
@@ -501,6 +650,71 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3047: Windows は待ち受けに当てた送信の期限を、受け入れた接続が受け継ぐ（upgrade 後のソケットを
+    /// 引き当てない Windows で、詰まった `/ws` の書き手のスレッドを OS の期限で戻すのはこの受け継ぎ）
+    #[cfg(windows)]
+    #[test]
+    fn issue3047_windowsは待ち受けの送信の期限を受け入れた接続が受け継ぐ() {
+        let stall = Duration::from_millis(1500);
+        let listener = std::net::TcpListener::bind(SocketAddr::from((LOOPBACK, 0))).expect("bind");
+        imp::prepare_listener_send_stall(&listener, stall).expect("待ち受けへ当てられる");
+        let addr = listener.local_addr().expect("addr");
+        let _client = TcpStream::connect(addr).expect("connect");
+        let (accepted, _) = listener.accept().expect("accept");
+        let got = accepted
+            .write_timeout()
+            .expect("読める")
+            .expect("受け入れた接続が送信の期限を受け継いでいない");
+        assert!(
+            got.abs_diff(stall) < Duration::from_millis(20),
+            "受け継いだ期限が違う: {got:?}（当てたのは {stall:?}）"
+        );
+    }
+
+    /// #3047: macOS は待ち受けに当てた送信の期限を受け入れた接続が**受け継がない**（実測）。
+    /// だから unix は待ち受けに当てず、upgrade 後に引き当てたソケットへ当てる。
+    /// これが受け継ぐように変わったら、unix の引き当て（`adopt_upgraded_socket`）は期限のためには要らなくなる
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn issue3047_macosは待ち受けの送信の期限を受け継がない() {
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        let listener = std::net::TcpListener::bind(SocketAddr::from((LOOPBACK, 0))).expect("bind");
+        // SAFETY: 待ち受けの fd を借りて SO_SNDTIMEO を当てるだけ（ManuallyDrop で閉じない）
+        let borrowed =
+            std::mem::ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(listener.as_raw_fd()) });
+        borrowed
+            .set_write_timeout(Some(Duration::from_millis(1500)))
+            .expect("待ち受けへ当てられる");
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+        let (accepted, _) = listener.accept().expect("accept");
+        assert_eq!(accepted.write_timeout().expect("読める"), None);
+    }
+
+    /// #3047: upgrade 後のソケットを接続の 4 つ組から引き当てて複製できる（unix）。
+    /// 複製に当てた期限は同じソケット = 元の側にも効く
+    #[cfg(unix)]
+    #[test]
+    fn issue3047_接続の4つ組から同じソケットを引き当てる() {
+        let listener = std::net::TcpListener::bind(SocketAddr::from((LOOPBACK, 0))).expect("bind");
+        let local = listener.local_addr().expect("addr");
+        let client = TcpStream::connect(local).expect("connect");
+        let (accepted, peer) = listener.accept().expect("accept");
+        assert_eq!(peer, client.local_addr().unwrap());
+        let dup = adopt_upgraded_socket(local, peer).expect("4 つ組が一致するソケットを引き当てる");
+        assert_eq!(dup.local_addr().unwrap(), local);
+        assert_eq!(dup.peer_addr().unwrap(), peer);
+        // 複製に当てた期限が元のソケットにも見える（同じソケット）
+        dup.set_write_timeout(Some(Duration::from_millis(700)))
+            .unwrap();
+        assert_eq!(
+            accepted.write_timeout().unwrap(),
+            Some(Duration::from_millis(700))
+        );
+        // 無い 4 つ組は None
+        let nowhere = SocketAddr::from((LOOPBACK, 1));
+        assert!(adopt_upgraded_socket(local, nowhere).is_none());
+    }
 
     #[test]
     fn ループバックはバインドでポートが確定し表示できる() {

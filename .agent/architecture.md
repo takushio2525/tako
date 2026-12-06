@@ -4701,6 +4701,18 @@ Markdown / PDF のリンク注釈 / ポート検知の提案チップ）。OS �
 A/B は `TAKO_1038_LEGACY=1`（UDS 固定 + 自己疎通チェック無し = #1038 前）、
 502 の経路は `TAKO_1038_INJECT_UNREACHABLE=1` で決定的に踏める。
 
+**`/ws` の upgrade 後のソケットと送信の期限（#3047）**: tiny_http の `Request::upgrade` はソケットを
+中身の見えない箱（`Box<dyn ReadWrite>`）で返すので、そのままでは書き込みの期限も受信の待ちも当てられない。
+同じ境界に 2 つの口を足した（OS の差はこの境界の内側に閉じる）:
+
+| 口 | unix | Windows |
+|---|---|---|
+| `adopt_upgraded_socket(local, peer)` | 開いている fd（`/dev/fd`）を `getsockname` / `getpeername` で 4 つ組と突き合わせ、`F_DUPFD_CLOEXEC` で複製を返す（期限・受信の待ちはソケットに付くので箱の側にも効く） | **None**。ハンドルを列挙する口が無く、総当たりで Winsock を呼ぶとソケットでない同期ハンドル（読み待ちのパイプ）で I/O の錠を待って固まりうる |
+| `bind` の待ち受けの送信の期限 | **当てない**。macOS は受け入れた接続が受け継がない（実測・単体テスト `issue3047_macosは待ち受けの送信の期限を受け継がない`） | 待ち受けに `SO_SNDTIMEO` を当て、受け入れた接続が受け継ぐ（単体テスト `issue3047_windowsは…受け継ぐ`） |
+
+引き当てられない接続（Windows・UDS）は、送り出しが書き手を別スレッドへ出して書けたバイト数の進みを
+見張る（`remote_ws_feed::forward_detached`）。購読キューの上限・つなぎ直しの扱いを含む全体は FR-6.29。
+
 ### remote の秘密のファイルの置き場（境界 B32。#1632 / #2581）
 
 管理トークン・QR（トークン入り URL）・pid / url / port・devices.json などは `<data_dir>/remote/`
