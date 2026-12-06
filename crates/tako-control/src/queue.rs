@@ -90,6 +90,25 @@ fn legacy_2254() -> bool {
     std::env::var_os(ENV_LEGACY_2254).is_some_and(|v| v == "1")
 }
 
+/// #3015 の A/B: `TAKO_3015_LEGACY=1` で修正前の swap の判定（使用の**絶対量**が警戒線以上なら待つ。
+/// 増えていなくても止まる = macOS で swap が戻らない機は上書きまで永久に待つ）。調停役と起動待ちの
+/// プロセス（GUI / `tako queue serve`）の env で効く
+pub const ENV_LEGACY_3015: &str = "TAKO_3015_LEGACY";
+
+fn legacy_3015() -> bool {
+    std::env::var_os(ENV_LEGACY_3015).is_some_and(|v| v == "1")
+}
+
+/// 上限の実効値（重い処理の順番待ちと agent の起動待ち = #2413 が同じ 1 本を通す）。設定と機の RAM から
+/// 組む純関数（`q::effective_limits`）に、#3015 の A/B（[`ENV_LEGACY_3015`] = swap の増加を問わない）を当てる
+pub fn effective_limits(settings: &LimitSettings, total_mb: Option<u64>) -> Limits {
+    let mut limits = q::effective_limits(settings, total_mb);
+    if legacy_3015() {
+        limits.swap_growth_mb = None;
+    }
+    limits
+}
+
 /// 立ち上げ直後に誰も入れない長さ（wrapper の繋ぎ直しの間隔は最大 5 秒）
 pub const REGATHER: Duration = Duration::from_secs(6);
 /// 心拍がこれだけ途絶えた件は外す（pid の生存の判定の裏打ち。ゾンビは生きて見えるため）
@@ -383,6 +402,8 @@ struct Arbiter {
     history: Vec<HistoryRow>,
     /// 記録の置き場（`<data_dir>/resources`。`None` = 足さない = 単体テスト・data dir が決まらない）
     history_dir: Option<PathBuf>,
+    /// 注入の swap の推移（#3015。隔離の調停役の e2e だけ。本物の推移は採取の側 = `resources` が持つ）
+    injected_swap: crate::resources::SwapWatch,
 }
 
 fn arbiter() -> &'static Mutex<Arbiter> {
@@ -470,6 +491,9 @@ struct Inject {
     stall_secs: Option<u64>,
     /// 立ち上げ直後に誰も入れない長さ（秒）
     regather_secs: Option<u64>,
+    /// swap の増え方を見る窓（秒。#3015。既定は本物の採取と同じ `SWAP_GROWTH_WINDOW_SECS`）。
+    /// `swap_used_mb` を書き換えると、読んだ時刻ごとの値の推移から増え方を数える（本物の推移とは混ぜない）
+    swap_window_secs: Option<u64>,
     /// 実行中の木の使用量・最大（走査の値を置き換える。表示名に `label` を含む件。#2254）
     #[serde(default)]
     jobs: Vec<InjectJob>,
@@ -511,7 +535,23 @@ impl Inject {
                 _ => None,
             }),
             swap_used_mb: self.swap_used_mb,
+            // 注入の推移（[`observe_injected_swap`]）は [`machine`] が足す
+            swap_growth: None,
         }
+    }
+
+    fn swap_window(&self) -> Duration {
+        Duration::from_secs(
+            self.swap_window_secs
+                .unwrap_or(tako_core::resources::SWAP_GROWTH_WINDOW_SECS),
+        )
+    }
+}
+
+/// 注入の swap の値を推移へ足す（#3015。poll のたび = 待ちの件があれば 1 秒ごと）
+fn observe_injected_swap(a: &mut Arbiter, inj: Option<&Inject>, now: Instant) {
+    if let Some((i, used)) = inj.and_then(|i| i.swap_used_mb.map(|u| (i, u))) {
+        a.injected_swap.observe(now, used, i.swap_window());
     }
 }
 
@@ -526,7 +566,11 @@ fn machine(a: &Arbiter, inj: Option<&Inject>) -> (Option<MachineView>, u32) {
             .unwrap_or(1)
     };
     if let Some(i) = inj.filter(|i| i.has_machine()) {
-        return (Some(i.machine()), i.cpus.unwrap_or_else(fallback_cpus));
+        let view = MachineView {
+            swap_growth: a.injected_swap.growth(),
+            ..i.machine()
+        };
+        return (Some(view), i.cpus.unwrap_or_else(fallback_cpus));
     }
     let Some(stats) = crate::resources::machine_stats() else {
         return (None, inj.and_then(|i| i.cpus).unwrap_or_else(fallback_cpus));
@@ -790,7 +834,7 @@ impl DecideInputs {
 
 fn decide_inputs(a: &Arbiter, inj: Option<&Inject>, now: Instant) -> DecideInputs {
     let (machine_view, cpus) = machine(a, inj);
-    let limits: Limits = q::effective_limits(
+    let limits: Limits = effective_limits(
         &a.settings,
         machine_view.map(|m| m.total_mb).filter(|t| *t > 0),
     );
@@ -843,7 +887,7 @@ fn decide(a: &mut Arbiter, inj: Option<&Inject>, now: Instant) {
 
 fn current_limits(a: &Arbiter, inj: Option<&Inject>) -> Limits {
     let (machine_view, _) = machine(a, inj);
-    q::effective_limits(
+    effective_limits(
         &a.settings,
         machine_view.map(|m| m.total_mb).filter(|t| *t > 0),
     )
@@ -991,6 +1035,7 @@ fn poll(wire: &JobWire, now: Instant) -> Result<Value, DispatchError> {
     let mut a = lock();
     not_arbiter(&a)?;
     let inj = inject(a.role);
+    observe_injected_swap(&mut a, inj.as_ref(), now);
     reload_settings_if_changed(&mut a, now);
     prune(&mut a, now);
     let id = wire.id;
@@ -1211,6 +1256,10 @@ fn limits_json(limits: &Limits, configured: &LimitSettings) -> Value {
         "max_jobs": limits.max_jobs,
         "reserve_gb": gb_value(limits.reserve_mb),
         "swap_guard_gb": gb_value(limits.swap_guard_mb),
+        // swap の増加の警戒（#3015）: 使用が警戒線以上で、直近の窓の中でこれ以上増えたら待つ。
+        // null = A/B（`TAKO_3015_LEGACY=1`）で修正前の絶対量
+        "swap_growth_mb": limits.swap_growth_mb,
+        "swap_growth_window_s": tako_core::resources::SWAP_GROWTH_WINDOW_SECS,
         "max_wait_min": limits.max_wait_min,
         // cargo の共有 jobserver（#1998）。キーが無ければ既定の on
         "jobserver": configured.jobserver_on(),
@@ -1785,6 +1834,7 @@ mod tests {
                 available_mb: Some(available_mb),
                 pressure: Some(pressure),
                 swap_used_mb: Some(0),
+                swap_growth: None,
             }),
             8,
         ));

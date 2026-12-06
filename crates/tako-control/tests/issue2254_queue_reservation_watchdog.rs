@@ -35,6 +35,7 @@ fn machine(available_mb: u64, pressure: Pressure) -> MachineView {
         available_mb: Some(available_mb),
         pressure: Some(pressure),
         swap_used_mb: Some(0),
+        swap_growth: None,
     }
 }
 
