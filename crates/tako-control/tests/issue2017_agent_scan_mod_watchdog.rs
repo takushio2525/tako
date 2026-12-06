@@ -190,7 +190,8 @@ fn scan_dispatch(src: &str) -> Vec<Offender> {
     // 2. self / report
     for (head, needle, why) in [
         (
-            "fn dispatch_orchestrator_self(",
+            // #3017: self の判断は UI スレッドの写す段 `self_seed` にある（組む段は判断の答えを読むだけ）
+            "fn self_seed(",
             "monitor_plan(",
             "self が mod の判断を通さない（新しい報告があっても走査する）",
         ),
@@ -348,7 +349,7 @@ fn 走査が空振りしていない() {
     let s = Sources::load();
     for (src, head) in [
         (&s.dispatch, "fn finish_worker_status("),
-        (&s.dispatch, "fn dispatch_orchestrator_self("),
+        (&s.dispatch, "fn self_seed("),
         (&s.dispatch, "fn collect_report_ctx("),
         (&s.dispatch, "fn finish_orchestrator_report("),
         (&s.orch, "pub fn query_agent_status("),

@@ -2180,6 +2180,20 @@ lid-guard.json が使う）:
   記録の後**（送達フローが到達を書くレジストリのエントリが先に在る = #790・事前信頼も起動より前）。同期の腕も同じ 3 段を同じ順に
   通す。番犬 `issue2646_orchestrator_offload_watchdog.rs`、A/B は `TAKO_2646_LEGACY=1`、注入は `TAKO_2646_INJECT_IO_MS`、実経路は
   `scripts/test-orchestrator-offload-2646.sh`（FR-2.26.8）
+- **`orchestrator self` のファイルの読みも UI スレッドで待たない**（#3017）: 本番の perf.log（12/05 の約 9.3 時間）で
+  `dispatch:OrchestratorSelf` が 866 回・中央値 67ms・90% 点 281ms・最大 646ms 専有し、その記録が perf.log の 95% を占めて
+  約 7 時間で回転させていた（#2646 の対象外だった）。隔離 GUI の内訳（大きめの合成データ）では transcript の読み
+  （`claude_ctx::resolve` = 所在の探索 + 末尾 1 MiB・usage 行が無ければ全走査）が 177〜220ms でほぼ全部、レジストリは中身が
+  変わったときの解釈 10ms（同じ中身なら使い回しで 0ms）、引き継ぎファイルは数 ms、プロファイル・移行・画面は 0ms。
+  self は写す段 `self_seed`（UI・メモリだけ = 呼び出し元のペイン・role・mod の報告の写し `ModSnapshot`・先取りした走査の答え・
+  画面を読む手 `PaneAccess`・タブのペインの一覧 `tab_pane_ids`）と組む段 `SelfSeed::finish`（background = workers.yaml・transcript・
+  プロファイル・引き継ぎファイル・画面の採取と応答の組み立て）に分け、先取りの要る self は着地 `land_probed` で写して
+  `OffloadLanding::Again` → `OffloadJob::OrchestratorSelf`、要らない self（`caller_pid` を載せない MCP・`--pane` の名指し・
+  器の無いペイン = 修正前は同期の腕）は先取りの腕が `self_prepare_unprobed` で写して出す。同期の腕も同じ 2 段を順に通す
+  （応答は修正前と同じ）。background で並ぶ self が旧形式の運用メモを同時に移さないよう、`handoff_store::ensure_migrated` は
+  読みから書き終わりまで錠の内側。番犬は `issue2646_orchestrator_offload_watchdog.rs` の 5 節、A/B は `TAKO_3017_LEGACY=1`、
+  内訳は `TAKO_PERF_VERBOSE=1` の span 統計の `self:*`（background では `bg:self:*`）、実経路は
+  `scripts/test-self-offload-3017.sh`（FR-2.26.10）
 - **ペインの close の worker レジストリへの記録も UI スレッドで書かない**（#2657）: 明示 close の記録
   （`mark_closed_by_origin`）は workers.yaml を読んで YAML を解釈し、上限の無い flock を取り、書き出して世代バックアップを回し
   `sync_all`（macOS は F_FULLFSYNC）まで行う。#2618 の段 1 の実測では器の worker の close の専有の 9 割以上がこれで、裾は
