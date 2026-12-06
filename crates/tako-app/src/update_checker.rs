@@ -5189,11 +5189,17 @@ mod tests {
         };
         let fake = dir.path().join("stubs/brew");
         assert_eq!(brew(&fake.display().to_string()), None);
+        // 一時ディレクトリの外の絶対パス（Windows はドライブ名が無いと絶対パスでないので、その OS の形で渡す）
+        let real_brew = if cfg!(windows) {
+            r"C:\Windows\System32\cmd.exe"
+        } else {
+            REAL_BREW
+        };
         assert_eq!(
-            brew(REAL_BREW),
+            brew(real_brew),
             Some(MachineGateBlock::BrewOutsideTemp {
                 op: BrewApply::Repair,
-                brew: Some(REAL_BREW.into()),
+                brew: Some(shown_path(Path::new(real_brew))),
             })
         );
         assert_eq!(
