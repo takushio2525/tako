@@ -29,6 +29,13 @@
 //!    `sync_arm_offload_legacy()` = `TAKO_2961_LEGACY`）。直した要求が [`KNOWN`] に残っていないことも見る
 //! 3. [`修正前の形を名指しできる`] — 修正前の形の注入（`prepare_offload` の腕を消す）を 1 / 2 が
 //!    file:line で名指しすること（同じテストの中の A/B）
+//! 4. **ディスクの走査・削除（#3029）** — 残骸の掃除（`TestResidue`）・移行（`Migrate`）・ペインログの一覧と読み
+//!    （`Logs` の list / read）は、外部プロセスではなくディスクの走査・削除（[`DISK_LEAVES`]）で UI スレッドを止めていた
+//!    （残骸 15,000 ファイルの apply で `dispatch:TestResidue が 619ms`）。全部の同期の腕へ当てると小さな設定ファイルの
+//!    読みまで拾うので、[`DISK_TARGETS`] の要求だけを見る: UI スレッドで回る段（`prepare_offload` の腕、腕が無ければ
+//!    同期の腕）が葉へ届けば file:line で名指し（[`ディスクを走査する要求はuiスレッドで走査しない`]）、寄せ先は
+//!    2 と同じ字面の検査（[`ディスクを走査する要求はbackgroundから答える`]）、修正前の形と準備の段への書き足しの
+//!    注入で名指しを確かめる（[`ディスクの走査の修正前の形を名指しできる`]）
 //!
 //! ## 読み方の約束（見逃す側へ倒さない）
 //!
@@ -42,8 +49,8 @@
 //!
 //! 実経路（返らない偽の claude / codex / agy の隔離 GUI で、perf.log の `メインスレッド専有: dispatch:SetupBootstrap`
 //! の有無を A/B で見る）は PR #2956 の本文と `scripts/test-setup-offload-2956.sh`、#2961 は
-//! `scripts/test-sync-arm-offload-2961.sh`。応答の同値（background と同期の腕）と A/B は dispatch.rs の単体テスト
-//! `issue2956_*` / `issue2961_*`。
+//! `scripts/test-sync-arm-offload-2961.sh`、#3029 は `scripts/test-disk-scan-offload-3029.sh`。応答の同値（background と
+//! 同期の腕）と A/B は dispatch.rs の単体テスト `issue2956_*` / `issue2961_*` / `issue3029_*`。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -83,6 +90,10 @@ const AB_ONLY_FNS: &[(&str, &str)] = &[
 /// ここに挙げた要求の同期の腕は 1 で見ない（出した形の待ちまで同期の残りとして名指してしまうため）。
 /// 増減したら [`ガードつきで出す要求は宣言どおり`] が落ちる
 const PARTIAL: &[(&str, &str)] = &[
+    (
+        "Logs",
+        "ペインログの一覧と末尾の読み（`action` = list / read。A/B の門つき = #3029）。status / set は UI スレッドのまま",
+    ),
     ("LspResults", "ツリーの 1 段の展開（`action` = expand）だけ"),
     (
         "Mod",
@@ -500,15 +511,86 @@ struct Finding {
     text: String,
 }
 
-/// `dispatch_inner` の腕のうち、`prepare_offload` が出さない要求の腕から葉へ届くもの
-fn scan(graph: &call_graph::Graph) -> Vec<Finding> {
-    let inner = one_fn(graph, "dispatch_inner");
+/// 関数 `f` の `[start, end)`（1 つの腕）から葉（`leaves`）へ届く形（`(道筋の段数, 腕の中の行, 名指しの文)`）。
+/// 腕の中に直に書いた葉（段数 0）と、腕から呼んだ関数を入口に辿って届く葉（`stops` は辿らない）の両方。
+/// 腕の中の行は、葉へ届く道筋の入口を腕の中で呼んだ行（直に書いた葉はその行）。#3029 でディスクの葉
+/// （[`DISK_LEAVES`]）も同じ辿り方で見るために `scan` から切り出した
+fn arm_hits(
+    graph: &call_graph::Graph,
+    f: usize,
+    start: usize,
+    end: usize,
+    leaves: &[(String, String)],
+    stops: &[usize],
+) -> Vec<(usize, usize, String)> {
+    let src = &graph.sources[graph.fns[f].file];
+    // 腕の中に直に書いた葉
+    let (arm_first, arm_last) = (src.line_of(start), src.line_of(end));
+    let mut hits: Vec<(usize, usize, String)> = Vec::new();
+    for (needle, why) in leaves {
+        for line in graph.hits(f, needle) {
+            if (arm_first..=arm_last).contains(&line) {
+                hits.push((
+                    0,
+                    line,
+                    format!("腕の中の {}:{line} `{needle}`（{why}）", src.rel),
+                ));
+            }
+        }
+    }
+    // 腕から呼んだ関数を入口に辿る
+    let calls = graph.callees_in(f, start, end);
+    let entries: Vec<usize> = calls
+        .iter()
+        .map(|(g, _)| *g)
+        .filter(|g| !stops.contains(g))
+        .collect();
+    let reach = graph.reach(&entries, &|_, to| stops.contains(&to));
+    let mut reached: Vec<usize> = reach.keys().copied().collect();
+    reached.sort();
+    for g in reached {
+        let rel = &graph.sources[graph.fns[g].file].rel;
+        let mut found: Vec<(usize, String)> = Vec::new();
+        for (needle, why) in leaves {
+            for line in graph.hits(g, needle) {
+                found.push((line, format!("{rel}:{line} `{needle}`（{why}）")));
+            }
+        }
+        found.sort();
+        let Some((_, first)) = found.first() else {
+            continue;
+        };
+        let path = graph.path_to(&reach, g);
+        let entry = path[0].0;
+        let call_line = calls
+            .iter()
+            .find(|(h, _)| *h == entry)
+            .map(|(_, line)| *line)
+            .unwrap_or(arm_first);
+        let route: String = path
+            .iter()
+            .map(|(h, _)| format!(" → `{}`", graph.fns[*h].name))
+            .collect();
+        hits.push((path.len(), call_line, format!("{first}。道筋: 腕{route}")));
+    }
+    hits
+}
+
+/// 辿らない関数（集約点 [`STOPS`] と A/B の旧経路 [`AB_ONLY_FNS`]）
+fn stop_fns(graph: &call_graph::Graph) -> Vec<usize> {
     let mut stops: Vec<usize> = STOPS.iter().map(|name| one_fn(graph, name)).collect();
     stops.extend(
         AB_ONLY_FNS
             .iter()
             .flat_map(|(name, _)| fns_named(graph, name)),
     );
+    stops
+}
+
+/// `dispatch_inner` の腕のうち、`prepare_offload` が出さない要求の腕から葉へ届くもの
+fn scan(graph: &call_graph::Graph) -> Vec<Finding> {
+    let inner = one_fn(graph, "dispatch_inner");
+    let stops = stop_fns(graph);
     let offloaded = offloaded(graph);
     let leaves = leaves();
     let mut out = Vec::new();
@@ -521,56 +603,7 @@ fn scan(graph: &call_graph::Graph) -> Vec<Finding> {
         let Some(variant) = sync.first() else {
             continue;
         };
-        let src = &graph.sources[graph.fns[inner].file];
-        // 腕の中に直に書いた葉
-        let (arm_first, arm_last) = (src.line_of(arm.start), src.line_of(arm.end));
-        let mut hits: Vec<(usize, usize, String)> = Vec::new();
-        for (needle, why) in leaves {
-            for line in graph.hits(inner, needle) {
-                if (arm_first..=arm_last).contains(&line) {
-                    hits.push((
-                        0,
-                        line,
-                        format!("腕の中の {DISPATCH}:{line} `{needle}`（{why}）"),
-                    ));
-                }
-            }
-        }
-        // 腕から呼んだ関数を入口に辿る
-        let calls = graph.callees_in(inner, arm.start, arm.end);
-        let entries: Vec<usize> = calls
-            .iter()
-            .map(|(g, _)| *g)
-            .filter(|g| !stops.contains(g))
-            .collect();
-        let reach = graph.reach(&entries, &|_, to| stops.contains(&to));
-        let mut reached: Vec<usize> = reach.keys().copied().collect();
-        reached.sort();
-        for g in reached {
-            let rel = &graph.sources[graph.fns[g].file].rel;
-            let mut found: Vec<(usize, String)> = Vec::new();
-            for (needle, why) in leaves {
-                for line in graph.hits(g, needle) {
-                    found.push((line, format!("{rel}:{line} `{needle}`（{why}）")));
-                }
-            }
-            found.sort();
-            let Some((_, first)) = found.first() else {
-                continue;
-            };
-            let path = graph.path_to(&reach, g);
-            let entry = path[0].0;
-            let call_line = calls
-                .iter()
-                .find(|(h, _)| *h == entry)
-                .map(|(_, line)| *line)
-                .unwrap_or(arm_first);
-            let route: String = path
-                .iter()
-                .map(|(h, _)| format!(" → `{}`", graph.fns[*h].name))
-                .collect();
-            hits.push((path.len(), call_line, format!("{first}。道筋: 腕{route}")));
-        }
+        let mut hits = arm_hits(graph, inner, arm.start, arm.end, leaves, &stops);
         if hits.is_empty() {
             continue;
         }
@@ -950,8 +983,13 @@ fn 直した要求はknownに残っていない() {
     }
 }
 
-/// `prepare_offload` の腕と `run_reply` の答え方（本文の字面で見る）
+/// [`TARGETS`] の検査（`prepare_offload` の腕と `run_reply` の答え方）
 fn target_problems(text: &str) -> Vec<String> {
+    target_problems_in(text, TARGETS)
+}
+
+/// `prepare_offload` の腕と `run_reply` の答え方（本文の字面で見る）。`targets` は [`TARGETS`] か [`DISK_TARGETS`]（#3029）
+fn target_problems_in(text: &str, targets: &[Target]) -> Vec<String> {
     let code = production_range::code_view::code_view(text);
     let line_of = |at: usize| code[..at].matches('\n').count() + 1;
     let span = |sig: &str| -> Option<(usize, usize)> {
@@ -966,11 +1004,11 @@ fn target_problems(text: &str) -> Vec<String> {
         )),
         Some((start, end)) => {
             let body = &code[start..end];
-            for t in TARGETS {
+            for t in targets {
                 let (needle, job) = (t.prepare_arm, t.job);
                 match body.find(needle) {
                     None => out.push(format!(
-                        "{DISPATCH}:{} `prepare_offload` に `{needle}` の腕が無い。外部プロセスを UI スレッドで待つ（{}）。\
+                        "{DISPATCH}:{} `prepare_offload` に `{needle}` の腕が無い = UI スレッドで答える（{}。外部プロセスの待ち・ディスクの走査）。\
                          `{job}` へ包み、A/B の門 `{}` を置く",
                         line_of(start),
                         t.issue,
@@ -998,7 +1036,7 @@ fn target_problems(text: &str) -> Vec<String> {
         None => out.push(format!("{DISPATCH}:1 `run_reply` が無い（走査の空振り）")),
         Some((start, end)) => {
             let body = &code[start..end];
-            for t in TARGETS {
+            for t in targets {
                 if !body.contains(t.run_arm) {
                     out.push(format!(
                         "{DISPATCH}:{} `run_reply` が `{}` で答えていない。同期の腕と同じ関数 `{}` を通す（{}）",
@@ -1012,7 +1050,7 @@ fn target_problems(text: &str) -> Vec<String> {
         }
     }
     // 同期の腕も同じ関数（応答の 1 実装）
-    for t in TARGETS {
+    for t in targets {
         if sync_call_at(&code, t).is_none() {
             out.push(format!(
                 "{DISPATCH}:1 `dispatch_inner` の同期の腕（`{}`）が `{}` を通していない（background と応答が分かれる。{}）",
@@ -1349,4 +1387,233 @@ fn tako_appの自動復帰の見張りでsshの生死を待つ修正前の形を
             "{file} {head}"
         );
     }
+}
+
+// ===== 5. ディスクの走査・削除（#3029） =====
+
+/// #3029 の葉（`(綴り, 名指しの理由)`）。dispatch の同期の腕の多くは小さな設定ファイルを 1 本読むので、全部の腕には
+/// 当てず、[`DISK_TARGETS`] の要求の UI スレッドで回る段（`prepare_offload` の腕。腕が無ければ同期の腕）だけを見る
+const DISK_LEAVES: &[(&str, &str)] = &[
+    (
+        "read_dir(",
+        "ディレクトリを全件列挙する（ペインログの置き場は本番で 1 万本・残骸の dir は中まで再帰で数える）",
+    ),
+    (
+        "remove_dir_all(",
+        "ディレクトリを中身ごと消す（残骸 15,000 ファイルで 0.6 秒）",
+    ),
+    ("remove_file(", "ファイルを消す"),
+    ("metadata(", "ファイルの属性を 1 件ずつ読む"),
+    (
+        "read_to_string(",
+        "ファイルを読む（移行は永続ファイル一式・sessions.yaml は数百 KB）",
+    ),
+];
+
+/// ディスクを走査・削除する要求（#3029）。字面の寄せ先は [`TARGETS`] と同じ検査（[`target_problems_in`]）で、
+/// UI スレッドで回る段が [`DISK_LEAVES`] へ届かないことは [`disk_scan`] で見る
+const DISK_TARGETS: &[Target] = &[
+    Target {
+        variant: "TestResidue",
+        issue: "#3029",
+        gate: "disk_scan_offload_legacy()",
+        prepare_arm: "Request::TestResidue { apply } if !disk_scan_offload_legacy() =>",
+        job: "OffloadJob::TestResidue {",
+        prepare_whole: "        Request::TestResidue { apply } if !disk_scan_offload_legacy() => {\n            Some(Ok(OffloadJob::TestResidue { apply: *apply }))\n        }\n",
+        run_arm: "OffloadJob::TestResidue { apply } => test_residue_reply(apply)",
+        sync_head: "Request::TestResidue { apply } => ",
+        sync_call: "test_residue_reply(apply)",
+        reply: "test_residue_reply",
+    },
+    Target {
+        variant: "Migrate",
+        issue: "#3029",
+        gate: "disk_scan_offload_legacy()",
+        prepare_arm: "Request::Migrate { action, schema } if !disk_scan_offload_legacy() =>",
+        job: "OffloadJob::Migrate {",
+        prepare_whole: "        Request::Migrate { action, schema } if !disk_scan_offload_legacy() => {\n            Some(Ok(OffloadJob::Migrate {\n                action: action.clone(),\n                schema: schema.clone(),\n            }))\n        }\n",
+        run_arm: "migrate_reply(action.as_deref(), schema.as_deref())",
+        sync_head: "Request::Migrate { action, schema } => ",
+        sync_call: "migrate_reply(action.as_deref(), schema.as_deref())",
+        reply: "migrate_reply",
+    },
+    Target {
+        variant: "Logs",
+        issue: "#3029",
+        gate: "disk_scan_offload_legacy()",
+        prepare_arm: "} if logs_scan_action(action) && !disk_scan_offload_legacy() =>",
+        job: "OffloadJob::LogsScan(",
+        prepare_whole: "        Request::Logs {\n            action,\n            pane,\n            session_id,\n            lines,\n            ..\n        } if logs_scan_action(action) && !disk_scan_offload_legacy() => {\n            Some(Ok(OffloadJob::LogsScan(Box::new(logs_scan_prepare(\n                host,\n                action,\n                *pane,\n                session_id.clone(),\n                *lines,\n            )))))\n        }\n",
+        run_arm: "OffloadJob::LogsScan(job) => logs_scan_reply(&job)",
+        sync_head: "} if logs_scan_action(&action) => {",
+        sync_call: "logs_scan_reply(&job)",
+        reply: "logs_scan_reply",
+    },
+];
+
+/// 関数 `f` の `match request` の腕のうち、本文の字面 `needle` を含む腕（無ければ `None`）
+fn arm_containing(graph: &call_graph::Graph, f: usize, needle: &str) -> Option<Arm> {
+    let def = &graph.fns[f];
+    let code = &graph.sources[def.file].code;
+    let at = def.body.0 + code[def.body.0..=def.body.1].find(needle)?;
+    arms_of(graph, f)
+        .into_iter()
+        .find(|arm| arm.start <= at && at < arm.end)
+}
+
+/// [`DISK_TARGETS`] の要求ごとに、UI スレッドで回る段からディスクの走査・削除（[`DISK_LEAVES`]）へ届く形。
+/// UI スレッドで回る段は `prepare_offload` の腕（background のジョブを作る準備）、腕が無ければ（= 修正前の形）
+/// `dispatch_inner` の同期の腕（UI スレッドで全部を答える）
+fn disk_scan(graph: &call_graph::Graph) -> Vec<Finding> {
+    let prepare = one_fn(graph, "prepare_offload");
+    let inner = one_fn(graph, "dispatch_inner");
+    let stops = stop_fns(graph);
+    let leaves: Vec<(String, String)> = DISK_LEAVES
+        .iter()
+        .map(|(n, w)| (n.to_string(), w.to_string()))
+        .collect();
+    let mut out = Vec::new();
+    for t in DISK_TARGETS {
+        let (f, arm, stage) = if let Some(arm) = arm_containing(graph, prepare, t.prepare_arm) {
+            (
+                prepare,
+                arm,
+                "`prepare_offload` の腕 = UI スレッドで回る準備",
+            )
+        } else if let Some(arm) = arm_containing(graph, inner, t.sync_head) {
+            (
+                inner,
+                arm,
+                "同期の腕。`prepare_offload` が background へ出さない = UI スレッドで答える",
+            )
+        } else {
+            out.push(Finding {
+                variant: t.variant.to_string(),
+                line: 1,
+                text: format!(
+                    "{DISPATCH}:1 `Request::{}` の腕（`{}` / `{}`）が読めない（走査の空振り。形を変えたなら DISK_TARGETS も追うこと）",
+                    t.variant, t.prepare_arm, t.sync_head
+                ),
+            });
+            continue;
+        };
+        let mut hits = arm_hits(graph, f, arm.start, arm.end, &leaves, &stops);
+        if hits.is_empty() {
+            continue;
+        }
+        hits.sort();
+        let line = hits[0].1;
+        let shown: Vec<&str> = hits.iter().take(3).map(|(_, _, t)| t.as_str()).collect();
+        out.push(Finding {
+            variant: t.variant.to_string(),
+            line,
+            text: format!(
+                "{DISPATCH}:{line}（`Request::{}` の{stage}）がディスクの走査・削除へ届く（{}）: {}{}。\
+                 `{}` で background のジョブにし、UI スレッドではメモリだけを写すこと",
+                t.variant,
+                t.issue,
+                shown.join(" / "),
+                if hits.len() > 3 {
+                    format!("（ほか {} 件）", hits.len() - 3)
+                } else {
+                    String::new()
+                },
+                t.job
+            ),
+        });
+    }
+    out
+}
+
+#[test]
+fn ディスクを走査する要求はuiスレッドで走査しない() {
+    let findings = disk_scan(&graph_with(&[]));
+    assert!(
+        findings.is_empty(),
+        "残骸の掃除・移行・ペインログの一覧と読みが UI スレッドでディスクを走査・削除する（#3029）:\n{}",
+        findings
+            .iter()
+            .map(|f| format!("  {}", f.text))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+#[test]
+fn ディスクを走査する要求はbackgroundから答える() {
+    let problems = target_problems_in(dispatch_text(), DISK_TARGETS);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn ディスクの走査の修正前の形を名指しできる() {
+    let text = dispatch_text();
+    for t in DISK_TARGETS {
+        let variant = t.variant;
+        assert!(
+            text.contains(t.prepare_whole),
+            "注入の元の `{variant}` の腕が本文に無い（形を変えたなら注入も追うこと）"
+        );
+        // 修正前の形: `prepare_offload` の腕を消す（= 同期の腕で UI スレッドが走査する）
+        let injected = text.replacen(t.prepare_whole, "", 1);
+        let findings = disk_scan(&graph_with(&[(DISPATCH, &injected)]));
+        let at = sync_call_at(&injected, t).expect("同期の腕が本文にある");
+        let line = injected[..at].matches('\n').count() + 1;
+        assert!(
+            findings.iter().any(|f| f.variant == variant
+                && f.line == line
+                && f.text.starts_with(&format!("{DISPATCH}:{line}"))),
+            "`prepare_offload` の `{variant}` の腕を消した注入で、同期の腕（{DISPATCH}:{line}）が名指しされない: {findings:#?}"
+        );
+        let problems = target_problems_in(&injected, DISK_TARGETS);
+        assert!(
+            problems.iter().any(|p| p.contains(t.prepare_arm)),
+            "`prepare_offload` の `{variant}` の腕を消した注入を寄せ先の検査が名指ししない: {problems:#?}"
+        );
+    }
+    // 準備の段（UI スレッド）へ置き場の走査を書き足す形も名指す（ライブのペインの現行ファイルを写す関数）
+    let anchor = "        return LogsScanJob::List;\n";
+    assert_eq!(
+        text.matches(anchor).count(),
+        1,
+        "注入の位置（`logs_scan_prepare` の一覧の早帰り）が本文にちょうど 1 つ無い（形を変えたなら注入も追うこと）"
+    );
+    let injected = text.replacen(
+        anchor,
+        "        let _ = tako_core::pane_log::list_files(std::path::Path::new(\".\"));\n        return LogsScanJob::List;\n",
+        1,
+    );
+    let findings = disk_scan(&graph_with(&[(DISPATCH, &injected)]));
+    assert!(
+        findings.iter().any(|f| f.variant == "Logs"
+            && f.text.contains("`prepare_offload` の腕")
+            && f.text.contains("`logs_scan_prepare`")
+            && f.text.contains("read_dir(")),
+        "準備の段で置き場を走査する注入を名指ししない: {findings:#?}"
+    );
+    // 残骸の掃除の準備に削除を書き足す形（腕の中に直に書いた葉）も名指す
+    let anchor = "            Some(Ok(OffloadJob::TestResidue { apply: *apply }))\n";
+    assert_eq!(
+        text.matches(anchor).count(),
+        1,
+        "注入の位置（TestResidue の準備の腕）が本文にちょうど 1 つ無い"
+    );
+    let injected = text.replacen(
+        anchor,
+        "            let _ = std::fs::remove_dir_all(std::env::temp_dir());\n            Some(Ok(OffloadJob::TestResidue { apply: *apply }))\n",
+        1,
+    );
+    let line = injected[..injected
+        .find("std::fs::remove_dir_all(std::env::temp_dir())")
+        .unwrap()]
+        .matches('\n')
+        .count()
+        + 1;
+    let findings = disk_scan(&graph_with(&[(DISPATCH, &injected)]));
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.variant == "TestResidue" && f.line == line),
+        "準備の腕に直に書いた削除（{DISPATCH}:{line}）を名指ししない: {findings:#?}"
+    );
 }
