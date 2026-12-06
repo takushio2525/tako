@@ -51,11 +51,14 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use sha2::Digest as _;
+use tako_control::download_limits::{LegacyLimits, Plan, Stop};
 
-/// 接続の待ち（応答の頭が来るまで）
+/// 配布元への接続の上限（名前の解決・TCP の接続のそれぞれ）。接続の後の受け取りは無通信の上限
+/// （`tako_control::download_limits::IDLE_TIMEOUT`）で縛り、届き続けている限り全体の時間では切らない（#3033）
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-/// 本体の受信の上限。インストーラーは 25 MB 前後なので、遅い回線でも桁で余る
-const BODY_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// 修正前の本体の受信の上限（#3033 の A/B の腕だけが使う。修正前は応答の頭の上限 = [`CONNECT_TIMEOUT`] が
+/// 本文の受け取りも頭から 30 秒で切っていたので、この値は 1 回の待ちの上限としてしか効かなかった）
+const LEGACY_BODY_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// 一時 dir の下に置く、この経路専用のフォルダ名
 pub const STAGING_DIR_NAME: &str = "tako-update-installer";
@@ -90,6 +93,14 @@ pub enum InstallerError {
     Unverifiable,
     /// 接続・受信の失敗（途中で切れた場合を含む）
     Network(String),
+    /// 配布元へ上限の秒数のうちに接続できなかった（#3033）
+    ConnectTimedOut {
+        waited_secs: u64,
+    },
+    /// 接続の後、受け取りが無通信の上限を超えて途絶えた（応答の頭が来ない・本文が止まった。#3033）
+    Stalled {
+        waited_secs: u64,
+    },
     Http(u16),
     /// 受けたバイト数が配布元の示すサイズと合わない
     Size {
@@ -129,6 +140,22 @@ impl InstallerError {
             }
             (Self::Network(e), Ja) => format!("インストーラーのダウンロードに失敗: {e}"),
             (Self::Network(e), En) => format!("the installer download failed: {e}"),
+            (Self::ConnectTimedOut { waited_secs }, Ja) => format!(
+                "インストーラーのダウンロードを打ち切った: 配布元へ {waited_secs} 秒以内に接続できなかった。\
+                 回線を確かめてから、もう一度更新してください"
+            ),
+            (Self::ConnectTimedOut { waited_secs }, En) => format!(
+                "the installer download was stopped: could not connect to the release server within \
+                 {waited_secs} s. Check the network, then update again"
+            ),
+            (Self::Stalled { waited_secs }, Ja) => format!(
+                "インストーラーのダウンロードを打ち切った: {waited_secs} 秒のあいだ 1 バイトも届かなかった\
+                 （途中のファイルは消した）。回線を確かめてから、もう一度更新してください"
+            ),
+            (Self::Stalled { waited_secs }, En) => format!(
+                "the installer download was stopped: no data arrived for {waited_secs} s (the partial file was \
+                 removed). Check the network, then update again"
+            ),
             (Self::Http(status), Ja) => {
                 format!("インストーラーのダウンロードに失敗（HTTP {status}）")
             }
@@ -268,12 +295,14 @@ fn hex_of(bytes: &[u8]) -> String {
 /// 本体を `part` へ書きながら検査する。**失敗したら `part` を消す**。
 ///
 /// サイズを超えた時点で打ち切る（配布元の示す値より大きいものは受けきらない）。
-/// 読みの途中のエラー（接続が切れた）は `Network`、足りないまま終わったら `Size`
-pub fn receive(
+/// 読みの途中のエラー（接続が切れた）は `read_error` で断りへ寄せ（[`download`] は上限での打ち切りを
+/// 理由つきの断りに、それ以外を `Network` にする。#3033）、足りないまま終わったら `Size`
+fn receive_with(
     mut reader: impl Read,
     part: &Path,
     want_size: u64,
     want_sha256: &str,
+    read_error: impl Fn(std::io::Error) -> InstallerError,
 ) -> Result<(u64, String), InstallerError> {
     let result = (|| {
         let mut file =
@@ -287,7 +316,7 @@ pub fn receive(
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(InstallerError::Network(e.to_string())),
+                Err(e) => return Err(read_error(e)),
             };
             if got < 2 {
                 let at = got as usize;
@@ -378,28 +407,38 @@ pub fn download(
     user_agent: &str,
 ) -> Result<PreparedInstaller, InstallerError> {
     let (want_size, want_sha256) = checkable(expected)?;
-    let agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_connect(Some(CONNECT_TIMEOUT))
-        .timeout_recv_response(Some(CONNECT_TIMEOUT))
-        .timeout_recv_body(Some(BODY_TIMEOUT))
-        .user_agent(user_agent)
-        .build()
-        .new_agent();
-    let response = agent
-        .get(expected.url)
-        .call()
-        .map_err(|e| InstallerError::Network(e.to_string()))?;
+    // #3033: 接続の上限 + 無通信の上限（届き続けている限り切らない）。A/B は修正前の段の上限
+    let plan = Plan::for_download(
+        CONNECT_TIMEOUT,
+        LegacyLimits {
+            connect: CONNECT_TIMEOUT,
+            response: CONNECT_TIMEOUT,
+            body: LEGACY_BODY_TIMEOUT,
+        },
+    );
+    let agent = plan.agent(
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .user_agent(user_agent),
+    );
+    let response = agent.get(expected.url).call().map_err(|e| {
+        plan.stop_of(&e)
+            .map_or_else(|| InstallerError::Network(e.to_string()), stop_error)
+    })?;
     let status = response.status().as_u16();
     if status != 200 {
         return Err(InstallerError::Http(status));
     }
     let part = dir.join(format!("{}.part", expected.asset_name));
-    let (size, sha256) = receive(
+    let (size, sha256) = receive_with(
         response.into_body().into_reader(),
         &part,
         want_size,
         &want_sha256,
+        |e| {
+            plan.stop_of_io(&e)
+                .map_or_else(|| InstallerError::Network(e.to_string()), stop_error)
+        },
     )?;
     let path = dir.join(expected.asset_name);
     std::fs::rename(&part, &path).map_err(|e| {
@@ -412,6 +451,14 @@ pub fn download(
         size,
         sha256,
     })
+}
+
+/// 上限での打ち切りの断り（#3033）
+fn stop_error(stop: Stop) -> InstallerError {
+    match stop {
+        Stop::ConnectTimedOut { waited_secs } => InstallerError::ConnectTimedOut { waited_secs },
+        Stop::Stalled { waited_secs } => InstallerError::Stalled { waited_secs },
+    }
 }
 
 /// 検査済みのインストーラーを起こす。tako はこの後すぐ抜ける前提
@@ -527,6 +574,18 @@ mod tests {
 
     fn sha256_hex(bytes: &[u8]) -> String {
         hex_of(&sha2::Sha256::digest(bytes))
+    }
+
+    /// 読みの途中のエラーを `Network` にする [`receive_with`]（#3033 より前の `receive` と同じ扱い）
+    fn receive(
+        reader: impl Read,
+        part: &Path,
+        want_size: u64,
+        want_sha256: &str,
+    ) -> Result<(u64, String), InstallerError> {
+        receive_with(reader, part, want_size, want_sha256, |e| {
+            InstallerError::Network(e.to_string())
+        })
     }
 
     #[test]
@@ -907,5 +966,194 @@ mod tests {
             lines.contains(&format!("/LOG={}", tmp.0.join("setup.log").display()).as_str()),
             "{argv}"
         );
+    }
+
+    // --- #3033: 取得の上限（接続 + 無通信。届き続けている限り切らない） -------------------------------
+
+    /// #3033 の偽の配布元（#3023 の配布物の偽物と同じ形）。頭を返して `body` を `chunks` 個に分け `gap` おきに
+    /// 送る。`stall_after` 個を送ったら黙る（無通信）。`head_stall` なら要求を読んだだけで頭も返さずに黙る。
+    /// 黙ったまま持つのは戻り値の送り手を落とすまで
+    fn trickle_server(
+        body: Vec<u8>,
+        chunks: usize,
+        gap: Duration,
+        stall_after: Option<usize>,
+        head_stall: bool,
+    ) -> (String, std::sync::mpsc::Sender<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut req = [0u8; 4096];
+            let _ = stream.read(&mut req);
+            if head_stall {
+                let _ = held.recv();
+                return;
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\
+                 Content-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let step = body.len().div_ceil(chunks.max(1)).max(1);
+            for (i, part) in body.chunks(step).enumerate() {
+                if stall_after == Some(i) {
+                    let _ = held.recv();
+                    return;
+                }
+                if stream
+                    .write_all(part)
+                    .and_then(|()| stream.flush())
+                    .is_err()
+                {
+                    return;
+                }
+                std::thread::sleep(gap);
+            }
+        });
+        (
+            format!("http://{addr}/releases/download/v0.8.40/{ASSET}"),
+            hold,
+        )
+    }
+
+    /// #3033 の注入の量: 上限は 1 秒（`TAKO_3033_DOWNLOAD_TIMEOUT_SECS`）、届く本文は 8 個を 0.4 秒おき
+    /// = 全体で約 3.2 秒（上限の 3 倍）。どの待ちも 1 秒に届かない
+    const TRICKLE_LIMIT_SECS: &str = "1";
+    const TRICKLE_CHUNKS: usize = 8;
+    const TRICKLE_GAP_MS: u64 = 400;
+
+    fn trickle_expected<'a>(url: &'a str, body: &[u8], digest: &'a str) -> Expected<'a> {
+        Expected {
+            asset_name: ASSET,
+            url,
+            size: Some(body.len() as u64),
+            digest: Some(digest),
+        }
+    }
+
+    /// #3033: 届き続けている取得は、応答の頭から上限（注入で 1 秒）を超えても切らない。
+    /// A/B: `TAKO_3033_LEGACY=1` を付けて走らせると修正前の形（応答の頭の上限が本文も頭から切る）で落ちる
+    #[test]
+    fn issue3033_届き続ける取得は応答の頭から切らない() {
+        if tako_core::run_alone!(issue3033_届き続ける取得は応答の頭から切らない) {
+            return;
+        }
+        std::env::set_var(
+            tako_control::download_limits::TIMEOUT_OVERRIDE_ENV,
+            TRICKLE_LIMIT_SECS,
+        );
+        let tmp = Scratch::new("trickle-3033");
+        let body = fake_installer(4000);
+        let digest = format!("sha256:{}", sha256_hex(&body));
+        let gap = Duration::from_millis(TRICKLE_GAP_MS);
+        let (url, _hold) = trickle_server(body.clone(), TRICKLE_CHUNKS, gap, None, false);
+        let started = std::time::Instant::now();
+        let prepared = download(&trickle_expected(&url, &body, &digest), &tmp.0, "tako-test")
+            .expect(
+                "届き続ける取得が切られた（TAKO_3033_LEGACY=1 なら修正前の形で頭から 1 秒で切る）",
+            );
+        let took = started.elapsed();
+        let slowest = gap * 5;
+        assert!(took >= slowest, "配る側が遅らせていない: {took:?}");
+        assert_eq!(std::fs::read(&prepared.path).unwrap(), body);
+        assert!(!tmp.0.join(format!("{ASSET}.part")).exists());
+    }
+
+    /// #3033: 修正前の形（A/B の腕）は、同じ届き続ける取得を応答の頭から上限で切っていた（直した理由の固定）
+    #[test]
+    fn issue3033_修正前の形は届き続ける取得を頭から切っていた() {
+        if tako_core::run_alone!(issue3033_修正前の形は届き続ける取得を頭から切っていた)
+        {
+            return;
+        }
+        std::env::set_var(tako_control::download_limits::LEGACY_ENV, "1");
+        std::env::set_var(
+            tako_control::download_limits::TIMEOUT_OVERRIDE_ENV,
+            TRICKLE_LIMIT_SECS,
+        );
+        let tmp = Scratch::new("trickle-3033-legacy");
+        let body = fake_installer(4000);
+        let digest = format!("sha256:{}", sha256_hex(&body));
+        let gap = Duration::from_millis(TRICKLE_GAP_MS);
+        let (url, _hold) = trickle_server(body.clone(), TRICKLE_CHUNKS, gap, None, false);
+        let err = download(&trickle_expected(&url, &body, &digest), &tmp.0, "tako-test")
+            .expect_err("修正前の形なら応答の頭から 1 秒で切られる");
+        assert!(
+            matches!(&err, InstallerError::Network(detail) if detail.contains("timeout")),
+            "{err:?}"
+        );
+        assert!(!tmp.0.join(ASSET).exists());
+        assert!(!tmp.0.join(format!("{ASSET}.part")).exists());
+    }
+
+    /// #3033: 本文の途中・応答の頭の前で黙った取得は、無通信の上限（注入で 1 秒）で理由つきで打ち切り、
+    /// 途中のファイルを残さない
+    #[test]
+    fn issue3033_黙った取得は無通信の上限で理由つきで打ち切る() {
+        if tako_core::run_alone!(issue3033_黙った取得は無通信の上限で理由つきで打ち切る)
+        {
+            return;
+        }
+        std::env::remove_var(tako_control::download_limits::LEGACY_ENV);
+        std::env::set_var(
+            tako_control::download_limits::TIMEOUT_OVERRIDE_ENV,
+            TRICKLE_LIMIT_SECS,
+        );
+        let tmp = Scratch::new("stall-3033");
+        let body = fake_installer(4000);
+        let digest = format!("sha256:{}", sha256_hex(&body));
+        // 上限 1 秒に対し、黙った取得を待つのは 4 倍まで（修正前の形なら 30 秒・上限なしなら返らない）
+        let budget = Duration::from_millis(TRICKLE_GAP_MS) * 10;
+        for (label, stall_after, head_stall) in
+            [("本文の途中", Some(2), false), ("応答の頭の前", None, true)]
+        {
+            let (url, hold) = trickle_server(
+                body.clone(),
+                TRICKLE_CHUNKS,
+                Duration::from_millis(50),
+                stall_after,
+                head_stall,
+            );
+            let started = std::time::Instant::now();
+            let err = download(&trickle_expected(&url, &body, &digest), &tmp.0, "tako-test")
+                .expect_err(label);
+            let waited = started.elapsed();
+            assert_eq!(err, InstallerError::Stalled { waited_secs: 1 }, "{label}");
+            assert!(waited < budget, "{label}: 上限で返っていない: {waited:?}");
+            assert!(!tmp.0.join(ASSET).exists(), "{label}");
+            assert!(!tmp.0.join(format!("{ASSET}.part")).exists(), "{label}");
+            drop(hold);
+        }
+    }
+
+    /// #3033: 打ち切りの理由は日英で、接続と無通信を分けて言う
+    #[test]
+    fn issue3033_打ち切りの断りは日英で理由を言う() {
+        use tako_core::i18n::Lang;
+        assert_eq!(
+            stop_error(Stop::Stalled { waited_secs: 60 }),
+            InstallerError::Stalled { waited_secs: 60 }
+        );
+        assert_eq!(
+            stop_error(Stop::ConnectTimedOut { waited_secs: 30 }),
+            InstallerError::ConnectTimedOut { waited_secs: 30 }
+        );
+        let stalled = InstallerError::Stalled { waited_secs: 60 };
+        assert!(stalled
+            .text_in(Lang::Ja)
+            .contains("60 秒のあいだ 1 バイトも届かなかった"));
+        assert!(stalled
+            .text_in(Lang::En)
+            .contains("no data arrived for 60 s"));
+        let connect = InstallerError::ConnectTimedOut { waited_secs: 30 };
+        assert!(connect
+            .text_in(Lang::Ja)
+            .contains("30 秒以内に接続できなかった"));
+        assert!(connect.text_in(Lang::En).contains("within 30 s"));
     }
 }

@@ -60,6 +60,8 @@ pub mod diag;
 pub mod diagnostics;
 pub mod discovery;
 pub mod dispatch;
+/// 大きな取得物のダウンロードの上限（接続 + 無通信。#3023 / #3033）
+pub mod download_limits;
 /// 変化の出来事の購読（#2731。長ポーリング）
 pub mod events;
 pub mod fda;
