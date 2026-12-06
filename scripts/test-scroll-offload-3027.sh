@@ -491,7 +491,7 @@ ordering() {
   local phase="$1" pane="$2"
   run_case "$phase-ord-reset" 30 -- scroll --pane "$pane" --to 0
   set_flags
-  rm -f "$FAKE_DIR/calls.log" "$FAKE_DIR/history.count"
+  rm -f "${FAKE_DIR:?}/calls.log" "${FAKE_DIR:?}/history.count"
   printf '2\n1\n0\n' > "$FAKE_DIR/delays"
   case_start "$phase-ord-a" -- scroll --pane "$pane" --to 20
   local pa="$CASE_PID" ta="$CASE_T0"
@@ -504,7 +504,7 @@ ordering() {
   case_wait 30 "$pa" "$ta"
   case_wait 30 "$pb" "$tb"
   case_wait 30 "$pc" "$tc"
-  rm -f "$FAKE_DIR/delays"
+  rm -f "${FAKE_DIR:?}/delays"
   local a b c rb
   a="$(jf offset < "$TMP/out/$phase-ord-a.out")"
   b="$(jf offset < "$TMP/out/$phase-ord-b.out")"
