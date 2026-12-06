@@ -650,6 +650,10 @@ fn scan_3023(s: &Sources) -> Vec<String> {
             let func = enclosing_fn(&s.checker, at);
             // `APP_INSTALL_PATH_OVERRIDE_ENV` は上書きの env の名前（別の識別子）
             if s.checker[at..].starts_with("APP_INSTALL_PATH_OVERRIDE_ENV") {
+                // #3036: 断りの文（`text_in`）は次の一手として env の名前を言うだけ（読まない）
+                if func == "text_in" {
+                    continue;
+                }
                 out.push(format!(
                     "{CHECKER}:{} 差し替え先の上書き（`APP_INSTALL_PATH_OVERRIDE_ENV`）を `{func}` で読んでいる。\
                      上書きは `app_install_path` の門の内側でだけ読む（#3023）",
@@ -905,12 +909,13 @@ fn issue3023_注入_差し替え先の上書きを門の外で読むと名指す
 #[test]
 fn issue3023_注入_差し替え先を定数で直に書くと名指す() {
     let s = sources();
-    let (start, end) = fn_span(&s.checker, "update_via_zip").unwrap();
+    // #3036: 差し替え先は門（`gated_bundle_dest`）が `app_install_path()` から引いて返す
+    let (start, end) = fn_span(&s.checker, "gated_bundle_dest").unwrap();
     let body = &s.checker[start..end];
     let from = "let dest = app_install_path();";
     assert!(
         body.contains(from),
-        "注入の当て先が update_via_zip の中に無い"
+        "注入の当て先が gated_bundle_dest の中に無い"
     );
     let checker = inject(
         &s.checker,

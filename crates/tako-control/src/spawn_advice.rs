@@ -62,6 +62,8 @@ fn machine_fields(machine: Option<&MachineView>, injected: bool, lang: Lang) -> 
             "total_mb": m.total_mb,
             "available_mb": m.available_mb,
             "swap_used_mb": m.swap_used_mb,
+            // 起動待ちの判断に使う swap の直近の増加（#3015。推移がまだ無ければ null）
+            "swap_growth_mb": m.swap_growth.map(|g| g.grew_mb),
             "source": if injected { "injected" } else { "measured" },
         }),
         None => json!({
@@ -69,6 +71,7 @@ fn machine_fields(machine: Option<&MachineView>, injected: bool, lang: Lang) -> 
             "total_mb": Value::Null,
             "available_mb": Value::Null,
             "swap_used_mb": Value::Null,
+            "swap_growth_mb": Value::Null,
             "unavailable": unavailable_text(lang),
         }),
     }
@@ -158,6 +161,7 @@ mod tests {
                 available_mb: Some(8 * 1024),
                 pressure: Some(Pressure::Normal),
                 swap_used_mb: Some(0),
+                swap_growth: None,
             }),
             injected: false,
             waiting: 0,

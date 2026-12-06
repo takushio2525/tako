@@ -1993,6 +1993,8 @@ tako queue priority --pane 5 low # そのペインから出る処理の既定を
                              # 既定は 人が直接打った top・master / solo high・worker normal・ペインの外 low。
                              # 待ちが 15 分続くごとに 1 段上がる（high まで）。走っている処理は止めない
 tako queue limits            # 上限（同時数・空けておくメモリ・swap の警戒線・待ちの上限）を読む
+                             # swap は使っている量では止めず、警戒線を超えたうえで直近 2 分に 256 MB 以上
+                             # 増えているときだけ待つ（macOS の swap は一度増えるとなかなか減らないため）
 tako queue limits --max-jobs 2   # 同時に走らせる数を変える（--reset で機に合わせた既定へ）
 tako queue limits --jobserver off  # tako のペインの cargo が共有する札を配らない（既定 on。on で戻す）
                              # 札は論理 CPU 数ぶん。tako queue を通さない cargo も、並ぶと全体でこの数 + 並んだ本数までに

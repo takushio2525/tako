@@ -752,6 +752,167 @@ fn brew_for_apply() -> String {
     tako_core::platform::exe::resolve_for_spawn("brew")
 }
 
+// ---------------------------------------------------------------------------
+// 検証プロセスの適用・修復の門（#3036）
+// ---------------------------------------------------------------------------
+//
+// 適用・修復は機械全体の配布物に触る（zip で `/Applications/tako.app` を差し替える・本物の Homebrew へ
+// `brew upgrade` / `brew install --force` を打つ・Windows のインストーラーで入っている tako を入れ替える）。
+// 隔離した検証は利用者の本番の環境に触らない、が既定の方針（#2619 / #2624 / #2959 / #2531）なのに、
+// 適用だけが「差し替え先の上書きを付け忘れると本物を書く」opt-out だった。
+//
+// 門は [`machine_gate`] の 1 実装。**検証プロセスでなければ常に通す**（本番の GUI の挙動は変えない）。
+// 検証プロセスで通す理由は操作ごと:
+//
+// - zip の差し替え（apply の zip 経路・apply-zip）: 差し替え先（`app_install_path()` = 検証プロセスだけが
+//   読む上書きの口 #3023）が一時ディレクトリの**中**（一時ディレクトリそのものは不可）
+// - `brew upgrade` / `brew install --force`（apply の Homebrew 経路・repair）: 起こす brew の実体が一時
+//   ディレクトリの中（偽の brew を PATH の先頭に置いて起こした GUI = #3018 の実行ファイルの口）
+// - Windows のインストーラー（apply の Windows 経路）: 偽物を差し込む口が無いので通さない
+//
+// 「一時ディレクトリの中」は検証プロセスが書いてよい置き場の判定の 1 実装（`claude_mod_install::write_guard`。
+// 実体のパスへ直して `temp_dir()` / `/tmp` の配下か・`..` を含まないか）を引く。
+// A/B は `TAKO_3036_LEGACY=1`（[`ISSUE3036_LEGACY_ENV`]）。番犬は
+// `crates/tako-control/tests/issue3036_verification_update_gate_watchdog.rs`
+
+/// #3036 の A/B の env（`1` = 修正前と同じく、検証プロセスでも差し替え先・brew・インストーラーを確かめずに適用する）
+pub const ISSUE3036_LEGACY_ENV: &str = "TAKO_3036_LEGACY";
+
+/// #3036 の A/B が立っているか（要求のたびに読む = テストが `run_alone!` の子で切り替えられる）
+fn issue3036_legacy() -> bool {
+    matches!(
+        std::env::var(ISSUE3036_LEGACY_ENV).ok().as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// 門が閉じているか（検証プロセス = `is_verification_process()` で、A/B でない）。本番の GUI では常に開いている
+fn machine_gate_closed() -> bool {
+    tako_core::paths::is_verification_process() && !issue3036_legacy()
+}
+
+/// 適用・修復で brew に打つ操作（argv の正本はここ 1 か所 = 起こす子と断りの文が同じ字面を引く）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrewApply {
+    /// `brew upgrade --cask takushio2525/tako/tako`（apply の Homebrew の経路）
+    Upgrade,
+    /// `brew install --cask takushio2525/tako/tako --force`（repair）
+    Repair,
+}
+
+impl BrewApply {
+    /// brew に渡す引数（#3036 より前の字面とバイト一致 = `tests::issue3036_本番のguiの答えは修正前と同じ`）
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::Upgrade => &["upgrade", "--cask", "takushio2525/tako/tako"],
+            Self::Repair => &["install", "--cask", "takushio2525/tako/tako", "--force"],
+        }
+    }
+
+    /// 断りの文に載せるコマンド行
+    fn command_line(self) -> String {
+        format!("brew {}", self.args().join(" "))
+    }
+}
+
+/// 門に通す、機械全体の配布物に触る操作（#3036。通す理由は操作ごと = 節の頭）
+#[derive(Debug, Clone, Copy)]
+enum MachineOp<'a> {
+    /// zip を展開して `dest` の `.app` を差し替える
+    ReplaceBundle { dest: &'a Path },
+    /// `program` の brew で `op` を打つ（`program` は起こす実体。素の名前は PATH で引いてから渡す）
+    Brew { op: BrewApply, program: &'a str },
+    /// Windows のインストーラーを取得して起こす
+    RunInstaller,
+}
+
+/// 門が断った理由（#3036。文は [`UpdateRefusal::text_in`] の網羅 match）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MachineGateBlock {
+    /// zip の差し替え先が一時ディレクトリの中に無い（上書きが無い = 本物の `.app` を含む。`dest` は表示用）
+    BundleOutsideTemp { dest: String },
+    /// 起こす brew の実体が一時ディレクトリの中に無い（本物の Homebrew）。`None` は PATH に無い
+    BrewOutsideTemp { op: BrewApply, brew: Option<String> },
+    /// Windows のインストーラーの経路（偽物を差し込む口が無い = 本物の tako を入れ替える）
+    Installer,
+}
+
+/// 一時ディレクトリの中か（検証プロセスが書いてよい置き場の判定の 1 実装を引く）
+fn in_temp_dir(path: &Path) -> bool {
+    tako_core::claude_mod_install::write_guard(path, true).is_ok()
+}
+
+/// 断りの文に載せるパス（ホームは `~` に縮める）
+fn shown_path(path: &Path) -> String {
+    tako_core::paths::shorten_home(&path.display().to_string())
+}
+
+/// 門（#3036。**判定はこの 1 実装**）。`closed` は [`machine_gate_closed`] の答え（テストは両アームを直に渡す）。
+/// 開いていれば常に通す = 本番の GUI の経路は変えない
+fn machine_gate(closed: bool, op: MachineOp<'_>) -> Result<(), UpdateRefusal> {
+    if !closed {
+        return Ok(());
+    }
+    let block = match op {
+        MachineOp::ReplaceBundle { dest } => {
+            // 差し替えは置き場ごと入れ替えるので、一時ディレクトリそのもの（`/tmp` など）は不可 = 親も中にあること
+            if in_temp_dir(dest) && dest.parent().is_some_and(in_temp_dir) {
+                return Ok(());
+            }
+            MachineGateBlock::BundleOutsideTemp {
+                dest: shown_path(dest),
+            }
+        }
+        MachineOp::Brew { op, program } => {
+            let path = Path::new(program);
+            if path.is_absolute() && in_temp_dir(path) {
+                return Ok(());
+            }
+            MachineGateBlock::BrewOutsideTemp {
+                op,
+                brew: path.is_absolute().then(|| shown_path(path)),
+            }
+        }
+        MachineOp::RunInstaller => MachineGateBlock::Installer,
+    };
+    Err(UpdateRefusal::VerificationGate(block))
+}
+
+/// zip の差し替え先（[`app_install_path`]）を門に通す（#3036）。通ったら差し替えてよい置き場を返す
+/// （判定した置き場と差し替える置き場を 1 つにする）
+fn gated_bundle_dest() -> Result<PathBuf, UpdateRefusal> {
+    let dest = app_install_path();
+    machine_gate(
+        machine_gate_closed(),
+        MachineOp::ReplaceBundle { dest: &dest },
+    )?;
+    Ok(dest)
+}
+
+/// 適用・修復で brew を起こすコマンド（#3036: 門を通った brew だけ。argv は [`BrewApply::args`]）。
+/// 門が閉じているときは素の名前をこのプロセスの PATH で引き、判定した実体をそのまま起こす。
+/// 開いているときは [`brew_for_apply`] をそのまま起こす（#3036 より前と同じ）
+fn gated_brew_command(op: BrewApply) -> Result<std::process::Command, UpdateRefusal> {
+    let closed = machine_gate_closed();
+    let mut program = brew_for_apply();
+    if closed && !Path::new(&program).is_absolute() {
+        if let Some(found) = tako_core::platform::exe::find_in_process_path(&program) {
+            program = found;
+        }
+    }
+    machine_gate(
+        closed,
+        MachineOp::Brew {
+            op,
+            program: &program,
+        },
+    )?;
+    let mut command = std::process::Command::new(program);
+    // #586: GUI プロセスからの起動なのでコンソールウィンドウを出させない
+    tako_core::platform::process::no_console_window(&mut command).args(op.args());
+    Ok(command)
+}
+
 /// 更新確認の外部の待ちを上限で打ち切った（#3018）。
 ///
 /// 打ち切っても応答は返す（brew = 配布系統は zip として答え、broken-brew の判定は確かめていない・gh = 認証なしで
@@ -891,14 +1052,11 @@ fn repair_brew_unlocked() -> Result<UpdateNote, UpdateRefusal> {
     if method != InstallMethod::BrokenBrew {
         return Err(UpdateRefusal::RepairNotNeeded(method));
     }
-    // #586: GUI プロセスからの起動なのでコンソールウィンドウを出させない。
-    // #3018 / #2513: PATH で引いた絶対パスで起こす（待ちは上限なしのまま = [`brew_for_apply`]）
-    let output = tako_core::platform::process::no_console_window(&mut std::process::Command::new(
-        brew_for_apply(),
-    ))
-    .args(["install", "--cask", "takushio2525/tako/tako", "--force"])
-    .output()
-    .map_err(|e| UpdateRefusal::BrewNotRun(e.to_string()))?;
+    // #3018 / #2513: PATH で引いた絶対パスで起こす（待ちは上限なしのまま = [`brew_for_apply`]）。
+    // #3036: 検証プロセスは一時ディレクトリの中の偽の brew でなければ打たない（[`gated_brew_command`]）
+    let output = gated_brew_command(BrewApply::Repair)?
+        .output()
+        .map_err(|e| UpdateRefusal::BrewNotRun(e.to_string()))?;
     if output.status.success() {
         Ok(UpdateNote::Repaired)
     } else {
@@ -1516,6 +1674,9 @@ pub enum UpdateRefusal {
     /// `インストーラーへの引き渡しの中身を読めない（内部の食い違い）。…`（#3023。適用の仕事と着地は同じ GUI が
     /// 組むので起きない想定 = 起きても何も上書きしていない）
     HandOverLost,
+    /// `検証用の起動（…）なので、…しません。…`（#3036: 検証プロセスが機械全体の配布物に触る前の門 =
+    /// [`machine_gate`]。理由と次の一手は [`MachineGateBlock`] ごと）
+    VerificationGate(MachineGateBlock),
 }
 
 /// `brew upgrade` が失敗して zip へ切り替えられるときに添える行の印（#50。GUI と AI が読む目印 =
@@ -1722,6 +1883,54 @@ impl UpdateRefusal {
             (Self::HandOverLost, En) => {
                 "cannot read what was handed over to the installer (an internal mismatch). Nothing was \
                  overwritten, so the current version keeps working"
+                    .into()
+            }
+            (Self::VerificationGate(MachineGateBlock::BundleOutsideTemp { dest }), Ja) => format!(
+                "検証用の起動（TAKO_ISOLATED / セルフテスト / テスト）なので、一時ディレクトリの外の差し替え先\
+                 （{dest}）は差し替えません（何も取得・上書きしていません）。差し替えを確かめるなら、\
+                 {APP_INSTALL_PATH_OVERRIDE_ENV} で一時ディレクトリの中の偽の tako.app を指して起こした tako で、\
+                 もう一度実行してください"
+            ),
+            (Self::VerificationGate(MachineGateBlock::BundleOutsideTemp { dest }), En) => format!(
+                "this is a verification launch (TAKO_ISOLATED / self-test / test), so the replacement target \
+                 outside a temporary directory ({dest}) is not replaced (nothing was downloaded or overwritten). \
+                 To check the replacement, start tako with {APP_INSTALL_PATH_OVERRIDE_ENV} pointing at a fake \
+                 tako.app inside a temporary directory, then run it again"
+            ),
+            (Self::VerificationGate(MachineGateBlock::BrewOutsideTemp { op, brew }), Ja) => {
+                let which = match brew {
+                    Some(path) => format!("起こす brew の {path} が一時ディレクトリの外"),
+                    None => "PATH に brew が無い".to_string(),
+                };
+                format!(
+                    "検証用の起動（TAKO_ISOLATED / セルフテスト / テスト）なので、本物の Homebrew へ \
+                     `{}` を打ちません（{which}）。確かめるなら、一時ディレクトリの中の偽の brew を PATH の先頭に\
+                     置いて起こした tako で、もう一度実行してください",
+                    op.command_line()
+                )
+            }
+            (Self::VerificationGate(MachineGateBlock::BrewOutsideTemp { op, brew }), En) => {
+                let which = match brew {
+                    Some(path) => format!("the brew to run, {path}, is outside a temporary directory"),
+                    None => "there is no brew on PATH".to_string(),
+                };
+                format!(
+                    "this is a verification launch (TAKO_ISOLATED / self-test / test), so `{}` is not run \
+                     against the real Homebrew ({which}). To check it, start tako with a fake brew inside a \
+                     temporary directory at the front of PATH, then run it again",
+                    op.command_line()
+                )
+            }
+            (Self::VerificationGate(MachineGateBlock::Installer), Ja) => {
+                "検証用の起動（TAKO_ISOLATED / セルフテスト / テスト）なので、Windows のインストーラーは\
+                 取得も起動もしません（入っている tako を入れ替えるため。今の版のまま使えます）。インストーラーでの\
+                 更新は、検証用でない起動の tako で確かめてください"
+                    .into()
+            }
+            (Self::VerificationGate(MachineGateBlock::Installer), En) => {
+                "this is a verification launch (TAKO_ISOLATED / self-test / test), so the Windows installer \
+                 is neither downloaded nor started (it would replace the installed tako; the current version \
+                 keeps working). Check updating with the installer from a tako that is not a verification launch"
                     .into()
             }
         }
@@ -2055,6 +2264,9 @@ fn update_via_installer(info: &UpdateInfo) -> Result<Applied, UpdateRefusal> {
     };
     // 検査できないものは置き場を作る前に断る（一時 dir に何も残さない）
     installer_update::checkable(&expected).map_err(fail)?;
+    // #3036: 検証プロセスはインストーラーを取得も起動もしない（入っている tako を入れ替える = 偽物の口が無い）。
+    // ここまでの検査は機械に触らない判定だけ。置き場を作る・取得する前に門へ通す
+    machine_gate(machine_gate_closed(), MachineOp::RunInstaller)?;
     let dir =
         installer_update::fresh_attempt_dir(&installer_update::staging_root()).map_err(fail)?;
     let prepared = installer_update::download(&expected, &dir, &format!("tako/{CURRENT_VERSION}"))
@@ -2069,14 +2281,11 @@ fn update_via_installer(info: &UpdateInfo) -> Result<Applied, UpdateRefusal> {
 }
 
 fn update_via_homebrew(info: &UpdateInfo) -> Result<UpdateNote, UpdateRefusal> {
-    // #586: GUI プロセスからの起動なのでコンソールウィンドウを出させない。
-    // #3018 / #2513: PATH で引いた絶対パスで起こす（待ちは上限なしのまま = [`brew_for_apply`]）
-    let output = tako_core::platform::process::no_console_window(&mut std::process::Command::new(
-        brew_for_apply(),
-    ))
-    .args(["upgrade", "--cask", "takushio2525/tako/tako"])
-    .output()
-    .map_err(|e| UpdateRefusal::BrewNotRun(e.to_string()))?;
+    // #3018 / #2513: PATH で引いた絶対パスで起こす（待ちは上限なしのまま = [`brew_for_apply`]）。
+    // #3036: 検証プロセスは一時ディレクトリの中の偽の brew でなければ打たない（[`gated_brew_command`]）
+    let output = gated_brew_command(BrewApply::Upgrade)?
+        .output()
+        .map_err(|e| UpdateRefusal::BrewNotRun(e.to_string()))?;
     if output.status.success() {
         Ok(UpdateNote::HomebrewDone)
     } else {
@@ -2098,6 +2307,9 @@ fn update_via_zip(info: &UpdateInfo) -> Result<UpdateNote, UpdateRefusal> {
         .download_url
         .as_deref()
         .ok_or(UpdateRefusal::NoZipAsset)?;
+    // 差し替え先は `app_install_path()` の 1 か所（#3023: 検証プロセスだけが一時 dir へ向けられる）。
+    // #3036: 検証プロセスは一時ディレクトリの外を差し替えない。取得の前に門へ通す（断るなら何も落とさない）
+    let dest = gated_bundle_dest()?;
 
     let tmp_dir = std::env::temp_dir().join("tako-update");
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -2128,8 +2340,6 @@ fn update_via_zip(info: &UpdateInfo) -> Result<UpdateNote, UpdateRefusal> {
     // 置き場のパスを一度も空けずに差し替える（#1042）。
     // 「退避 → 新規コピー → 退避先を削除」にすると、Dock のピン（.app への file URL
     // ブックマーク）が退避先へ追従したところでその実体を消してしまい、ピンが外れる
-    // #3023: 差し替え先は `app_install_path()` の 1 か所（検証プロセスだけが一時 dir へ向けられる）
-    let dest = app_install_path();
     let strategy =
         tako_core::platform::bundle_install::replace_bundle_in_place(&dest, &extracted_app)
             .map_err(UpdateRefusal::BundleReplace)?;
@@ -3813,9 +4023,19 @@ mod tests {
             UpdateRefusal::DownloadStalled { .. } => 27,
             UpdateRefusal::RepairUnconfirmed(_) => 28,
             UpdateRefusal::HandOverLost => 29,
+            UpdateRefusal::VerificationGate(MachineGateBlock::BundleOutsideTemp { .. }) => 30,
+            UpdateRefusal::VerificationGate(MachineGateBlock::BrewOutsideTemp {
+                brew: Some(_),
+                ..
+            }) => 31,
+            UpdateRefusal::VerificationGate(MachineGateBlock::BrewOutsideTemp {
+                brew: None,
+                ..
+            }) => 32,
+            UpdateRefusal::VerificationGate(MachineGateBlock::Installer) => 33,
         }
     }
-    const REFUSAL_VARIANTS: usize = 30;
+    const REFUSAL_VARIANTS: usize = 34;
 
     fn note_index(n: &UpdateNote) -> usize {
         match n {
@@ -4088,6 +4308,45 @@ mod tests {
             (
                 UpdateRefusal::HandOverLost,
                 "インストーラーへの引き渡しの中身を読めない（内部の食い違い）。何も上書きしていないので今の版のまま使えます"
+                    .into(),
+            ),
+            // #3036 で足した断り（#2365 より前の文は無い = いまの日本語を固定する）
+            (
+                UpdateRefusal::VerificationGate(MachineGateBlock::BundleOutsideTemp {
+                    dest: "/Applications/tako.app".into(),
+                }),
+                "検証用の起動（TAKO_ISOLATED / セルフテスト / テスト）なので、一時ディレクトリの外の差し替え先\
+                 （/Applications/tako.app）は差し替えません（何も取得・上書きしていません）。差し替えを確かめるなら、\
+                 TAKO_3023_APP_INSTALL_PATH で一時ディレクトリの中の偽の tako.app を指して起こした tako で、\
+                 もう一度実行してください"
+                    .into(),
+            ),
+            (
+                UpdateRefusal::VerificationGate(MachineGateBlock::BrewOutsideTemp {
+                    op: BrewApply::Repair,
+                    brew: Some("/opt/homebrew/bin/brew".into()),
+                }),
+                "検証用の起動（TAKO_ISOLATED / セルフテスト / テスト）なので、本物の Homebrew へ \
+                 `brew install --cask takushio2525/tako/tako --force` を打ちません（起こす brew の \
+                 /opt/homebrew/bin/brew が一時ディレクトリの外）。確かめるなら、一時ディレクトリの中の偽の brew を \
+                 PATH の先頭に置いて起こした tako で、もう一度実行してください"
+                    .into(),
+            ),
+            (
+                UpdateRefusal::VerificationGate(MachineGateBlock::BrewOutsideTemp {
+                    op: BrewApply::Upgrade,
+                    brew: None,
+                }),
+                "検証用の起動（TAKO_ISOLATED / セルフテスト / テスト）なので、本物の Homebrew へ \
+                 `brew upgrade --cask takushio2525/tako/tako` を打ちません（PATH に brew が無い）。確かめるなら、\
+                 一時ディレクトリの中の偽の brew を PATH の先頭に置いて起こした tako で、もう一度実行してください"
+                    .into(),
+            ),
+            (
+                UpdateRefusal::VerificationGate(MachineGateBlock::Installer),
+                "検証用の起動（TAKO_ISOLATED / セルフテスト / テスト）なので、Windows のインストーラーは\
+                 取得も起動もしません（入っている tako を入れ替えるため。今の版のまま使えます）。インストーラーでの\
+                 更新は、検証用でない起動の tako で確かめてください"
                     .into(),
             ),
         ]
@@ -4808,5 +5067,449 @@ mod tests {
             staging.join("tako.zip").exists(),
             "A/B は修正前と同じく残す"
         );
+    }
+
+    // ===== #3036: 検証プロセスの適用・修復の門 =====
+
+    /// 本物の置き場の見本（テストは本物を作らない・触らない。判定に字面を渡すだけ）
+    const REAL_APP: &str = "/Applications/tako.app";
+    const REAL_BREW: &str = "/opt/homebrew/bin/brew";
+    /// #3036 より前の brew の argv（`update_via_homebrew` / `repair_brew_unlocked` に直書きしていた字面）
+    const OLD_UPGRADE_ARGS: [&str; 3] = ["upgrade", "--cask", "takushio2525/tako/tako"];
+    const OLD_REPAIR_ARGS: [&str; 4] = ["install", "--cask", "takushio2525/tako/tako", "--force"];
+
+    fn gate_block(r: Result<(), UpdateRefusal>) -> Option<MachineGateBlock> {
+        match r {
+            Ok(()) => None,
+            Err(UpdateRefusal::VerificationGate(block)) => Some(block),
+            Err(other) => panic!("門の断りでない: {other:?}"),
+        }
+    }
+
+    /// 起こすコマンドの実行ファイルと引数（起こさずに読む）
+    fn program_and_args(cmd: &std::process::Command) -> (String, Vec<String>) {
+        (
+            cmd.get_program().to_string_lossy().into_owned(),
+            cmd.get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect(),
+        )
+    }
+
+    /// #3036: 門が開いている（本番の GUI・A/B）ときは、操作と置き場がどうであれ常に通す
+    #[test]
+    fn issue3036_門は開いていれば常に通す() {
+        let dir = tako_core::test_residue::ScratchDir::new("update-3036-open");
+        let inside = dir.path().join("tako.app");
+        let ops = [
+            MachineOp::ReplaceBundle {
+                dest: Path::new(REAL_APP),
+            },
+            MachineOp::ReplaceBundle { dest: &inside },
+            MachineOp::ReplaceBundle {
+                dest: Path::new("tako.app"),
+            },
+            MachineOp::Brew {
+                op: BrewApply::Upgrade,
+                program: REAL_BREW,
+            },
+            MachineOp::Brew {
+                op: BrewApply::Repair,
+                program: "brew",
+            },
+            MachineOp::RunInstaller,
+        ];
+        for op in ops {
+            assert!(machine_gate(false, op).is_ok(), "{op:?}");
+        }
+    }
+
+    /// #3036: 門が閉じている（検証プロセス）ときに通す理由は操作ごと。差し替え先は一時ディレクトリの中
+    /// （一時ディレクトリそのもの・`..` で外へ出る形・相対パスは不可）、brew は一時ディレクトリの中の実体、
+    /// インストーラーは通さない
+    #[test]
+    fn issue3036_検証プロセスは操作ごとの理由が無ければ断る() {
+        let dir = tako_core::test_residue::ScratchDir::new("update-3036-closed");
+        let bundle =
+            |dest: &Path| gate_block(machine_gate(true, MachineOp::ReplaceBundle { dest }));
+        // 通る: 一時ディレクトリの中（まだ無い置き場も・在る置き場も）
+        assert_eq!(bundle(&dir.path().join("apps/tako.app")), None);
+        std::fs::create_dir_all(dir.path().join("made/tako.app")).unwrap();
+        assert_eq!(bundle(&dir.path().join("made/tako.app")), None);
+        // 断る: 本物の置き場・一時ディレクトリそのもの・`..` で外へ出る・相対パス
+        assert_eq!(
+            bundle(Path::new(REAL_APP)),
+            Some(MachineGateBlock::BundleOutsideTemp {
+                dest: REAL_APP.into()
+            })
+        );
+        // 一時ディレクトリの根そのもの（unix は `/private/tmp`。`temp_dir()` は TMPDIR 次第で `/private/tmp` の
+        // 下にあり、親も一時ディレクトリの中になるので根の見本にしない）
+        let temp_root = if cfg!(unix) {
+            PathBuf::from("/private/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        for dest in [
+            temp_root,
+            dir.path()
+                .join("../../../../../../../../Applications/tako.app"),
+            PathBuf::from("tako.app"),
+        ] {
+            assert!(
+                matches!(
+                    bundle(&dest),
+                    Some(MachineGateBlock::BundleOutsideTemp { .. })
+                ),
+                "{dest:?}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            // `/tmp` の配下（隔離のスクリプトが mktemp で作る形）は通し、`/tmp` そのものは断る
+            assert_eq!(
+                bundle(Path::new(&format!(
+                    "/tmp/tako-3036-{}/apps/tako.app",
+                    std::process::id()
+                ))),
+                None
+            );
+            assert!(bundle(Path::new("/tmp")).is_some());
+            assert!(bundle(Path::new("/tmp/")).is_some());
+        }
+        // brew: 一時ディレクトリの中の実体だけ。本物・PATH に無い（素の名前）は断る
+        let brew = |program: &str| {
+            gate_block(machine_gate(
+                true,
+                MachineOp::Brew {
+                    op: BrewApply::Repair,
+                    program,
+                },
+            ))
+        };
+        let fake = dir.path().join("stubs/brew");
+        assert_eq!(brew(&fake.display().to_string()), None);
+        // 一時ディレクトリの外の絶対パス（Windows はドライブ名が無いと絶対パスでないので、その OS の形で渡す）
+        let real_brew = if cfg!(windows) {
+            r"C:\Windows\System32\cmd.exe"
+        } else {
+            REAL_BREW
+        };
+        assert_eq!(
+            brew(real_brew),
+            Some(MachineGateBlock::BrewOutsideTemp {
+                op: BrewApply::Repair,
+                brew: Some(shown_path(Path::new(real_brew))),
+            })
+        );
+        assert_eq!(
+            brew("brew"),
+            Some(MachineGateBlock::BrewOutsideTemp {
+                op: BrewApply::Repair,
+                brew: None,
+            })
+        );
+        #[cfg(unix)]
+        {
+            // 一時ディレクトリの中に置いた「本物へのリンク」は実体（一時ディレクトリの外）で断る
+            std::fs::create_dir_all(dir.path().join("link")).unwrap();
+            let link = dir.path().join("link/brew");
+            std::os::unix::fs::symlink("/bin/sh", &link).unwrap();
+            assert!(matches!(
+                brew(&link.display().to_string()),
+                Some(MachineGateBlock::BrewOutsideTemp { brew: Some(_), .. })
+            ));
+        }
+        // インストーラーは通さない
+        assert_eq!(
+            gate_block(machine_gate(true, MachineOp::RunInstaller)),
+            Some(MachineGateBlock::Installer)
+        );
+    }
+
+    /// #3036: 差し替え先の上書きを付け忘れた検証プロセスの差し替え先。修正前（A/B = `TAKO_3036_LEGACY=1`）は
+    /// 本物の `/Applications/tako.app` を返していた（= 差し替える）。修正後は断る。空・本物を指す上書きも断り、
+    /// 一時ディレクトリの中を指す上書きだけ通す
+    #[test]
+    fn issue3036_上書きを付け忘れた検証プロセスは本物を差し替えない() {
+        if tako_core::run_alone!(issue3036_上書きを付け忘れた検証プロセスは本物を差し替えない)
+        {
+            return;
+        }
+        assert!(tako_core::paths::is_verification_process());
+        std::env::remove_var(APP_INSTALL_PATH_OVERRIDE_ENV);
+        // 修正前の形: 差し替え先は本物
+        std::env::set_var(ISSUE3036_LEGACY_ENV, "1");
+        assert_eq!(gated_bundle_dest().unwrap(), PathBuf::from(REAL_APP));
+        // 修正後: 断る（理由は本物の置き場を名指す）
+        std::env::remove_var(ISSUE3036_LEGACY_ENV);
+        match gated_bundle_dest() {
+            Err(UpdateRefusal::VerificationGate(MachineGateBlock::BundleOutsideTemp { dest })) => {
+                assert_eq!(dest, REAL_APP)
+            }
+            other => panic!("上書きの無い検証プロセスが断られない: {other:?}"),
+        }
+        // 境界: 空の上書き（= 上書きなし）・本物を指す上書き
+        for value in ["", "  ", REAL_APP] {
+            std::env::set_var(APP_INSTALL_PATH_OVERRIDE_ENV, value);
+            assert!(
+                matches!(
+                    gated_bundle_dest(),
+                    Err(UpdateRefusal::VerificationGate(
+                        MachineGateBlock::BundleOutsideTemp { .. }
+                    ))
+                ),
+                "{value:?}"
+            );
+        }
+        // 一時ディレクトリの中を指す上書きは通す（判定した置き場をそのまま返す）
+        let dir = tako_core::test_residue::ScratchDir::new("update-3036-dest");
+        let fake = dir.path().join("apps/tako.app");
+        std::env::set_var(APP_INSTALL_PATH_OVERRIDE_ENV, &fake);
+        assert_eq!(gated_bundle_dest().unwrap(), fake);
+    }
+
+    /// #3036: 適用の経路は取得の前に門で断る（zip の経路は配布元へ繋がない = 届かない宛先でも
+    /// 取得の失敗ではなく門の断り。brew の経路は brew を起こさない。インストーラーは取得元と sha256 の検査
+    /// = 機械に触らない判定を通った後、置き場を作る・取得する前に断る）
+    #[test]
+    fn issue3036_適用の経路は取得の前に門で断る() {
+        if tako_core::run_alone!(issue3036_適用の経路は取得の前に門で断る) {
+            return;
+        }
+        std::env::remove_var(APP_INSTALL_PATH_OVERRIDE_ENV);
+        std::env::remove_var(ISSUE3036_LEGACY_ENV);
+        let empty = tako_core::test_residue::ScratchDir::new("update-3036-nobrew");
+        std::env::set_var("PATH", empty.path());
+        let info = UpdateInfo {
+            version: "99.0.0".into(),
+            channel: Channel::Stable,
+            html_url: "https://github.com/takushio2525/tako/releases".into(),
+            // 繋がらない宛先（門が取得の後ろにあれば、ここで取得の失敗になる）
+            download_url: Some("http://127.0.0.1:9/tako.zip".into()),
+            asset_name: Some("tako.zip".into()),
+            notes: None,
+            asset_size: None,
+            asset_digest: None,
+        };
+        // インストーラーの経路は取得元と sha256 の検査を通る見本（検査で先に断らせない）
+        let installer = windows_info(
+            &format!("https://github.com/{OWNER_REPO}/releases/download/v99.0.0/tako-v99.0.0-windows-x86_64.exe"),
+            Some(1),
+            Some(&format!("sha256:{}", "ab".repeat(32))),
+        );
+        for (route, info, want) in [
+            (
+                ApplyRoute::MacZip,
+                &info,
+                MachineGateBlock::BundleOutsideTemp {
+                    dest: REAL_APP.into(),
+                },
+            ),
+            (
+                ApplyRoute::Homebrew,
+                &info,
+                MachineGateBlock::BrewOutsideTemp {
+                    op: BrewApply::Upgrade,
+                    brew: None,
+                },
+            ),
+            (
+                ApplyRoute::WindowsInstaller,
+                &installer,
+                MachineGateBlock::Installer,
+            ),
+        ] {
+            match run_route(route, info) {
+                Err(UpdateRefusal::VerificationGate(block)) => assert_eq!(block, want, "{route:?}"),
+                Err(other) => panic!("{route:?}: 門より先へ進んだ: {other:?}"),
+                Ok(_) => panic!("{route:?}: 検証プロセスで適用が通った"),
+            }
+        }
+    }
+
+    /// #3036: brew は門を通った実体だけを起こす。偽の brew（一時ディレクトリの中）が PATH の先頭なら通して
+    /// その絶対パスを起こし、引数は修正前と同じ。PATH に無い・本物へのリンクは断る。A/B は修正前と同じ実行ファイル
+    #[cfg(unix)]
+    #[test]
+    fn issue3036_brewは門を通った実体だけを起こす() {
+        use std::os::unix::fs::PermissionsExt;
+        if tako_core::run_alone!(issue3036_brewは門を通った実体だけを起こす) {
+            return;
+        }
+        std::env::remove_var(ISSUE3036_LEGACY_ENV);
+        let dir = tako_core::test_residue::ScratchDir::new("update-3036-brew");
+        let stubs = dir.path().join("stubs");
+        std::fs::create_dir_all(&stubs).unwrap();
+        // 偽の brew（起こさない。PATH で引けるよう実行権だけ付ける）
+        let fake = stubs.join("brew");
+        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", stubs.display()));
+        for (op, old) in [
+            (BrewApply::Upgrade, OLD_UPGRADE_ARGS.to_vec()),
+            (BrewApply::Repair, OLD_REPAIR_ARGS.to_vec()),
+        ] {
+            let cmd = gated_brew_command(op).expect("偽の brew は通す");
+            let (program, args) = program_and_args(&cmd);
+            assert_eq!(program, fake.display().to_string(), "{op:?}");
+            assert_eq!(args, old, "{op:?}");
+        }
+        // PATH に無い
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::env::set_var("PATH", &empty);
+        assert!(matches!(
+            gated_brew_command(BrewApply::Repair),
+            Err(UpdateRefusal::VerificationGate(
+                MachineGateBlock::BrewOutsideTemp { brew: None, .. }
+            ))
+        ));
+        // 一時ディレクトリの中の「本物（外）へのリンク」
+        let link_dir = dir.path().join("link");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", link_dir.join("brew")).unwrap();
+        std::env::set_var("PATH", &link_dir);
+        assert!(matches!(
+            gated_brew_command(BrewApply::Upgrade),
+            Err(UpdateRefusal::VerificationGate(
+                MachineGateBlock::BrewOutsideTemp { brew: Some(_), .. }
+            ))
+        ));
+        // A/B: 修正前と同じ実行ファイル（PATH で引いた実体 = 本物へのリンクのまま・門で止めない）
+        std::env::set_var(ISSUE3036_LEGACY_ENV, "1");
+        let cmd = gated_brew_command(BrewApply::Upgrade).expect("A/B は門で止めない");
+        assert_eq!(program_and_args(&cmd).0, brew_for_apply());
+    }
+
+    /// #3036: 本番の GUI（検証プロセスでない = `TAKO_1253_LEGACY=1` の子）の答えは修正前と同じ: 差し替え先は
+    /// 本物（上書きの env が立っていても読まない）、brew は [`brew_for_apply`] をそのまま修正前の argv で起こし、
+    /// インストーラーの経路も止めない
+    #[test]
+    fn issue3036_本番のguiの答えは修正前と同じ() {
+        if tako_core::run_alone!(issue3036_本番のguiの答えは修正前と同じ) {
+            return;
+        }
+        std::env::set_var("TAKO_1253_LEGACY", "1");
+        std::env::set_var(APP_INSTALL_PATH_OVERRIDE_ENV, "/tmp/t3036/tako.app");
+        std::env::remove_var(ISSUE3036_LEGACY_ENV);
+        assert!(
+            !tako_core::paths::is_verification_process(),
+            "門が偽になっていない（判定が env を書く前に覚えられた）"
+        );
+        assert!(!machine_gate_closed());
+        // 差し替え先: 修正前の `app_install_path()` と同じ本物
+        assert_eq!(gated_bundle_dest().unwrap(), PathBuf::from(REAL_APP));
+        assert_eq!(gated_bundle_dest().unwrap(), app_install_path());
+        // brew: 修正前と同じ実行ファイル・同じ argv（PATH に無い素の名前のままでも）
+        let empty = tako_core::test_residue::ScratchDir::new("update-3036-prod");
+        for path in [
+            std::env::var("PATH").unwrap_or_default(),
+            empty.path().display().to_string(),
+        ] {
+            std::env::set_var("PATH", &path);
+            for (op, old) in [
+                (BrewApply::Upgrade, OLD_UPGRADE_ARGS.to_vec()),
+                (BrewApply::Repair, OLD_REPAIR_ARGS.to_vec()),
+            ] {
+                let cmd = gated_brew_command(op).expect("本番の GUI は門で止めない");
+                let (program, args) = program_and_args(&cmd);
+                assert_eq!(program, brew_for_apply(), "{op:?}");
+                assert_eq!(args, old, "{op:?}");
+            }
+        }
+        assert!(machine_gate(machine_gate_closed(), MachineOp::RunInstaller).is_ok());
+    }
+
+    /// #3036: 門の断りは日英で理由と次の一手を言い、「見つからない」に読まれない（404 へ寄せない）
+    #[test]
+    fn issue3036_門の断りは日英で理由と次の一手を言う() {
+        let rows: [(UpdateRefusal, &[&str], &[&str]); 4] = [
+            (
+                UpdateRefusal::VerificationGate(MachineGateBlock::BundleOutsideTemp {
+                    dest: REAL_APP.into(),
+                }),
+                &[
+                    "検証用の起動",
+                    REAL_APP,
+                    "一時ディレクトリ",
+                    "TAKO_3023_APP_INSTALL_PATH",
+                    "もう一度",
+                ],
+                &[
+                    "verification launch",
+                    REAL_APP,
+                    "temporary directory",
+                    "TAKO_3023_APP_INSTALL_PATH",
+                    "run it again",
+                ],
+            ),
+            (
+                UpdateRefusal::VerificationGate(MachineGateBlock::BrewOutsideTemp {
+                    op: BrewApply::Upgrade,
+                    brew: Some(REAL_BREW.into()),
+                }),
+                &[
+                    "検証用の起動",
+                    "`brew upgrade --cask takushio2525/tako/tako`",
+                    REAL_BREW,
+                    "偽の brew",
+                    "PATH の先頭",
+                ],
+                &[
+                    "verification launch",
+                    "`brew upgrade --cask takushio2525/tako/tako`",
+                    REAL_BREW,
+                    "fake brew",
+                    "front of PATH",
+                ],
+            ),
+            (
+                UpdateRefusal::VerificationGate(MachineGateBlock::BrewOutsideTemp {
+                    op: BrewApply::Repair,
+                    brew: None,
+                }),
+                &[
+                    "`brew install --cask takushio2525/tako/tako --force`",
+                    "PATH に brew が無い",
+                    "偽の brew",
+                ],
+                &[
+                    "`brew install --cask takushio2525/tako/tako --force`",
+                    "no brew on PATH",
+                    "fake brew",
+                ],
+            ),
+            (
+                UpdateRefusal::VerificationGate(MachineGateBlock::Installer),
+                &[
+                    "検証用の起動",
+                    "インストーラー",
+                    "今の版のまま",
+                    "検証用でない起動",
+                ],
+                &[
+                    "verification launch",
+                    "installer",
+                    "current version keeps working",
+                    "not a verification launch",
+                ],
+            ),
+        ];
+        for (r, ja_want, en_want) in rows {
+            let (ja, en) = (r.text_in(Lang::Ja), r.text_in(Lang::En));
+            for want in ja_want {
+                assert!(ja.contains(want), "{r:?}: {want}: {ja}");
+            }
+            for want in en_want {
+                assert!(en.contains(want), "{r:?}: {want}: {en}");
+            }
+            assert!(has_japanese(&en).is_none(), "{r:?}: {en}");
+            assert!(
+                !tako_control::DispatchError::says_not_found(&ja)
+                    && !tako_control::DispatchError::says_not_found(&en),
+                "{r:?}: 門の断りが「見つからない」に読まれる"
+            );
+        }
     }
 }

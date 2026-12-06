@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use tako_core::platform::resources as b29;
 use tako_core::resources::{
-    self as core_res, CpuTicks, MachineStats, ManagedView, Owner, ProcKey, ProcSample, Report, MIB,
+    self as core_res, CpuTicks, MachineStats, ManagedView, Owner, ProcKey, ProcSample, Report,
+    SwapGrowth, SwapTrend, MIB, SWAP_GROWTH_WINDOW_SECS,
 };
 
 use crate::dispatch::DispatchError;
@@ -131,7 +132,38 @@ struct ScanState {
     details: HashMap<ProcKey, CachedDetails>,
     reader: Option<b29::DetailsReader>,
     backend: Option<(Instant, Vec<(String, u32)>)>,
+    /// swap の使用の推移（#3015。機全体を採るたびに足す = 背景の 2 秒ごと + 接続のスレッドの採り直し）
+    swap: SwapWatch,
 }
+
+/// swap の使用の推移を単調時計で数える（#3015）。本物の採取（[`refresh_machine`]）と、隔離の検証の
+/// 注入（順番待ちの `TAKO_QUEUE_INJECT`・起動待ちの `TAKO_2413_INJECT`）が同じ 1 本を使う。
+/// 注入の値は本物の推移と混ぜない（注入を読む側がそれぞれ 1 つ持つ）
+#[derive(Debug, Default)]
+pub struct SwapWatch {
+    trend: SwapTrend,
+    /// 単調ミリ秒の起点（最初の観測の時刻）
+    base: Option<Instant>,
+}
+
+impl SwapWatch {
+    /// 観測を 1 つ足して、その時点の増え方を返す。`window` は増え方を見る窓
+    pub fn observe(&mut self, now: Instant, used_mb: u64, window: Duration) -> Option<SwapGrowth> {
+        let base = *self.base.get_or_insert(now);
+        let at_ms = now.saturating_duration_since(base).as_millis() as u64;
+        self.trend
+            .observe(at_ms, used_mb, window.as_millis() as u64);
+        self.trend.growth()
+    }
+
+    /// 最後の観測の時点の増え方（観測が無ければ `None`）
+    pub fn growth(&self) -> Option<SwapGrowth> {
+        self.trend.growth()
+    }
+}
+
+/// 本物の採取が増え方を見る窓
+pub const SWAP_GROWTH_WINDOW: Duration = Duration::from_secs(SWAP_GROWTH_WINDOW_SECS);
 
 fn published() -> &'static Mutex<Published> {
     static P: OnceLock<Mutex<Published>> = OnceLock::new();
@@ -256,6 +288,10 @@ fn refresh_machine(scan: &mut ScanState, now: Instant) {
             None => scan.cpu_ticks = Some((now, ticks)),
         }
     }
+    // swap の増え方（#3015）: 順番待ちと agent の起動待ちは絶対量ではなくこの増加で止める
+    let swap_growth = raw
+        .swap
+        .and_then(|(used, _)| scan.swap.observe(now, used / MIB, SWAP_GROWTH_WINDOW));
     let stats = MachineStats {
         memory,
         swap: raw.swap,
@@ -263,6 +299,7 @@ fn refresh_machine(scan: &mut ScanState, now: Instant) {
         cpu_percent: scan.last_machine_cpu,
         load: raw.load,
         cpus: raw.cpus,
+        swap_growth,
     };
     let mut p = lock(published());
     p.machine = Some((now, stats));
@@ -699,6 +736,13 @@ fn machine_json(stats: &MachineStats) -> Value {
             "available": mb(m.available),
         })),
         "swap_mb": stats.swap.map(|(used, total)| json!({ "used": mb(used), "total": mb(total) })),
+        // 直近の増え方（#3015。`grew_mb` が順番待ち・起動待ちの判断に使う量。推移を持たない採取 = CLI 単独は null）
+        "swap_growth": stats.swap_growth.map(|g| json!({
+            "grew_mb": g.grew_mb,
+            "span_s": g.span_s,
+            "observed_s": g.observed_s,
+            "window_s": SWAP_GROWTH_WINDOW_SECS,
+        })),
         "pressure": stats.pressure.map(|p| p.as_str()),
         "cpu_percent": stats.cpu_percent.map(round1),
         "load": stats.load.map(|l| l.map(|v| (v * 100.0).round() / 100.0)),
@@ -816,6 +860,8 @@ pub fn machine_only(cpu_window: Duration) -> Value {
         cpu_percent,
         load: second.load,
         cpus: second.cpus,
+        // 1 回きりの採取なので推移が無い（増え方は GUI の背景の採取だけが数える。#3015）
+        swap_growth: None,
     };
     json!({ "machine": machine_json(&stats) })
 }
