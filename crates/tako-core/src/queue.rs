@@ -21,7 +21,9 @@
 //!    （メモリ・外の処理・warn の条件が欠けていても。外の負荷だけで永久に待たないため）。
 //!    agent の起動（#2413。[`AdmitInput::min_progress`] = `false`）はこの段を飛ばす:
 //!    常駐は終わらないので、逼迫中に 1 本ずつでも足すと戻らない
-//! 4. メモリ圧 warn（または swap が `swap_guard` 以上）→ 待つ（= 実行中が 0 件のときだけ 1 件）
+//! 4. メモリ圧 warn（または swap が `swap_guard` 以上で、直近の窓に `swap_growth_mb` 以上増えている = #3015）
+//!    → 待つ（= 実行中が 0 件のときだけ 1 件）。swap は使用の量では止めない: macOS の swap はページを
+//!    読み戻すまで減らないので、量で見ると一度膨らんだ機（12/05 の本番は 10 GB・空き 67%）が永久に止まる
 //! 5. 実行中（停滞を除く）+ tako の外の重い処理 ≥ `max_jobs` → 待つ
 //! 6. 空き − （走り出したばかりの処理がまだ使っていない見込み）− 見込み < 予約 → 待つ
 //!
@@ -33,7 +35,7 @@
 //! 呼ぶのは `tako_control::launch_gate` で、違いは入力だけ: 最低限の前進なし（上の 3）・同時数の上限なし・
 //! 実行中 = 立ち上がり中の agent（見込みは [`JobKind::Agent`] の過去の記録）・復元は 1 本の列
 //! （target dir の段 1 を「同時に 1 本」の列として使う。spawn は列の待ちを追い越せる）。
-//! メモリ圧 warn / critical・swap・空きの予約で待つのは重い処理と同じ段（2・4・6）
+//! メモリ圧 warn / critical・swap の増加・空きの予約で待つのは重い処理と同じ段（2・4・6）
 //!
 //! ## 見込みと「まだ使っていない見込み」（#2254）
 //!
@@ -74,7 +76,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::resources::{MachineStats, Pressure, MIB};
+use crate::resources::{MachineStats, Pressure, SwapGrowth, MIB};
 
 pub mod eta;
 pub mod headroom;
@@ -841,8 +843,12 @@ pub struct Limits {
     pub max_jobs: u32,
     /// 空きメモリの予約（MiB）
     pub reserve_mb: u64,
-    /// swap の使用がこれ以上なら warn 扱い（MiB）
+    /// swap の警戒線（MiB）。使用がこれ未満なら swap は見ない
     pub swap_guard_mb: u64,
+    /// 警戒線を超えた swap が直近の窓（`resources::SWAP_GROWTH_WINDOW_SECS`）にこれ以上増えたら warn 扱い
+    /// （MiB。#3015）。`None` = 増加を問わない = 修正前の使用の量だけの判定（A/B `TAKO_3015_LEGACY=1`。
+    /// 当てるのは `tako_control::queue::effective_limits` の 1 か所）
+    pub swap_growth_mb: Option<u64>,
     pub max_wait_min: u32,
 }
 
@@ -860,8 +866,14 @@ pub fn default_reserve_mb(total_mb: Option<u64>) -> u64 {
     total_mb.map_or(floor, |t| (t / 10).max(floor))
 }
 
-/// swap の既定の警戒線（2 GB。事故は 6.8 GB・8.4 GB、普段は 0）
+/// swap の既定の警戒線（2 GB。事故は 6.8 GB・8.4 GB、普段は 0）。これ未満の swap は見ない
 pub const DEFAULT_SWAP_GUARD_MB: u64 = 2 * GIB_MB;
+
+/// 警戒線を超えた swap の「増えている」の量（MiB。#3015）。直近 `resources::SWAP_GROWTH_WINDOW_SECS`（120 秒）に
+/// これ以上増えたら warn 扱い = 128 MB/分より速い増え方。根拠は設計書 §9.9: 高止まりの機（swap 10 GB）は
+/// 15 分の 2 秒ごとの観測で増減 0 MB、事故の到達量（0 → 6.8 GB / 8.4 GB）を 1 時間より速く積む増え方
+/// （≥ 113 MB/分）は止まる。agent 1 本の見込み（640 MB）を丸ごと追い出す増え方も 1 回で止まる
+pub const DEFAULT_SWAP_GROWTH_MB: u64 = 256;
 
 fn gb_to_mb(gb: f64) -> u64 {
     (gb * GIB_MB as f64).round().max(0.0) as u64
@@ -881,6 +893,7 @@ pub fn effective_limits(settings: &LimitSettings, total_mb: Option<u64>) -> Limi
             .swap_guard_gb
             .map(gb_to_mb)
             .unwrap_or(DEFAULT_SWAP_GUARD_MB),
+        swap_growth_mb: Some(DEFAULT_SWAP_GROWTH_MB),
         max_wait_min: settings.max_wait_min.unwrap_or(DEFAULT_MAX_WAIT_MIN),
     }
 }
@@ -895,6 +908,9 @@ pub struct MachineView {
     pub available_mb: Option<u64>,
     pub pressure: Option<Pressure>,
     pub swap_used_mb: Option<u64>,
+    /// swap の使用の直近の増え方（#3015。推移を持つ採取 = GUI の背景の採取・注入の読み直しだけ。
+    /// `None` = 推移が無い = swap では止めない）
+    pub swap_growth: Option<SwapGrowth>,
 }
 
 /// 採った機の値を割り当ての判断の形へ（純関数。順番待ちの調停役と agent の起動待ち = #2413 が同じ 1 本を通す）。
@@ -905,6 +921,7 @@ pub fn machine_view(stats: &MachineStats) -> Option<MachineView> {
         available_mb: Some(m.available / MIB),
         pressure: stats.pressure,
         swap_used_mb: stats.swap.map(|(used, _)| used / MIB),
+        swap_growth: stats.swap_growth,
     })
 }
 
@@ -993,9 +1010,15 @@ pub enum WaitReason {
     TargetDir,
     PressureCritical,
     PressureWarn,
-    /// swap の使用が警戒線以上（warn 扱い）
+    /// swap の使用が警戒線以上（warn 扱い）。A/B（`TAKO_3015_LEGACY=1`）の修正前の判定だけが返す
     Swap {
         used_mb: u64,
+    },
+    /// swap の使用が警戒線以上で、直近の窓に `span_s` 秒で `grew_mb` 増えた（warn 扱い。#3015）
+    SwapGrowth {
+        used_mb: u64,
+        grew_mb: u64,
+        span_s: u64,
     },
     /// 同時数の上限（tako の外の重い処理も 1 件 = 1 枠）
     MaxJobs {
@@ -1033,6 +1056,7 @@ impl WaitReason {
             Self::PressureCritical => "pressure_critical",
             Self::PressureWarn => "pressure_warn",
             Self::Swap { .. } => "swap",
+            Self::SwapGrowth { .. } => "swap_growth",
             Self::MaxJobs { .. } => "max_jobs",
             Self::Memory { .. } => "memory",
             Self::Ahead => "ahead",
@@ -1055,6 +1079,14 @@ impl WaitReason {
                     gb(*used_mb)
                 )
             }
+            Self::SwapGrowth {
+                used_mb,
+                grew_mb,
+                span_s,
+            } => format!(
+                "swap が {span_s} 秒で {grew_mb} MB 増えた（使用 {}。増えなくなるまで実行中が終わってから 1 件ずつ）",
+                gb(*used_mb)
+            ),
             Self::MaxJobs {
                 running,
                 unmanaged,
@@ -1168,7 +1200,7 @@ pub fn order_waiting(waiting: &[WaitingJob]) -> Vec<&WaitingJob> {
     v
 }
 
-/// メモリ圧の段（swap の警戒線を含めた実効値）。機の値が無ければ `None`
+/// メモリ圧の段（swap の増加を含めた実効値）。機の値が無ければ `None`
 fn effective_pressure(machine: Option<&MachineView>, limits: &Limits) -> Option<WaitReason> {
     let m = machine?;
     match m.pressure {
@@ -1176,10 +1208,20 @@ fn effective_pressure(machine: Option<&MachineView>, limits: &Limits) -> Option<
         Some(Pressure::Warn) => return Some(WaitReason::PressureWarn),
         _ => {}
     }
-    match m.swap_used_mb {
-        Some(used) if used >= limits.swap_guard_mb => Some(WaitReason::Swap { used_mb: used }),
-        _ => None,
-    }
+    let used = m
+        .swap_used_mb
+        .filter(|used| *used >= limits.swap_guard_mb)?;
+    // 警戒線より上は「いま増えているか」で見る（#3015）。量だけの判定は A/B だけ
+    let Some(min_growth) = limits.swap_growth_mb else {
+        return Some(WaitReason::Swap { used_mb: used });
+    };
+    m.swap_growth
+        .filter(|g| g.grew_mb >= min_growth)
+        .map(|g| WaitReason::SwapGrowth {
+            used_mb: used,
+            grew_mb: g.grew_mb,
+            span_s: g.span_s,
+        })
 }
 
 /// 先頭 1 件を入れられるか（設計書 §4.3。順番はモジュールの説明のとおり）
@@ -1338,7 +1380,7 @@ pub const RESTORE_LANE: &str = "<agent-restore>";
 
 /// agent の起動待ちの判断（#2413。純関数）。重い処理と**同じ [`admit`]** を agent の方針の入力で呼ぶ:
 ///
-/// - 最低限の前進なし（[`AdmitInput::min_progress`] = `false`）: メモリ圧 warn / critical・swap の警戒線・
+/// - 最低限の前進なし（[`AdmitInput::min_progress`] = `false`）: メモリ圧 warn / critical・swap の増加（#3015）・
 ///   空きの予約を割るあいだは、立ち上がり中が 0 本でも起こさない（常駐は終わらないので足した分が戻らない）
 /// - 同時数の上限なし: agent の本数そのものは数えない（歯止めはメモリの段 2・4・6）
 /// - `starting` = 立ち上がり中の agent（まだ使っていない見込みを空きから引く = 立て続けの起動を重ねない）
@@ -1386,6 +1428,14 @@ pub fn launch_reason_text(reason: &WaitReason) -> String {
         WaitReason::PressureWarn => "メモリ圧 warn（normal へ戻るまで agent を起こさない）".into(),
         WaitReason::Swap { used_mb } => format!(
             "swap 使用 {}（警戒線を下回るまで agent を起こさない）",
+            gb(*used_mb)
+        ),
+        WaitReason::SwapGrowth {
+            used_mb,
+            grew_mb,
+            span_s,
+        } => format!(
+            "swap が {span_s} 秒で {grew_mb} MB 増えた（使用 {}。増えなくなるまで agent を起こさない）",
             gb(*used_mb)
         ),
         WaitReason::Memory {
@@ -1457,6 +1507,7 @@ pub fn is_stalled(low_since: Option<u64>, now_ms: u64, window_ms: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resources::SwapTrend;
 
     fn argv(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_string).collect()
@@ -1490,6 +1541,7 @@ mod tests {
             max_jobs,
             reserve_mb: 4 * GIB_MB,
             swap_guard_mb: 2 * GIB_MB,
+            swap_growth_mb: Some(DEFAULT_SWAP_GROWTH_MB),
             max_wait_min: 30,
         }
     }
@@ -1500,7 +1552,17 @@ mod tests {
             available_mb: Some(available_gb * GIB_MB),
             pressure: Some(pressure),
             swap_used_mb: Some(0),
+            swap_growth: None,
         }
+    }
+
+    /// 直近の窓（120 秒を見終えた）で `grew_mb` 増えた（`span_s` 秒で）
+    fn grew(grew_mb: u64, span_s: u64) -> Option<SwapGrowth> {
+        Some(SwapGrowth {
+            grew_mb,
+            span_s,
+            observed_s: 120,
+        })
     }
 
     fn run(id: u64) -> RunningJob {
@@ -1833,25 +1895,61 @@ mod tests {
     }
 
     #[test]
-    fn swapは警戒線からwarn扱い() {
+    fn swapは警戒線を超えて増えているときだけwarn扱い() {
         let l = limits(4);
         let w = [wait(10, 1)];
         let one = [run(1)];
+        // 増えていても警戒線の手前は見ない（修正前と同じ）
         let mut m = machine(30, Pressure::Normal);
         m.swap_used_mb = Some(2 * GIB_MB - 1);
+        m.swap_growth = grew(1024, 30);
         assert_eq!(admit(&input(Some(m), l, &one, &w, 0)).grants, vec![10]);
+        // 警戒線ちょうどで、増加がちょうど量 → 待つ
         m.swap_used_mb = Some(2 * GIB_MB);
+        m.swap_growth = grew(DEFAULT_SWAP_GROWTH_MB, 30);
         let a = admit(&input(Some(m), l, &one, &w, 0));
         assert_eq!(
             a.blocked,
-            Some(WaitReason::Swap {
-                used_mb: 2 * GIB_MB
+            Some(WaitReason::SwapGrowth {
+                used_mb: 2 * GIB_MB,
+                grew_mb: DEFAULT_SWAP_GROWTH_MB,
+                span_s: 30,
             })
         );
         assert_eq!(
             admit(&input(Some(m), l, &[], &w, 0)).grants,
             vec![10],
             "0 件なら 1 件"
+        );
+        // 1 MB 足りない増加・平ら・減っている・推移が無い（観測 1 回目 / CLI 単独）は止めない
+        for g in [
+            grew(DEFAULT_SWAP_GROWTH_MB - 1, 30),
+            grew(0, 0),
+            Some(SwapGrowth {
+                grew_mb: 0,
+                span_s: 0,
+                observed_s: 0,
+            }),
+            None,
+        ] {
+            m.swap_growth = g;
+            assert_eq!(
+                admit(&input(Some(m), l, &one, &w, 0)).grants,
+                vec![10],
+                "{g:?}"
+            );
+        }
+        // A/B（`TAKO_3015_LEGACY=1` = 増加を問わない）は修正前の量だけの判定
+        let legacy = Limits {
+            swap_growth_mb: None,
+            ..l
+        };
+        let a = admit(&input(Some(m), legacy, &one, &w, 0));
+        assert_eq!(
+            a.blocked,
+            Some(WaitReason::Swap {
+                used_mb: 2 * GIB_MB
+            })
         );
     }
 
@@ -2291,6 +2389,7 @@ mod tests {
             available_mb: Some(available_mb),
             pressure: Some(pressure),
             swap_used_mb: Some(0),
+            swap_growth: None,
         }
     }
 
@@ -2449,11 +2548,15 @@ mod tests {
                 estimate_mb: 1152,
             })
         );
-        // swap が警戒線以上
+        // swap が警戒線以上で増えている（#3015）
         let mut m = machine_mb(30 * GIB_MB, Pressure::Normal);
         m.swap_used_mb = Some(3 * GIB_MB);
+        m.swap_growth = grew(1024, 20);
         let a = admit_with(m, &run, &w, true);
-        assert!(matches!(a.blocked, Some(WaitReason::Swap { .. })), "{a:?}");
+        assert!(
+            matches!(a.blocked, Some(WaitReason::SwapGrowth { .. })),
+            "{a:?}"
+        );
     }
 
     fn row(key: &str, shape: Option<&str>, peak_mb: u64, peak_at_s: Option<u64>) -> HistoryRow {
@@ -2690,14 +2793,18 @@ mod tests {
     }
 
     #[test]
-    fn issue2413_agentはswapの警戒線と空きの予約でも待つ() {
+    fn issue2413_agentはswapの増加と空きの予約でも待つ() {
         let w = [agent_wait(1, 1)];
         let swapped = MachineView {
             swap_used_mb: Some(3 * GIB_MB),
+            swap_growth: grew(1024, 20),
             ..machine(20, Pressure::Normal)
         };
         let a = admit_launches(Some(swapped), limits_36gb(), &[], &w);
-        assert_eq!(a.blocked.as_ref().map(WaitReason::code), Some("swap"));
+        assert_eq!(
+            a.blocked.as_ref().map(WaitReason::code),
+            Some("swap_growth")
+        );
         // 予約 3.6 GB + 見込み 0.625 GB に空き 4 GB は足りない（立ち上がり中 0 本でも）
         let a = admit_launches(
             Some(machine_mb(4 * GIB_MB, Pressure::Normal)),
@@ -2789,5 +2896,226 @@ mod tests {
         let e = estimate(JobKind::Agent, Some(&c), &rows);
         assert_eq!((e.mb, e.from), (384, EstimateFrom::History));
         assert_eq!(classify(&argv("claude --resume x")), JobKind::Other);
+    }
+
+    // ===== #3015: swap は絶対量ではなく直近の増加で止める =====
+
+    /// 今の本番の機（12/05）: swap の使用 10 GB（全体 11 GB）・空き 24 GB・メモリ圧 normal
+    fn plateau_10gb() -> MachineView {
+        MachineView {
+            swap_used_mb: Some(10 * GIB_MB),
+            ..machine_mb(24_000, Pressure::Normal)
+        }
+    }
+
+    #[test]
+    fn issue3015_swapが高止まりで増えていない機ではagentの起動を待たせない() {
+        let w = [agent_wait(1, 1), agent_wait(2, 2)];
+        let a = admit_launches(Some(plateau_10gb()), limits_36gb(), &[], &w);
+        assert_eq!(a.grants, vec![1, 2], "{a:?}");
+        assert_eq!(a.blocked, None);
+    }
+
+    #[test]
+    fn issue3015_swapが高止まりで増えていない機では重い処理も1件ずつに絞らない() {
+        // 実行中 1 件（ピーク済みで 3 GB）+ 後ろ 1 件: 空き 24 GB・同時 3 なら入る
+        let w = [wait(10, 1)];
+        let a = admit(&input(
+            Some(plateau_10gb()),
+            limits_36gb(),
+            &[run(1)],
+            &w,
+            0,
+        ));
+        assert_eq!(a.grants, vec![10], "{a:?}");
+    }
+
+    /// 高止まりの機を 120 秒見終えた推移（2 秒ごと・増減 0 MB = 12/06 の実測 ① と同じ形）
+    fn plateau_trend() -> SwapTrend {
+        let mut t = SwapTrend::default();
+        for i in 0..=60u64 {
+            t.observe(i * 2000, 10 * GIB_MB, 120_000);
+        }
+        t
+    }
+
+    #[test]
+    fn issue3015_高止まりの推移を見終えても起動と重い処理は待たない() {
+        let m = MachineView {
+            swap_growth: plateau_trend().growth(),
+            ..plateau_10gb()
+        };
+        assert_eq!(
+            m.swap_growth,
+            Some(SwapGrowth {
+                grew_mb: 0,
+                span_s: 0,
+                observed_s: 120,
+            })
+        );
+        let w = [agent_wait(1, 1), agent_wait(2, 2)];
+        assert_eq!(
+            admit_launches(Some(m), limits_36gb(), &[], &w).grants,
+            vec![1, 2]
+        );
+        let heavy = [wait(10, 1)];
+        assert_eq!(
+            admit(&input(Some(m), limits_36gb(), &[run(1)], &heavy, 0)).grants,
+            vec![10]
+        );
+    }
+
+    #[test]
+    fn issue3015_短時間に数gb増える事故の形では従来どおり待つ() {
+        // 0 → 2.5 GB → 5.5 GB（起動の連打で 40 秒に 3 GB ずつ）。警戒線を越えた時点から止まる
+        let mut t = SwapTrend::default();
+        let mut at = 0;
+        for mb in [0, 0, 0, 2560, 5632] {
+            t.observe(at, mb, 120_000);
+            at += 40_000;
+        }
+        let m = MachineView {
+            swap_used_mb: Some(5632),
+            swap_growth: t.growth(),
+            ..machine_mb(20_000, Pressure::Normal)
+        };
+        let w = [agent_wait(1, 1)];
+        let a = admit_launches(Some(m), limits_36gb(), &[], &w);
+        assert!(a.grants.is_empty(), "{a:?}");
+        let Some(WaitReason::SwapGrowth {
+            used_mb,
+            grew_mb,
+            span_s,
+        }) = a.blocked.clone()
+        else {
+            panic!("swap の増加で待っていない: {a:?}");
+        };
+        // 窓（120 秒）の中の最小は 80 秒前の 0 MB
+        assert_eq!((used_mb, grew_mb, span_s), (5632, 5632, 80));
+        let text = launch_reason_text(a.blocked.as_ref().unwrap());
+        assert!(
+            text.contains("80 秒で 5632 MB 増えた") && text.contains("使用 5.5 GB"),
+            "{text}"
+        );
+        // 重い処理も実行中があれば待つ（0 件なら最低限の前進で 1 件 = 修正前と同じ）
+        let heavy = [wait(10, 1)];
+        let a = admit(&input(Some(m), limits_36gb(), &[run(1)], &heavy, 0));
+        assert_eq!(
+            a.blocked.as_ref().map(WaitReason::code),
+            Some("swap_growth")
+        );
+        assert!(a.blocked.unwrap().text().contains("80 秒で 5632 MB 増えた"));
+        let a = admit(&input(Some(m), limits_36gb(), &[], &heavy, 0));
+        assert_eq!(a.grants, vec![10]);
+    }
+
+    #[test]
+    fn issue3015_増えなくなって窓を過ぎれば自然に明ける() {
+        // 3 GB 増えた後、平らなまま 2 秒ごとに見続ける
+        let mut t = SwapTrend::default();
+        t.observe(0, 7 * GIB_MB, 120_000);
+        t.observe(30_000, 10 * GIB_MB, 120_000);
+        let mut at = 30_000;
+        let w = [agent_wait(1, 1)];
+        let view = |t: &SwapTrend| MachineView {
+            swap_growth: t.growth(),
+            ..plateau_10gb()
+        };
+        assert!(admit_launches(Some(view(&t)), limits_36gb(), &[], &w)
+            .grants
+            .is_empty());
+        // 増加の前の観測（0 ms）が窓に居る間は待ち、窓から出たら起こす（上書きは要らない）
+        while at < 120_000 {
+            at += 2_000;
+            t.observe(at, 10 * GIB_MB, 120_000);
+            assert!(
+                admit_launches(Some(view(&t)), limits_36gb(), &[], &w)
+                    .grants
+                    .is_empty(),
+                "{at} ms で起こした"
+            );
+        }
+        at += 2_000;
+        t.observe(at, 10 * GIB_MB, 120_000);
+        assert_eq!(
+            admit_launches(Some(view(&t)), limits_36gb(), &[], &w).grants,
+            vec![1],
+            "{at} ms で起こさない"
+        );
+    }
+
+    #[test]
+    fn issue3015_増加の数え方の境界() {
+        // 観測が無い = None・1 回目 = 比べる前の値が無いので 0
+        let mut t = SwapTrend::default();
+        assert_eq!(t.growth(), None);
+        t.observe(5_000, 9000, 120_000);
+        assert_eq!(
+            t.growth(),
+            Some(SwapGrowth {
+                grew_mb: 0,
+                span_s: 0,
+                observed_s: 0,
+            })
+        );
+        // 減っている間は 0
+        t.observe(7_000, 8500, 120_000);
+        t.observe(9_000, 8000, 120_000);
+        assert_eq!(t.growth().map(|g| g.grew_mb), Some(0));
+        // 一度減ってから増えた分は、窓の端の値より低くても増加に数える（最小から）
+        t.observe(11_000, 8800, 120_000);
+        assert_eq!(
+            t.growth(),
+            Some(SwapGrowth {
+                grew_mb: 800,
+                span_s: 2,
+                observed_s: 6,
+            })
+        );
+        // 同じ最小が並ぶなら新しい方から数える（増えた間を短く見る）
+        let mut t = SwapTrend::default();
+        for (at, mb) in [(0, 100), (2_000, 100), (4_000, 100), (6_000, 500)] {
+            t.observe(at, mb, 120_000);
+        }
+        assert_eq!(t.growth().map(|g| (g.grew_mb, g.span_s)), Some((400, 2)));
+        // 窓より古い観測は捨てる（ちょうど窓の端は残す）
+        let mut t = SwapTrend::default();
+        t.observe(0, 0, 120_000);
+        t.observe(120_000, 300, 120_000);
+        assert_eq!(t.growth().map(|g| g.grew_mb), Some(300));
+        t.observe(120_001, 300, 120_000);
+        assert_eq!(t.growth().map(|g| g.grew_mb), Some(0));
+        // 最後の観測より前の時刻で来た観測（採取のスレッドの入れ替わり）は最後の観測と同じ時刻として足し、
+        // 推移は捨てない
+        t.observe(120_000, 900, 120_000);
+        assert_eq!(
+            t.growth(),
+            Some(SwapGrowth {
+                grew_mb: 600,
+                span_s: 0,
+                observed_s: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn issue3015_ab_は修正前の量だけの判定() {
+        let legacy = Limits {
+            swap_growth_mb: None,
+            ..limits_36gb()
+        };
+        let m = MachineView {
+            swap_growth: plateau_trend().growth(),
+            ..plateau_10gb()
+        };
+        let a = admit_launches(Some(m), legacy, &[], &[agent_wait(1, 1)]);
+        assert_eq!(
+            a.blocked,
+            Some(WaitReason::Swap {
+                used_mb: 10 * GIB_MB
+            })
+        );
+        // 既定の上限は増加で見る
+        assert_eq!(limits_36gb().swap_growth_mb, Some(DEFAULT_SWAP_GROWTH_MB));
     }
 }

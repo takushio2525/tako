@@ -603,6 +603,11 @@ mod tests {
             WaitReason::PressureCritical,
             WaitReason::PressureWarn,
             WaitReason::Swap { used_mb: 4096 },
+            WaitReason::SwapGrowth {
+                used_mb: 10240,
+                grew_mb: 3072,
+                span_s: 40,
+            },
             WaitReason::MaxJobs {
                 running: 3,
                 unmanaged: 1,
@@ -626,6 +631,7 @@ mod tests {
                 | WaitReason::PressureCritical
                 | WaitReason::PressureWarn
                 | WaitReason::Swap { .. }
+                | WaitReason::SwapGrowth { .. }
                 | WaitReason::MaxJobs { .. }
                 | WaitReason::Memory { .. }
                 | WaitReason::Ahead

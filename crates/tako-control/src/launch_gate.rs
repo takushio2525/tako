@@ -2,7 +2,7 @@
 //!
 //! 設計の正は `.agent/plans/2026-10-resource-manager.md` の §9.6（入口の棚卸し）と §11-7（#2413 で改めた）。
 //!
-//! メモリが逼迫しているあいだ（メモリ圧 warn / critical・swap の警戒線・空きの予約割れ）は、agent を
+//! メモリが逼迫しているあいだ（メモリ圧 warn / critical・警戒線を超えた swap の増加 = #3015・空きの予約割れ）は、agent を
 //! 起こす入口（spawn / run・再起動後の復元・`tako sessions resume`・`tako git resolve`）を待たせ、
 //! 再起動後の復元は 1 本ずつ時差で起こす。**走っている agent は止めない・殺さない**（ここは起こす前の
 //! 判断だけを持つ）。
@@ -254,6 +254,9 @@ struct Inject {
     swap_used_mb: Option<u64>,
     /// 立ち上がり中とみなす長さ（秒。既定 [`STARTUP_SECS`]）
     startup_secs: Option<u64>,
+    /// swap の増え方を見る窓（秒。#3015。既定は本物の採取と同じ `SWAP_GROWTH_WINDOW_SECS`）。
+    /// `swap_used_mb` を書き換えると、読み直した時刻ごとの値の推移から増え方を数える（本物の推移とは混ぜない）
+    swap_window_secs: Option<u64>,
 }
 
 impl Inject {
@@ -272,7 +275,16 @@ impl Inject {
                 _ => None,
             }),
             swap_used_mb: self.swap_used_mb,
+            // 注入の推移（`Gate::injected_swap`）は [`machine`] が足す
+            swap_growth: None,
         })
+    }
+
+    fn swap_window(&self) -> Duration {
+        Duration::from_secs(
+            self.swap_window_secs
+                .unwrap_or(tako_core::resources::SWAP_GROWTH_WINDOW_SECS),
+        )
     }
 }
 
@@ -288,6 +300,8 @@ struct Gate {
     settings_seen: Option<(Instant, Option<SystemTime>)>,
     inject_path: Option<PathBuf>,
     inject: Option<(Instant, Option<SystemTime>, Inject)>,
+    /// 注入の swap の推移（#3015。注入を読み直すたびに足す。本物の推移は採取の側 = `resources` が持つ）
+    injected_swap: crate::resources::SwapWatch,
     usage_at: Option<Instant>,
     /// 直近の判断（待ちそれぞれの理由と並び）
     last: Admission,
@@ -437,6 +451,13 @@ fn refresh_inputs(g: &mut Gate, now: Instant) {
         (None, Some((_, seen, value))) => Some((now, if changed { None } else { seen }, value)),
         (None, None) => Some((now, None, Inject::default())),
     };
+    // 注入の swap の値を推移へ足す（#3015。1 秒ごと = 書き換えていなくても「平ら」の観測になる）
+    if let Some((_, _, i)) = &g.inject {
+        if let Some(used) = i.swap_used_mb {
+            let window = i.swap_window();
+            g.injected_swap.observe(now, used, window);
+        }
+    }
 }
 
 fn startup_window(g: &Gate) -> Duration {
@@ -457,7 +478,10 @@ fn machine(g: &Gate) -> Option<MachineView> {
         return fixed;
     }
     if let Some(view) = g.inject.as_ref().and_then(|(_, _, i)| i.machine()) {
-        return Some(view);
+        return Some(MachineView {
+            swap_growth: g.injected_swap.growth(),
+            ..view
+        });
     }
     crate::resources::machine_stats().and_then(|s| q::machine_view(&s))
 }
@@ -529,7 +553,8 @@ fn settle(g: &mut Gate, now: Instant) -> Vec<HistoryRow> {
 /// 判断して、入れた件を「起こす」にする（明示の上書きは判断を通さない）
 fn decide(g: &mut Gate, now: Instant) {
     let machine = machine(g);
-    let limits = q::effective_limits(&g.settings, machine.map(|m| m.total_mb).filter(|t| *t > 0));
+    let limits =
+        crate::queue::effective_limits(&g.settings, machine.map(|m| m.total_mb).filter(|t| *t > 0));
     let starting: Vec<RunningJob> = g
         .entries
         .iter()
@@ -674,12 +699,14 @@ pub fn request(req: LaunchRequest) -> Decision {
     e.waited = true;
     let kind = e.kind;
     let view = view_of(&g, pane, now).unwrap_or(Value::Null);
+    // 理由の文は行の最後（既存の欄の並びを変えない。#3015 で swap の増え方の量と秒数がここで読める）
     crate::diag::persist_log(&format!(
-        "[launch-gate] 待ち pane={pane} 入口={} 理由={} 順番={}/{}",
+        "[launch-gate] 待ち pane={pane} 入口={} 理由={} 順番={}/{} 詳細={}",
         kind.as_str(),
         view["code"].as_str().unwrap_or("?"),
         view["position"],
         view["waiting"],
+        view["reason"].as_str().unwrap_or("?"),
     ));
     Decision::Wait(view)
 }
@@ -1077,7 +1104,8 @@ pub fn headroom(agent: &str) -> Headroom {
         .values()
         .filter(|e| e.phase == Phase::Waiting)
         .count();
-    let limits = q::effective_limits(&g.settings, machine.map(|m| m.total_mb).filter(|t| *t > 0));
+    let limits =
+        crate::queue::effective_limits(&g.settings, machine.map(|m| m.total_mb).filter(|t| *t > 0));
     let keys = q::agent_history_keys(agent);
     let estimate_mb = q::estimate(JobKind::Agent, Some(&keys), &g.history).mb;
     let next_launch = g
@@ -1160,6 +1188,7 @@ mod tests {
             available_mb: Some(20 * GIB),
             pressure: Some(pressure),
             swap_used_mb: Some(0),
+            swap_growth: None,
         })
     }
 

@@ -53,6 +53,13 @@ fn reason_phrase(reason: &WaitReason) -> String {
             format!("swap 使用 {}", gb(*used_mb)),
             format!("{} of swap in use", gb(*used_mb))
         ),
+        // #3015: 使用の量ではなく直近の増加で待つ（増えた量と秒数）
+        WaitReason::SwapGrowth {
+            grew_mb, span_s, ..
+        } => tr!(
+            format!("swap が {span_s} 秒で {grew_mb} MB 増加"),
+            format!("swap grew {grew_mb} MB in {span_s} s")
+        ),
         // 判定は「空き < 必要 + 予約」なので、見せる必要量にも予約を含める（含めないと
         // 「空き 1.2 GB・必要 0.6 GB」のように空きが足りているのに待っているように読める）
         WaitReason::Memory {
@@ -102,6 +109,11 @@ pub fn reason(band: &WaitBand) -> String {
         WaitReason::TargetDir => tr!(
             "（前の agent が立ち上がると起動）",
             " (starts after the previous agent)"
+        ),
+        // #3015: swap は減るのを待たない（macOS は読み戻すまで減らない）。増えなくなれば起きる
+        WaitReason::SwapGrowth { .. } => tr!(
+            "（swap が増えなくなると自動で起動）",
+            " (starts once swap stops growing)"
         ),
         _ => tr!("（戻ると自動で起動）", " (starts when memory recovers)"),
     };
@@ -171,6 +183,11 @@ mod tests {
             WaitReason::PressureCritical,
             WaitReason::PressureWarn,
             WaitReason::Swap { used_mb: 3174 },
+            WaitReason::SwapGrowth {
+                used_mb: 10240,
+                grew_mb: 3072,
+                span_s: 40,
+            },
             WaitReason::Memory {
                 available_mb: 1229,
                 need_mb: 2048,
