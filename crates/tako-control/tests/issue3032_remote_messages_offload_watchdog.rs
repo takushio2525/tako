@@ -66,7 +66,7 @@ const READ_LEAVES: &[(&str, &str)] = &[
     ("File::open(", "ファイルを開く"),
     (
         "read_dir(",
-        "ディレクトリを読む（会話の所在の走査 = 設定 dir ごとの `projects/`）",
+        "ディレクトリを読む（会話の所在の走査 = 設定 dir ごとの `projects/` ほか）",
     ),
     ("read_to_string(", "ファイルを丸ごと読む"),
     ("fs::read(", "ファイルを丸ごと読む"),
@@ -382,7 +382,11 @@ fn scan_stage(graph: &call_graph::Graph, f: usize, arm: &Arm, stage: &str) -> Ve
             .iter()
             .map(|(h, _)| format!(" → `{}`", graph.fns[*h].name))
             .collect();
-        hits.push((path.len(), call_line, format!("{leaves_text}。道筋: 腕{route}")));
+        hits.push((
+            path.len(),
+            call_line,
+            format!("{leaves_text}。道筋: 腕{route}"),
+        ));
     }
     hits.sort();
     hits.into_iter()
