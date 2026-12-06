@@ -698,7 +698,7 @@ UI 表示言語は日英切替（既定 = OS ロケール、`tako lang` / MCP `t
   （`handoff_migration` / `handoffs migrate` の `migrations`）へは `serialize_with` で表示言語の文の配列として書き出す
   （形は文字列の配列のまま）。モデルの食い違い（#1638）は `ReplyNote::{ModelMismatch, WorkerModelMismatch}`
   （`registry::model_warning` / `ModelObservation::warning`。tako-core の `model_check::mismatch_warning` は外した）。
-  spawn の事前信頼の書き込み失敗の `detail` は `orchestrator::agent::TrustWriteError`（12 種。claude / codex / agy の
+  spawn の事前信頼の書き込み失敗の `detail` は `orchestrator::agent::TrustWriteError`（13 種 = #3045 の `Contended` を含む。claude / codex / agy の
   書き手 = `claude_tui::ensure_trusted_in` / `ensure_trusted_at` / `write_claude_json` と `ensure_codex_trusted*` /
   `ensure_agy_trusted*`）で、`message` と同じ表示言語。**persist.log（実際のモデルの観測の行）・`tako migrate` の記録
   （`FileOutcome::Failed`）・stderr の診断（`launch_warning` / 引き継ぎの事前信頼の失敗）は `text_in(Lang::Ja)`** で
@@ -5585,6 +5585,24 @@ OS で分岐すると「macOS だけ通る道」が増えて、この等価性�
 読み直して実行、の順にする。無条件に取ると、全ファイルが最新のときでも起動のたびに
 空の `.lock` が増える（#916 の作業中に本番のデータディレクトリへ 167 個作ってしまった。
 うち 160 個は `instances/control-*.json` の分）。
+
+### 利用者のエージェントの設定ファイルは共通の書き手で書く（#3045）
+
+claude の `.claude.json`・codex の `config.toml`・agy の `settings.json` は本体も読み書きする
+**利用者のファイル**なので、tako が書くとき（事前信頼・Bypass Permissions の事前承認）は
+`config_io::update_agent_config`（テストが腕と注入を渡す口は `update_agent_config_with`）を通す。
+`std::fs::write(<固定の tmp>)` → `rename` を書き手に直書きしない（並べた spawn が同じ元の中身から組んで同じ tmp を
+奪い合い、片方の信頼が消えるか `.claude.json` が「どちらでもない中身」になる。unix は後の 1 本の rename が
+ENOENT で断られ、Windows は std の rename が開いたハンドルで置き換えるので 2 本とも成功して見える。
+fsync も mode の引き継ぎも無い）。
+
+- 組み立て（`edit`）は今の中身を受けて「書く中身」か「書かなくてよい」（`None`）を返す。読み直しで
+  組み直すときにもう一度呼ばれるので、副作用は置き場の dir を作るような冪等なものだけにする
+- `<path>.lock` の flock は使わない（本体の錠と衝突しうる名前を利用者の dir に置かない）。tako の中は
+  パスごとの錠、本体との競合は置き換える直前の読み直しで守る
+- 番犬 `crates/tako-control/tests/issue3045_agent_config_write_watchdog.rs` が、3 系統の書き手の素の書き込みと、
+  `config_io.rs` の外で設定の印（`.claude.json` / `hasTrustDialogAccepted` / `trust_level` / `trustedWorkspaces` ほか）を
+  持つ関数の `rename(`・固定の tmp 名 `tako-tmp` を file:line で名指す
 
 ### テストが本番の設定を触らないこと
 

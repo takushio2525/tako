@@ -24178,9 +24178,10 @@ fn trust_write_index(e: &TrustWriteError) -> usize {
         TrustWriteError::Serialize(_) => 9,
         TrustWriteError::Write { .. } => 10,
         TrustWriteError::Replace { .. } => 11,
+        TrustWriteError::Contended { .. } => 12,
     }
 }
-const TRUST_WRITE_VARIANTS: usize = 12;
+const TRUST_WRITE_VARIANTS: usize = 13;
 
 /// 見本と #2365 より前の固定文（`claude_tui` / `orchestrator::agent` の書き手が `format!` で組んでいた文）
 fn trust_write_table() -> Vec<(TrustWriteError, &'static str)> {
@@ -24267,6 +24268,14 @@ fn trust_write_table() -> Vec<(TrustWriteError, &'static str)> {
                 error: denied(),
             },
             "/tmp/tako-x/.claude.json を置換できない: Permission denied (os error 13)",
+        ),
+        // #3045 で足した理由（#2365 より後なので旧文は無い = 今の日本語を固定する）
+        (
+            TrustWriteError::Contended {
+                path: "/tmp/tako-x/.claude.json".into(),
+                attempts: 5,
+            },
+            "/tmp/tako-x/.claude.json は書き換える間に他の書き手が書き換え続けたので書かなかった（5 回試した）",
         ),
     ]
 }
