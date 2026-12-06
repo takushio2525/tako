@@ -7569,6 +7569,12 @@ pub enum OffloadJob {
     /// （workers.yaml）の読みと端末のロックを UI スレッドで待たない。worker 指定でペインがまだ
     /// 決まっていなければ、解決の後に [`OffloadContinuation::WorkerStatusSeed`] で UI スレッドへ戻す
     WorkerStatusQuery(Box<WorkerStatusJob>),
+    /// `orchestrator self` の組む段（#3017。[`SelfSeed::finish`]）。写す段（[`self_seed`] = メモリだけ）は先取りの
+    /// 着地（[`land_probed`]）か、先取りが要らなければ準備（[`self_prepare_unprobed`]）の UI スレッドで済ませ、
+    /// workers.yaml・transcript・プロファイルの YAML・引き継ぎファイルの読みと画面の採取をここで行う
+    /// （本番の `dispatch:OrchestratorSelf` 中央値 67ms・最大 646ms）。workspace に触らないのでそのまま
+    /// background から応答する
+    OrchestratorSelf(Box<SelfSeed>),
     /// spawn の記録と I/O の段（#2646。[`SpawnPlaced::record`]）。配置（ペインの分割）を UI スレッドで
     /// 済ませた後、worker の MCP の構成・事前信頼・カタログ / 台帳 / レジストリへの記録を background で行い、
     /// 起動の積み込みは [`OffloadContinuation::SpawnLaunch`] で UI スレッドへ戻す
@@ -8748,14 +8754,17 @@ pub fn prepare_offload(
         // 要るものの判断（`probe_needs`）も空の答えの内側で回す（判断の途中で待たない）
         _ if !tako_core::probe::issue1984_legacy() => {
             let needs = with_ui_probes(&UiProbes::default(), || probe_needs(host, request))?;
-            (!needs.is_empty()).then(|| {
-                Ok(OffloadJob::Probe(Box::new(ProbeJob {
-                    request: request.clone(),
-                    probes: UiProbes::default(),
-                    needs,
-                    round: 1,
-                })))
-            })
+            if needs.is_empty() {
+                // #3017: 先取りの要らない self（`caller_pid` を載せない MCP・`--pane` の名指し・器の無いペイン）も
+                // workers.yaml・transcript・プロファイル・引き継ぎファイルを UI スレッドで読まない
+                return self_prepare_unprobed(host, request);
+            }
+            Some(Ok(OffloadJob::Probe(Box::new(ProbeJob {
+                request: request.clone(),
+                probes: UiProbes::default(),
+                needs,
+                round: 1,
+            }))))
         }
         _ => None,
     }
@@ -9441,6 +9450,8 @@ impl OffloadJob {
             // #2646: 同期の腕（`Request::OrchestratorLedger`）と同じ本体・同じ応答・同じ断り。台帳の書き込みは
             // ファイルのロック（`Ledger::mutate_typed`）で 1 本ずつになる
             OffloadJob::OrchestratorLedger(params) => dispatch_orchestrator_ledger(*params),
+            // #3017: 同期の腕（`dispatch_orchestrator_self`）と同じ組む段・同じ応答・同じ断り
+            OffloadJob::OrchestratorSelf(seed) => seed.finish(),
             OffloadJob::Workers {
                 live_panes,
                 limit_resume_panes,
@@ -10391,16 +10402,64 @@ pub fn land_offload(
     }
 }
 
-/// 先取りの答えが揃った要求の着地（#1984 / #2646）。
+/// 先取りの要らない要求の準備（#3017。UI スレッド・メモリだけ）。self は写す段（[`self_seed`]）をここで済ませて
+/// 組む段（[`OffloadJob::OrchestratorSelf`]）を background へ出す。self でない要求と A/B の
+/// `TAKO_3017_LEGACY=1` は `None` = 修正前と同じ同期の腕（子プロセスを起こさない）
+fn self_prepare_unprobed(
+    host: &dyn ControlHost,
+    request: &Request,
+) -> Option<Result<OffloadJob, DispatchError>> {
+    let Request::OrchestratorSelf {
+        pane,
+        caller_role,
+        caller_pid,
+    } = request
+    else {
+        return None;
+    };
+    if self_offload_legacy() {
+        return None;
+    }
+    Some(
+        with_ui_probes(&UiProbes::default(), || {
+            self_seed(host, *pane, caller_role.as_deref(), *caller_pid)
+        })
+        .map(|seed| OffloadJob::OrchestratorSelf(Box::new(seed))),
+    )
+}
+
+/// 先取りの答えが揃った要求の着地（#1984 / #2646 / #3017）。
 ///
 /// spawn（A/B の `TAKO_2646_LEGACY=1` を除く）は配置の段（[`spawn_place`]）だけをここ（UI）で行い、
 /// 記録と I/O の段を background へ出す（[`OffloadLanding::Settled`] = 受け口がペインの PTY を立てて
-/// 描いてから出す）。他の要求は従来どおり先取りの答えの内側で dispatch する
+/// 描いてから出す）。self（A/B の `TAKO_3017_LEGACY=1` を除く）は写す段（[`self_seed`]）だけをここで行い、
+/// 組む段を background へ出す（[`OffloadLanding::Again`]）。他の要求は従来どおり先取りの答えの内側で dispatch する
 fn land_probed(
     host: &mut dyn ControlHost,
     probed: Box<ProbedRequest>,
     origin: PaneOrigin,
 ) -> OffloadLanding {
+    // #3017: self は写す段（メモリだけ）だけをここ（UI）で行い、workers.yaml・transcript・プロファイル・
+    // 引き継ぎファイルの読みと画面の採取は background へ。host は変えていない（読むだけ）ので後処理の
+    // 要らない一巡にする。UI スレッドに残る段も修正前と同じタグで測る（perf.log を続けて比べられる）
+    if !self_offload_legacy() {
+        if let Request::OrchestratorSelf {
+            pane,
+            caller_role,
+            caller_pid,
+        } = &probed.request
+        {
+            let _span = crate::diag::perf_span("dispatch:OrchestratorSelf");
+            return match with_ui_probes(&probed.probes, || {
+                self_seed(host, *pane, caller_role.as_deref(), *caller_pid)
+            }) {
+                Ok(seed) => {
+                    OffloadLanding::Again(Box::new(OffloadJob::OrchestratorSelf(Box::new(seed))))
+                }
+                Err(e) => OffloadLanding::Done(Err(e)),
+            };
+        }
+    }
     if !orchestrator_offload_legacy() {
         if let Some(params) = spawn_params_of(&probed.request) {
             // UI スレッドに残る配置の段も同じタグで測る（修正前は spawn 全体がこのタグだった）
@@ -10574,6 +10633,19 @@ pub fn orchestrator_offload_legacy() -> bool {
         std::env::var(ORCHESTRATOR_OFFLOAD_LEGACY_ENV)
             .ok()
             .as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// A/B: #3017 前へ戻す（`orchestrator self` の workers.yaml・transcript・プロファイル・引き継ぎファイルの
+/// 読みと応答の組み立てを UI スレッドで同期に済ませる）
+pub const SELF_OFFLOAD_LEGACY_ENV: &str = "TAKO_3017_LEGACY";
+
+/// `orchestrator self` の読みを background へ出さず、修正前と同じく UI スレッドで待つか（#3017 の A/B。
+/// **門はここ 1 か所**）。要求のたびに読む（テストが `run_alone!` の子で切り替えられるよう、値を覚えない）
+pub fn self_offload_legacy() -> bool {
+    matches!(
+        std::env::var(SELF_OFFLOAD_LEGACY_ENV).ok().as_deref(),
         Some("1" | "true" | "on")
     )
 }
@@ -20393,15 +20465,59 @@ pub fn dispatch_orchestrator_layout(
     }))
 }
 
-/// OrchestratorSelf — master が自身の pane/tab/ctx% を取得する（#123 / #193 / #210）
+/// OrchestratorSelf — master が自身の pane/tab/ctx% を取得する（#123 / #193 / #210）。
+///
+/// 写す段（[`self_seed`] = メモリだけ）と組む段（[`SelfSeed::finish`] = ファイルの読みと画面の採取）の
+/// 1 実装（#3017）。同期の腕（テスト・直呼び・A/B の `TAKO_3017_LEGACY=1`）は 2 つの段を同じスレッドで
+/// 順に通し、IPC / MCP の受け口は写す段を先取りの着地（[`land_probed`]）か準備（[`self_prepare_unprobed`]）の
+/// UI スレッドで、組む段を background（[`OffloadJob::OrchestratorSelf`]）で行う
 fn dispatch_orchestrator_self(
     host: &dyn ControlHost,
     pane: Option<u64>,
     caller_role: Option<&str>,
     caller_pid: Option<u32>,
 ) -> Result<Value, DispatchError> {
-    use crate::orchestrator;
+    self_seed(host, pane, caller_role, caller_pid).and_then(SelfSeed::finish)
+}
 
+/// `orchestrator self` で UI スレッドが写す材料（#3017）。**メモリだけを読む**: 呼び出し元のペイン・
+/// role・mod の報告の写し（[`crate::claude_mod::ModSnapshot`]）・先取りした走査の答え・画面を読む手
+/// （[`tako_core::PaneAccess`]）・タブのペインの一覧。workers.yaml・transcript・プロファイルの YAML・
+/// 引き継ぎファイルの読みと画面の採取は [`SelfSeed::finish`]（IPC / MCP の受け口では background）。
+/// 本番の perf.log（12/05 の約 9.3 時間）で `dispatch:OrchestratorSelf` が 866 回・中央値 67ms・
+/// 最大 646ms メインスレッドを専有し、その記録が perf.log の 95% を占めていた
+pub struct SelfSeed {
+    tab_id: TabId,
+    pane_id: PaneId,
+    /// 名指し（`--pane N`）か（#1516）
+    named: bool,
+    caller_role: Option<String>,
+    /// 対象ペインの role ラベル（#854）
+    pane_role: Option<String>,
+    profile_name: String,
+    profile_source: tako_core::handoff::ProfileSource,
+    /// tako mod の報告（#1880）。写した時刻が ctx・ターン・使用制限の「いま」
+    mod_state: crate::claude_mod::ModSnapshot,
+    /// 会話 ID と状態をどこから採るか（#2017）
+    monitor: tako_core::claude_mod::MonitorPlan,
+    /// 走査の答え（会話 ID と状態）。mod の報告が答えたときは `None`（状態は組む段が画面の忙しさで決める）
+    scanned: Option<(Option<String>, String)>,
+    /// ペインの画面を読む手（ペインが GUI に無ければ None）
+    screen: Option<tako_core::PaneAccess>,
+    /// #749 の自動ハンドオフの tick が最後に見た ctx%（#1880。GUI 稼働時のみ）
+    auto_handoff_tick: Value,
+    /// このタブに実在するペイン（#915 の管轄推定の材料。タブが無ければ None）
+    tab_panes: Option<Vec<u64>>,
+}
+
+/// `orchestrator self` の材料を写す（#3017。UI スレッド）。先取り（#1984）の内側で呼ぶ
+/// （呼び出し元の pid の解決と会話 ID の走査は background が採った答えを読む）
+fn self_seed(
+    host: &dyn ControlHost,
+    pane: Option<u64>,
+    caller_role: Option<&str>,
+    caller_pid: Option<u32>,
+) -> Result<SelfSeed, DispatchError> {
     // #288: pid 祖先辿り → pane env → stale map → role（複数時エラー）
     let (tab_id, pane_id) = resolve_caller_pane(host, pane, caller_role, caller_pid)?;
     // #1516: 名指し（`--pane N`）なら、答えるのは**そのペインについて**。呼び出し元が
@@ -20420,189 +20536,255 @@ fn dispatch_orchestrator_self(
     let solo_suffix = caller_role
         .and_then(|r| r.strip_prefix("solo:"))
         .filter(|s| !s.is_empty());
-    let (profile_owned, profile_source) = match solo_suffix {
+    let (profile_name, profile_source) = match solo_suffix {
         Some(s) => (s.to_string(), tako_core::handoff::ProfileSource::CallerRole),
         None => tako_core::handoff::resolve_master_profile(caller_role, pane_role.as_deref()),
     };
-    let profile_name = profile_owned.as_str();
 
-    // #1880: tako mod の報告（新鮮なら ctx%・ターン状態・使用制限の一次ソース）
-    let now = std::time::Instant::now();
-    let mod_lookup = crate::claude_mod::lookup_pane(host, pane_id, now);
-    let lines = host.session(pane_id).map(|s| s.visible_lines());
-
+    // #1880: tako mod の報告（新鮮なら ctx%・ターン状態・使用制限の一次ソース）。
+    // 引き当て・使用制限・ターンの経過は写した 1 つの時刻で揃える（修正前の `now` と同じ）
+    let mod_state = crate::claude_mod::ModSnapshot::capture(host, pane_id);
     // 会話 ID と状態。#2017: mod の報告（会話 ID つき・新しい）があればそこから採り、
     // `claude agents --json` を起こさない（判断は worker_status と同じ `claude_mod::monitor_plan`）。
     // 無ければ従来どおり器 → pid 祖先辿りの走査（UI スレッドでは走査しない = 先取りの答えを読む）
     let monitor = tako_core::claude_mod::monitor_plan(
-        &mod_lookup,
-        now,
+        &mod_state.view(),
+        mod_state.at(),
         None,
         tako_core::claude_mod::monitor_legacy(),
     );
-    let (session_id, status) = match (&monitor, &mod_lookup) {
-        (tako_core::claude_mod::MonitorPlan::Mod { session_id }, Ok(stored)) => {
-            let screen_busy = lines.as_ref().is_some_and(|l| {
-                crate::orchestrator::wait::screen_looks_busy(&tail_join(l.clone()))
-            });
-            (
-                Some(session_id.clone()),
-                stored.report.turn.status_word(screen_busy).to_string(),
-            )
-        }
-        _ => self_agent_scan(host, pane_id),
+    let scanned = match (&monitor, mod_state.view()) {
+        (tako_core::claude_mod::MonitorPlan::Mod { .. }, Ok(_)) => None,
+        _ => Some(self_agent_scan(host, pane_id)),
     };
+    Ok(SelfSeed {
+        tab_id,
+        pane_id,
+        named,
+        caller_role: caller_role.map(str::to_string),
+        pane_role,
+        profile_name,
+        profile_source,
+        mod_state,
+        monitor,
+        scanned,
+        screen: host.session(pane_id).map(|session| session.access()),
+        auto_handoff_tick: host.handoff_tick_ctx(pane_id),
+        tab_panes: tab_pane_ids(host, tab_id),
+    })
+}
 
-    // #1021: ctx% は `agents --json` からは採れなくなった（2.1.258 で
-    // `contextPercentUsed` が消えた）ので、画面 → transcript の順で解決する。
-    // ペインが GUI に居れば画面（= claude 自身の答え）を、居なければ transcript を使う。
-    // #1880: tako mod の報告が新鮮ならそれが先頭（statusLine が無くても取れる・窓も claude の答え）
-    let screen_ctx = lines
-        .as_deref()
-        .and_then(crate::claude_ctx::screen_ctx_from_lines);
-    let ctx = crate::claude_ctx::resolve(
-        session_id.as_deref(),
-        screen_ctx.as_ref(),
-        &tako_core::claude_mod::ctx_input(&mod_lookup),
-    );
-    let ctx_percent = ctx.percent;
-    let mod_limits = crate::claude_mod::account_rate_limits(host, pane_id, now);
+impl SelfSeed {
+    /// 材料から応答を組む（#3017。UI スレッドに縛られない = IPC / MCP の受け口では background）。
+    ///
+    /// 区間 `self:*` は内訳を見るためのもの（`TAKO_PERF_VERBOSE=1` の span 統計に出る。background では
+    /// `bg:self:*`、A/B の UI スレッドでは `self:*`）
+    fn finish(self) -> Result<Value, DispatchError> {
+        use crate::orchestrator;
 
-    // #749: 閾値はプロファイル → config.yaml → 既定 60 の順で解決し 50〜60 へ丸める。
-    // #2233: 読めなければ既定値で答えるが、その理由を warnings へ出す（読むだけ・退避しない）
-    let (profile, profile_note) =
-        orchestrator::load_for_display(orchestrator::ProfileKind::Master, profile_name);
-    let threshold = profile.resolved_ctx_threshold();
-    let ctx_threshold = threshold.value;
+        let SelfSeed {
+            tab_id,
+            pane_id,
+            named,
+            caller_role,
+            pane_role,
+            profile_name,
+            profile_source,
+            mod_state,
+            monitor,
+            scanned,
+            screen,
+            auto_handoff_tick,
+            tab_panes,
+        } = self;
+        let profile_name = profile_name.as_str();
+        let caller_role = caller_role.as_deref();
+        let now = mod_state.at();
+        let mod_lookup = mod_state.view();
+        let lines = {
+            let _span = crate::diag::perf_span("self:screen");
+            screen.as_ref().map(tako_core::PaneAccess::visible_lines)
+        };
 
-    // #915 / #916: 読む前に旧形式を自動移行する（実行時の差分検出。冪等）
-    let migration = orchestrator::handoff_store::ensure_migrated(profile_name);
+        let (session_id, status) = match (&monitor, &mod_lookup) {
+            (tako_core::claude_mod::MonitorPlan::Mod { session_id }, Ok(stored)) => {
+                let screen_busy = lines.as_ref().is_some_and(|l| {
+                    crate::orchestrator::wait::screen_looks_busy(&tail_join(l.clone()))
+                });
+                (
+                    Some(session_id.clone()),
+                    stored.report.turn.status_word(screen_busy).to_string(),
+                )
+            }
+            // 写す段は mod の報告が答えなかったとき必ず走査の答え（無ければ unknown）を持たせる
+            _ => scanned.unwrap_or_else(|| (None, "unknown".to_string())),
+        };
 
-    // #915: 管轄プロジェクトと、その引き継ぎファイルのパス群
-    let jurisdiction =
-        tako_core::handoff::resolve_jurisdiction(&tako_core::handoff::JurisdictionInput {
-            explicit: None,
-            profile_projects: profile.projects.clone().unwrap_or_default(),
-            worker_projects: worker_projects_in_tab(host, tab_id),
-        });
-    let project_handoffs: Vec<Value> = jurisdiction
-        .projects
-        .iter()
-        .map(|key| {
-            let path = orchestrator::handoff_store::project_handoff_path(key);
-            let body = orchestrator::handoff_store::read_project_handoff(key);
-            let doc = body.as_deref().map(tako_core::handoff::split_handoff);
-            json!({
-                "project": key,
-                "path": path.map(|p| p.display().to_string()),
-                "exists": body.is_some(),
-                "format": doc.as_ref().map(|d| d.format().as_str()),
-                "sections": doc.as_ref().map(|d| d.section_labels()),
-            })
-        })
-        .collect();
-
-    let handoff_path = orchestrator::handoff_path(profile_name);
-    let handoff_exists = handoff_path.as_ref().is_some_and(|p| p.is_file());
-    // #792: 自分の引き継ぎファイルが新書式（知識 / 実行状態の 2 節）かどうかを master 自身が
-    // 確認できるようにする。不在なら null（「まだ書いていない」と「旧書式」を混ぜない）
-    let memo_content = orchestrator::read_handoff(profile_name);
-    let handoff_doc = memo_content
-        .as_deref()
-        .map(tako_core::handoff::split_handoff);
-
-    let mut result = json!({
-        "pane_id": pane_id.as_u64(),
-        "tab_id": tab_id.as_u64(),
-        "profile": profile_name,
-        // #854: プロファイルの出どころ。pane_role なら呼び出し元の env が失われている
-        "profile_source": profile_source.as_str(),
-        // #1516: 名指しでは呼び出し元の名乗りが無いので、対象ペインの role ラベルを返す
-        // （語彙が 2 つあることに注意 = #761。env 用は `master:<profile>`、
-        // ペインのラベルは `orchestrator-master:<profile>`。ここへ出るのは後者）
-        "role": caller_role.or(pane_role.as_deref()),
-        "session_id": session_id,
-        "status": status,
-        "ctx_percent": ctx_percent,
-        "ctx_threshold": ctx_threshold,
-        "ctx_threshold_source": threshold.source.as_str(),
-        "ctx_over_threshold": ctx_percent.map(|c| c >= ctx_threshold),
-        // #1021: ctx% の取得元（screen / transcript / none）。null のときは
-        // `ctx_reason` に理由が入る。`ctx_model` / `ctx_window` も同じ解決から
-        "ctx_source": ctx.source.as_str(),
-        "ctx_reason": ctx.reason.map(|x| x.as_str()),
-        "ctx_model": ctx.model,
-        "ctx_window": ctx.window,
-        "ctx_screen_delta": ctx.screen_delta,
-        // #1880: mod を使わなかった理由（null = mod の値を採った）
-        "ctx_mod_reason": ctx.mod_reason,
-        // #1880: tako mod の報告（ターン状態・モデル・effort。使えなければ null + mod_reason）
-        "mod_turn": crate::claude_mod::turn_json(&mod_lookup, now),
-        "mod_reason": crate::claude_mod::reason_code(&mod_lookup),
-        // #2017: `claude agents --json` の走査を省いたか（worker_status の `agents_scan` と同じ形）
-        "agents_scan": monitor.to_json(),
-        // #1880: 使用制限（5h / 7d の % と解除時刻。アカウント単位で束ねた mod の値）
-        "rate_limits": crate::claude_mod::rate_limits_json(&mod_limits),
-        "auto_handoff": orchestrator::auto_handoff_enabled(&profile),
-        // #1880: #749 の自動ハンドオフの tick が最後に見た ctx%（取得元つき。GUI 稼働時のみ）
-        "auto_handoff_tick": host.handoff_tick_ctx(pane_id),
-        // #915: `handoff_path` は**プロファイル運用メモ**（共通置き場）のパス。
-        // プロジェクト固有の引き継ぎは `project_handoffs` の各 path へ書く
-        "handoff_path": handoff_path,
-        "handoff_exists": handoff_exists,
-        "handoff_format": handoff_doc.as_ref().map(|d| d.format().as_str()),
-        "handoff_sections": handoff_doc.as_ref().map(|d| d.section_labels()),
-        "handoff_projects_dir": orchestrator::handoff_store::projects_handoff_dir()
-            .map(|p| p.display().to_string()),
-        "project_handoffs": project_handoffs,
-        "jurisdiction_source": jurisdiction.source.as_str(),
-        // #915: 旧形式からの自動移行の実施（可視化。migrated=false なら何もしていない）
-        "handoff_migration": migration,
-    });
-    // 運用メモが膨らんでいたら肥大の再発なので警告する（#915 要件 3）
-    let mut warnings: Vec<String> = migration.warnings.iter().map(ToString::to_string).collect();
-    warnings.extend(profile_note.map(|note| note.to_string()));
-    warnings.extend(
-        memo_content
+        // #1021: ctx% は `agents --json` からは採れなくなった（2.1.258 で
+        // `contextPercentUsed` が消えた）ので、画面 → transcript の順で解決する。
+        // ペインが GUI に居れば画面（= claude 自身の答え）を、居なければ transcript を使う。
+        // #1880: tako mod の報告が新鮮ならそれが先頭（statusLine が無くても取れる・窓も claude の答え）
+        let screen_ctx = lines
             .as_deref()
-            .and_then(|m| orchestrator::handoff_store::memo_warning(profile_name, m))
-            .map(String::from),
-    );
-    // #1021 の自己検証: 画面と transcript がずれていたら窓の宣言が実態と食い違っている
-    warnings.extend(crate::claude_ctx::window_warning(&ctx).map(String::from));
-    // #1516: 名指しされたペインが master / solo でなければ、profile が既定へ落ちたことを
-    // 黙らせない（pane_id は名指しどおり返るので、読み手が取り違えないよう理由を出す。#1466）
-    if named && profile_source == tako_core::handoff::ProfileSource::Default {
-        let label = pane_role.as_deref().unwrap_or("null");
-        // solo のペインを名指しされたときに「solo ではない」と言わない（役割ラベルの
-        // 語彙は `orchestrator-solo:<名前>` で、profile は env 側にしか無い）
-        warnings.push(
-            ReplyNote::SelfProfileDefaulted {
-                pane: pane_id.as_u64(),
-                role: label.to_string(),
-                profile: profile_name.to_string(),
-                solo_pane: label.starts_with("orchestrator-solo"),
-            }
-            .to_string(),
+            .and_then(crate::claude_ctx::screen_ctx_from_lines);
+        let ctx = {
+            let _span = crate::diag::perf_span("self:transcript");
+            crate::claude_ctx::resolve(
+                session_id.as_deref(),
+                screen_ctx.as_ref(),
+                &tako_core::claude_mod::ctx_input(&mod_lookup),
+            )
+        };
+        let ctx_percent = ctx.percent;
+
+        // #749: 閾値はプロファイル → config.yaml → 既定 60 の順で解決し 50〜60 へ丸める。
+        // #2233: 読めなければ既定値で答えるが、その理由を warnings へ出す（読むだけ・退避しない）
+        let (profile, profile_note) = {
+            let _span = crate::diag::perf_span("self:profile");
+            orchestrator::load_for_display(orchestrator::ProfileKind::Master, profile_name)
+        };
+        let threshold = profile.resolved_ctx_threshold();
+        let ctx_threshold = threshold.value;
+
+        // #915 / #916: 読む前に旧形式を自動移行する（実行時の差分検出。冪等。並ぶ self は 1 本ずつ）
+        let migration = {
+            let _span = crate::diag::perf_span("self:handoff_migrate");
+            orchestrator::handoff_store::ensure_migrated(profile_name)
+        };
+
+        // #915: 管轄プロジェクトと、その引き継ぎファイルのパス群
+        let worker_projects = {
+            let _span = crate::diag::perf_span("self:registry");
+            worker_projects_among(tab_panes.as_deref())
+        };
+        let jurisdiction =
+            tako_core::handoff::resolve_jurisdiction(&tako_core::handoff::JurisdictionInput {
+                explicit: None,
+                profile_projects: profile.projects.clone().unwrap_or_default(),
+                worker_projects,
+            });
+        let handoff_span = crate::diag::perf_span("self:handoff");
+        let project_handoffs: Vec<Value> = jurisdiction
+            .projects
+            .iter()
+            .map(|key| {
+                let path = orchestrator::handoff_store::project_handoff_path(key);
+                let body = orchestrator::handoff_store::read_project_handoff(key);
+                let doc = body.as_deref().map(tako_core::handoff::split_handoff);
+                json!({
+                    "project": key,
+                    "path": path.map(|p| p.display().to_string()),
+                    "exists": body.is_some(),
+                    "format": doc.as_ref().map(|d| d.format().as_str()),
+                    "sections": doc.as_ref().map(|d| d.section_labels()),
+                })
+            })
+            .collect();
+
+        let handoff_path = orchestrator::handoff_path(profile_name);
+        let handoff_exists = handoff_path.as_ref().is_some_and(|p| p.is_file());
+        // #792: 自分の引き継ぎファイルが新書式（知識 / 実行状態の 2 節）かどうかを master 自身が
+        // 確認できるようにする。不在なら null（「まだ書いていない」と「旧書式」を混ぜない）
+        let memo_content = orchestrator::read_handoff(profile_name);
+        drop(handoff_span);
+        let handoff_doc = memo_content
+            .as_deref()
+            .map(tako_core::handoff::split_handoff);
+
+        let mut result = json!({
+            "pane_id": pane_id.as_u64(),
+            "tab_id": tab_id.as_u64(),
+            "profile": profile_name,
+            // #854: プロファイルの出どころ。pane_role なら呼び出し元の env が失われている
+            "profile_source": profile_source.as_str(),
+            // #1516: 名指しでは呼び出し元の名乗りが無いので、対象ペインの role ラベルを返す
+            // （語彙が 2 つあることに注意 = #761。env 用は `master:<profile>`、
+            // ペインのラベルは `orchestrator-master:<profile>`。ここへ出るのは後者）
+            "role": caller_role.or(pane_role.as_deref()),
+            "session_id": session_id,
+            "status": status,
+            "ctx_percent": ctx_percent,
+            "ctx_threshold": ctx_threshold,
+            "ctx_threshold_source": threshold.source.as_str(),
+            "ctx_over_threshold": ctx_percent.map(|c| c >= ctx_threshold),
+            // #1021: ctx% の取得元（screen / transcript / none）。null のときは
+            // `ctx_reason` に理由が入る。`ctx_model` / `ctx_window` も同じ解決から
+            "ctx_source": ctx.source.as_str(),
+            "ctx_reason": ctx.reason.map(|x| x.as_str()),
+            "ctx_model": ctx.model,
+            "ctx_window": ctx.window,
+            "ctx_screen_delta": ctx.screen_delta,
+            // #1880: mod を使わなかった理由（null = mod の値を採った）
+            "ctx_mod_reason": ctx.mod_reason,
+            // #1880: tako mod の報告（ターン状態・モデル・effort。使えなければ null + mod_reason）
+            "mod_turn": crate::claude_mod::turn_json(&mod_lookup, now),
+            "mod_reason": crate::claude_mod::reason_code(&mod_lookup),
+            // #2017: `claude agents --json` の走査を省いたか（worker_status の `agents_scan` と同じ形）
+            "agents_scan": monitor.to_json(),
+            // #1880: 使用制限（5h / 7d の % と解除時刻。アカウント単位で束ねた mod の値）
+            "rate_limits": crate::claude_mod::rate_limits_json(mod_state.rate_limits()),
+            "auto_handoff": orchestrator::auto_handoff_enabled(&profile),
+            // #1880: #749 の自動ハンドオフの tick が最後に見た ctx%（取得元つき。GUI 稼働時のみ）
+            "auto_handoff_tick": auto_handoff_tick,
+            // #915: `handoff_path` は**プロファイル運用メモ**（共通置き場）のパス。
+            // プロジェクト固有の引き継ぎは `project_handoffs` の各 path へ書く
+            "handoff_path": handoff_path,
+            "handoff_exists": handoff_exists,
+            "handoff_format": handoff_doc.as_ref().map(|d| d.format().as_str()),
+            "handoff_sections": handoff_doc.as_ref().map(|d| d.section_labels()),
+            "handoff_projects_dir": orchestrator::handoff_store::projects_handoff_dir()
+                .map(|p| p.display().to_string()),
+            "project_handoffs": project_handoffs,
+            "jurisdiction_source": jurisdiction.source.as_str(),
+            // #915: 旧形式からの自動移行の実施（可視化。migrated=false なら何もしていない）
+            "handoff_migration": migration,
+        });
+        // 運用メモが膨らんでいたら肥大の再発なので警告する（#915 要件 3）
+        let mut warnings: Vec<String> =
+            migration.warnings.iter().map(ToString::to_string).collect();
+        warnings.extend(profile_note.map(|note| note.to_string()));
+        warnings.extend(
+            memo_content
+                .as_deref()
+                .and_then(|m| orchestrator::handoff_store::memo_warning(profile_name, m))
+                .map(String::from),
         );
+        // #1021 の自己検証: 画面と transcript がずれていたら窓の宣言が実態と食い違っている
+        warnings.extend(crate::claude_ctx::window_warning(&ctx).map(String::from));
+        // #1516: 名指しされたペインが master / solo でなければ、profile が既定へ落ちたことを
+        // 黙らせない（pane_id は名指しどおり返るので、読み手が取り違えないよう理由を出す。#1466）
+        if named && profile_source == tako_core::handoff::ProfileSource::Default {
+            let label = pane_role.as_deref().unwrap_or("null");
+            // solo のペインを名指しされたときに「solo ではない」と言わない（役割ラベルの
+            // 語彙は `orchestrator-solo:<名前>` で、profile は env 側にしか無い）
+            warnings.push(
+                ReplyNote::SelfProfileDefaulted {
+                    pane: pane_id.as_u64(),
+                    role: label.to_string(),
+                    profile: profile_name.to_string(),
+                    solo_pane: label.starts_with("orchestrator-solo"),
+                }
+                .to_string(),
+            );
+        }
+        // 範囲外の手書き設定は黙って丸めず、丸めたことを応答に出す（#749）
+        if threshold.clamped() {
+            result["ctx_threshold_raw"] = json!(threshold.raw);
+            warnings.push(
+                ReplyNote::CtxThresholdClamped {
+                    raw: threshold.raw,
+                    value: ctx_threshold,
+                    min: tako_core::handoff::CTX_THRESHOLD_MIN,
+                    max: tako_core::handoff::CTX_THRESHOLD_MAX,
+                }
+                .to_string(),
+            );
+        }
+        if !warnings.is_empty() {
+            result["warnings"] = json!(warnings);
+        }
+        Ok(result)
     }
-    // 範囲外の手書き設定は黙って丸めず、丸めたことを応答に出す（#749）
-    if threshold.clamped() {
-        result["ctx_threshold_raw"] = json!(threshold.raw);
-        warnings.push(
-            ReplyNote::CtxThresholdClamped {
-                raw: threshold.raw,
-                value: ctx_threshold,
-                min: tako_core::handoff::CTX_THRESHOLD_MIN,
-                max: tako_core::handoff::CTX_THRESHOLD_MAX,
-            }
-            .to_string(),
-        );
-    }
-    if !warnings.is_empty() {
-        result["warnings"] = json!(warnings);
-    }
-    Ok(result)
 }
 
 /// 名指しされた対象ペイン（Issue #1516）。**名指しでなければ `None`**。
@@ -21122,12 +21304,28 @@ pub fn dispatch_orchestrator_handoff_files(
 ///
 /// レジストリの active エントリのうち、**このタブに実在するペイン**のものだけを拾う
 /// （tako の運用は「1 グループ = 1 タブ」で、master が spawn した worker は同じタブに
-/// 並ぶ。番号再利用で他タブのペインを拾わないよう、タブの実在で絞る）
+/// 並ぶ。番号再利用で他タブのペインを拾わないよう、タブの実在で絞る）。
+/// タブのペインを写す段（[`tab_pane_ids`]）とレジストリを読む段（[`worker_projects_among`]）の合成（#3017）
 fn worker_projects_in_tab(host: &dyn ControlHost, tab_id: TabId) -> Vec<String> {
-    let Ok(registry) = crate::orchestrator::registry::WorkerRegistry::load() else {
+    worker_projects_among(tab_pane_ids(host, tab_id).as_deref())
+}
+
+/// このタブに実在するペインの ID（#3017。UI スレッドで写す = メモリだけ）。タブが無ければ `None`
+fn tab_pane_ids(host: &dyn ControlHost, tab_id: TabId) -> Option<Vec<u64>> {
+    host.workspace()
+        .get_tab(tab_id)
+        .map(|tab| tab.tree().panes().iter().map(|p| p.id().as_u64()).collect())
+}
+
+/// レジストリの active エントリのうち、`tab_panes`（[`tab_pane_ids`] で写したタブのペイン）に実在する
+/// ペインのもののプロジェクト集合（#3017）。workers.yaml を読んで解釈するので、`orchestrator self` の
+/// IPC / MCP の受け口では background（[`SelfSeed::finish`]）から呼ぶ。タブが無い・レジストリが読めない
+/// （無い・壊れている）なら空
+fn worker_projects_among(tab_panes: Option<&[u64]>) -> Vec<String> {
+    let Some(tab_panes) = tab_panes else {
         return Vec::new();
     };
-    let Some(tab) = host.workspace().get_tab(tab_id) else {
+    let Ok(registry) = crate::orchestrator::registry::WorkerRegistry::load() else {
         return Vec::new();
     };
     let mut out: Vec<String> = Vec::new();
@@ -21135,7 +21333,7 @@ fn worker_projects_in_tab(host: &dyn ControlHost, tab_id: TabId) -> Vec<String> 
         if entry.project.is_empty() {
             continue;
         }
-        if tab.tree().get(PaneId::from_raw(entry.pane)).is_none() {
+        if !tab_panes.contains(&entry.pane) {
             continue;
         }
         if !out.contains(&entry.project) {
@@ -50359,6 +50557,243 @@ tako | pane 2 [ compact ]       [-]
         assert!(result["handoff_sections"].is_null(), "{result}");
     }
 
+    // --- #3017: orchestrator self の読みを UI スレッドで待たない ---
+
+    /// 段を通した応答と同期の腕の応答を比べられる形へ（mod の報告の経過 ms は写した時刻で違う）
+    fn issue3017_norm(mut v: Value) -> Value {
+        if v["mod_turn"].is_object() {
+            v["mod_turn"]["age_ms"] = json!(0);
+        }
+        v
+    }
+
+    /// IPC / MCP の受け口と同じ順（準備 → 先取り → 着地 → background）で self を通す。
+    /// 読みを UI スレッドの段（準備の同期の腕・着地の `Done`）で済ませていたら名指して落とす
+    fn issue3017_staged(host: &mut MockHost, request: &Request) -> Result<Value, DispatchError> {
+        let mut job = match prepare_offload(host, request) {
+            Some(Ok(job)) => job,
+            Some(Err(e)) => return Err(e),
+            None => panic!("dispatch.rs の prepare_offload が self を同期の腕へ回した（UI スレッドで読む）: {request:?}"),
+        };
+        for _ in 0..4 {
+            match job.run_staged() {
+                OffloadOutcome::Reply(reply) => return reply,
+                OffloadOutcome::OnUi(next) => match land_offload(host, next, PaneOrigin::Mcp) {
+                    OffloadLanding::Again(again) => job = *again,
+                    OffloadLanding::Done(_) => {
+                        panic!("dispatch.rs の land_probed が self の読みを着地（UI スレッド）で済ませた")
+                    }
+                    OffloadLanding::Settled(_) => {
+                        panic!("self の着地が host を変えた扱いになっている")
+                    }
+                },
+            }
+        }
+        panic!("self の段が終わらない");
+    }
+
+    /// 受け入れ条件 1 / 2 の核: 先取りの要らない self（MCP は `caller_pid` を載せない・器の無いペイン）も
+    /// 準備で写して background で組み、応答は同期の腕と同じ。mod の報告がある形・名指しの断りも同じ
+    #[test]
+    fn issue3017_selfは写す段の後のbackgroundで組み同期の腕と同じ応答を返す() {
+        let profile = "_tako_3017_st_";
+        with_handoff_file(
+            profile,
+            "## 知識（マシン非依存）\n- 3017 の段の確かめ\n",
+            || {
+                let (mut host, pane) = master_host(&format!("orchestrator-master:{profile}"));
+                let request = Request::OrchestratorSelf {
+                    pane: Some(pane),
+                    caller_role: Some(format!("master:{profile}")),
+                    caller_pid: None,
+                };
+                // 準備は先取りへ出さず（要るものが無い）、写した材料の組む段を返す
+                assert!(matches!(
+                    prepare_offload(&mut host, &request),
+                    Some(Ok(OffloadJob::OrchestratorSelf(_)))
+                ));
+                let staged = issue3017_staged(&mut host, &request).unwrap();
+                let synced = dispatch(&mut host, request.clone(), PaneOrigin::Mcp).unwrap();
+                assert_eq!(issue3017_norm(staged.clone()), issue3017_norm(synced));
+                assert_eq!(staged["profile"].as_str(), Some(profile));
+                assert_eq!(staged["handoff_exists"].as_bool(), Some(true));
+
+                // mod の報告（会話 ID・ターン・ctx）が答える形も同じ
+                host.claude_mod.accept(
+                    pane,
+                    mod_report_2017(Some(SID_2017), "busy"),
+                    std::time::Instant::now(),
+                );
+                let staged = issue3017_staged(&mut host, &request).unwrap();
+                let synced = dispatch(&mut host, request.clone(), PaneOrigin::Mcp).unwrap();
+                assert_eq!(staged["session_id"], SID_2017);
+                assert_eq!(staged["ctx_source"], "mod");
+                assert_eq!(issue3017_norm(staged), issue3017_norm(synced));
+
+                // 名指しの断り（居ないペイン）も同じ断りを準備で返す
+                let missing = Request::OrchestratorSelf {
+                    pane: Some(tako_core::unused_id::pane().as_u64()),
+                    caller_role: None,
+                    caller_pid: None,
+                };
+                let staged = issue3017_staged(&mut host, &missing);
+                let synced = dispatch(&mut host, missing, PaneOrigin::Mcp);
+                assert!(staged.is_err());
+                assert_eq!(format!("{staged:?}"), format!("{synced:?}"));
+            },
+        );
+    }
+
+    /// 先取りの要る self（器のあるペイン）: 着地は写す段だけで組む段を background へ出し（`Again`）、
+    /// 先取りが採った走査の答えをそのまま使う。応答は先取りの内側の同期の腕と同じ
+    #[test]
+    fn issue3017_先取りの着地は写す段だけでbackgroundへ出す() {
+        let profile = "_tako_3017_pr_";
+        with_handoff_file(profile, "## 知識（マシン非依存）\n- x\n", || {
+            let (mut host, pane) = master_host(&format!("orchestrator-master:{profile}"));
+            host.backend_sessions.insert(pane, "tako-s3017".into());
+            let request = Request::OrchestratorSelf {
+                pane: Some(pane),
+                caller_role: Some(format!("master:{profile}")),
+                caller_pid: None,
+            };
+            let probes = UiProbes {
+                self_scan: Some(SelfScan {
+                    backend: "tako-s3017".into(),
+                    found: Some((Some(SID_2017.into()), "idle".into())),
+                }),
+                ..UiProbes::default()
+            };
+            let continuation = OffloadContinuation::Probed(Box::new(ProbedRequest {
+                request: request.clone(),
+                probes: probes.clone(),
+                round: 1,
+            }));
+            let job = match land_offload(&mut host, continuation, PaneOrigin::Mcp) {
+                OffloadLanding::Again(job) if matches!(*job, OffloadJob::OrchestratorSelf(_)) => {
+                    job
+                }
+                _ => panic!(
+                    "dispatch.rs の land_probed が self の組む段を background へ出していない"
+                ),
+            };
+            let staged = match job.run_staged() {
+                OffloadOutcome::Reply(reply) => reply.unwrap(),
+                OffloadOutcome::OnUi(_) => panic!("self の組む段が UI スレッドへ戻った"),
+            };
+            let synced = with_ui_probes(&probes, || {
+                dispatch(&mut host, request.clone(), PaneOrigin::Mcp).unwrap()
+            });
+            assert_eq!(
+                (staged["session_id"].as_str(), staged["status"].as_str()),
+                (Some(SID_2017), Some("idle"))
+            );
+            assert_eq!(issue3017_norm(staged), issue3017_norm(synced));
+        });
+    }
+
+    /// #3017 の A/B: `TAKO_3017_LEGACY=1` は修正前と同じ経路（先取りが要らなければ同期の腕・
+    /// 先取りの着地は UI スレッドで dispatch = `Done`）。応答は同じ
+    #[test]
+    fn issue3017_legacyはselfを修正前と同じくuiスレッドで答える() {
+        if tako_core::run_alone!(issue3017_legacyはselfを修正前と同じくuiスレッドで答える)
+        {
+            return;
+        }
+        let profile = "_tako_3017_ab_";
+        with_handoff_file(profile, "## 知識（マシン非依存）\n- x\n", || {
+            let (mut host, pane) = master_host(&format!("orchestrator-master:{profile}"));
+            let request = Request::OrchestratorSelf {
+                pane: Some(pane),
+                caller_role: Some(format!("master:{profile}")),
+                caller_pid: None,
+            };
+            std::env::remove_var(SELF_OFFLOAD_LEGACY_ENV);
+            let staged = issue3017_staged(&mut host, &request).unwrap();
+            std::env::set_var(SELF_OFFLOAD_LEGACY_ENV, "1");
+            assert!(
+                prepare_offload(&mut host, &request).is_none(),
+                "A/B なのに先取りの要らない self を background へ出している"
+            );
+            host.backend_sessions.insert(pane, "tako-s3017".into());
+            let probes = UiProbes {
+                self_scan: Some(SelfScan {
+                    backend: "tako-s3017".into(),
+                    found: Some((None, "unknown".into())),
+                }),
+                ..UiProbes::default()
+            };
+            let continuation = OffloadContinuation::Probed(Box::new(ProbedRequest {
+                request: request.clone(),
+                probes,
+                round: 1,
+            }));
+            let landed = match land_offload(&mut host, continuation, PaneOrigin::Mcp) {
+                OffloadLanding::Done(reply) => reply.unwrap(),
+                _ => panic!("A/B なのに self の着地を background へ出している"),
+            };
+            assert_eq!(issue3017_norm(landed), issue3017_norm(staged));
+        });
+    }
+
+    /// 並ぶ self（background で答える = 修正前は UI スレッドで直列だった）が旧形式の運用メモを同時に
+    /// 移しても、移すのは 1 本だけ・プロジェクトの引き継ぎへの追記は二重にならない
+    #[test]
+    fn issue3017_並ぶselfの移行は1回だけ追記する() {
+        use crate::orchestrator;
+        let profile = "_tako_3017_mig_";
+        let mut outcomes = Vec::new();
+        let mut archived: Vec<String> = Vec::new();
+        let mut moved = String::new();
+        // 移す先のプロジェクトは同じ錠の下で足して消す補助を使う（置き場の OnceLock の初期化も補助の 1 か所）
+        with_test_project(|| {
+            let key = TEST_PROJECT;
+            let memo = orchestrator::handoff_path(profile).expect("テストの隔離先");
+            let project_file =
+                orchestrator::handoff_store::project_handoff_path(key).expect("テストの隔離先");
+            let _ = std::fs::remove_file(&project_file);
+            std::fs::create_dir_all(memo.parent().unwrap()).unwrap();
+            std::fs::write(
+                &memo,
+                format!(
+                    "# 引き継ぎ\n\n## 検証の続き\n<!-- tako:project: {key} -->\n- 3017 の移す断片\n"
+                ),
+            )
+            .unwrap();
+
+            outcomes = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..8)
+                    .map(|_| scope.spawn(|| orchestrator::handoff_store::ensure_migrated(profile)))
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            moved = std::fs::read_to_string(&project_file).unwrap_or_default();
+            archived = outcomes
+                .iter()
+                .filter_map(|o| o.archived_to.clone())
+                .collect();
+
+            // 後始末（隔離先だけ）
+            for path in &archived {
+                let _ = std::fs::remove_file(path);
+            }
+            let _ = std::fs::remove_file(&memo);
+            let _ = std::fs::remove_file(&project_file);
+        });
+
+        assert_eq!(
+            outcomes.iter().filter(|o| o.migrated).count(),
+            1,
+            "移行を答えた本数が 1 でない: {outcomes:?}"
+        );
+        assert_eq!(archived.len(), 1, "原本の退避が 1 本でない: {archived:?}");
+        assert_eq!(
+            moved.matches("3017 の移す断片").count(),
+            1,
+            "プロジェクトの引き継ぎへの追記が二重: {moved}"
+        );
+    }
+
     #[test]
     fn handoffはmaster以外のペインをkill対象にしない() {
         let profile = "_tako_749_nk_";
@@ -62684,16 +63119,19 @@ tako | pane 2 [ compact ]       [-]
             Some(4_242_424)
         );
         assert!(job.needs.agent.is_none() && !job.needs.tako_bin);
-        // pid が無ければ子プロセスを待たないので同期の腕
-        assert!(prepare_offload(
-            &mut host,
-            &Request::OrchestratorSelf {
-                pane: Some(pane),
-                caller_role: None,
-                caller_pid: None,
-            }
-        )
-        .is_none());
+        // pid が無ければ子プロセスを待たないので先取りはしない。ただし workers.yaml・transcript の
+        // 読みは UI スレッドで待たないので、写す段だけ済ませて background へ出す（#3017）
+        assert!(matches!(
+            prepare_offload(
+                &mut host,
+                &Request::OrchestratorSelf {
+                    pane: Some(pane),
+                    caller_role: None,
+                    caller_pid: None,
+                }
+            ),
+            Some(Ok(OffloadJob::OrchestratorSelf(_)))
+        ));
         // プロファイルを名指しした guide は呼び出し元を解かない
         assert!(prepare_offload(
             &mut host,

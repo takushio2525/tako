@@ -467,8 +467,11 @@ enum Command {
     Web(WebCommand),
     /// アプリ内更新の診断・チェック・実行（Issue #36）。
     /// 引数なしで配布系統・現在バージョン・重複 CLI を表示する
-    #[command(subcommand)]
-    Update(UpdateCommand),
+    Update {
+        /// 省略時は `status`（#3025。MCP `tako_update` の action の省略と同じ）
+        #[command(subcommand)]
+        command: Option<UpdateCommand>,
+    },
     /// エージェントペインを会話ごと引き継いで再起動する（Issue #1067）。
     ///
     /// 引数なしで**下見**（このペインで何ができるか + できない理由）だけを返す。
@@ -971,7 +974,7 @@ enum WebCommand {
 
 #[derive(Subcommand)]
 enum UpdateCommand {
-    /// 配布系統・現在バージョン・チャンネル・重複 CLI の診断情報を表示する
+    /// 配布系統・現在バージョン・チャンネル・重複 CLI の診断情報を表示する（引数なしと同じ）
     Status,
     /// GitHub Releases から最新版の有無を確認する（更新は行わない）
     Check {
@@ -12153,16 +12156,17 @@ fn build_request(command: &Command) -> Result<Request, String> {
                 pane,
             }
         }
-        Command::Update(sub) => {
-            let (action, channel) = match sub {
-                UpdateCommand::Status => ("status", None),
-                UpdateCommand::Check { channel } => ("check", channel.clone()),
-                UpdateCommand::Apply { channel } => ("apply", channel.clone()),
-                UpdateCommand::ApplyZip { channel } => ("apply-zip", channel.clone()),
-                UpdateCommand::Repair => ("repair", None),
+        Command::Update { command } => {
+            let (action, channel) = match command {
+                // #3025: 引数なしは status と同じ要求（--help の説明・MCP の action の省略と揃える）
+                None | Some(UpdateCommand::Status) => ("status", None),
+                Some(UpdateCommand::Check { channel }) => ("check", channel.clone()),
+                Some(UpdateCommand::Apply { channel }) => ("apply", channel.clone()),
+                Some(UpdateCommand::ApplyZip { channel }) => ("apply-zip", channel.clone()),
+                Some(UpdateCommand::Repair) => ("repair", None),
                 // #616: 専用画面 + 通知カード
-                UpdateCommand::Open => ("open", None),
-                UpdateCommand::Card { action } => (
+                Some(UpdateCommand::Open) => ("open", None),
+                Some(UpdateCommand::Card { action }) => (
                     match action.as_deref() {
                         Some("dismiss") => "card-dismiss",
                         Some("show") => "card-show",
@@ -14974,7 +14978,7 @@ fn print_result(command: &Command, result: &Value) {
         Command::Web(_) => println!("{}", pretty_json(result)),
         Command::SessionRestart(_) => println!("{}", pretty_json(result)),
         Command::StaleBinary(_) => println!("{}", pretty_json(result)),
-        Command::Update(_) => println!("{}", pretty_json(result)),
+        Command::Update { .. } => println!("{}", pretty_json(result)),
         Command::Chat(_) => println!("{}", pretty_json(result)),
         Command::Tree(_) => println!("{}", pretty_json(result)),
         Command::Sessions(SessionsCommand::List { json, .. }) => {
@@ -15396,6 +15400,62 @@ mod tests {
     fn 引数定義が壊れていない() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    /// #3025: 引数なしの `tako update` は `tako update status` と同じ要求になる（`--help` の説明
+    /// 「引数なしで配布系統・現在バージョン・重複 CLI を表示する」と MCP `tako_update` の action の省略に揃える）。
+    /// 既存のサブコマンドの解釈は変わらず、知らない語・持たないオプションは引数なしでも断る
+    #[test]
+    fn issue3025_引数なしのupdateはstatusと同じ要求() {
+        let bare = Cli::try_parse_from(["tako", "update"])
+            .unwrap_or_else(|e| panic!("`tako update` を CLI が受け付けない（#3025）:\n{e}"))
+            .command;
+        let update = |action: &str, channel: Option<&str>| {
+            Ok(Request::Update {
+                action: Some(action.to_string()),
+                channel: channel.map(str::to_string),
+            })
+        };
+        assert_eq!(
+            build_request(&bare),
+            build_request(&parse(&["tako", "update", "status"]))
+        );
+        assert_eq!(build_request(&bare), update("status", None));
+        for (args, action, channel) in [
+            (&["check"][..], "check", None),
+            (&["check", "--channel", "test"][..], "check", Some("test")),
+            (&["apply"][..], "apply", None),
+            (&["apply", "--channel", "test"][..], "apply", Some("test")),
+            (
+                &["apply-zip", "--channel", "stable"][..],
+                "apply-zip",
+                Some("stable"),
+            ),
+            (&["repair"][..], "repair", None),
+            (&["open"][..], "open", None),
+            (&["card"][..], "card", None),
+            (&["card", "dismiss"][..], "card-dismiss", None),
+            (&["card", "show"][..], "card-show", None),
+        ] {
+            let argv: Vec<&str> = ["tako", "update"]
+                .into_iter()
+                .chain(args.iter().copied())
+                .collect();
+            assert_eq!(
+                build_request(&parse(&argv)),
+                update(action, channel),
+                "{argv:?}"
+            );
+        }
+        for bad in [
+            &["tako", "update", "foo"][..],
+            &["tako", "update", "--json"][..],
+            &["tako", "update", "status", "--json"][..],
+            &["tako", "update", "--channel", "test"][..],
+            &["tako", "update", "card", "bogus"][..],
+        ] {
+            assert!(Cli::try_parse_from(bad).is_err(), "{bad:?}");
+        }
     }
 
     /// #2731: `tako events` の引数は MCP `tako_events` と同じ `Request::Events` へ写る

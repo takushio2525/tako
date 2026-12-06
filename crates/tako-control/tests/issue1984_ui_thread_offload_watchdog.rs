@@ -229,7 +229,8 @@ const RAW: &[(&str, &str)] = &[
 /// UI スレッドで走る dispatch の経路（先取りの判断を含む）。窓の頭の綴り
 const UI_PATHS: &[&str] = &[
     "fn resolve_caller_pane(",
-    "fn dispatch_orchestrator_self(",
+    // #3017: self は写す段（UI）と組む段（background）に分かれた。UI スレッドに残るのは写す段
+    "fn self_seed(",
     "fn dispatch_orchestrator_adopt(",
     "fn resolve_handoff_target(",
     "fn dispatch_orchestrator_handoff(",
@@ -3532,18 +3533,18 @@ fn 逆戻りを名指しできる() {
         "pub fn session_env(",
     );
 
-    // ㉔ #2017: self の会話 ID と状態を修正前の UI スレッドの走査へ戻す
+    // ㉔ #2017: self の会話 ID と状態を修正前の UI スレッドの走査へ戻す（#3017 から走査は写す段 `self_seed`）
     let d = inject(
         &s.dispatch,
-        "        _ => self_agent_scan(host, pane_id),",
-        "        _ => {\n            let sid = resolve_session_id_for_pane_via_host(host, pane_id);\n            let status = sid\n                .as_deref()\n                .map(|s| orchestrator::query_agent_status(s).status)\n                .unwrap_or_default();\n            (sid, status)\n        }",
+        "        _ => Some(self_agent_scan(host, pane_id)),",
+        "        _ => Some({\n            let sid = resolve_session_id_for_pane_via_host(host, pane_id);\n            let status = sid\n                .as_deref()\n                .map(|s| crate::orchestrator::query_agent_status(s).status)\n                .unwrap_or_default();\n            (sid, status)\n        }),",
         "㉔",
     );
     expect_named(
         "self の走査を UI スレッドへ",
         scan_ui_paths(&d),
         DISPATCH,
-        "fn dispatch_orchestrator_self(",
+        "fn self_seed(",
     );
 
     // ㉕ #2017: self の読み口が先取りを読む前に走査する
@@ -4291,8 +4292,10 @@ fn 呼び出しグラフが空振りしていない() {
     let reach = graph.reach(&entries, &|_, to| stops.contains(&to));
     assert!(reach.len() >= 300, "届いた関数が {} しかない", reach.len());
 
-    // 各解決の形（実コードの 1 例ずつ）
-    let me = f("dispatch_orchestrator_self");
+    // 各解決の形（実コードの 1 例ずつ）。#3017 で self の本体は写す段と組む段（`SelfSeed::finish`）へ分かれたので、
+    // 標本は同じ形を 1 つの関数に持つ self の先取りの判断（`self_scan_need`）と handoff にする
+    let me = f("self_scan_need");
+    let handoff = f("dispatch_orchestrator_handoff");
     for (caller, rel, callee, form) in [
         (
             me,
@@ -4313,7 +4316,7 @@ fn 呼び出しグラフが空振りしていない() {
             "`tako_core::` のパス（別クレート）",
         ),
         (
-            me,
+            handoff,
             "crates/tako-control/src/orchestrator/handoff_store.rs",
             "ensure_migrated",
             "`use crate::orchestrator;` で取り込んだモジュール名のパス",
@@ -4335,7 +4338,7 @@ fn 呼び出しグラフが空振りしていない() {
     assert!(
         !calls_into(
             &graph,
-            me,
+            handoff,
             "crates/tako-control/src/migrations.rs",
             "ensure_migrated"
         ),
@@ -4883,15 +4886,15 @@ fn 包んだ口を名指しできる() {
     // (G1) 同じファイルの 2 段の包んだ口（名前はどれも RAW に無い）
     let d = inject(
         &s.dispatch,
-        "        _ => self_agent_scan(host, pane_id),",
-        "        _ => (pane_session_hint(host, pane_id), \"unknown\".to_string()),",
+        "        _ => Some(self_agent_scan(host, pane_id)),",
+        "        _ => Some((pane_session_hint(host, pane_id), \"unknown\".to_string())),",
         "(G1)",
     ) + "\nfn pane_session_hint(host: &dyn ControlHost, pane_id: PaneId) -> Option<String> {\n    host.backend_session(pane_id).and_then(|b| backend_owner_pid(&b))\n}\n\nfn backend_owner_pid(backend: &str) -> Option<String> {\n    let out = std::process::Command::new(\"tmux\").arg(backend).output().ok()?;\n    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())\n}\n";
     a_b(
         "同じファイルの 2 段の包んだ口",
         &d,
-        "fn dispatch_orchestrator_self(",
-        "_ => (pane_session_hint(host, pane_id)",
+        "fn self_seed(",
+        "_ => Some((pane_session_hint(host, pane_id)",
         "`backend_owner_pid`",
     );
 
@@ -4945,8 +4948,8 @@ fn 包んだ口を名指しできる() {
     );
     let d = inject(
         &s.dispatch,
-        "        _ => self_agent_scan(host, pane_id),",
-        "        _ => {\n            let sid = resolve_session_id_for_pane_via_host(host, pane_id);\n            let status = sid\n                .as_deref()\n                .map(|s| orchestrator::query_agent_status(s).status)\n                .unwrap_or_default();\n            (sid, status)\n        }",
+        "        _ => Some(self_agent_scan(host, pane_id)),",
+        "        _ => Some({\n            let sid = resolve_session_id_for_pane_via_host(host, pane_id);\n            let status = sid\n                .as_deref()\n                .map(|s| crate::orchestrator::query_agent_status(s).status)\n                .unwrap_or_default();\n            (sid, status)\n        }),",
         "(G4)",
     );
     let old = scan_ui_paths_with(&d, &raw_before_2017);
@@ -4969,11 +4972,11 @@ fn 包んだ口を名指しできる() {
             "`resolve_session_id_for_backend`",
         ),
         (
-            ".map(|s| orchestrator::query_agent_status(s).status)",
+            ".map(|s| crate::orchestrator::query_agent_status(s).status)",
             "`query_agent_status`",
         ),
     ] {
-        let line = line_in(&d, "fn dispatch_orchestrator_self(", line_text);
+        let line = line_in(&d, "fn self_seed(", line_text);
         let hit = new.iter().find(|o| o.line == line && o.why.contains(why));
         assert!(
             hit.is_some(),
