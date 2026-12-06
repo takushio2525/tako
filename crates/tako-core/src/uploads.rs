@@ -5,10 +5,15 @@
 //! [`DIR_NAME`]。置き場の名前と 1 ファイルの大きさの上限の正本はここ 1 か所。
 //!
 //! 写したファイルは本人だけが読み書きできる形で作る（境界 `platform::private_file`。#287 P2-1 /
-//! #2581）。`attachments` の写しは**上書きしない**（同じ名前が在れば `名前-2.拡張子` へずらす =
-//! 先に送った添付をエージェントが読む前に差し替えない）。置き場を初めて作ったときは
-//! 中身を git へ載せない `.gitignore`（`*`）を置く（作業ディレクトリはたいていリポジトリの中で、
+//! #2581）。写しは**上書きしない**（同じ名前が在れば `名前-2.拡張子` へずらす =
+//! 先に送った添付をエージェントが読む前に差し替えない）。置き場に中身を git へ載せない
+//! `.gitignore`（`*`）が無ければ置く（作業ディレクトリはたいていリポジトリの中で、
 //! `git add -A` に添付の画像が混ざるのを防ぐ）。
+//!
+//! **書き手はこの 1 実装だけ**（#3055）: ファイルの添付は [`stage_all`]、スマホの添付
+//! （受け取ったバイト列）は [`stage_bytes`] を通り、置き場の用意（`ensure_dir`）と
+//! 名前のずらし方（`write_new`）を共有する。修正前のスマホの経路は置き場を素で作って
+//! 同じ名前を切り詰めて上書きし、`.gitignore` も置かなかった（A/B は [`issue3055_legacy`]）。
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,10 +29,34 @@ pub const MAX_BYTES: u64 = 20 * 1024 * 1024;
 /// 同じ名前が在るときにずらす番号の上限（`名前-2` 〜 `名前-99`）
 const MAX_NUMBER: u32 = 99;
 
+/// 置き場の中身を git へ載せない印（置き場の直下）
+pub const GITIGNORE_NAME: &str = ".gitignore";
+
+/// [`GITIGNORE_NAME`] の中身（置き場の全部を載せない）
+pub const GITIGNORE_BODY: &str = "*\n";
+
+/// #3055 の A/B の env（`1` = 修正前の形）
+pub const ISSUE3055_LEGACY_ENV: &str = "TAKO_3055_LEGACY";
+
+/// #3055 の A/B（`TAKO_3055_LEGACY=1`）。同一バイナリのまま修正前の形へ戻す: スマホの添付
+/// （remote daemon の `POST /api/upload`）はこの 1 実装を通らずに置き場を素で作り、同じ名前を
+/// 切り詰めて上書きして `.gitignore` も置かない。ファイルの添付（[`stage_all`]）の
+/// `.gitignore` は置き場を初めて作ったときだけ置く。
+///
+/// **env を読むのは検証プロセス（[`crate::paths::is_verification_process`]）のときだけ** =
+/// 本番の GUI・remote daemon では効かない。**門はここ 1 か所**（remote daemon もここを読む）
+pub fn issue3055_legacy() -> bool {
+    crate::paths::is_verification_process()
+        && matches!(
+            std::env::var(ISSUE3055_LEGACY_ENV).ok().as_deref(),
+            Some("1" | "true" | "on")
+        )
+}
+
 /// 写し終えた 1 件
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Staged {
-    /// 渡されたファイル
+    /// 渡されたファイル（[`stage_bytes`] は受け取った名前）
     pub source: PathBuf,
     /// 写した先（絶対パス）
     pub path: PathBuf,
@@ -58,6 +87,8 @@ pub enum StageRefusal {
     TooLarge { path: PathBuf, limit_mb: u64 },
     /// 名前の無いパス（`/` やドライブの根）
     NoName(PathBuf),
+    /// 受け取った名前が 1 つのファイル名ではない（パスの区切り・`..`・空。[`stage_bytes`]）
+    NameInvalid(String),
     /// 写し先の作業ディレクトリが無い
     CwdMissing(PathBuf),
     /// 置き場がシンボリックリンク（リンク先への意図しない書き込みを防ぐ。#287 P2-4）
@@ -105,6 +136,14 @@ impl StageRefusal {
             }
             (Self::NoName(p), Ja) => format!("添付に名前が無い: {}", p.display()),
             (Self::NoName(p), En) => format!("the attachment has no file name: {}", p.display()),
+            (Self::NameInvalid(name), Ja) => {
+                format!("添付の名前がファイル名ではない（パスの区切り・.. を含む・空）: {name}")
+            }
+            (Self::NameInvalid(name), En) => {
+                format!(
+                    "the attachment name is not a plain file name (it has a path separator or .., or is empty): {name}"
+                )
+            }
             (Self::CwdMissing(p), Ja) => {
                 format!("ペインの作業ディレクトリが見つからない: {}", p.display())
             }
@@ -187,7 +226,11 @@ fn check_source(source: &Path) -> Result<u64, StageRefusal> {
     Ok(meta.len())
 }
 
-/// 置き場を用意する（無ければ作り、初めて作ったときは `.gitignore` を置く）
+/// 置き場を用意する（無ければ作る。中身を git へ載せない `.gitignore` が無ければ置く）。
+///
+/// `.gitignore` は修正前は「初めて作ったときだけ」置いたので、スマホの経路（#3055 の前は
+/// この関数を通らなかった）が先に作った置き場は以後も `git add -A` に載ったままだった。
+/// 無ければ置く形にして、既に在る置き場も次の添付で直す（手で直させない = #916 の方針）
 fn ensure_dir(cwd: &Path) -> Result<PathBuf, StageRefusal> {
     if !cwd.is_dir() {
         return Err(StageRefusal::CwdMissing(cwd.to_path_buf()));
@@ -199,16 +242,45 @@ fn ensure_dir(cwd: &Path) -> Result<PathBuf, StageRefusal> {
     {
         return Err(StageRefusal::DirSymlink(dir));
     }
+    if issue3055_legacy() {
+        return create_dir_legacy(dir);
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| StageRefusal::Io {
+        path: dir.clone(),
+        error: e.to_string(),
+    })?;
+    ensure_gitignore(&dir);
+    Ok(dir)
+}
+
+/// 修正前（#3055 の前）の置き場の用意。A/B（[`issue3055_legacy`]）でだけ通る:
+/// `.gitignore` は置き場を初めて作ったときだけ置く
+fn create_dir_legacy(dir: PathBuf) -> Result<PathBuf, StageRefusal> {
     let created = !dir.exists();
     std::fs::create_dir_all(&dir).map_err(|e| StageRefusal::Io {
         path: dir.clone(),
         error: e.to_string(),
     })?;
     if created {
-        // 置けなくても添付は写す（git に載るかどうかは添付の成否と別の話）
-        let _ = std::fs::write(dir.join(".gitignore"), "*\n");
+        let _ = std::fs::write(dir.join(GITIGNORE_NAME), GITIGNORE_BODY);
     }
     Ok(dir)
+}
+
+/// 置き場の `.gitignore` を無ければ置く（#3055）。
+///
+/// 既に在るもの（利用者が書き換えたもの・リンク）には触らない。`create_new` は在る名前で断る
+/// （壊れたリンクも在る扱い）ので、置き場に仕込まれたリンクを辿って置き場の外へ書くことも無い。
+/// 置けなくても添付は写す（git に載るかどうかは添付の成否と別の話）
+fn ensure_gitignore(dir: &Path) {
+    use std::io::Write as _;
+    let opened = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(GITIGNORE_NAME));
+    if let Ok(mut file) = opened {
+        let _ = file.write_all(GITIGNORE_BODY.as_bytes());
+    }
 }
 
 /// 写し先の候補名（`n` = 1 はそのまま、2 以降は `名前-n.拡張子`）
@@ -230,12 +302,29 @@ fn candidate_name(name: &str, n: u32) -> String {
 
 /// 本人だけが読み書きできる新しいファイルへ写す（既に在る名前は使わない）
 fn copy_new(source: &Path, dir: &Path, name: &str) -> Result<(PathBuf, u64), StageRefusal> {
+    let mut reader = std::fs::File::open(source).map_err(|e| StageRefusal::Io {
+        path: source.to_path_buf(),
+        error: e.to_string(),
+    })?;
+    write_new(&mut reader, source, dir, name)
+}
+
+/// `reader` の中身を、本人だけが読み書きできる**新しい**ファイルへ写す（#2743 / #3055）。
+///
+/// 同じ名前が在れば `名前-2.拡張子` … `名前-99` へずらす（`create_new` = 在る名前・リンクは
+/// 使わない = 先に送った添付を差し替えない・リンクを辿って外へ書かない）。`origin` は断りに
+/// 載せる元（ファイルの添付は渡されたパス・スマホの添付は受け取った名前）
+fn write_new(
+    reader: &mut dyn io::Read,
+    origin: &Path,
+    dir: &Path,
+    name: &str,
+) -> Result<(PathBuf, u64), StageRefusal> {
     use std::io::Read as _;
     let io_err = |path: &Path, e: io::Error| StageRefusal::Io {
         path: path.to_path_buf(),
         error: e.to_string(),
     };
-    let mut reader = std::fs::File::open(source).map_err(|e| io_err(source, e))?;
     for n in 1..=MAX_NUMBER {
         let target = dir.join(candidate_name(name, n));
         let mut file = match crate::platform::private_file::create_new(&target) {
@@ -244,21 +333,21 @@ fn copy_new(source: &Path, dir: &Path, name: &str) -> Result<(PathBuf, u64), Sta
             Err(e) => return Err(io_err(&target, e)),
         };
         // 確かめた後に伸びたファイルも上限で切る（上限を 1 バイトでも超えたら消して断る）
-        let copied = io::copy(&mut (&mut reader).take(MAX_BYTES + 1), &mut file);
+        let copied = io::copy(&mut (&mut *reader).take(MAX_BYTES + 1), &mut file);
         let copied = match copied {
             Ok(n) if n <= MAX_BYTES => n,
             Ok(_) => {
                 drop(file);
                 let _ = std::fs::remove_file(&target);
                 return Err(StageRefusal::TooLarge {
-                    path: source.to_path_buf(),
+                    path: origin.to_path_buf(),
                     limit_mb: MAX_BYTES / (1024 * 1024),
                 });
             }
             Err(e) => {
                 drop(file);
                 let _ = std::fs::remove_file(&target);
-                return Err(io_err(source, e));
+                return Err(io_err(origin, e));
             }
         };
         return Ok((target, copied));
@@ -296,6 +385,45 @@ pub fn stage_all(cwd: &Path, sources: &[PathBuf]) -> Result<Vec<Staged>, StageRe
         }
     }
     Ok(staged)
+}
+
+/// 受け取った名前が置き場の直下の 1 つのファイル名か。両 OS のパスの区切り（`/` と
+/// バックスラッシュ）・`..` を含む名前・空はスマホの受け口の検査（#285）と同じ基準で断り、
+/// OS が扱えない NUL も断る
+fn is_plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.contains('\0')
+}
+
+/// 受け取ったバイト列を `cwd` の置き場へ写す（#3055。スマホの添付 = remote daemon の
+/// `POST /api/upload`）。
+///
+/// ファイルの添付（[`stage_all`]）と同じ 1 実装を通る: 置き場は `ensure_dir`
+/// （`.gitignore` を無ければ置く・リンクの置き場を断る・無い作業ディレクトリを作らない）、
+/// 書き手は `write_new`（上書きせず `名前-2.拡張子` へずらす・本人だけが読める形）。
+/// 返す [`Staged::path`] が実際に書いた名前なので、呼び手はそれを相手へ返す
+pub fn stage_bytes(cwd: &Path, name: &str, data: &[u8]) -> Result<Staged, StageRefusal> {
+    if !is_plain_name(name) {
+        return Err(StageRefusal::NameInvalid(name.to_string()));
+    }
+    if data.len() as u64 > MAX_BYTES {
+        return Err(StageRefusal::TooLarge {
+            path: PathBuf::from(name),
+            limit_mb: MAX_BYTES / (1024 * 1024),
+        });
+    }
+    let dir = ensure_dir(cwd)?;
+    let origin = PathBuf::from(name);
+    let mut reader = data;
+    let (path, bytes) = write_new(&mut reader, &origin, &dir, name)?;
+    Ok(Staged {
+        source: origin,
+        path,
+        bytes,
+    })
 }
 
 /// 送る本文（`text` の後ろに写した先のパスを空白区切りで足す。空白を含むパスは `"…"` で囲む）。
@@ -523,6 +651,92 @@ mod tests {
             inspection.owner_only,
             "長いパスの添付が本人だけの形にならない: {}",
             inspection.detail
+        );
+    }
+
+    /// #3055: スマホの添付（受け取ったバイト列）もファイルの添付と同じ書き手を通る
+    /// （`TAKO_3055_LEGACY=1` でも通る = 書き手そのものは修正前の受け口が通らなかっただけ）
+    #[test]
+    fn 受け取ったバイト列も上書きせずにずらして写す() {
+        let tmp = ScratchDir::new("uploads-bytes");
+        let first = stage_bytes(tmp.path(), "image.jpg", b"one").expect("1 件目");
+        let second = stage_bytes(tmp.path(), "image.jpg", b"two").expect("2 件目");
+        let dir = tmp.path().join(DIR_NAME);
+        assert_eq!(first.path, dir.join("image.jpg"));
+        assert_eq!(second.path, dir.join("image-2.jpg"));
+        assert_eq!((first.bytes, second.bytes), (3, 3));
+        assert_eq!(first.source, PathBuf::from("image.jpg"));
+        assert_eq!(std::fs::read(&first.path).unwrap(), b"one");
+        assert_eq!(std::fs::read(&second.path).unwrap(), b"two");
+    }
+
+    /// #3055: スマホの添付の写しも本人だけが読める（同じ名前をずらした 2 件目も。境界 B32 の `create_new`）
+    #[cfg(unix)]
+    #[test]
+    fn 受け取ったバイト列も本人だけが読める() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = ScratchDir::new("uploads-bytes-mode");
+        for data in [b"1", b"2"] {
+            let staged = stage_bytes(tmp.path(), "a.png", data).expect("写す");
+            let mode = std::fs::metadata(&staged.path)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", staged.path.display());
+        }
+    }
+
+    #[test]
+    fn 受け取った名前がファイル名でなければ写さずに断る() {
+        let tmp = ScratchDir::new("uploads-bytes-name");
+        for name in ["", "..", "../x", "a/b", "a\\b", "a\0b", "x..y"] {
+            assert_eq!(
+                stage_bytes(tmp.path(), name, b"x"),
+                Err(StageRefusal::NameInvalid(name.to_string())),
+                "{name:?}"
+            );
+        }
+        assert!(
+            !tmp.path().join(DIR_NAME).exists(),
+            "断る前に置き場を作らない"
+        );
+        let too_big = vec![0u8; MAX_BYTES as usize + 1];
+        assert!(matches!(
+            stage_bytes(tmp.path(), "big.bin", &too_big),
+            Err(StageRefusal::TooLarge { limit_mb: 20, .. })
+        ));
+        let gone = tmp.path().join("gone");
+        assert_eq!(
+            stage_bytes(&gone, "a.txt", b"x"),
+            Err(StageRefusal::CwdMissing(gone.clone()))
+        );
+        assert!(!gone.exists(), "無い作業ディレクトリを作らない");
+    }
+
+    /// #3055: `.gitignore` は「初めて作ったとき」ではなく「無ければ」置く（スマホの経路が先に作った
+    /// 置き場も次の添付で直る）。在るもの（利用者が書き換えたもの）には触らない。
+    /// `TAKO_3055_LEGACY=1` では既存の置き場に置かないので落ちる
+    #[test]
+    fn issue3055_gitignoreは無ければ置き在るものには触らない() {
+        let tmp = ScratchDir::new("uploads-gitignore");
+        let src = tmp.path().join("a.txt");
+        write(&src, b"x");
+        // 置き場だけが在り `.gitignore` が無い（修正前のスマホの経路が作った形）
+        let healed = tmp.path().join("healed");
+        std::fs::create_dir_all(healed.join(DIR_NAME)).unwrap();
+        stage_all(&healed, std::slice::from_ref(&src)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(healed.join(DIR_NAME).join(GITIGNORE_NAME)).ok(),
+            Some(GITIGNORE_BODY.to_string())
+        );
+        // 利用者の `.gitignore` は書き換えない
+        let custom = tmp.path().join("custom");
+        std::fs::create_dir_all(custom.join(DIR_NAME)).unwrap();
+        write(&custom.join(DIR_NAME).join(GITIGNORE_NAME), b"*.png\n");
+        stage_bytes(&custom, "b.txt", b"y").unwrap();
+        assert_eq!(
+            std::fs::read(custom.join(DIR_NAME).join(GITIGNORE_NAME)).unwrap(),
+            b"*.png\n"
         );
     }
 
