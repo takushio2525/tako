@@ -71,6 +71,7 @@ mod resource_panes;
 mod resources_panel;
 mod right_panel;
 mod run_menu_ui;
+mod scroll_ipc;
 mod search_panel;
 /// visual-test `tasks-input` の送信の間の判定（#2721。純関数なのでテストでも回す）。置き場は
 /// `self_test/` だが、テスト用の足場の `mod x;` はクレートの根で宣言する（セルフテストのインラインの
@@ -512,6 +513,8 @@ struct ScrollCtl {
     pending_wheel: i32,
     /// send-keys 実行中フラグ（実行中は `pending_wheel` に溜めて直列化する）
     wheel_sending: bool,
+    /// CLI / MCP のスクロールの受付順の列（#3027。問い合わせは background・着地で受付順に当てる）
+    ipc: scroll_ipc::IpcScrollQueue,
 }
 
 impl Default for ScrollCtl {
@@ -529,6 +532,7 @@ impl Default for ScrollCtl {
             wants_sgr: true,
             pending_wheel: 0,
             wheel_sending: false,
+            ipc: scroll_ipc::IpcScrollQueue::default(),
         }
     }
 }
@@ -2569,6 +2573,8 @@ struct TakoApp {
     scroll_accum: HashMap<PaneId, f32>,
     /// バックエンド / ネスト tmux スクロールの UI 状態（ミラー + フェード表示）
     scroll_ctls: HashMap<PaneId, ScrollCtl>,
+    /// CLI / MCP のスクロールの次の受付の札（#3027。UI スレッドの準備で受付順に配る）
+    next_scroll_ticket: u64,
     /// フェード再描画・ミラー増分追従ティッカーの稼働中フラグ
     scroll_ticker: bool,
     /// 右サイドバー情報パネル（tmux 一覧 FR-2.13 / 集約センター FR-2.10）の表示状態。
@@ -5425,6 +5431,7 @@ impl TakoApp {
             hovered_scrollbar: None,
             scroll_accum: HashMap::new(),
             scroll_ctls: HashMap::new(),
+            next_scroll_ticket: 0,
             scroll_ticker: false,
             panel_visible: false,
             panel_view: PanelView::default(),
@@ -8484,6 +8491,8 @@ impl TakoApp {
     ) -> OffloadLanded {
         let _span = tako_control::diag::perf_span("ipc_turn");
         let needs_frame = next.changes_layout() && !Self::ipc_redraw_legacy();
+        // #3027: 器のペインのスクロールの着地（受信ループの同期の腕の `was_scroll` と同じ後処理を下で行う）
+        let scroll_landing = matches!(next, tako_control::OffloadContinuation::MirrorScroll(_));
         let prev_window = self.workspace.active_window_id();
         let landed = tako_control::land_offload(self, next, origin);
         // #2657: 着地がアクティブウィンドウをまたいだら（close でウィンドウの最後のタブを閉じた等）
@@ -8501,6 +8510,13 @@ impl TakoApp {
                 OffloadLanded::Again(job, settled.err(), redraw)
             }
             tako_control::OffloadLanding::Done(mut result) => {
+                // #3027: CLI / MCP のスクロールでも UI のスクロールバー・ミラーの読み込みが同じ状態を共有する
+                // （開発不変条件: UI と AI 操作の等価性。同期の腕の `sync_scroll_from_dispatch` と同じ）
+                if scroll_landing {
+                    if let Ok(value) = &result {
+                        self.sync_scroll_from_dispatch(value, cx);
+                    }
+                }
                 let redraw = self.after_dispatch(&mut result, needs_frame, cx);
                 OffloadLanded::Done(result, redraw)
             }
@@ -22311,7 +22327,8 @@ impl TakoApp {
     }
 
     /// dispatch（CLI / MCP）の Scroll 実行後に必要なら非同期ロードを起動する
-    /// （`ControlHost::backend_scroll_view` は同期処理のため spawn できない）
+    /// （`ControlHost::backend_scroll_view` / `backend_scroll_land` は cx を持たないため spawn できない）。
+    /// 受信ループの同期の腕と、#3027 の器のペインの着地（`land_offload_on_ui`）の両方から呼ぶ
     fn sync_scroll_from_dispatch(&mut self, value: &serde_json::Value, cx: &mut Context<Self>) {
         let Some(pane) = value["pane"].as_u64() else {
             return;
@@ -22688,6 +22705,8 @@ impl TakoApp {
                             ctl.loading
                                 || ctl.pending_rows != 0.0
                                 || ctl.mirror.is_some()
+                                // #3027: CLI / MCP のスクロールの着地待ち（受付の列と札を畳まない）
+                                || ctl.ipc.in_flight()
                                 || Some(*id) == dragging
                                 || Some(*id) == hovered
                                 || scrollbar_alpha(ctl.last_activity.elapsed().as_millis()) > 0.0
@@ -27656,58 +27675,34 @@ impl TmuxHost for TakoApp {
         let _ = self.apply_backend_windows(by_session.as_ref());
     }
 
+    /// #3027: 同期の口（段を持たない経路・A/B の `TAKO_3027_LEGACY=1`・セルフテストの直呼び）。
+    /// 段と同じ準備 → 問い合わせ → 着地をその場で順に通す（`scroll_ipc`）
     fn backend_scroll_view(
         &mut self,
         pane: PaneId,
         to: Option<usize>,
         delta: Option<i32>,
     ) -> Option<(usize, usize)> {
-        let source = self.mirror_source(pane)?;
-        let ctl = self.scroll_ctls.entry(pane).or_default();
-        ctl.last_activity = std::time::Instant::now();
-        if ctl.target.is_none() {
-            ctl.target = Some(match source {
-                MirrorSource::Backend(backend) => {
-                    let socket = tako_core::tmux_backend::socket_name();
-                    tako_core::scroll::resolve_target(&socket, &backend, &[None, Some(&socket)])
-                }
-                MirrorSource::Fixed(t) => t,
-            });
-        }
-        let target = ctl.target.as_ref().expect("直前に解決済み");
-        if let Some(s) = tako_core::scroll_mirror::history_state(target) {
-            ctl.known_history = s.history;
-            ctl.wants_mouse = Some(s.mouse);
-            ctl.wants_sgr = s.sgr;
-            if let Some(m) = ctl.mirror.as_mut() {
-                m.total_history = m.total_history.max(s.history);
-            }
-        }
-        let history = ctl.known_history;
-        let current = ctl
-            .mirror
-            .as_ref()
-            .map(|m| m.position)
-            .unwrap_or(ctl.pending_rows);
-        let goal = match (to, delta) {
-            (Some(t), None) => t as f32,
-            (None, Some(d)) => current + d as f32,
-            _ => current,
-        }
-        .clamp(0.0, history as f32);
-        match ctl.mirror.as_mut() {
-            Some(m) => {
-                m.position = goal;
-                if m.position <= 0.0 {
-                    ctl.mirror = None;
-                }
-                ctl.pending_rows = 0.0;
-            }
-            None => {
-                ctl.pending_rows = goal;
-            }
-        }
-        Some((goal.round() as usize, history))
+        self.mirror_scroll_now(pane, to, delta)
+    }
+
+    /// #3027: 準備（UI）。器には触らず、札と問い合わせの材料の写しだけを返す
+    fn backend_scroll_prepare(
+        &mut self,
+        pane: PaneId,
+        to: Option<usize>,
+        delta: Option<i32>,
+    ) -> Option<tako_control::MirrorScrollPrepared> {
+        self.mirror_scroll_prepare_ipc(pane, to, delta)
+    }
+
+    /// #3027: 着地（UI）。答えを反映し、受付順に位置を当てる
+    fn backend_scroll_land(
+        &mut self,
+        pane: PaneId,
+        landed: tako_control::MirrorScrollLanded,
+    ) -> Option<(usize, usize)> {
+        self.mirror_scroll_land_ipc(pane, landed)
     }
 }
 
