@@ -269,8 +269,12 @@ fn rangeを読むのは1実装だけ() {
         );
     }
     // **送出は 1 か所**（枝ごとに `respond` を書くと共通ヘッダの付け忘れが生える。
-    // 実際 `remote_files_audit_watchdog` の「応答は no-store」が枝ぶんの付与を数える）
-    let sends = resp_text.matches("request.respond(").count();
+    // 実際 `remote_files_audit_watchdog` の「応答は no-store」が枝ぶんの付与を数える）。
+    // 送出は daemon の応答の送り口 `remote_http_send::respond(request, …)`（#3056）を通る形も数える
+    let sends = resp_text.matches("request.respond(").count()
+        + resp_text
+            .matches("remote_http_send::respond(request,")
+            .count();
     assert_eq!(
         sends, 1,
         "{FILES_REL}:{resp_at}: 応答の送出が {sends} か所（1 か所へ畳んだはず）"

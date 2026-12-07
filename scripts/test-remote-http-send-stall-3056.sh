@@ -126,7 +126,7 @@ case "${1:-}" in
   *) exit 1 ;;
 esac
 FAKE
-chmod +x "$FAKE_TS"
+fake_exec_warm "$FAKE_TS"
 
 # --- 対象バイナリ ---------------------------------------------------------------
 isolated_gui_bins || exit 1
@@ -309,7 +309,9 @@ run_round() {
       if [ "${stalls:-0}" -ge "$n" ]; then pass "[$r] audit.log に http_send_stall が ${stalls} 行"; else fail "[$r] audit.log の http_send_stall が ${stalls:-0} 行（${n} 行以上のはず）"; fi
       if [ "$closes" = "closed×${n} " ]; then pass "[$r] 見切った接続をすべて畳んだ（${closes}）"; else fail "[$r] 畳めていない接続がある（${closes}）"; fi
       # 記録にクエリ（ファイルのパス）を載せない
-      if grep '"http_send_stall"' "$TAKO_REMOTE_STATE_DIR/audit.log" 2>/dev/null | grep -q 'movie.bin'; then
+      local stall_log
+      stall_log="$(grep '"http_send_stall"' "$TAKO_REMOTE_STATE_DIR/audit.log" 2>/dev/null)"
+      if [[ "$stall_log" == *movie.bin* ]]; then
         fail "[$r] audit.log の http_send_stall にファイルのパスが載っている"
       else
         pass "[$r] audit.log の http_send_stall は経路だけ（ファイルのパスを載せない）"

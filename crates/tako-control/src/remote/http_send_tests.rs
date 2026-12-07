@@ -21,7 +21,8 @@ const TEST_STALL: Duration = Duration::from_millis(300);
 /// 新しい形で「ほかの要求が答える」を待つ上限（期限より桁で長い）
 const ANSWER_WAIT: Duration = Duration::from_secs(10);
 /// 修正前の形で「ほかの要求が答えない」を見る窓（期限の 10 倍。止まったワーカーを戻すものは何も無いので
-/// 窓の長さに依らず答えない）
+/// 窓の長さに依らず答えない）。修正前の形を見るのは unix だけ（Windows は #3047 から期限が効いている）
+#[cfg(unix)]
 const STUCK_WINDOW: Duration = Duration::from_secs(3);
 /// `/api/files/content` の本文（上限 512 KB の内側）。JSON で 2 バイトに膨らむ文字だけで組むので応答は約 2 倍になり、
 /// 読まない相手へ macOS のループバックが受け持つ量（実測で約 450〜550 KB。送信のバッファが自動で広がる）を超える
