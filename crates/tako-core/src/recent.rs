@@ -65,21 +65,8 @@ impl RecentList {
         }
     }
 
-    pub fn save(&self) {
-        if let Some(path) = recent_path() {
-            self.save_to(&path);
-        }
-    }
-
-    /// 指定パスへ書く（[`save`](Self::save) の本体。テストは一時 dir のパスを渡す）
-    pub fn save_to(&self, path: &Path) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
-        }
-    }
+    // 書く口は tako-control の `data_files::mutate_recent`（錠の内側で読み・変え・書く）と
+    // `data_files::save_recent_to`（#3046）。core は共通の書き手 `config_io` を呼べないので、ここには置かない
 
     /// ファイル・フォルダの移動（#1842）で場所が変わったフォルダ・リポジトリの項目を
     /// 付け替える。`moved` は記録されたパスを受け、移したもの（またはその配下）なら移した後の
@@ -299,19 +286,5 @@ mod tests {
         assert_eq!(list.retarget(moved), 1);
         assert_eq!(list.entries, vec![dir("/x/a"), dir("/w/b")]);
     }
-
-    #[test]
-    fn 指定パスへ書いて読み戻せる() {
-        let dir = std::env::temp_dir().join(format!("tako-recent-save-to-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("nested").join("recent.json");
-        assert!(path.starts_with(std::env::temp_dir()), "一時 dir の中だけ");
-        let mut list = RecentList::default();
-        list.push(RecentEntry::Directory {
-            path: "/w/a".into(),
-        });
-        list.save_to(&path);
-        assert_eq!(RecentList::load_from(&path).entries, list.entries);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    // 「指定パスへ書いて読み戻せる」は書く口と一緒に tako-control の `data_files` のテストへ移した（#3046）
 }

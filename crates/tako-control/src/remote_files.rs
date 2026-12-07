@@ -2127,21 +2127,14 @@ fn add_shortcut(deps: &FilesDeps, body: &Value) -> (u16, Value) {
         Ok(r) => r,
         Err(e) => return app_unreachable(&e),
     };
-    let mut file = crate::data_files::load_remote_shortcuts();
-    let added = match file.add(Path::new(path), name, now_secs()) {
-        Ok(s) => s,
-        Err(e) => return shortcut_failure(e),
+    // GUI（MCP / CLI）と同じファイルを別プロセスから書くので、錠の内側で読み・足し・書く（#3046）
+    let added = match crate::data_files::try_mutate_remote_shortcuts(|file| {
+        file.add(Path::new(path), name, now_secs())
+    }) {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return shortcut_failure(e),
+        Err(e) => return shortcut_save_failed(&e),
     };
-    if let Err(e) = file.save() {
-        return (
-            500,
-            json!({
-                "error": crate::RemoteRefusal::ShortcutSave(e.to_string()).to_string(),
-                "error_en": "Could not save the shortcut",
-                "kind": "save_failed",
-            }),
-        );
-    }
     (deps.audit)("files", audit_payload("shortcut_add", 0, 1));
     (200, json!({ "shortcut": shortcut_json(&added, &roots) }))
 }
@@ -2151,23 +2144,28 @@ fn remove_shortcut(deps: &FilesDeps, id: Option<&str>) -> (u16, Value) {
     let Some(key) = id.filter(|s| !s.is_empty()) else {
         return shortcut_failure(ShortcutError::UnknownShortcut);
     };
-    let mut file = crate::data_files::load_remote_shortcuts();
-    let removed = match file.remove(key, tako_core::paths::home_dir().as_deref()) {
-        Ok(s) => s,
-        Err(e) => return shortcut_failure(e),
+    let home = tako_core::paths::home_dir();
+    let removed = match crate::data_files::try_mutate_remote_shortcuts(|file| {
+        file.remove(key, home.as_deref())
+    }) {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return shortcut_failure(e),
+        Err(e) => return shortcut_save_failed(&e),
     };
-    if let Err(e) = file.save() {
-        return (
-            500,
-            json!({
-                "error": crate::RemoteRefusal::ShortcutSave(e.to_string()).to_string(),
-                "error_en": "Could not save the shortcut",
-                "kind": "save_failed",
-            }),
-        );
-    }
     (deps.audit)("files", audit_payload("shortcut_remove", 0, 1));
     (200, json!({ "removed": removed.id }))
+}
+
+/// ショートカットを書けなかったときの応答（追加・削除で共通）
+fn shortcut_save_failed(e: &std::io::Error) -> (u16, Value) {
+    (
+        500,
+        json!({
+            "error": crate::RemoteRefusal::ShortcutSave(e.to_string()).to_string(),
+            "error_en": "Could not save the shortcut",
+            "kind": "save_failed",
+        }),
+    )
 }
 
 /// ルート一覧（`root` 省略）またはディレクトリ一覧

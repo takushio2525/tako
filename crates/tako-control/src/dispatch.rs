@@ -7213,13 +7213,13 @@ fn theme_color_write(
     should_save: bool,
     write: ColorWrite<'_>,
 ) -> Result<(), DispatchError> {
-    if should_save || target.is_some() {
-        let mut settings = crate::settings::load();
-        apply_color_write(&mut settings, target, host.theme_mode(), write)?;
-        if should_save {
-            crate::settings::save(&settings)
-                .map_err(|e| Reason::settings_save_failed(&e).operation())?;
-        }
+    let mode = host.theme_mode();
+    if should_save {
+        // 錠の内側で読み・当て・書く（#3046）。知らない `target` は書かずに断る
+        crate::settings::try_mutate(|settings| apply_color_write(settings, target, mode, write))
+            .map_err(|e| Reason::settings_save_failed(&e).operation())??;
+    } else if target.is_some() {
+        apply_color_write(&mut crate::settings::load(), target, mode, write)?;
     }
     host.reload_theme();
     Ok(())
@@ -9472,10 +9472,10 @@ fn sleep_guard_os_land(
     let result = done?;
     match os {
         SleepGuardOs::InstallLid => {
-            let mut settings = crate::settings::load();
-            settings.lid_sleep_mode = crate::sleep_guard::LidSleepMode::WhileAgentsRunning;
-            crate::settings::save(&settings)
-                .map_err(|e| Reason::settings_save_failed(&e).operation())?;
+            crate::settings::mutate(|s| {
+                s.lid_sleep_mode = crate::sleep_guard::LidSleepMode::WhileAgentsRunning;
+            })
+            .map_err(|e| Reason::settings_save_failed(&e).operation())?;
             Ok(serde_json::json!({
                 "result": result,
                 "lid_sleep_mode": "while-agents-running",
@@ -9486,9 +9486,7 @@ fn sleep_guard_os_land(
             }))
         }
         SleepGuardOs::RemoveLid => {
-            let mut settings = crate::settings::load();
-            settings.lid_sleep_mode = crate::sleep_guard::LidSleepMode::Off;
-            crate::settings::save(&settings)
+            crate::settings::mutate(|s| s.lid_sleep_mode = crate::sleep_guard::LidSleepMode::Off)
                 .map_err(|e| Reason::settings_save_failed(&e).operation())?;
             Ok(serde_json::json!({
                 "result": result,
@@ -12830,15 +12828,12 @@ fn dispatch_inner(
                 // #789: 永続化するのは要求値ではなく**実際に適用された幅**
                 // （旧実装は要求値を書いていたので、クランプ後の画面の幅と
                 // settings.json の値が食い違っていた）
-                let mut settings = crate::settings::load();
-                settings.sidebar_width = host.sidebar_width() as u32;
-                let _ = crate::settings::save(&settings);
+                let width = host.sidebar_width() as u32;
+                let _ = crate::settings::mutate(|s| s.sidebar_width = width);
             }
             if let Some(sh) = show_hidden {
                 host.set_filetree_show_hidden(sh);
-                let mut settings = crate::settings::load();
-                settings.show_hidden_files = sh;
-                let _ = crate::settings::save(&settings);
+                let _ = crate::settings::mutate(|s| s.show_hidden_files = sh);
             }
             let (visible, width, view) = host.panel_state();
             Ok(json!({
@@ -14720,9 +14715,7 @@ fn dispatch_inner(
                     host.set_update_card_dismissed(dismissed);
                     // ユーザー設定を汚さない（Theme / Welcome と同方針）
                     if !cfg!(test) && std::env::var_os("TAKO_SELF_TEST").is_none() {
-                        let mut settings = crate::settings::load();
-                        settings.update_card_dismissed = key;
-                        if let Err(e) = crate::settings::save(&settings) {
+                        if let Err(e) = crate::settings::mutate(|s| s.update_card_dismissed = key) {
                             return Err(Reason::UpdateCardSaveFailed(
                                 crate::config_io::IoCause::of(&e),
                             )
@@ -14824,61 +14817,63 @@ fn dispatch_inner(
                     Ok(crate::sleep_guard::status(settings.sleep_guard_config()).to_json())
                 }
                 "set" => {
-                    let mut settings = crate::settings::load();
-                    if let Some(m) = mode.as_deref() {
-                        settings.sleep_guard_mode =
-                            crate::sleep_guard::SleepGuardMode::from_str_opt(m).ok_or_else(
-                                || {
-                                    Reason::UnknownValue {
-                                        key: "mode",
-                                        got: m.to_string(),
-                                        allowed: "off / on / while-agents-running".into(),
-                                    }
-                                    .invalid()
-                                },
-                            )?;
-                    }
-                    if let Some(pc) = power_condition.as_deref() {
-                        settings.sleep_guard_power =
-                            crate::sleep_guard::PowerCondition::from_str_opt(pc).ok_or_else(
-                                || {
-                                    Reason::UnknownValue {
-                                        key: "power_condition",
-                                        got: pc.to_string(),
-                                        allowed: "ac-only / always".into(),
-                                    }
-                                    .invalid()
-                                },
-                            )?;
-                    }
-                    if let Some(lsm) = lid_sleep_mode.as_deref() {
-                        settings.lid_sleep_mode = crate::sleep_guard::LidSleepMode::from_str_opt(
-                            lsm,
-                        )
-                        .ok_or_else(|| {
-                            Reason::UnknownValue {
-                                key: "lid_sleep_mode",
-                                got: lsm.to_string(),
-                                allowed: "off / while-agents-running".into(),
+                    // 錠の内側で読み・検証し・書く（#3046）。読めない値は書かずに断る
+                    let config =
+                        crate::settings::try_mutate(|settings| -> Result<_, DispatchError> {
+                            if let Some(m) = mode.as_deref() {
+                                settings.sleep_guard_mode =
+                                    crate::sleep_guard::SleepGuardMode::from_str_opt(m)
+                                        .ok_or_else(|| {
+                                            Reason::UnknownValue {
+                                                key: "mode",
+                                                got: m.to_string(),
+                                                allowed: "off / on / while-agents-running".into(),
+                                            }
+                                            .invalid()
+                                        })?;
                             }
-                            .invalid()
-                        })?;
-                    }
-                    // #1473: 蓋閉じ継続の電源条件と残量下限（アイドルスリープ側とは別の軸）
-                    if let Some(pc) = lid_power_condition.as_deref() {
-                        settings.lid_sleep_power =
-                            crate::sleep_guard::PowerCondition::from_str_opt(pc).ok_or_else(
-                                || Reason::UnknownLidPowerCondition(pc.to_string()).invalid(),
-                            )?;
-                    }
-                    if let Some(floor) = lid_battery_floor {
-                        settings.lid_battery_floor =
-                            crate::sleep_guard::parse_battery_floor_typed(floor)
-                                .map_err(OsRefusal::invalid)?;
-                    }
-                    crate::settings::save(&settings)
-                        .map_err(|e| Reason::settings_save_failed(&e).operation())?;
-                    Ok(crate::sleep_guard::status(settings.sleep_guard_config()).to_json())
+                            if let Some(pc) = power_condition.as_deref() {
+                                settings.sleep_guard_power =
+                                    crate::sleep_guard::PowerCondition::from_str_opt(pc)
+                                        .ok_or_else(|| {
+                                            Reason::UnknownValue {
+                                                key: "power_condition",
+                                                got: pc.to_string(),
+                                                allowed: "ac-only / always".into(),
+                                            }
+                                            .invalid()
+                                        })?;
+                            }
+                            if let Some(lsm) = lid_sleep_mode.as_deref() {
+                                settings.lid_sleep_mode =
+                                    crate::sleep_guard::LidSleepMode::from_str_opt(lsm)
+                                        .ok_or_else(|| {
+                                            Reason::UnknownValue {
+                                                key: "lid_sleep_mode",
+                                                got: lsm.to_string(),
+                                                allowed: "off / while-agents-running".into(),
+                                            }
+                                            .invalid()
+                                        })?;
+                            }
+                            // #1473: 蓋閉じ継続の電源条件と残量下限（アイドルスリープ側とは別の軸）
+                            if let Some(pc) = lid_power_condition.as_deref() {
+                                settings.lid_sleep_power =
+                                    crate::sleep_guard::PowerCondition::from_str_opt(pc)
+                                        .ok_or_else(|| {
+                                            Reason::UnknownLidPowerCondition(pc.to_string())
+                                                .invalid()
+                                        })?;
+                            }
+                            if let Some(floor) = lid_battery_floor {
+                                settings.lid_battery_floor =
+                                    crate::sleep_guard::parse_battery_floor_typed(floor)
+                                        .map_err(OsRefusal::invalid)?;
+                            }
+                            Ok(settings.sleep_guard_config())
+                        })
+                        .map_err(|e| Reason::settings_save_failed(&e).operation())??;
+                    Ok(crate::sleep_guard::status(config).to_json())
                 }
                 // 手段（macOS = sudoers 登録 / Windows = 権限不要）は `sleep_guard` 側に
                 // 閉じているので、ここは OS を意識しない単一経路にする（#697）。
@@ -14957,9 +14952,7 @@ fn dispatch_inner(
                         },
                     };
                     if should_save {
-                        let mut settings = crate::settings::load();
-                        settings.theme = next_theme.clone();
-                        crate::settings::save(&settings)
+                        crate::settings::mutate(|s| s.theme = next_theme.clone())
                             .map_err(|e| Reason::settings_save_failed(&e).operation())?;
                     }
                     let mode = ThemeMode::parse(&next_theme).unwrap_or_default();
@@ -15045,28 +15038,31 @@ fn dispatch_inner(
                         return Err(Reason::PresetNameShape.invalid());
                     }
                     if should_save {
-                        let mut settings = crate::settings::load();
-                        let (resolved, _) = settings.resolve_theme();
-                        let base_mode = resolved.mode;
-                        let builtin = Theme::for_mode(base_mode);
-                        let mut diff = std::collections::BTreeMap::new();
-                        for &k in Theme::COLOR_KEYS {
-                            if let (Some(cur), Some(blt)) = (resolved.color(k), builtin.color(k)) {
-                                if cur != blt {
-                                    diff.insert(k.to_string(), cur.to_hex());
+                        // 今の色は錠の内側で読んだ設定から解く（#3046）
+                        crate::settings::mutate(|settings| {
+                            let (resolved, _) = settings.resolve_theme();
+                            let base_mode = resolved.mode;
+                            let builtin = Theme::for_mode(base_mode);
+                            let mut diff = std::collections::BTreeMap::new();
+                            for &k in Theme::COLOR_KEYS {
+                                if let (Some(cur), Some(blt)) =
+                                    (resolved.color(k), builtin.color(k))
+                                {
+                                    if cur != blt {
+                                        diff.insert(k.to_string(), cur.to_hex());
+                                    }
                                 }
                             }
-                        }
-                        settings.theme_presets.insert(
-                            n.to_string(),
-                            crate::settings::ThemePreset {
-                                base: base_mode.as_str().into(),
-                                colors: diff,
-                            },
-                        );
-                        settings.theme = n.to_string();
-                        crate::settings::save(&settings)
-                            .map_err(|e| Reason::settings_save_failed(&e).operation())?;
+                            settings.theme_presets.insert(
+                                n.to_string(),
+                                crate::settings::ThemePreset {
+                                    base: base_mode.as_str().into(),
+                                    colors: diff,
+                                },
+                            );
+                            settings.theme = n.to_string();
+                        })
+                        .map_err(|e| Reason::settings_save_failed(&e).operation())?;
                     }
                     host.reload_theme();
                     Ok(serde_json::json!({ "ok": true, "name": n }))
@@ -15080,29 +15076,29 @@ fn dispatch_inner(
                         .invalid()
                     })?;
                     if should_save {
-                        let mut settings = crate::settings::load();
-                        if let Some(p) = settings.theme_presets.remove(n) {
-                            if settings.theme == n {
-                                settings.theme = p.base;
+                        crate::settings::mutate(|settings| {
+                            if let Some(p) = settings.theme_presets.remove(n) {
+                                if settings.theme == n {
+                                    settings.theme = p.base;
+                                }
                             }
-                        }
-                        crate::settings::save(&settings)
-                            .map_err(|e| Reason::settings_save_failed(&e).operation())?;
+                        })
+                        .map_err(|e| Reason::settings_save_failed(&e).operation())?;
                     }
                     host.reload_theme();
                     Ok(serde_json::json!({ "ok": true }))
                 }
                 "set-font" => {
                     if should_save {
-                        let mut settings = crate::settings::load();
-                        if let Some(ref f) = font_family {
-                            settings.font_family = Some(f.clone());
-                        }
-                        if let Some(s) = font_size {
-                            settings.font_size = Some(s.clamp(8.0, 32.0));
-                        }
-                        crate::settings::save(&settings)
-                            .map_err(|e| Reason::settings_save_failed(&e).operation())?;
+                        crate::settings::mutate(|settings| {
+                            if let Some(ref f) = font_family {
+                                settings.font_family = Some(f.clone());
+                            }
+                            if let Some(s) = font_size {
+                                settings.font_size = Some(s.clamp(8.0, 32.0));
+                            }
+                        })
+                        .map_err(|e| Reason::settings_save_failed(&e).operation())?;
                     }
                     host.reload_theme();
                     Ok(serde_json::json!({ "ok": true }))
@@ -15246,9 +15242,7 @@ fn dispatch_inner(
                     })?;
                     // 永続化（テスト・セルフテスト中はユーザー設定を汚さない。Theme と同方針）
                     if !cfg!(test) && std::env::var_os("TAKO_SELF_TEST").is_none() {
-                        let mut settings = crate::settings::load();
-                        settings.language = setting.as_str().into();
-                        crate::settings::save(&settings)
+                        crate::settings::mutate(|s| s.language = setting.as_str().into())
                             .map_err(|e| Reason::settings_save_failed(&e).operation())?;
                     }
                     let resolved = setting.resolve();
@@ -15316,9 +15310,7 @@ fn dispatch_inner(
                 |host: &mut dyn ControlHost, next: UiMode| -> Result<Value, DispatchError> {
                     // 永続化（テスト・セルフテスト中はユーザー設定を汚さない。Theme と同方針）
                     if !cfg!(test) && std::env::var_os("TAKO_SELF_TEST").is_none() {
-                        let mut settings = crate::settings::load();
-                        settings.ui_mode = next.as_str().into();
-                        crate::settings::save(&settings)
+                        crate::settings::mutate(|s| s.ui_mode = next.as_str().into())
                             .map_err(|e| Reason::settings_save_failed(&e).operation())?;
                     }
                     host.set_ui_mode(next);
@@ -15388,9 +15380,7 @@ fn dispatch_inner(
                     let enabled = action == "on";
                     crate::telemetry::set_enabled(enabled);
                     if !cfg!(test) && std::env::var_os("TAKO_SELF_TEST").is_none() {
-                        let mut settings = crate::settings::load();
-                        settings.telemetry = enabled;
-                        crate::settings::save(&settings)
+                        crate::settings::mutate(|s| s.telemetry = enabled)
                             .map_err(|e| Reason::settings_save_failed(&e).operation())?;
                     }
                     Ok(serde_json::json!({
@@ -15435,9 +15425,7 @@ fn dispatch_inner(
                         .invalid()
                     })?;
                     if !cfg!(test) && std::env::var_os("TAKO_SELF_TEST").is_none() {
-                        let mut settings = crate::settings::load();
-                        settings.limit_service = next.as_str().into();
-                        crate::settings::save(&settings)
+                        crate::settings::mutate(|s| s.limit_service = next.as_str().into())
                             .map_err(|e| Reason::settings_save_failed(&e).operation())?;
                     }
                     host.set_limit_service(next);
@@ -15570,25 +15558,26 @@ fn dispatch_inner(
                 Ok(pane_log_status_json(&config))
             }
             "set" => {
-                let mut settings = crate::settings::load();
-                if let Some(e) = enabled {
-                    settings.pane_logs = e;
-                }
-                if let Some(m) = max_mb {
-                    if m == 0 {
-                        return Err(Reason::AtLeastOne("max_mb").invalid());
+                // 錠の内側で読み・検証し・書く（#3046）。0 の上限は書かずに断る
+                let config = crate::settings::try_mutate(|settings| -> Result<_, DispatchError> {
+                    if let Some(e) = enabled {
+                        settings.pane_logs = e;
                     }
-                    settings.pane_log_max_mb = m;
-                }
-                if let Some(t) = total_max_mb {
-                    if t == 0 {
-                        return Err(Reason::AtLeastOne("total_max_mb").invalid());
+                    if let Some(m) = max_mb {
+                        if m == 0 {
+                            return Err(Reason::AtLeastOne("max_mb").invalid());
+                        }
+                        settings.pane_log_max_mb = m;
                     }
-                    settings.pane_log_total_max_mb = t;
-                }
-                crate::settings::save(&settings)
-                    .map_err(|e| Reason::settings_save_failed(&e).operation())?;
-                let config = settings.pane_log_config();
+                    if let Some(t) = total_max_mb {
+                        if t == 0 {
+                            return Err(Reason::AtLeastOne("total_max_mb").invalid());
+                        }
+                        settings.pane_log_total_max_mb = t;
+                    }
+                    Ok(settings.pane_log_config())
+                })
+                .map_err(|e| Reason::settings_save_failed(&e).operation())??;
                 host.apply_pane_log_config(config);
                 Ok(pane_log_status_json(&config))
             }
@@ -15634,12 +15623,12 @@ fn dispatch_inner(
             }
             host.sync_filetree();
 
-            // Recent に記録
-            let mut recent = crate::data_files::load_recent();
-            recent.push(tako_core::recent::RecentEntry::Directory {
-                path: dir.to_string_lossy().to_string(),
+            // Recent に記録（錠の内側で読み・足し・書く。書けなくても開くのは止めない = 修正前と同じ。#3046）
+            let _ = crate::data_files::mutate_recent(|recent| {
+                recent.push(tako_core::recent::RecentEntry::Directory {
+                    path: dir.to_string_lossy().to_string(),
+                })
             });
-            recent.save();
 
             Ok(json!({ "tab": tab_id.as_u64(), "pane": pane_id.as_u64() }))
         }
@@ -15696,11 +15685,11 @@ fn dispatch_inner(
 
             // Recent への記録は 3 経路で共通（どの開き方でも「最近つないだ相手」）
             let record_recent = |host_name: &str| {
-                let mut recent = crate::data_files::load_recent();
-                recent.push(tako_core::recent::RecentEntry::Ssh {
-                    host: host_name.to_string(),
+                let _ = crate::data_files::mutate_recent(|recent| {
+                    recent.push(tako_core::recent::RecentEntry::Ssh {
+                        host: host_name.to_string(),
+                    })
                 });
-                recent.save();
             };
 
             // 既存ペインをそのまま SSH にする（#1006）。
@@ -15903,9 +15892,7 @@ fn dispatch_inner(
                 Ok(json!({ "entries": entries }))
             }
             "clear" => {
-                let mut recent = crate::data_files::load_recent();
-                recent.clear();
-                recent.save();
+                let _ = crate::data_files::mutate_recent(|recent| recent.clear());
                 Ok(json!({ "cleared": true }))
             }
             other => Err(Reason::UnknownValue {
@@ -16499,7 +16486,7 @@ fn dispatch_inner(
             {
                 return Err(Reason::RunConfigNeedsPath.invalid());
             }
-            let mut settings = crate::settings::load();
+            let settings = crate::settings::load();
             let builtins: std::collections::BTreeMap<String, String> =
                 tako_core::builtin_defaults()
                     .iter()
@@ -16509,10 +16496,10 @@ fn dispatch_inner(
             if let Some(ext_key) = ext {
                 let ext_lower = ext_key.to_ascii_lowercase();
                 if remove {
-                    settings.runner_defaults.remove(&ext_lower);
-                    crate::settings::save(&settings).map_err(|e| {
-                        DispatchError::Operation(crate::config_io::IoCause::of(&e).to_string())
-                    })?;
+                    // 書き換えは錠の内側で読み直した設定へ当てる（#3046。上の読みは参照の答えだけに使う）
+                    crate::settings::mutate(|s| s.runner_defaults.remove(&ext_lower)).map_err(
+                        |e| DispatchError::Operation(crate::config_io::IoCause::of(&e).to_string()),
+                    )?;
                     let effective = builtins.get(&ext_lower).cloned();
                     Ok(json!({
                         "ext": ext_lower,
@@ -16520,10 +16507,10 @@ fn dispatch_inner(
                         "effective_command": effective,
                     }))
                 } else if let Some(cmd) = command {
-                    settings
-                        .runner_defaults
-                        .insert(ext_lower.clone(), cmd.clone());
-                    crate::settings::save(&settings).map_err(|e| {
+                    crate::settings::mutate(|s| {
+                        s.runner_defaults.insert(ext_lower.clone(), cmd.clone())
+                    })
+                    .map_err(|e| {
                         DispatchError::Operation(crate::config_io::IoCause::of(&e).to_string())
                     })?;
                     Ok(json!({
@@ -27565,27 +27552,28 @@ pub fn dispatch_remote_shortcuts(
         "list" => Ok(listing(&crate::data_files::load_remote_shortcuts())),
         "add" => {
             let target = path.ok_or_else(|| Reason::ShortcutAddNeedsPath.invalid())?;
-            let mut file = crate::data_files::load_remote_shortcuts();
-            let added = file
-                .add(std::path::Path::new(target), name, now)
-                .map_err(|e| Reason::Shortcut(e).operation())?;
-            file.save()
-                .map_err(|e| Reason::SaveFailed(e.to_string()).operation())?;
-            let mut out = listing(&file);
-            out["added"] = added.to_json();
-            Ok(out)
+            // remote daemon（PWA）と同じファイルを別プロセスから書くので、錠の内側で読み・足し・書く（#3046）
+            crate::data_files::try_mutate_remote_shortcuts(|file| -> Result<_, DispatchError> {
+                let added = file
+                    .add(std::path::Path::new(target), name, now)
+                    .map_err(|e| Reason::Shortcut(e).operation())?;
+                let mut out = listing(file);
+                out["added"] = added.to_json();
+                Ok(out)
+            })
+            .map_err(|e| Reason::SaveFailed(e.to_string()).operation())?
         }
         "remove" => {
             let key = path.ok_or_else(|| Reason::ShortcutRemoveNeedsPath.invalid())?;
-            let mut file = crate::data_files::load_remote_shortcuts();
-            let removed = file
-                .remove(key, home.as_deref())
-                .map_err(|e| Reason::Shortcut(e).operation())?;
-            file.save()
-                .map_err(|e| Reason::SaveFailed(e.to_string()).operation())?;
-            let mut out = listing(&file);
-            out["removed"] = json!(removed.id);
-            Ok(out)
+            crate::data_files::try_mutate_remote_shortcuts(|file| -> Result<_, DispatchError> {
+                let removed = file
+                    .remove(key, home.as_deref())
+                    .map_err(|e| Reason::Shortcut(e).operation())?;
+                let mut out = listing(file);
+                out["removed"] = json!(removed.id);
+                Ok(out)
+            })
+            .map_err(|e| Reason::SaveFailed(e.to_string()).operation())?
         }
         other => Err(Reason::UnknownActionPlain {
             got: other.to_string(),

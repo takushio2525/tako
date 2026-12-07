@@ -1847,6 +1847,18 @@ lid-guard.json が使う）:
   （変わっていたら読み直した中身から組み直す。5 回続けば書かずに断る = 本体の書き込みを消さない）。
   修正前は固定の `<名前>.tako-tmp`・錠なし・fsync なし・umask の 0644 で、並べた spawn が `.claude.json` を
   壊しえた。A/B `TAKO_3045_LEGACY=1`・番犬 `issue3045_agent_config_write_watchdog`
+- **tako 自身のデータファイル**（#3046）: settings.json / layout.json / recent.json / remote/shortcuts.json は
+  `config_io::write_data_file`（`atomic_write` と同じ本体 = 書き込みごとに固有の tmp 名 + `sync_all` + rename）で書き、
+  読んで変えて書く口は `config_io::lock_data_file`（`<path>.lock` の flock・上限 `DATA_FILE_LOCK_WAIT` = 2 秒）を
+  取ってから読む。settings.json は `settings::mutate` / `try_mutate`（閉包が `Err` なら書かない）、丸ごとの
+  置き換え（設定画面の直接編集）は錠の内側の `settings::save`。recent / shortcuts の書く口は core ではなく
+  tako-control の `data_files`（`mutate_recent` / `try_mutate_remote_shortcuts`。core は `config_io` を呼べない）。
+  layout.json は GUI の書き手が `layout_writer` の 1 本なので錠は取らず、固有の tmp 名と `sync_all` で
+  `tako recover --apply` との重なりと電源断に耐える。錠は UI スレッドからも取るので上限つきで、超えたら
+  persist.log へ 1 行残して錠なしで書く（修正前と同じ書き方 = それより悪くしない）。修正前は固定の
+  `<名前>.json.tmp` か本体への直書き・fsync なし・錠なしで、GUI・CLI・remote daemon の約 60 か所の
+  `load()` → 1 欄を変える → `save()` が重なると片方の変更が黙って消えた。A/B `TAKO_3046_LEGACY=1`・
+  窓の注入 `TAKO_3046_WINDOW_MS`（どちらも検証プロセスでだけ読む）・番犬 `issue3046_data_file_writer_watchdog`
 
 **プロセス間で共有する記録には所有者（pid + 起動時刻）も要る**（#1373）。
 原子書き込みは「壊れた内容を読ませない」までしか守らないので、
@@ -2283,10 +2295,22 @@ lid-guard.json が使う）:
   （UI）は要求の値（`session_id` / `tail`）だけを写して `OffloadJob::RemoteMessages` を作り、`run_reply` と同期の腕が同じ
   `remote_messages_reply` で答える（応答の JSON と日英の断りは修正前とバイト一致。断りの言語は全体の設定なのでどのスレッドで組んでも同じ）。
   スマホ（remote daemon）の `/api/sessions/<id>/messages` は daemon のプロセスで同じ `read_messages_typed` を呼ぶので元から GUI を止めない。
-  末尾だけを読む最適化は入れていない（`normalize_lines` はキューの印・連続する通知の集約・同じ requestId の統合を前の行から持ち越す
-  畳み込みで、窓の境界で応答が変わりうる）。A/B は `TAKO_3032_LEGACY=1`（門は `remote_messages_offload_legacy()` の 1 か所）・番犬
+  読みそのものを末尾だけにしたのは #3042（次の項）。A/B は `TAKO_3032_LEGACY=1`（門は `remote_messages_offload_legacy()` の 1 か所）・番犬
   `issue3032_remote_messages_offload_watchdog`（#2956 の葉は外部プロセスだけなので、この要求に絞ってファイルの読みを葉にする）・
   実経路 `scripts/test-remote-messages-offload-3032.sh`（FR-2.14.34）
+- **会話ログの末尾は、応答が全行の読みとバイト一致する形で末尾の窓だけを解析する**（#3042）: MCP `tako_remote_messages`・スマホ・
+  CLI `tako remote messages`・GUI モードのチャットは `transcript::read_messages_typed` / `read_messages_at` から 1 実装
+  `transcript_tail::read_tail` を通る。正規化は `LineEvent`（1 行 → 1 手。純関数 `line_event`）と `Fold`（状態 = 末尾 `tail` 件と
+  直前の requestId）に分けてあり、全行の読み（`normalize_lines`）も末尾の窓も同じ `Fold::apply` を通る。窓を使ってよい条件
+  （`transcript_tail` のモジュールの説明に根拠）: 窓の先頭で全行の畳み込みの状態を「何でもありうる」として、必ず積む手だけを数える
+  抽象の畳み込み（`find_cut`）が enqueue の後に `tail` 回数えた点 → そこから最初に必ず積む手 `c` → `e[c..]` を空の状態から畳んで
+  `tail` 回以上積めた、のとき全行の畳み込みと結果が同じ（窓より前のエントリが `out` に残らず、送信待ちの印も無く、`c` の後は
+  `last_request_id` と末尾のエントリが揃う）。窓より前のバイトは UTF-8 として検査する（全行の読みは UTF-8 でない行で打ち切る）。
+  窓は 256 KiB から倍々・上限 32 MiB。決まらなければ窓より前だけを流し読みして解析済みの手へつなぐ（解析は全体で 1 回ぶん）。
+  実測（100 MB・末尾 30 件）は debug の CLI 2526ms → 68ms・release 410ms → 51ms・MCP（隔離 GUI・debug）2483ms → 78ms。
+  大きな会話で残る費用は窓より前の UTF-8 の検査（release・345 MB で約 145ms）。
+  A/B は `TAKO_3042_LEGACY=1`（検証プロセスの内側でだけ読む）・番犬 `issue3042_transcript_tail_read_watchdog`・
+  実経路と計測 `scripts/test-transcript-tail-3042.sh`（FR-2.14.36）
 - **MCP の登録とリモートフォルダの外部コマンドは上限つきで待つ**（#2967 / #2973）: #2961 で UI スレッドからは出したが、background の待ち自体に上限が無かった（返らない CLI で応答と setup の書き込みの錠が止まる）。エージェント CLI の書き込み（`claude mcp remove` / `add`・`codex mcp list` / `add`・`agy mcp add`）は門番 `agent_probe::command_with_timeout`（組み立て済みの `Command` = cwd を持てる・名札を呼び手が決める = 実体のパスを載せない。上限 `probe_timeout`・孫まで止める）、ssh / sftp は `remote_fs::spawn_capture` が `probe::wait_with_timeout` で待つ（上限は `remote_timeout` 30 秒・`ssh -O` 5 秒・転送は大きさから）。打ち切りは `SetupRefusal::ClaudeMcpTimedOut` / `AgentMcpError::TimedOut` / `RemoteErrorKind::NoResponse` で理由と次の一手を返す。番犬 `issue2967_unbounded_cli_wait_watchdog.rs` が入口から辿って上限なしの `.output()` / `.wait_with_output()` を名指す（FR-2.14.30）
 - **リモートフォルダの自動復帰の見張りも UI スレッドで ssh を待たない**（#2976）: 定期の tick の `drive_remote_recovery` は積み込みだけ（判定の最中の印の無いホストを選び、ホストごとの背景の仕事を切り離して投げる）。生死の判定 `remote_fs::liveness`（ログインシェルで ssh を引き `ssh -O check`）は背景の `judge_remote_host`、着地 `land_remote_liveness` が修正前と同じ判断の 1 実装 `advance_recovery` で進める。同じホストの判定は重ねない。tako-app の着地なので番犬 #2956 の `TAKO_APP_UI_LANDINGS` が本文で見る（FR-2.14.31）
 - **残骸の掃除・設定の移行・ペインログの一覧と読みも UI スレッドでディスクを走査・削除しない**（#3029）: MCP `tako_test_residue` / `tako_migrate` と `tako logs list` / `show`（MCP `tako_logs` の list / read）は `prepare_offload` の腕（A/B の門 `disk_scan_offload_legacy`）が `OffloadJob::TestResidue` / `Migrate` / `LogsScan` にし、background が同期の腕と同じ `test_residue_reply` / `migrate_reply` / `logs_scan_reply` で答える。UI スレッドで写すのはログの読みのライブのペインの現行ファイルの名前だけ（`logs_scan_prepare`）。並ぶ掃除・移行は錠 `TEST_RESIDUE_SERIAL` / `MIGRATE_SERIAL` で 1 本ずつ（UI スレッドの直列と同じ結果）。番犬 #2956 の 5 節（`DISK_TARGETS`）が UI スレッドで回る段からディスクの走査・削除へ届く行を名指す（FR-2.14.35）
