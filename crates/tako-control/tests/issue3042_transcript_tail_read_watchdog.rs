@@ -363,9 +363,10 @@ fn gate_problems(texts: &BTreeMap<String, String>) -> Vec<String> {
                     let body = &code[open..end];
                     let line = line_of(text, at);
                     // 門の then 側は A/B（全行の読み）。窓の読みは門の外にある
-                    match body.find("if issue3042_legacy() {") {
+                    // （#3050 の A/B `issue3050_legacy()` も同じ門の条件に並ぶ）
+                    match body.find("if issue3042_legacy()") {
                         None => out.push(format!(
-                            "{TAIL}:{line} `read_tail_with` に A/B の門 `if issue3042_legacy() {{` が無い（#3042）"
+                            "{TAIL}:{line} `read_tail_with` に A/B の門 `if issue3042_legacy()` が無い（#3042）"
                         )),
                         Some(gate) => {
                             let gate_open = open + gate + body[gate..].find('{').expect("門の本体");

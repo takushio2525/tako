@@ -661,21 +661,28 @@ fn scan_source<R: std::io::Read + std::io::Seek>(
     let mut reader = std::io::BufReader::new(source);
     let mut consumed = from;
     let mut last: Option<RemoteLink> = None;
-    let mut buf = String::new();
+    let legacy = crate::transcript_lines::issue3050_legacy();
+    let mut raw = Vec::new();
     for _ in 0..MAX_SCAN_LINES {
-        buf.clear();
-        let read = match reader.read_line(&mut buf) {
+        raw.clear();
+        let read = match reader.read_until(b'\n', &mut raw) {
             Ok(0) => break,
             Ok(n) => n,
-            // 不正な UTF-8 等はそこで打ち切る（読めた範囲までを確定させる）
+            // 読みの失敗はそこで打ち切る（読めた範囲までを確定させる）
             Err(_) => break,
         };
-        if !buf.ends_with('\n') {
+        if raw.last() != Some(&b'\n') {
             // 書き込み途中の行。**consumed へ含めない**（次回読み直す）
             break;
         }
+        // 行の読みは 1 実装（UTF-8 でない行も読み位置を進める。#3050。修正前はそこで打ち切り、
+        // 読み位置が壊れた行の頭に止まり続けて、それより後ろの手がかり = 繋ぎ直しを二度と見なかった）
+        let Some(line) = crate::transcript_lines::decode_line(std::mem::take(&mut raw), legacy)
+        else {
+            break;
+        };
         consumed += read as u64;
-        if let Some(found) = extract_link(std::iter::once(buf.trim_end().to_string())) {
+        if let Some(found) = extract_link(std::iter::once(line.trim_end().to_string())) {
             last = Some(found);
         }
     }
@@ -1423,5 +1430,62 @@ mod tests {
                 assert!(v.get(key).is_some(), "{key} が無い: {v}");
             }
         }
+    }
+
+    /// #3050: UTF-8 でない行も読み位置を進め、その後ろの手がかり（繋ぎ直し）を拾う。修正前は
+    /// `read_line` の `Err` で打ち切って読み位置が壊れた行の頭に止まり、何度走査しても後ろを見なかった
+    fn broken_conversation_3050() -> (String, Vec<u8>) {
+        let first = format!("{}\n", bridge_session_line(FAKE_INFRA_ID));
+        let mut bytes = first.clone().into_bytes();
+        // 多バイト文字の途中で切れた書きかけ（JSON として読める）と、壊れたバイトだけの行
+        bytes.extend_from_slice(
+            b"{\"type\":\"user\",\"message\":{\"content\":\"\xe3\x81\"}}\n\xff\xfe\r\n",
+        );
+        bytes.extend_from_slice(
+            format!("{}\n", bridge_session_line("cse_01ZZZZZZZZZZZZZZZZZZZZZZ")).as_bytes(),
+        );
+        (first, bytes)
+    }
+
+    #[test]
+    fn utf8でない行も読み位置を進めて後ろの手がかりを拾う_3050() {
+        let dir = tako_core::test_residue::ScratchDir::new("remote-link-3050");
+        let path = dir.join("t.jsonl");
+        let (first, bytes) = broken_conversation_3050();
+        std::fs::write(&path, &bytes).unwrap();
+        let (link, consumed) = scan_from(&path, 0).unwrap();
+        assert_eq!(
+            link.as_ref().and_then(|l| l.session_id.as_deref()),
+            Some("session_01ZZZZZZZZZZZZZZZZZZZZZZ"),
+            "壊れた行より後ろの繋ぎ直しを拾えていない"
+        );
+        assert_eq!(consumed, bytes.len() as u64);
+        // 追記ぶんの走査（前回の位置 = 最初の行の後ろから）でも同じ
+        let (link2, consumed2) = scan_from(&path, first.len() as u64).unwrap();
+        assert_eq!(link2, link);
+        assert_eq!(consumed2, bytes.len() as u64);
+    }
+
+    #[test]
+    fn legacy_3050は壊れた行の頭で読み位置が止まる() {
+        if tako_core::run_alone!(legacy_3050は壊れた行の頭で読み位置が止まる) {
+            return;
+        }
+        let dir = tako_core::test_residue::ScratchDir::new("remote-link-3050");
+        let path = dir.join("t.jsonl");
+        let (first, bytes) = broken_conversation_3050();
+        std::fs::write(&path, &bytes).unwrap();
+        std::env::set_var(crate::transcript_lines::LEGACY_ENV, "1");
+        let (link, consumed) = scan_from(&path, 0).unwrap();
+        let (link2, consumed2) = scan_from(&path, consumed).unwrap();
+        std::env::remove_var(crate::transcript_lines::LEGACY_ENV);
+        assert_eq!(
+            link.as_ref().and_then(|l| l.session_id.as_deref()),
+            Some(FAKE_COMPAT_ID)
+        );
+        assert_eq!(consumed, first.len() as u64);
+        // 走査し直しても壊れた行の頭から進まない（修正前の不具合そのもの）
+        assert_eq!(link2, None);
+        assert_eq!(consumed2, first.len() as u64);
     }
 }

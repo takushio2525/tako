@@ -5,7 +5,7 @@
 # #3042 から末尾読みの 1 実装（`transcript_tail::read_tail`）を通る。ここは架空の会話（既定 100 MB）で、
 #   ① CLI `tako remote messages`（1 実装を CLI のプロセスで呼ぶ）の応答までの時間を、修正前のバイナリ
 #      （`TAKO_3042_PRE_CLI=<tako>`）/ A/B（`TAKO_3042_LEGACY=1`）/ 修正後で並べる。応答は cmp でバイト一致
-#      （tail を変えた数通り・境界の形・空・壊れた行だけ・UTF-8 でない行で打ち切る会話・送信待ちの印が密な会話・
+#      （tail を変えた数通り・境界の形・空・壊れた行だけ・UTF-8 でない行を含む会話（#3050 から打ち切らない。#3050 より前のバイナリとは比べない）・送信待ちの印が密な会話・
 #      無い会話・不正な ID）
 #   ② 隔離 GUI（`TAKO_ISOLATED=1`・窓は仮想ディスプレイ tako-vd）へ MCP の stdio ブリッジで `tako_remote_messages` を
 #      投げ、修正後と A/B の応答までの時間と応答のバイト一致（tail・境界・日英）を見る
@@ -110,7 +110,7 @@ fake_exec_warm "$TMP/bin/claude"
 # 合成の会話（中身はすべて架空の文。本番の会話は読まない）。
 #   $1 = 書き先・$2 = 本体の大きさ（MB。0 なら本体なし = 末尾の分岐だけ）・$3 = 印・$4 = 形
 #   形: plain = 本体の途中にもキュー・通知・統合を散らす / dense = 1 巡ごとに届かない送信待ちの印 /
-#       invalid = 本体の真ん中に UTF-8 でない行（全行の読みはそこで打ち切る）
+#       invalid = 本体の真ん中に UTF-8 でない行（#3050 から全行の読みも打ち切らない）
 GEN="$TMP/gen-transcript.pl"
 cat > "$GEN" <<'PL_EOF'
 use strict; use warnings; use utf8;
@@ -145,7 +145,7 @@ while (tell($t) < $target) {
     print $t qq({"type":"queue-operation","operation":"enqueue","timestamp":"$ts","content":"架空の送信待ち $i"}\n);
   }
   if ($shape eq 'invalid' && !$invalid_done && tell($t) > $target / 2) {
-    # 途中で切れた多バイト文字（書き込みの途中で落ちた形）。全行の読みはここで打ち切る
+    # 途中で切れた多バイト文字（書き込みの途中で落ちた形）。#3050 より前の全行の読みはここで打ち切っていた
     close $t;
     open my $raw, '>>:raw', $path or die "$path: $!";
     print $raw qq({"type":"user","message":{"content":"\xe3\x81"}}\n);
@@ -298,8 +298,13 @@ echo "== ① CLI の判定（${PROFILE}）=="
 check_eq "① 修正後の big-30 は末尾 30 件" 30 "$(jq -r '.messages | length' "$TMP/cli-new/out/big-30.txt" 2>/dev/null | head -1)"
 check_eq "① 無い会話は断る（終了コードが 0 でない）" 1 "$(grep -c '^exit=[1-9]' "$TMP/cli-new/out/missing.txt")"
 check_eq "① tail=0 は 1 件（normalize の下限）" 1 "$(jq -r '.messages | length' "$TMP/cli-new/out/big-0.txt" 2>/dev/null | head -1)"
-check_eq "① UTF-8 でない行の後ろは出さない（全行の読みの打ち切りと同じ）" 0 \
-  "$(grep -c '壊 キューの発話' "$TMP/cli-new/out/invalid-30.txt")"
+# #3050 から全行の読みも UTF-8 でない行で打ち切らない（壊れた行より後ろの末尾の分岐が出る）
+INVALID_TAIL=$(grep -c '壊 キューの発話' "$TMP/cli-new/out/invalid-30.txt")
+if [ "$INVALID_TAIL" -gt 0 ]; then
+  pass "① UTF-8 でない行の後ろも出す（#3050。${INVALID_TAIL} 行）"
+else
+  fail "① UTF-8 でない行の後ろが出ない（#3050 より前の打ち切り）"
+fi
 NEW_MS=$(median_of "$TMP/cli-new/read-ms.txt")
 LEGACY_MS=$(median_of "$TMP/cli-legacy/read-ms.txt")
 check_lt "① 修正後の応答までの時間（中央・ms）は A/B（${LEGACY_MS}ms）の半分より短い" $((LEGACY_MS / 2)) "$NEW_MS"
@@ -310,6 +315,9 @@ for base in $ROUNDS; do
   n_all=0
   for f in "$TMP/cli-new/out/"*.txt; do
     name=$(basename "$f")
+    # #3050 より前のバイナリは UTF-8 でない行で打ち切るので、その会話（invalid-*）だけは比べない
+    # （#3050 で意図して変えた応答。A/B `TAKO_3042_LEGACY=1` の全行の読みとは一致する）
+    case "$base:$name" in pre:invalid-*) continue ;; esac
     n_all=$((n_all + 1))
     if cmp -s "$f" "$TMP/cli-$base/out/$name"; then
       n_same=$((n_same + 1))

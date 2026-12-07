@@ -366,8 +366,8 @@ fn read_tail(path: &Path, max: u64) -> Option<String> {
         .map(|(_, rest)| rest.to_string())
         .unwrap_or_default();
     if cut.trim().is_empty() {
-        // 末尾 max バイトが 1 行に満たない = 巨大なステップ。全文を読む
-        return std::fs::read_to_string(path).ok();
+        // 末尾 max バイトが 1 行に満たない = 巨大なステップ。全文を読む（会話ログの読みの 1 実装。#3050）
+        return crate::transcript_lines::read_to_string(path).ok();
     }
     Some(cut)
 }
@@ -384,7 +384,8 @@ pub fn read_turn_state(conversation_id: &str) -> Option<TurnState> {
 pub fn last_agent_texts(conversation_id: &str, limit: usize) -> Result<Vec<String>, String> {
     let path = transcript_path(conversation_id)
         .ok_or_else(|| format!("agy の会話ログが見つからない: {conversation_id}"))?;
-    let text = std::fs::read_to_string(&path)
+    // 会話ログの読みは 1 実装（UTF-8 でないバイトがあっても読める。#3050）
+    let text = crate::transcript_lines::read_to_string(&path)
         .map_err(|e| format!("agy の会話ログを読めない {}: {e}", path.display()))?;
     let lines: Vec<&str> = text.lines().collect();
     Ok(parse_agent_texts(&lines, limit.max(1)))
@@ -701,5 +702,44 @@ mod tests {
         commands.insert(200u32, "-zsh".to_string());
         assert_eq!(find_agy_pid(100, &parents, &commands), Some(300));
         assert_eq!(find_agy_pid(700, &parents, &commands), None);
+    }
+
+    /// #3050: 会話ログに UTF-8 でない行があっても report の本文を読む（修正前の `read_to_string` は
+    /// ファイル全体を読めず `Err` を返していた。A/B `TAKO_3050_LEGACY=1` で同じ `Err` へ戻る）
+    #[test]
+    fn issue3050_utf8でない行がある会話ログもreportの本文を読む() {
+        if tako_core::run_alone!(issue3050_utf8でない行がある会話ログもreportの本文を読む)
+        {
+            return;
+        }
+        let scratch = tako_core::test_residue::ScratchDir::new("agy-3050");
+        let _home = crate::test_home::HomeGuard::set(scratch.path());
+        let cid = "30500000-0000-4000-8000-0000000000a9";
+        let dir = agy_home()
+            .expect("一時 HOME の下")
+            .join("brain")
+            .join(cid)
+            .join(".system_generated")
+            .join("logs");
+        assert!(dir.starts_with(scratch.path()), "{dir:?}");
+        std::fs::create_dir_all(&dir).unwrap();
+        let step = |i: i64, text: &str| {
+            serde_json::json!({"step_index": i, "source": "MODEL",
+                "type": "PLANNER_RESPONSE", "status": "DONE", "content": text})
+            .to_string()
+        };
+        let mut bytes = format!("{}\n", step(1, "架空の前の応答")).into_bytes();
+        bytes.extend_from_slice(b"{\"step_index\":2,\"content\":\"\xe3\x81\n\xff\n");
+        bytes.extend_from_slice(format!("{}\n", step(3, "架空の後の応答")).as_bytes());
+        std::fs::write(dir.join("transcript.jsonl"), bytes).unwrap();
+        let fixed = last_agent_texts(cid, 5);
+        std::env::set_var(crate::transcript_lines::LEGACY_ENV, "1");
+        let legacy = last_agent_texts(cid, 5);
+        std::env::remove_var(crate::transcript_lines::LEGACY_ENV);
+        assert_eq!(
+            fixed.unwrap(),
+            vec!["架空の前の応答".to_string(), "架空の後の応答".to_string()]
+        );
+        assert!(legacy.unwrap_err().contains("agy の会話ログを読めない"));
     }
 }

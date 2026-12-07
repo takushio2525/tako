@@ -155,6 +155,8 @@ mod test_home;
 #[cfg(test)]
 mod test_write_isolation;
 pub mod transcript;
+/// 会話ログの行の読み方の 1 実装（UTF-8 でない行も打ち切らない。#3050）
+pub mod transcript_lines;
 /// 会話ログの末尾だけを読む 1 実装（応答は全行の読みとバイト一致。#3042）
 pub mod transcript_tail;
 /// usage 分析（エピック #2192。S1 #2200 = 利用制限の観測とログインの鍵）
