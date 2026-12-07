@@ -485,7 +485,15 @@ fn issue3068_本文を止めた添付は408で理由を返し見当違いの断�
                 "修正前の読みは期限の誤りを本文の終わりにして「pane が要る」になる"
             );
         } else {
-            let secs = STALL.as_millis().div_ceil(1000) as u64;
+            // 断りに載る秒: unix は引き当てたソケットに当たっている期限（このテストの 600ms → 1 秒）。Windows は
+            // 接続を引き当てないので daemon の設定の値（本番は待ち受けへ当てた値と同じ起動時の設定。このテストは
+            // 待ち受けへ短い期限を直に渡すので設定の 30 秒と食い違う = CI の Windows で実測）
+            let stall = if cfg!(unix) {
+                STALL
+            } else {
+                crate::remote_http_recv::RecvConfig::current().stall
+            };
+            let secs = stall.as_millis().div_ceil(1000) as u64;
             assert_eq!(
                 (status, error),
                 (
