@@ -925,9 +925,16 @@ fn reason_index(r: &Reason) -> usize {
         Reason::RecoverCopyFailed(_) => 361,
         // #2365 の続き: CLI の `tako queue` の cancel / priority / start が調停役に届かない
         Reason::QueueArbiterOffline => 362,
+        // #2743: `tako_send_input` の attachments の写す先（ペインの作業ディレクトリ）が分からない
+        Reason::AttachCwdUnknown => 363,
+        // #2841: キーの案内で答えるダイアログで、案内の綴りを送れるキー名へ読めない選択肢
+        Reason::ChoiceKeyUnreadable(_) => 364,
+        // #3026: SSH 先のプレビューの保存の段（実行の前の保存の巡の上限・押し出しの最中に閉じられた）
+        Reason::SaveBeforeRunRounds { .. } => 365,
+        Reason::PreviewClosedDuringSave { .. } => 366,
     }
 }
-const REASON_VARIANTS: usize = 363;
+const REASON_VARIANTS: usize = 367;
 
 /// 全バリアントの見本（値は ASCII。英語側の検査で値の日本語を拾わないため）
 fn reason_samples() -> Vec<Reason> {
@@ -1586,6 +1593,14 @@ fn reason_samples() -> Vec<Reason> {
         Reason::RecoverWriteFailed("Permission denied (os error 13)".into()),
         Reason::RecoverCopyFailed("Permission denied (os error 13)".into()),
         Reason::QueueArbiterOffline,
+        Reason::AttachCwdUnknown,
+        Reason::ChoiceKeyUnreadable("stay in auto mode".into()),
+        Reason::SaveBeforeRunRounds { pane: 7, rounds: 8 },
+        Reason::PreviewClosedDuringSave {
+            pane: 7,
+            label: "host:/srv/a.txt".into(),
+            error: "timed out".into(),
+        },
     ]
 }
 
@@ -2027,6 +2042,15 @@ const REASON_OLD_JA: [&str; REASON_VARIANTS] = [
     "復元コピーに失敗: Permission denied (os error 13)",
     // #2365 の続き: CLI `main.rs` の `QUEUE_OFFLINE_NOTE`（cancel / priority / start の断りに使っていた）
     "順番待ちは無効（tako が起動していない）",
+    // #2743: 新しい理由（#2365 より前の文は無いので今の日本語）
+    "添付を写す先（ペインの作業ディレクトリ）が分からない",
+    // #2841: 新しい理由（#2365 より前の文は無いので今の日本語）
+    "選択肢「stay in auto mode」の確定キーを画面の案内から送れるキー名へ読めないため応答を中止した\
+     （キーは送っていません。手動で応答してください）",
+    // #3026: 新しい理由（#2365 より前の文は無いので今の日本語）
+    "実行前の保存の途中も編集が続いたので、8 回で保存を打ち切り実行しない（pane 7）。編集を止めてから走らせ直す",
+    "保存の途中でプレビュー（ペイン 7）が閉じられた。host:/srv/a.txt への書き戻しは失敗した\
+     （書きたかった内容は手元に退避した。`tako remote-folder push` で再試行できる）: timed out",
 ];
 
 /// [`REASON_OLD_JA`] の旧文。引き継ぎの材料が無い断りは、dispatch の固定文の後ろに tako-core の雛形
@@ -6959,17 +6983,56 @@ fn 置き場の口はデータディレクトリの断りを印で包む() {
     report_all(failures);
 }
 
-/// `settings::save(` の結果を同じ文の中で `e.to_string()`（= `io::Error` の日本語の表示）のまま
-/// 断りへ載せている行（1 始まり）。文の終わり（`;` で閉じる行）まで、最大 5 行を見る
+/// settings.json の書き出しの口（#3046 で読み変え書きは `mutate` / `try_mutate` へ寄せた）
+const SETTINGS_WRITE_CALLS: &[&str] = &[
+    "settings::save(",
+    "settings::mutate(",
+    "settings::try_mutate(",
+];
+
+/// 書き出しの口の結果を同じ文の中で `e.to_string()`（= `io::Error` の日本語の表示）のまま
+/// 断りへ載せている行（1 始まり）。呼び出しの括弧が閉じた所から文の終わり（`;` で閉じる行）までを見る
+/// （`mutate` の閉包の本文の `;` では止まらない。#3046）。最大 80 行
 fn settings_save_raw_wraps(src: &str) -> Vec<usize> {
     let lines: Vec<&str> = src.lines().collect();
     let mut out = Vec::new();
     for (i, l) in lines.iter().enumerate() {
-        if !l.contains("settings::save(") || l.trim_start().starts_with("//") {
+        if l.trim_start().starts_with("//") {
             continue;
         }
-        for (j, next) in lines.iter().enumerate().skip(i).take(5) {
-            if next.contains("e.to_string()") && !next.trim_start().starts_with("//") {
+        // 呼び出しの開き括弧の位置
+        let Some(open) = SETTINGS_WRITE_CALLS
+            .iter()
+            .filter_map(|call| l.find(call).map(|at| at + call.len() - 1))
+            .min()
+        else {
+            continue;
+        };
+        let mut depth = 0i32;
+        let mut closed = false;
+        for (j, next) in lines.iter().enumerate().skip(i).take(80) {
+            let text = if j == i { &next[open..] } else { next };
+            let mut tail = if closed { Some(text) } else { None };
+            if !closed {
+                for (k, c) in text.char_indices() {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                closed = true;
+                                tail = Some(&text[k..]);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let Some(tail) = tail else {
+                continue;
+            };
+            if tail.contains("e.to_string()") && !next.trim_start().starts_with("//") {
                 out.push(j + 1);
             }
             if next.trim_end().ends_with(';') {
@@ -7004,6 +7067,10 @@ fn settings_の書き出しの断りを素の文で包まない() {
 #[test]
 fn settings_の書き出しの走査は文の終わりで止まる() {
     let src = "fn a() {\n    let _ = crate::settings::save(&s);\n    x.map_err(|e| e.to_string());\n    crate::settings::save(&s)\n        .map_err(|e| DispatchError::Operation(e.to_string()))?;\n    // crate::settings::save(&s).map_err(|e| e.to_string())\n}\n";
+    assert_eq!(settings_save_raw_wraps(src), vec![5]);
+    // #3046: 閉包の本文に `;` がある `mutate` / `try_mutate` も、括弧が閉じた後の包みを名指す
+    // （閉包の中の `e.to_string()` = 別の断りは名指さない）
+    let src = "fn b() {\n    crate::settings::mutate(|s| {\n        s.x = f().map_err(|e| e.to_string());\n    })\n    .map_err(|e| DispatchError::Operation(e.to_string()))?;\n    crate::settings::try_mutate(|s| s.y = 2)\n        .map_err(|e| Reason::settings_save_failed(&e).operation())??;\n}\n";
     assert_eq!(settings_save_raw_wraps(src), vec![5]);
 }
 
@@ -7056,8 +7123,13 @@ const DISPATCH_REASON_SCOPES: &[&str] = &[
     // 変更履歴の差分・リモートフォルダ・config share・scrollback
     "fn preview_changelog_diff_prepare(",
     "fn preview_changelog_diff_land(",
-    "    fn need_host(",
-    "    fn need_path(",
+    // #2961: 入れ子の `need_host` / `need_path` を外へ出し、段に分けた関数へ断りを移した
+    "fn remote_folder_need_host(",
+    "fn remote_folder_need_path(",
+    "fn remote_folder_target_tab(",
+    "fn remote_folder_close_place(",
+    "fn remote_folder_push_reply(",
+    "fn remote_folder_inline(",
     "pub fn dispatch_config_share(",
     "fn scrollback_target_session(",
     // コマンドカード・Code Runner
@@ -7454,8 +7526,8 @@ fn dispatch_の個別の断りの値で分かれる腕の境界() {
 // (3) dispatch の対象の関数が日本語の口を呼んで断りに載せていないことを `file:line` で名指す
 
 use tako_control::orchestrator::{
-    CallerLaunch, ConfigError, ConfigFile, ProfileFallback, ProfileKind, Quarantine,
-    UnreadableCause, UnreadableProfile, WorkerAgent,
+    AccountKeep, CallerLaunch, ConfigError, ConfigFile, OneMClear, ProfileFallback, ProfileKind,
+    Quarantine, UnreadableCause, UnreadableProfile, WorkerAgent,
 };
 
 const ORCH_MOD_SRC: &str = include_str!("../src/orchestrator/mod.rs");
@@ -8601,11 +8673,8 @@ const PROFILE_REASON_USER_SCOPES: &[(&str, &str, &str)] = &[
         DISPATCH_SRC,
         "fn dispatch_orchestrator_adopt(",
     ),
-    (
-        DISPATCH_PATH,
-        DISPATCH_SRC,
-        "fn dispatch_orchestrator_self(",
-    ),
+    // #3017: self の応答の `warnings` は組む段 `SelfSeed::finish` が組む
+    (DISPATCH_PATH, DISPATCH_SRC, "impl SelfSeed {"),
     (
         DISPATCH_PATH,
         DISPATCH_SRC,
@@ -9088,9 +9157,12 @@ fn host_refusal_index(r: &HostRefusal) -> usize {
         HostRefusal::DefaultFormatOnSave => 81,
         HostRefusal::DefaultAutoClose => 82,
         HostRefusal::DefaultNoMod => 83,
+        HostRefusal::UrlScriptScheme(_) => 84,
+        HostRefusal::UrlSchemeUnsupported(_) => 85,
+        HostRefusal::UrlUnparsable(_) => 86,
     }
 }
-const HOST_REFUSAL_VARIANTS: usize = 84;
+const HOST_REFUSAL_VARIANTS: usize = 87;
 
 /// (断り, #2365 より前に GUI が組んでいた日本語の固定文)。中身で腕を分けるもの
 /// （`LinkIndexOutOfRange` の total・`WebViewNotFound` の案内）は両方を載せる
@@ -9289,6 +9361,25 @@ fn host_refusal_table() -> Vec<(HostRefusal, String)> {
         (
             H::UrlHasControlChar("https://a\u{1}b".into()),
             "URL に制御文字が含まれています（NSURL が解釈できない）: https://a\u{1}b".into(),
+        ),
+        // #2937（#2365 より後に足した断り = 旧文は無いので新しい日本語）
+        (
+            H::UrlScriptScheme("javascript".into()),
+            "javascript: の URL は Web ビューで開かない（ページの外から任意のスクリプトを走らせる形になる）。\
+             開いているページで JavaScript を走らせるなら tako web eval '<式>'"
+                .into(),
+        ),
+        (
+            H::UrlSchemeUnsupported("mailto".into()),
+            "mailto: の URL は Web ビューで開けない（開ける scheme は http / https / file / data / about）。\
+             Web ページなら https:// から書く"
+                .into(),
+        ),
+        (
+            H::UrlUnparsable("https://a:b".into()),
+            "URL を解釈できない（Web ビュー（NSURL）が受け付けない形）: https://a:b。\
+             ホスト名とポート番号の書き方を確かめる（例: http://localhost:3000）"
+                .into(),
         ),
         // #2365 の続き（GUI 側）: 旧 `webview::detached_parent_error` と `video_player` の文
         (
@@ -9695,8 +9786,9 @@ const RESUME_LAUNCH_SRC: &str = include_str!("../src/resume_launch.rs");
 const RESUME_LAUNCH_PATH: &str = "crates/tako-control/src/resume_launch.rs";
 const WORKER_MCP_SRC: &str = include_str!("../src/worker_mcp.rs");
 const WORKER_MCP_PATH: &str = "crates/tako-control/src/worker_mcp.rs";
-const FDA_SRC: &str = include_str!("../src/fda.rs");
-const FDA_PATH: &str = "crates/tako-control/src/fda.rs";
+// フルディスクアクセスの型の口 `open_settings_typed` は #2859 で境界 B15 へ移した（`fda.rs` は re-export）
+const FDA_SRC: &str = include_str!("../src/platform/fda.rs");
+const FDA_PATH: &str = "crates/tako-control/src/platform/fda.rs";
 const SLEEP_GUARD_SRC: &str = include_str!("../src/sleep_guard.rs");
 const SLEEP_GUARD_PATH: &str = "crates/tako-control/src/sleep_guard.rs";
 const SHELL_INTEGRATION_SRC: &str = include_str!("../src/shell_integration.rs");
@@ -11902,10 +11994,18 @@ fn setup_refusal_index(r: &SetupRefusal) -> usize {
         S::PathBlock(_) => 54,
         S::CliLink(_) => 55,
         S::UserPath(_) => 56,
+        S::AnswersUnreadable { .. } => 57,
+        S::AnswersEmpty(_) => 58,
+        S::DepElevationDeclined { .. } => 59,
+        S::DepSourceUnreachable { .. } => 60,
+        S::DepInstallerTooOld { .. } => 61,
+        S::DepWingetFailed { .. } => 62,
+        S::ClaudeMcpTimedOut { .. } => 63,
+        S::McpConfigContended { .. } => 64,
     }
 }
 
-const SETUP_REFUSAL_VARIANTS: usize = 57;
+const SETUP_REFUSAL_VARIANTS: usize = 65;
 
 /// tako-core の 3 型（bootstrap の path / undo-path の中身）の通し番号
 fn path_block_index(e: &PathBlockError) -> usize {
@@ -11936,10 +12036,11 @@ fn user_path_index(e: &UserPathError) -> usize {
         UserPathError::Spawn { .. } => 1,
         UserPathError::Failed { .. } => 2,
         UserPathError::BadOutput { .. } => 3,
+        UserPathError::VerificationProcess => 4,
     }
 }
 
-const USER_PATH_VARIANTS: usize = 4;
+const USER_PATH_VARIANTS: usize = 5;
 
 /// `AgentMcpError` の通し番号
 fn agent_mcp_index(e: &AgentMcpError) -> usize {
@@ -11950,10 +12051,13 @@ fn agent_mcp_index(e: &AgentMcpError) -> usize {
         AgentMcpError::CommandFailed { .. } => 3,
         AgentMcpError::NotReflected { .. } => 4,
         AgentMcpError::NotSupportedHere { .. } => 5,
+        AgentMcpError::TimedOut { .. } => 6,
+        AgentMcpError::ConfigWrite { .. } => 7,
+        AgentMcpError::ConfigContended { .. } => 8,
     }
 }
 
-const AGENT_MCP_VARIANTS: usize = 6;
+const AGENT_MCP_VARIANTS: usize = 9;
 
 /// `tako mod ui` に断られる answers（slash に許可リストの外のコマンド）の実物の `UiError`
 fn mod_ui_refusal() -> tako_core::claude_mod_ui::UiError {
@@ -12357,6 +12461,79 @@ fn setup_refusal_table() -> Vec<(SetupRefusal, String)> {
             "このプラットフォームにはプロセス外に永続する PATH がありません（profile 経路を使ってください）"
                 .into(),
         ),
+        // #2789 で足した断り（#2365 より前の文は無いので、足した時点の日本語を固定する）
+        (
+            S::AnswersUnreadable {
+                source: tako_control::setup::AnswersSource::File("/h/answers.json".into()),
+                reason: tako_core::text::TextDecodeError::Utf16WithoutBom { big_endian: false },
+            },
+            "setup answers（ファイル /h/answers.json）を読めません: BOM の無い UTF-16LE に見えます\
+             （NUL のバイトを含みます）。UTF-8 で保存し直してください（PowerShell なら `Out-File -Encoding utf8`）"
+                .into(),
+        ),
+        (
+            S::AnswersEmpty(tako_control::setup::AnswersSource::Stdin),
+            "setup answers（標準入力）が空です。JSON のオブジェクトを渡してください（既定のままなら `{}`）"
+                .into(),
+        ),
+        // #2433 で足した winget の断り（#2365 より前の文は無いので、足した時点の日本語を固定する）
+        (
+            S::DepElevationDeclined { bin: "git".into() },
+            "git の導入は管理者の確認（UAC）で取り消されました。\
+             入れるときは、もう一度実行して確認の画面で「はい」を選んでください"
+                .into(),
+        ),
+        (
+            S::DepSourceUnreachable {
+                command: "winget install --id Git.Git".into(),
+                code: "0x80072EFD".into(),
+                log: "  InternetOpenUrl() failed. \n".into(),
+            },
+            "winget install --id Git.Git が取得元に届きませんでした（exit 0x80072EFD）。\
+             ネットワークとプロキシの設定を確かめてから、もう一度実行してください\nInternetOpenUrl() failed."
+                .into(),
+        ),
+        (
+            S::DepInstallerTooOld {
+                command: "winget install --id Git.Git".into(),
+                log: String::new(),
+            },
+            "winget が tako の渡す引数を受け付けませんでした（版が古い可能性があります）。\
+             Microsoft Store の「アプリ インストーラー」を更新してから、もう一度実行してください: winget install --id Git.Git"
+                .into(),
+        ),
+        (
+            S::DepWingetFailed {
+                command: "winget install --id Git.Git".into(),
+                code: "0x8A150006".into(),
+                log: "Installer failed with exit code: 1".into(),
+            },
+            "winget install --id Git.Git が失敗しました（exit 0x8A150006）。上に出ているエラーを確認してください\n\
+             Installer failed with exit code: 1"
+                .into(),
+        ),
+        // #2967 で足した（#2365 より後なので「前の固定文」は今の日本語）
+        (
+            S::ClaudeMcpTimedOut {
+                step: "add".into(),
+                waited_secs: 15,
+            },
+            "claude mcp add が 15 秒で応答しなかったので打ち切りました（MCP の登録は確かめられませんでした）。\
+             次の一手: 同じコマンド（claude mcp add）を端末で手で実行して止まる理由（ログイン・ネットワーク・設定ファイルの錠）を\
+             確かめてから、tako setup-mcp をやり直してください"
+                .into(),
+        ),
+        // #3061 で足した（#2365 より後なので「前の固定文」は今の日本語）
+        (
+            S::McpConfigContended {
+                path: "/h/.claude.json".into(),
+                attempts: 5,
+            },
+            "/h/.claude.json を書き換えようとするたびに claude 自身が書き換えていたので、5 回で諦めました\
+             （claude の書き込みを消さないため、何も書いていません）。\
+             次の一手: 動いている claude が落ち着いてから tako setup-mcp をやり直してください"
+                .into(),
+        ),
     ]
 }
 
@@ -12485,6 +12662,13 @@ fn user_path_table() -> Vec<(UserPathError, String)> {
                 "TAKO_KIND=ExpandString"
             ),
         ),
+        // #2959 で足した断り（#2365 より後に生まれたので、旧い固定文は今の日本語の文そのもの）
+        (
+            UserPathError::VerificationProcess,
+            "検証用の起動（TAKO_ISOLATED・セルフテスト・テスト）なので、利用者全体のレジストリの\
+             ユーザー環境変数 Path へは書きません（#2959）"
+                .into(),
+        ),
     ]
 }
 
@@ -12538,6 +12722,41 @@ fn agent_mcp_table() -> Vec<(AgentMcpError, String)> {
                 agent: WorkerAgent::Claude,
             },
             "claude の MCP 登録はこの経路では扱いません（claude は dispatch::setup_mcp が担当）".into(),
+        ),
+        // #2967 で足した（#2365 より後なので「前の固定文」は今の日本語）
+        (
+            A::TimedOut {
+                agent: codex,
+                step: "mcp list".into(),
+                waited_secs: 15,
+            },
+            "codex mcp list が 15 秒で応答しなかったので打ち切りました（MCP の登録は確かめられませんでした）。\
+             次の一手: 同じコマンド（codex mcp list）を端末で手で実行して止まる理由（ログイン・ネットワーク・設定ファイルの錠）を\
+             確かめてから、tako setup-mcp --agent codex をやり直してください"
+                .into(),
+        ),
+        // #3061 で足した（#2365 より後なので「前の固定文」は今の日本語）
+        (
+            A::ConfigWrite {
+                agent: codex,
+                path: "/h/.codex/config.toml".into(),
+                error: "No space left on device (os error 28)".into(),
+            },
+            "codex の設定ファイル /h/.codex/config.toml を更新できませんでした（No space left on device (os error 28)）。\
+             元の設定はそのまま残っています。\
+             次の一手: 置き場の権限とディスクの空きを確かめてから tako setup-mcp --agent codex をやり直してください"
+                .into(),
+        ),
+        (
+            A::ConfigContended {
+                agent: codex,
+                path: "/h/.codex/config.toml".into(),
+                attempts: 5,
+            },
+            "codex の設定ファイル /h/.codex/config.toml を書き換えようとするたびに codex 自身が書き換えていたので、\
+             5 回で諦めました（codex の書き込みを消さないため、何も書いていません）。\
+             次の一手: 動いている codex が落ち着いてから tako setup-mcp --agent codex をやり直してください"
+                .into(),
         ),
     ]
 }
@@ -12851,6 +13070,17 @@ const SETUP_REFUSAL_SCOPES: &[(&str, &str, Span)] = &[
         DISPATCH_SRC,
         Span::Item("fn setup_mcp_direct("),
     ),
+    // #3061: 直書きの本体と旧 settings.json の掃除は `_with` / `_at` へ移った
+    (
+        DISPATCH_PATH,
+        DISPATCH_SRC,
+        Span::Item("fn setup_mcp_direct_with("),
+    ),
+    (
+        DISPATCH_PATH,
+        DISPATCH_SRC,
+        Span::Item("fn clean_legacy_settings_json_at("),
+    ),
     (
         DISPATCH_PATH,
         DISPATCH_SRC,
@@ -13132,7 +13362,11 @@ fn setup_dispatch_lines() -> Vec<(usize, &'static str)> {
     let mut out = Vec::new();
     let mut inside = false;
     for (line, code) in all.iter().copied() {
-        if code.contains("Request::SetupMcp {") || code.contains("Request::SetupChanges =>") {
+        // 始まりは `dispatch_inner` の同期の腕の字面（#2961 で `prepare_offload` にも `Request::SetupMcp {`
+        // の腕ができたので、ガードの無い形だけを印にする）
+        if code.contains("Request::SetupMcp { scope, pane, agent } =>")
+            || code.contains("Request::SetupChanges =>")
+        {
             inside = true;
         }
         // 次の分岐の頭で止める（頭の行は範囲に入れない）
@@ -13143,10 +13377,19 @@ fn setup_dispatch_lines() -> Vec<(usize, &'static str)> {
             out.push((line, code));
         }
     }
+    // 分岐の外へ出した応答の 1 実装（同期の腕と background のジョブが通る）も範囲に入れる
+    // （#2433 の `setup_deps_reply`・#2956 の `setup_bootstrap_reply` / `setup_models_reply`・
+    // #2961 の `setup_mcp_prepare` / `setup_mcp_reply` / `setup_run_reply`）
     for head in [
         "pub fn setup_mcp_typed(",
         "pub fn setup_mcp_agents(",
         "fn run_setup_cli_within(",
+        "fn setup_deps_reply(",
+        "fn setup_bootstrap_reply(",
+        "fn setup_models_reply(",
+        "fn setup_mcp_prepare(",
+        "fn setup_mcp_reply(",
+        "fn setup_run_reply(",
     ] {
         out.extend(front_scope_lines(DISPATCH_SRC, Some(head)).unwrap_or_default());
     }
@@ -13181,6 +13424,15 @@ fn setup系の番犬の境界() {
     assert!(
         has("fn run_setup_cli_within("),
         "子の tako setup は範囲の中"
+    );
+    // #2961: 分岐の外へ出した応答の 1 実装も範囲の中（`prepare_offload` の腕から範囲を始めない）
+    assert!(
+        has("SetupRefusal::AnswersMalformed("),
+        "tako setup の答えの検査（`setup_run_reply`）は範囲の中"
+    );
+    assert!(
+        !has("if !sync_arm_offload_legacy()"),
+        "`prepare_offload` の腕は範囲の外（そこの setup-mcp の腕から範囲が始まっていない）"
     );
     assert!(!has("Request::VideoPlayback {"), "動画の分岐は範囲の外");
     assert!(
@@ -14186,10 +14438,12 @@ fn remote_refusal_index(r: &RemoteRefusal) -> usize {
         RemoteRefusal::StopTimeoutTryForce { .. } => 140,
         RemoteRefusal::StopStillRunning { .. } => 141,
         RemoteRefusal::StopTerminateFailed(_) => 142,
-        RemoteRefusal::DaemonServeRefused(_) => 143,
+        RemoteRefusal::DaemonNoScreenCapture { .. } => 143,
+        RemoteRefusal::UploadNamesExhausted => 144,
+        RemoteRefusal::DaemonServeRefused(_) => 145,
     }
 }
-const REMOTE_REFUSAL_VARIANTS: usize = 144;
+const REMOTE_REFUSAL_VARIANTS: usize = 146;
 
 /// `ShutdownReject` の通し番号（網羅 match = 足すとここがコンパイルで落ちる）
 fn shutdown_reject_index(r: &ShutdownReject) -> usize {
@@ -14560,6 +14814,17 @@ fn remote_refusal_table() -> Vec<(RemoteRefusal, String)> {
             "デーモンからの起動情報を受信できなかった（30 秒タイムアウト）".into(),
         ),
         (
+            // #2771 で足した断り（#2365 より前の固定文は無いので、足したときの日本語を固定する）
+            RemoteRefusal::DaemonNoScreenCapture {
+                container: "psmux",
+                label: "none",
+            },
+            "リモートサーバーはペインの画面を tako の外から読むので、画面を読める器（psmux）が要ります\
+             （いまの永続バックエンド: none）。入っていなければ `tako setup deps install` で入れてから、\
+             もう一度 `tako remote start` を実行してください"
+                .into(),
+        ),
+        (
             RemoteRefusal::StopNoPidFile,
             "リモートサーバーが起動していない（PID ファイルが無い）".into(),
         ),
@@ -14862,6 +15127,10 @@ fn remote_refusal_table() -> Vec<(RemoteRefusal, String)> {
         (
             RemoteRefusal::UploadTraversal,
             "パス traversal が検出されました".into(),
+        ),
+        (
+            RemoteRefusal::UploadNamesExhausted,
+            "置き場に同じ名前のファイルが多すぎます（名前を変えて送ってください）".into(),
         ),
         (
             RemoteRefusal::TmuxSpawn("No such file or directory (os error 2)".into()),
@@ -15315,6 +15584,9 @@ const REMOTE_HTTP_SCOPES: &[(&str, &str, &str)] = &[
     (REMOTE_PATH, REMOTE_SRC, "fn handle_tab_master("),
     (REMOTE_PATH, REMOTE_SRC, "fn app_dispatch("),
     (REMOTE_PATH, REMOTE_SRC, "fn handle_upload("),
+    (REMOTE_PATH, REMOTE_SRC, "fn store_upload("),
+    (REMOTE_PATH, REMOTE_SRC, "fn upload_refusal("),
+    (REMOTE_PATH, REMOTE_SRC, "fn store_upload_legacy("),
     (REMOTE_PATH, REMOTE_SRC, "fn parse_multipart("),
     (REMOTE_PATH, REMOTE_SRC, "fn handle_ws_v2("),
     (REMOTE_AUTH_PATH, REMOTE_AUTH_SRC, "pub fn identify("),
@@ -15983,11 +16255,15 @@ fn 使用量と対応表と移行とremote系の型の口に日本語の固定�
 #[test]
 fn dispatchとcliのremote系の口は日本語の口を呼ばない() {
     let mut failures = Vec::new();
+    // #2961: RemoteSetup / RemoteScrollback の腕の本体は、同期の腕と background の腕が通る 1 実装
+    // （`remote_setup_reply` / `remote_scrollback_reply`）へ移った。#3032 で RemoteMessages も同じく
+    // `remote_messages_reply` へ移った。腕の値ではなくその関数を見る
     for head in [
-        "        Request::RemoteMessages { session_id, tail } =>",
-        "        Request::RemoteSetup { action, answers } =>",
+        "fn remote_messages_reply(",
+        "fn remote_setup_reply(",
+        "fn remote_scrollback_reply(",
     ] {
-        let Some(lines) = run_value_lines(DISPATCH_SRC, head) else {
+        let Some(lines) = front_scope_lines(DISPATCH_SRC, Some(head)) else {
             failures.push(format!(
                 "{DISPATCH_PATH}: 走査の範囲 `{}` が見つからない（改名で番犬が空振りする）",
                 head.trim()
@@ -18660,9 +18936,25 @@ fn reply_note_index(n: &ReplyNote) -> usize {
         ReplyNote::RemoteStopped => 333,
         ReplyNote::RemoteAutostartFailed { .. } => 334,
         ReplyNote::RemoteAutostartNextStep => 335,
+        // #2841: watch のキーの案内で答えるダイアログの注記と、auto mode の確認の案内
+        ReplyNote::WatchNoteKeyDialog => 336,
+        ReplyNote::WatchNoteKeyHintOffscreen => 337,
+        ReplyNote::DialogAutoModeUnchecked => 338,
+        // #2891: 既定の worker の起動に使われない worker_model / worker_effort
+        ReplyNote::WorkerSettingUnused { .. } => 339,
+        // #2904: 蓋閉じ継続の上書きの持ち主
+        ReplyNote::SleepGuardLidHolder(_) => 340,
+        // #2907: worker ポリシーの行を spawn の値から組む（上の段が決める / 解決できない）
+        ReplyNote::WorkerPolicyResolved { .. } => 341,
+        ReplyNote::WorkerPolicyUnresolved { .. } => 342,
+        // #2912: claude の起動の行で渡す tako の MCP の設定ファイルを書けない / 置き場が無い
+        ReplyNote::McpLaunchUnwritable(_) => 343,
+        ReplyNote::McpLaunchNoDataDir => 344,
+        // #3026: SSH 先のプレビューの押し出しの最中にペインが閉じられた（書き戻しは済んだ）
+        ReplyNote::PreviewClosedDuringSave { .. } => 345,
     }
 }
-const REPLY_NOTE_VARIANTS: usize = 336;
+const REPLY_NOTE_VARIANTS: usize = 346;
 
 /// 見本の Remote Control の理由・次の一手（中身は `claude_remote` の日英の `Note`）
 const RC_REASON: tako_core::platform::support::Note =
@@ -18958,13 +19250,90 @@ fn reply_note_table() -> Vec<(ReplyNote, String)> {
              tako MCP なしで起動します。tako setup-mcp で修復してください。"
                 .into(),
         ),
+        // #2918: 解除の案内はモデルを決めた段から組む（旧文は `<プロファイル名> --clear-model` 固定）。
+        // 値はどの方言でも引用の要らない語にする（Windows の CI でも同じ文になる）
         (
             ReplyNote::OneMModelWarning {
                 source: "master".into(),
                 model: "claude-opus-4-6[1m]".into(),
+                clear: Box::new(OneMClear::Model {
+                    profile: "p1".into(),
+                    kind: ProfileKind::Master,
+                }),
             },
             "[警告] master のモデル 'claude-opus-4-6[1m]' は 1M コンテキスト版のため、Pro プランでは起動できない可能性があります（Max / API プラン向け）。\n  \
-             起動に失敗する場合は `tako orchestrator profiles set <プロファイル名> --clear-model` で解除してください"
+             起動に失敗する場合は `tako orchestrator profiles set p1 --clear-model` で解除してください"
+                .into(),
+        ),
+        (
+            ReplyNote::OneMModelWarning {
+                source: "solo".into(),
+                model: "claude-opus-4-6[1m]".into(),
+                clear: Box::new(OneMClear::Model {
+                    profile: "p1".into(),
+                    kind: ProfileKind::Solo,
+                }),
+            },
+            "[警告] solo のモデル 'claude-opus-4-6[1m]' は 1M コンテキスト版のため、Pro プランでは起動できない可能性があります（Max / API プラン向け）。\n  \
+             起動に失敗する場合は `tako orchestrator profiles set p1 --solo --clear-model` で解除してください"
+                .into(),
+        ),
+        (
+            ReplyNote::OneMModelWarning {
+                source: "worker".into(),
+                model: "claude-w[1m]".into(),
+                clear: Box::new(OneMClear::WorkerModel {
+                    profile: "p1".into(),
+                }),
+            },
+            "[警告] worker のモデル 'claude-w[1m]' は 1M コンテキスト版のため、Pro プランでは起動できない可能性があります（Max / API プラン向け）。\n  \
+             起動に失敗する場合は `tako orchestrator profiles set p1 --clear-worker-model` で解除してください"
+                .into(),
+        ),
+        (
+            ReplyNote::OneMModelWarning {
+                source: "worker".into(),
+                model: "claude-w[1m]".into(),
+                clear: Box::new(OneMClear::AgentModel {
+                    profile: "p1".into(),
+                    agent: WorkerAgent::Claude,
+                }),
+            },
+            "[警告] worker のモデル 'claude-w[1m]' は 1M コンテキスト版のため、Pro プランでは起動できない可能性があります（Max / API プラン向け）。\n  \
+             起動に失敗する場合は `tako orchestrator profiles set p1 --agent claude --clear-agent-model` で解除してください"
+                .into(),
+        ),
+        (
+            ReplyNote::OneMModelWarning {
+                source: "worker".into(),
+                model: "claude-w[1m]".into(),
+                clear: Box::new(OneMClear::AccountModel {
+                    account: "acct".into(),
+                    keep: Some(AccountKeep {
+                        config_dir: None,
+                        inherit: true,
+                        description: None,
+                        default_effort: Some("low".into()),
+                    }),
+                }),
+            },
+            "[警告] worker のモデル 'claude-w[1m]' は 1M コンテキスト版のため、Pro プランでは起動できない可能性があります（Max / API プラン向け）。\n  \
+             このモデルはアカウント 'acct' の default_model から来ています。起動に失敗する場合は \
+             `tako orchestrator accounts add acct --inherit --default-effort low` で default_model を外してください（このアカウントを使う他のプロファイルにも効きます）"
+                .into(),
+        ),
+        (
+            ReplyNote::OneMModelWarning {
+                source: "worker".into(),
+                model: "claude-w[1m]".into(),
+                clear: Box::new(OneMClear::AccountModel {
+                    account: "acct".into(),
+                    keep: None,
+                }),
+            },
+            "[警告] worker のモデル 'claude-w[1m]' は 1M コンテキスト版のため、Pro プランでは起動できない可能性があります（Max / API プラン向け）。\n  \
+             このモデルはアカウント 'acct' の default_model から来ています。起動に失敗する場合は \
+             アカウントの default_model を外してください（今の設定は `tako orchestrator accounts show acct`）"
                 .into(),
         ),
         (
@@ -19603,6 +19972,26 @@ fn reply_note_table() -> Vec<(ReplyNote, String)> {
             ReplyNote::SleepGuardDisplayOff,
             "ディスプレイ: 消灯済み（蓋閉じ中）".into(),
         ),
+        // #2904 で足した行（#2365 より前の固定文は無い = 今の日本語を固定する）
+        (
+            ReplyNote::SleepGuardLidHolder(tako_control::platform::lid::LidHolder::Mine),
+            "蓋閉じ継続の上書きの持ち主: この tako（設定 off・エージェントの一段落・終了で戻す）".into(),
+        ),
+        (
+            ReplyNote::SleepGuardLidHolder(tako_control::platform::lid::LidHolder::OtherTako),
+            "蓋閉じ継続の上書きの持ち主: 同じデータディレクトリの別の tako（この tako は戻さない）"
+                .into(),
+        ),
+        (
+            ReplyNote::SleepGuardLidHolder(tako_control::platform::lid::LidHolder::Stale),
+            "蓋閉じ継続の上書きの持ち主: もう居ない tako（異常終了の残り。隔離でなく他の tako が居なければ戻す）"
+                .into(),
+        ),
+        (
+            ReplyNote::SleepGuardLidHolder(tako_control::platform::lid::LidHolder::NoRecord),
+            "蓋閉じ継続の上書きの持ち主: 記録なし（tako 以外か別のデータディレクトリの tako。この tako は戻さない）"
+                .into(),
+        ),
         (
             ReplyNote::SleepGuardSettingsChanged {
                 mode: "on".into(),
@@ -19862,6 +20251,7 @@ fn reply_note_table() -> Vec<(ReplyNote, String)> {
                 max_jobs: "3".into(),
                 reserve_gb: "3.6".into(),
                 swap_guard_gb: "4".into(),
+                swap_growth: None,
                 max_wait_min: "120".into(),
                 jobserver: "on".into(),
                 configured: None,
@@ -19871,9 +20261,24 @@ fn reply_note_table() -> Vec<(ReplyNote, String)> {
         ),
         (
             ReplyNote::QueueLimits(Box::new(tako_control::reply_note::QueueLimitsFields {
+                max_jobs: "3".into(),
+                reserve_gb: "3.6".into(),
+                swap_guard_gb: "2".into(),
+                swap_growth: Some(("256".into(), "120".into())),
+                max_wait_min: "30".into(),
+                jobserver: "on".into(),
+                configured: None,
+            })),
+            "同時 3 件・予約 3.6 GB・swap の警戒線 2 GB（直近 120 秒で 256 MB 以上増えたら待つ）・\
+             待ちの上限 30 分・cargo の札 on（すべて機に合わせた既定）"
+                .into(),
+        ),
+        (
+            ReplyNote::QueueLimits(Box::new(tako_control::reply_note::QueueLimitsFields {
                 max_jobs: "2".into(),
                 reserve_gb: "3.6".into(),
                 swap_guard_gb: "4".into(),
+                swap_growth: None,
                 max_wait_min: "120".into(),
                 jobserver: "-".into(),
                 configured: Some("max_jobs=2".into()),
@@ -20160,6 +20565,7 @@ fn reply_note_table() -> Vec<(ReplyNote, String)> {
                 compressed: "2.0 GB".into(),
                 available: "15.9 GB".into(),
                 swap: Some(("1.0 GB".into(), "2.0 GB".into())),
+                swap_growth: None,
                 pressure: Some("normal".into()),
             })),
             "メモリ 20.1 GB / 36.0 GB（app 10.0 GB・wired 3.0 GB・圧縮 2.0 GB・空き 15.9 GB）  \
@@ -20174,7 +20580,24 @@ fn reply_note_table() -> Vec<(ReplyNote, String)> {
                 wired: "3.0 GB".into(),
                 compressed: "2.0 GB".into(),
                 available: "15.9 GB".into(),
+                swap: Some(("9.8 GB".into(), "11.0 GB".into())),
+                swap_growth: Some(("0".into(), "118".into())),
+                pressure: Some("normal".into()),
+            })),
+            "メモリ 20.1 GB / 36.0 GB（app 10.0 GB・wired 3.0 GB・圧縮 2.0 GB・空き 15.9 GB）  \
+             swap 9.8 GB / 11.0 GB（直近 118 秒で +0 MB）  メモリ圧 normal"
+                .into(),
+        ),
+        (
+            ReplyNote::QueueMemoryLine(Box::new(tako_control::reply_note::QueueMemoryLineFields {
+                used: "20.1 GB".into(),
+                total: "36.0 GB".into(),
+                app: "10.0 GB".into(),
+                wired: "3.0 GB".into(),
+                compressed: "2.0 GB".into(),
+                available: "15.9 GB".into(),
                 swap: None,
+                swap_growth: None,
                 pressure: None,
             })),
             "メモリ 20.1 GB / 36.0 GB（app 10.0 GB・wired 3.0 GB・圧縮 2.0 GB・空き 15.9 GB）".into(),
@@ -21037,6 +21460,102 @@ fn reply_note_table() -> Vec<(ReplyNote, String)> {
             ReplyNote::RemoteAutostartNextStep,
             "次の一手: `tako remote start` で手動起動できます".into(),
         ),
+        // #2841: 新しい注記（#2365 より前の文は無いので今の日本語）
+        (
+            ReplyNote::WatchNoteKeyDialog,
+            "番号もカーソルも無くキーの案内で答えるダイアログ（tako が選んだ選択肢のキーを 1 つ送る）"
+                .into(),
+        ),
+        (
+            ReplyNote::WatchNoteKeyHintOffscreen,
+            "ダイアログがペインより高くキーの案内が画面外（選択肢は実測の既定の並び。番号で応答する）"
+                .into(),
+        ),
+        (
+            ReplyNote::DialogAutoModeUnchecked,
+            "worker の claude は auto mode だが、その安全確認（サーバー側）がこのセッションでは使えない\
+             （原因は title。ANTHROPIC_BASE_URL のゲートウェイ経由・実験的 beta の無効化・組織の方針など）。\
+             「stay in auto mode」（Enter）= auto mode のまま進める。以後は確認が要る操作ごとに承認\
+             ダイアログ（WORKER_PERMISSION。既定は No）が出るので 1 件ずつ respond する。\
+             「leave for accept edits mode and stop」（shift+Tab）= accept edits mode へ移ってこの\
+             ターンを止める（安全確認なしで編集や作業フォルダ内の rm / mv が通る。許可モードが変わるので\
+             利用者に確かめる）。「cancel」（Esc）= このターンを止める（auto mode のまま。次に確認が要る\
+             操作でまた同じ確認が出る）。worker を止めずに進めるなら stay in auto mode"
+                .into(),
+        ),
+        // #2891: 新しい注記（#2365 より前の文は無いので今の日本語。見本は Issue の再現 1 = setup の既定 +
+        // `--worker-effort medium`）
+        (
+            ReplyNote::WorkerSettingUnused {
+                profile: "default".into(),
+                setting: tako_control::orchestrator::UnusedWorkerSetting {
+                    field: tako_control::orchestrator::WorkerLaunchField::Effort,
+                    value: "medium".into(),
+                    reason: tako_control::orchestrator::UnusedWorkerReason::Policy,
+                    policy: tako_control::orchestrator::WorkerModelPolicy::Inherit,
+                    agent: tako_control::orchestrator::WorkerAgent::Claude,
+                    effective: Some("high".into()),
+                    source: tako_control::orchestrator::LaunchValueSource::AgentConfig,
+                    account: None,
+                },
+            },
+            "worker_effort（medium）は worker_model_policy が inherit のあいだ使われません（使うのは fixed のときだけ）。\
+             既定の worker（claude）の effort は high（worker_agents.claude.effort）です。\n  \
+             変えるなら `tako orchestrator profiles set default --agent claude --agent-effort medium`"
+                .into(),
+        ),
+        // #2907: 新しい注記（#2365 より前の文は無いので今の日本語。見本は Issue の再現 = setup の既定 +
+        // `--agent claude --agent-effort medium` と、未登録のアカウント）
+        (
+            ReplyNote::WorkerPolicyResolved {
+                policy: tako_control::orchestrator::WorkerModelPolicy::Inherit,
+                worker: Box::new(tako_control::orchestrator::DefaultWorkerLaunch {
+                    agent: tako_control::orchestrator::WorkerAgent::Claude,
+                    model: "(claude CLI default)".into(),
+                    model_value: None,
+                    effort: "medium".into(),
+                    model_origin: None,
+                    effort_origin: Some(tako_control::orchestrator::WorkerValueOrigin::AgentConfig(
+                        tako_control::orchestrator::WorkerAgent::Claude,
+                    )),
+                }),
+            },
+            "worker モデルポリシー: inherit（worker の既定: (claude CLI default) / medium。effort は worker_agents.claude）"
+                .into(),
+        ),
+        (
+            ReplyNote::WorkerPolicyUnresolved {
+                policy: tako_control::orchestrator::WorkerModelPolicy::Fixed,
+                why: tako_control::orchestrator::ConfigError::AccountNotFound("acct".into()),
+            },
+            "worker モデルポリシー: fixed（worker の既定を決められない: アカウント 'acct' が accounts.yaml に見つからない）"
+                .into(),
+        ),
+        // #2912: 新しい注記（#2365 より前の文は無いので今の日本語）
+        (
+            ReplyNote::McpLaunchUnwritable(SessionRefusal::McpSettingsDir {
+                dir: "/tmp/d".into(),
+                error: "Permission denied (os error 13)".into(),
+            }),
+            "tako の MCP を起動の行で渡す設定ファイルを書けなかったので、今回は claude の設定 dir の\
+             登録に頼って起動する（登録が無ければ tako のツールが出ない）: \
+             /tmp/d を作れない: Permission denied (os error 13)"
+                .into(),
+        ),
+        (
+            ReplyNote::McpLaunchNoDataDir,
+            "tako の MCP を起動の行で渡す設定ファイルの置き場が無いので、今回は claude の設定 dir の\
+             登録に頼って起動する（登録が無ければ tako のツールが出ない）: データディレクトリを特定できない"
+                .into(),
+        ),
+        // #3026: 新しい注記（#2365 より前の文は無いので今の日本語）
+        (
+            ReplyNote::PreviewClosedDuringSave {
+                pane: 7,
+                label: "host:/srv/a.txt".into(),
+            },
+            "保存の途中でプレビュー（ペイン 7）が閉じられた。host:/srv/a.txt への書き戻しは済んでいる".into(),
+        ),
     ]
 }
 
@@ -21227,6 +21746,17 @@ const NOTE_ITEM_SCOPES: &[(&str, &str, &str)] = &[
     // #2365 の続き: 他モジュールが組む注記（プロファイルの参照・採用の判断・ctx の窓・会話の再開・worker の MCP）
     (ORCH_MOD_PATH, ORCH_MOD_SRC, "pub fn profile_warnings("),
     (ORCH_MOD_PATH, ORCH_MOD_SRC, "pub fn one_m_model_note("),
+    (
+        ORCH_MOD_PATH,
+        ORCH_MOD_SRC,
+        "pub fn worker_one_m_model_note(",
+    ),
+    // #2925: プロファイル本人の `[1m]`（profiles show と master / solo の起動の警告が共有）
+    (
+        ORCH_MOD_PATH,
+        ORCH_MOD_SRC,
+        "pub fn profile_one_m_model_note(",
+    ),
     (ORCH_MOD_PATH, ORCH_MOD_SRC, "pub fn decide_adopt("),
     (CLAUDE_CTX_PATH, CLAUDE_CTX_SRC, "pub fn window_warning("),
     (
@@ -21460,7 +21990,7 @@ fn 注記を移したdispatchの関数に日本語の固定文が無く旧文も
 
 /// 型で返す注記を応答の文にする口（path, ソース, 頭）。ここで `text_in(Lang::Ja)` に固定すると
 /// 表示言語を無視して日本語の文が応答へ載る（persist.log / stderr の行は日本語のままでよいので外す）。
-/// `self` と引き継ぎ（`dispatch_orchestrator_self` / `dispatch_orchestrator_handoff`）は
+/// `self` と引き継ぎ（`SelfSeed::finish` / `dispatch_orchestrator_handoff`）は
 /// `PROFILE_REASON_USER_SCOPES` が同じ走査で見る
 const NOTE_LANG_FIXED_SCOPES: &[(&str, &str, &str)] = &[
     (
@@ -22240,6 +22770,11 @@ fn queueの理由の種類はどれも英語の文を持つ() {
         WaitReason::PressureCritical,
         WaitReason::PressureWarn,
         WaitReason::Swap { used_mb: 4096 },
+        WaitReason::SwapGrowth {
+            used_mb: 10240,
+            grew_mb: 3072,
+            span_s: 40,
+        },
         WaitReason::MaxJobs {
             running: 3,
             unmanaged: 1,
@@ -22263,6 +22798,7 @@ fn queueの理由の種類はどれも英語の文を持つ() {
             | WaitReason::PressureCritical
             | WaitReason::PressureWarn
             | WaitReason::Swap { .. }
+            | WaitReason::SwapGrowth { .. }
             | WaitReason::MaxJobs { .. }
             | WaitReason::Memory { .. }
             | WaitReason::Ahead
@@ -22989,9 +23525,12 @@ fn health_text_index(t: &HealthText) -> usize {
         H::AliveUnreachableNext { .. } => 144,
         H::SetupCheckTitle => 145,
         H::NoteSeparator => 146,
+        // #2912: アカウントごとの設定 dir の tako の MCP
+        H::McpAccount { .. } => 147,
+        H::McpAccountRegisterHint { .. } => 148,
     }
 }
-const HEALTH_TEXT_VARIANTS: usize = 147;
+const HEALTH_TEXT_VARIANTS: usize = 149;
 
 /// 見本と #2365 より前の固定文（diagnostics / dispatch / CLI `main.rs` / setup.rs が書いていた文を見本の値で展開）。
 /// 値は英語の検査が日本語の混入を値のせいにしないよう ASCII だけで書く。中身で腕を分けるバリアントは両方を並べる。
@@ -23176,6 +23715,17 @@ fn health_text_table() -> Vec<(HealthText, String)> {
         (H::AliveUnreachableNext { windows: false, secs: 2 }, s("tako は受け口を 2 秒ごとに確かめて張り直す。少し待って tako check-health をもう一度。戻らなければ tako を再起動する（#2002）")),
         (H::SetupCheckTitle, s("tako セットアップ 環境チェック")),
         (H::NoteSeparator, s("・")),
+        // #2912: 新しい文（#2365 より前の文は無いので今の日本語）。起動の行で渡す / 渡さない × 登録の 4 状態
+        (H::McpAccount { account: s("univ"), launch: true, state: tako_control::agent_mcp::AccountMcpState::Registered }, s("Claude MCP（アカウント univ）: tako が起こす claude には起動の行で渡す（この設定 dir の登録もある）")),
+        (H::McpAccount { account: s("univ"), launch: true, state: tako_control::agent_mcp::AccountMcpState::Missing }, s("Claude MCP（アカウント univ）: tako が起こす claude には起動の行で渡す（この設定 dir に登録は無いので、手で開いた claude には tako のツールが出ない）")),
+        (H::McpAccount { account: s("univ"), launch: true, state: tako_control::agent_mcp::AccountMcpState::PathGone }, s("Claude MCP（アカウント univ）: tako が起こす claude には起動の行で渡すが、この設定 dir の登録はパスが消えている（手で開いた claude の tako が起きない）")),
+        (H::McpAccount { account: s("univ"), launch: true, state: tako_control::agent_mcp::AccountMcpState::Unreadable }, s("Claude MCP（アカウント univ）: tako が起こす claude には起動の行で渡す（この設定 dir の .claude.json は読めない）")),
+        (H::McpAccount { account: s("univ"), launch: false, state: tako_control::agent_mcp::AccountMcpState::Registered }, s("Claude MCP（アカウント univ）: この設定 dir に tako が登録済み")),
+        (H::McpAccount { account: s("univ"), launch: false, state: tako_control::agent_mcp::AccountMcpState::Missing }, s("Claude MCP（アカウント univ）: この設定 dir に tako が未登録 = このアカウントで起こした claude から tako のツールが見えない")),
+        (H::McpAccount { account: s("univ"), launch: false, state: tako_control::agent_mcp::AccountMcpState::PathGone }, s("Claude MCP（アカウント univ）: この設定 dir の登録はパスが消えている = このアカウントで起こした claude の tako が起きない")),
+        (H::McpAccount { account: s("univ"), launch: false, state: tako_control::agent_mcp::AccountMcpState::Unreadable }, s("Claude MCP（アカウント univ）: この設定 dir の .claude.json を読めない（tako の登録を確かめられない）")),
+        (H::McpAccountRegisterHint { config_dir: Some(s("~/.claude-b")) }, s("         この設定 dir へ登録するには: CLAUDE_CONFIG_DIR=~/.claude-b tako setup-mcp")),
+        (H::McpAccountRegisterHint { config_dir: None }, s("         この設定 dir へ登録するには: env -u CLAUDE_CONFIG_DIR tako setup-mcp")),
     ]
 }
 
@@ -23728,9 +24278,10 @@ fn trust_write_index(e: &TrustWriteError) -> usize {
         TrustWriteError::Serialize(_) => 9,
         TrustWriteError::Write { .. } => 10,
         TrustWriteError::Replace { .. } => 11,
+        TrustWriteError::Contended { .. } => 12,
     }
 }
-const TRUST_WRITE_VARIANTS: usize = 12;
+const TRUST_WRITE_VARIANTS: usize = 13;
 
 /// 見本と #2365 より前の固定文（`claude_tui` / `orchestrator::agent` の書き手が `format!` で組んでいた文）
 fn trust_write_table() -> Vec<(TrustWriteError, &'static str)> {
@@ -23817,6 +24368,14 @@ fn trust_write_table() -> Vec<(TrustWriteError, &'static str)> {
                 error: denied(),
             },
             "/tmp/tako-x/.claude.json を置換できない: Permission denied (os error 13)",
+        ),
+        // #3045 で足した理由（#2365 より後なので旧文は無い = 今の日本語を固定する）
+        (
+            TrustWriteError::Contended {
+                path: "/tmp/tako-x/.claude.json".into(),
+                attempts: 5,
+            },
+            "/tmp/tako-x/.claude.json は書き換える間に他の書き手が書き換え続けたので書かなかった（5 回試した）",
         ),
     ]
 }
@@ -25085,6 +25644,7 @@ const SERVE_PREFLIGHT_FNS: &[&str] = &[
     "fn setup_incomplete_error(",
     "pub fn parse_endpoint_spec(",
     "pub fn unreachable_refusal(",
+    "fn gate_refused(",
 ];
 
 /// 起動を止めない注記（自己検査が結論を出せなかった理由 = 起動情報の値。日本語のまま）
@@ -25129,10 +25689,10 @@ fn 子のremote_serveの起動の前の断りを日本語の固定文へ戻す�
             .any(|o| o.contains("`fn establish_tailscale_serve(`") && !o.contains(":0 ")),
         "注入「serve の取り合い」を名指しできていない: {found:?}"
     );
-    // 注入 2: 到達手段が無い（複数行の format!）
+    // 注入 2: 器の門（#2771）を #2365 より前の形（子の表示言語の文で渡す）の複数行の format! へ
     let injected = REMOTE_SRC.replacen(
-        "return Err(serve_refused(ServeRefusal::NoDetachedAccess {",
-        "return Err(io::Error::other(format!(\n            \"永続バックエンド（{}）にアウトオブプロセス到達手段が無い\", 0\n        )));\n        return Err(serve_refused(ServeRefusal::NoDetachedAccess {",
+        "crate::remote_backend_gate::check_current().map_err(gate_refused)?;",
+        "return Err(io::Error::other(format!(\n            \"永続バックエンド（{}）にアウトオブプロセス到達手段が無い\", 0\n        )));",
         1,
     );
     assert_ne!(injected, REMOTE_SRC, "注入「到達手段」の対象が無い");
@@ -25161,7 +25721,7 @@ fn serve_refusal_index(r: &ServeRefusal) -> usize {
         ServeRefusal::SocketPathTooLong { .. } => 2,
         ServeRefusal::SocketBusy { .. } => 3,
         ServeRefusal::PortFileUnwritable { .. } => 4,
-        ServeRefusal::NoDetachedAccess { .. } => 5,
+        ServeRefusal::NoScreenCapture { .. } => 5,
         ServeRefusal::IsolatedServe => 6,
         ServeRefusal::TailscaleSetupIncomplete { .. } => 7,
         ServeRefusal::TailscaleCliUnresolved => 8,
@@ -25219,12 +25779,14 @@ fn serve_refusal_table() -> Vec<(ServeRefusal, String)> {
             format!("ポートファイルの書き出しに失敗: {OS_EACCES}"),
         ),
         (
-            ServeRefusal::NoDetachedAccess {
-                backend: "none".into(),
+            // 器の門（#2771）。以前は子が `RemoteRefusal::DaemonNoScreenCapture` を文にして載せていた（同じ文）
+            ServeRefusal::NoScreenCapture {
+                container: "psmux".into(),
+                label: "none".into(),
             },
-            "永続バックエンド（none）にアウトオブプロセス到達手段が無い。\
-             remote サーバーは tako-app の外からペインを操作するため到達手段が必須です\
-             （macOS / Linux では tmux をインストールすると有効になります）"
+            "リモートサーバーはペインの画面を tako の外から読むので、画面を読める器（psmux）が要ります\
+             （いまの永続バックエンド: none）。入っていなければ `tako setup deps install` で入れてから、\
+             もう一度 `tako remote start` を実行してください"
                 .into(),
         ),
         (
@@ -25355,6 +25917,22 @@ fn 子のremote_serveの起動の前の断りは全バリアントが日英を�
         match serde_json::to_value(r).map(serde_json::from_value::<ServeRefusal>) {
             Ok(Ok(back)) if back == *r => {}
             other => failures.push(format!("{debug}: JSON の往復で同じ型に戻らない: {other:?}")),
+        }
+    }
+    // 器の門（#2771）は子が型で渡しても、門の型（setup の器の段と同じ）と日英とも同じ文になる
+    let gate = RemoteRefusal::DaemonNoScreenCapture {
+        container: "psmux",
+        label: "none",
+    };
+    let passed = ServeRefusal::NoScreenCapture {
+        container: "psmux".into(),
+        label: "none".into(),
+    };
+    for lang in [Lang::Ja, Lang::En] {
+        if gate.text_in(lang) != passed.text_in(lang) {
+            failures.push(format!(
+                "{lang:?}: 器の門の断りが子から渡した形と門の型で違う"
+            ));
         }
     }
     report_all(failures);

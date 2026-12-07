@@ -55,6 +55,9 @@ Apache-2.0 セクション 4(b) が要求する「改変の明示」:
 - Unix で PTY への書き込みが EIO（子の側の端末が全部閉じた）になったとき、ループを
   畳まずに未送信の入力を捨てて PTY の監視を外し、子の終了イベントを待って `ChildExit` を
   送るようにした（Issue #2114。畳むと子の終了が誰にも届かない）
+- Windows で PTY を poller へ登録した直後に、子の終了イベントのトークンの完了パケットを
+  1 つ置くようにした（Issue #2729。登録より前に子が終わると、upstream の子の終了の合図は
+  poller を起こさず `ChildExit` が届かない）
 
 The read buffer was moved from a 1 MiB stack array to a heap `Vec<u8>` that starts at
 64 KiB and grows on demand; `ref_test` and `drain_on_exit` were dropped; logging was
@@ -63,7 +66,10 @@ re-declared with the same values (guarded by a unit test against a real PTY); th
 types were renamed to fit tako's naming; and on Unix an EIO from a PTY write (the
 child side of the terminal is fully closed) no longer ends the loop — pending input is
 dropped, the PTY is removed from the poller, and the loop waits for the child-exit event
-so that `ChildExit` is still delivered.
+so that `ChildExit` is still delivered. On Windows the loop also posts one completion
+packet with the child-exit token right after registering the PTY, so a child that exited
+before the registration (whose exit signal never woke the poller) still gets its
+`ChildExit` delivered.
 
 ### GPL との関係 / Relationship to the GPL
 
@@ -314,9 +320,16 @@ This software is provided by the copyright holders and contributors “as is” 
 
 ### Geist / Geist Mono（フォント / fonts）
 
-- バージョン / Version: npm パッケージ `geist` **1.7.2** 同梱の可変フォント
+- バージョン / Version: npm パッケージ `geist` **1.7.2** 同梱の可変フォント（フォントの
+  ファイルだけを取り出して同梱している。`geist` は Next.js 用のフォントローダーで `next` を
+  peer に要求するので、PWA の npm 依存には入れない = #2930 / only the font files are vendored;
+  the package is a Next.js font loader that requires `next` as a peer, so it is not an npm
+  dependency of the PWA）
 - 同梱物 / Bundled files: `web/tako-remote/public/fonts/Geist-Variable.woff2`、
   `web/tako-remote/public/fonts/GeistMono-Variable.woff2`（パッケージ同梱のものとバイト一致）
+- 更新 / Updating: `npm pack geist@<版>` で取った包みの `dist/fonts/geist-sans/Geist-Variable.woff2` と
+  `dist/fonts/geist-mono/GeistMono-Variable.woff2` を上の 2 つへ写し、この節の版を書き換える /
+  copy those two files from the `npm pack geist@<version>` tarball and update the version above
 - 上流 / Upstream: https://github.com/vercel/geist-font
 - ライセンス / License: SIL Open Font License 1.1（フォントのメタデータにも著作権表示と
   ライセンス名が入っている）

@@ -32,10 +32,13 @@
 //!
 //! ## 分かっている限界
 //!
-//! - **unix の打ち切りで kill するのは直接の子だけ**（[`group_output_with_timeout`] で起こした子を除く）。
-//!   子が残した孫は孤児として残る（`claude mcp list` は MCP サーバを子として起こす）。上限が
+//! - **unix の打ち切りで kill するのは直接の子だけ**（[`group_output_with_timeout`] /
+//!   [`output_with_timeout_grouped`] で起こした子を除く）。子が残した孫は孤児として残る。上限が
 //!   無かったときはそもそも永久に待っていたので後退ではないが、孫まで畳むには生成時に
-//!   プロセスグループを分ける必要がある。**Windows は #2462 で孫まで畳む**: 待ちの 1 実装が子を
+//!   プロセスグループを分ける必要がある。エージェント CLI の問い合わせ（`claude auth status` /
+//!   `claude mcp list` = MCP サーバを子として起こす・`claude --version`）は #2942 から
+//!   [`output_with_timeout_grouped`] を通る（`agent_probe::output_within`）ので孫まで畳む。
+//!   **Windows は #2462 で孫まで畳む**: 待ちの 1 実装が子を
 //!   起こした直後に Job Object（境界 B30 の `platform::job::KillScope`）へ入れ、打ち切りで
 //!   コンソールのプロセスを止める（GUI のアプリとその子孫は残す・普通に終わったら何も止めない・
 //!   器の CLI は入れない）。A/B は `TAKO_2454_LEGACY=1`（Job を作らない = #2462 の前）
@@ -101,6 +104,14 @@
 //! 猶予（[`GROUP_TERM_GRACE`]）の間グループを見張って、残っていれば SIGKILL で畳む。頭（直接の子）は
 //! 判定が済むまで刈り取らないので、グループの番号は別のグループへ使い回されない。
 //! A/B は [`issue2633_legacy`]（`TAKO_2633_LEGACY=1` = 猶予を置かずにグループごと SIGKILL）の 1 か所
+//!
+//! ## 背景の段から起こした子にも TERM を届ける（Issue #2979）
+//!
+//! 子のシグナルマスクは起こしたスレッドから受け継がれる。GUI の背景の段（GPUI の macOS の dispatcher =
+//! GCD のスレッド）は TERM / INT / HUP ほか 20 種をブロックしているので、そこから起こした子には上の
+//! SIGTERM が届かず、いつも猶予の後の SIGKILL で trap なしに消えていた（#2976 で生死の判定を背景へ出して
+//! 実測）。待つ子は [`spawn_for_wait`] が境界（`platform::process::spawn_with_default_sigmask`）を通して
+//! 既定のマスク（空）で起こす。A/B は [`issue2979_legacy`]（`TAKO_2979_LEGACY=1` = マスクを受け継ぐ）の 1 か所
 
 use std::io::Read;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -594,6 +605,21 @@ pub fn issue2255_legacy() -> bool {
     })
 }
 
+/// #2942 の A/B（`TAKO_2942_LEGACY=1`）。同一バイナリのまま修正前の形へ戻す:
+/// 環境診断の外（`tako setup bootstrap status` / `status-all`・MCP `tako_setup_bootstrap`・
+/// `tako setup` の検出と導入の段）の認証確認（`claude auth status --json` / `codex login status` /
+/// `agy models`）を**上限なしで**待つ（`status-all` は 1 系統ずつ）。返らない CLI が 1 つあると
+/// 何も出さずに固まる。環境診断（#2255）は上限つきのまま。**ゲートはこの 1 か所**
+pub fn issue2942_legacy() -> bool {
+    static LEGACY: OnceLock<bool> = OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        matches!(
+            std::env::var("TAKO_2942_LEGACY").ok().as_deref(),
+            Some("1" | "true" | "on")
+        )
+    })
+}
+
 /// #1532 / #1533 の A/B（`TAKO_1532_LEGACY=1`）。同一バイナリのまま修正前の形へ戻す:
 /// ログインシェルに尋ねる問い合わせ（実行ファイルの検出 `platform::exe::find` の unix 実装・
 /// setup / 環境診断のログインシェルの PATH の読み取り）と check-health の `tako --version` を
@@ -617,6 +643,19 @@ pub fn issue2633_legacy() -> bool {
     *LEGACY.get_or_init(|| {
         matches!(
             std::env::var("TAKO_2633_LEGACY").ok().as_deref(),
+            Some("1" | "true" | "on")
+        )
+    })
+}
+
+/// #2979 の A/B（`TAKO_2979_LEGACY=1`）。待つ子（[`spawn_for_wait`]）を起こすスレッドのマスクを外さない =
+/// GUI の背景の段（GCD のスレッド）から起こした子は TERM / INT / HUP をブロックしたまま動き、打ち切りの
+/// SIGTERM（#2633）は届かずに猶予の後の SIGKILL で消える（修正前の形）。**ゲートはこの 1 か所**
+pub fn issue2979_legacy() -> bool {
+    static LEGACY: OnceLock<bool> = OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        matches!(
+            std::env::var("TAKO_2979_LEGACY").ok().as_deref(),
             Some("1" | "true" | "on")
         )
     })
@@ -702,13 +741,10 @@ pub fn command_output_with_timeout(
 /// グループを分けるので、rc が端末（`/dev/tty`）を読もうとするとバックグラウンドの読み取りとして
 /// 止められる（SIGTTIN）。利用者の打鍵を横取りせず、止まったまま上限で打ち切られ、猶予の後に畳まれる。
 /// 普通に終わったときは何も畳まない（rc が意図して残す常駐 = `ssh-agent` 等は従来どおり残る）。
-/// Windows はグループを分けない（ログインシェルを起こさない）= [`command_output_with_timeout`] と同じ
+/// Windows はグループを分けない（ログインシェルを起こさない）= [`command_output_with_timeout`] と同じ。
+/// グループの扱いの OS 差は境界（[`crate::platform::process::lead_own_group`]。#2860）が持つ
 pub fn group_output_with_timeout(command: &mut Command, label: &str, budget: Duration) -> Outcome {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
+    crate::platform::process::lead_own_group(command);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -724,6 +760,21 @@ pub fn group_output_with_timeout(command: &mut Command, label: &str, budget: Dur
     }
 }
 
+/// [`output_with_timeout`] の、子に**自分のプロセスグループを率いさせる**版（#2942）。
+///
+/// 組み立て（コンソールウィンドウの抑止 = #586・`stdin` の遮断・名札にパスを含めない = #927）は
+/// [`output_with_timeout`] と同じで、待ちと打ち切りは [`group_output_with_timeout`] と同じ
+/// （グループへ SIGTERM を 1 回 → 猶予の後に残りを SIGKILL = #2633）。打ち切ったら**子が起こした孫も
+/// 残らない**（unix。Windows はグループを分けず、待ちの 1 実装の入れ物 = Job Object が孫を止める = #2462）。
+/// エージェント CLI の問い合わせ（`agent_probe::output_within`）のための口: `claude.cmd` や
+/// シェルの包み（`claude` → `node`）・`claude mcp list` が起こす MCP サーバは、直接の子だけを
+/// kill すると孤児として残る（#2942 の受け入れ = 偽物の孫が残らないこと）
+pub fn output_with_timeout_grouped(program: &str, args: &[&str], budget: Duration) -> Outcome {
+    let mut cmd = Command::new(program);
+    crate::platform::process::no_console_window(&mut cmd).args(args);
+    group_output_with_timeout(&mut cmd, &label(program, args), budget)
+}
+
 /// 打ち切りの kill。子が**自分のプロセスグループを率いている**（[`group_output_with_timeout`] で
 /// 起こした）ならグループへ **SIGTERM を 1 回だけ**送って `true` を返す（#2633）。直接の子にも
 /// SIGKILL は送らない = rc の途中の処理（`pyenv rehash` のロック）が EXIT の trap で後片付けを終えられる。
@@ -735,26 +786,11 @@ pub fn group_output_with_timeout(command: &mut Command, label: &str, budget: Dur
 /// 止める（#2462）。
 ///
 /// グループへ送るのは子がまだ刈り取られていないとき（`try_wait` が `None` を返した直後）だけなので、
-/// 番号が別のグループへ使い回されていることは無い
+/// 番号が別のグループへ使い回されていることは無い。グループの判定と送り方（OS 差）は境界
+/// （[`crate::platform::process::signal_own_group`]。#2860）が持ち、A/B のゲートはここから渡す
 fn kill_on_timeout(child: &mut Child) -> bool {
-    #[cfg(unix)]
-    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
-        // SAFETY: プロセスの属性を読むだけでメモリには触れない
-        let leads_group = unsafe { libc::getpgid(pid) == pid };
-        if leads_group {
-            if issue2633_legacy() {
-                // SAFETY: 負の pid（= グループ宛て）へシグナルを送るだけでメモリには触れない
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-            } else {
-                // SAFETY: 同上
-                unsafe {
-                    libc::kill(-pid, libc::SIGTERM);
-                }
-                return true;
-            }
-        }
+    if crate::platform::process::signal_own_group(child, issue2633_legacy) {
+        return true;
     }
     let _ = child.kill();
     false
@@ -784,12 +820,21 @@ impl From<Child> for Spawned {
 /// 起こした孫が外に残った）。器の CLI は入れない（[`admits`]）。
 ///
 /// 作成フラグは付け直すので、コンソールウィンドウは出さない（呼び手の雛形が `no_console_window` を
-/// 通している前提と同じ = #586）。unix は素の `spawn`
+/// 通している前提と同じ = #586）。unix は素の `spawn`。
+///
+/// 子は**既定のシグナルマスク（空）で**起こす（#2979。境界 [`spawn_with_default_sigmask`]）。GUI の
+/// 背景の段（GCD のスレッド）は TERM / INT / HUP をブロックしているので、そのまま起こすと子が受け継ぎ、
+/// 打ち切りの SIGTERM（#2633）が届かない。A/B は [`issue2979_legacy`]。起こし済みの子（`From<Child>` =
+/// 器の CLI）はマスクを直さない（グループを率いないので、打ち切りは直接の子への SIGKILL = TERM を使わない）
 ///
 /// [`KillScope::spawn`]: crate::platform::job::KillScope::spawn
+/// [`spawn_with_default_sigmask`]: crate::platform::process::spawn_with_default_sigmask
 pub fn spawn_for_wait(command: &mut Command) -> std::io::Result<Spawned> {
     use crate::platform::job::{Console, KillScope};
-    let (child, descendants) = KillScope::spawn(command, Console::NoWindow, admits)?;
+    let (child, descendants) =
+        crate::platform::process::spawn_with_default_sigmask(issue2979_legacy, || {
+            KillScope::spawn(command, Console::NoWindow, admits)
+        })?;
     Ok(Spawned { child, descendants })
 }
 
@@ -906,12 +951,21 @@ fn admits(pid: u32) -> bool {
     })
 }
 
-/// 打ち切った子の刈り取りを別スレッドへ渡す（#1979）。
+/// 子の刈り取りを別スレッドへ渡す（**刈り取り係の 1 実装**。#1979 / #3048）。
 ///
-/// kill した子は普通はすぐ終わるが、カーネルの中で止まっている子は出てくるまで
-/// 終わらない。呼び手（UI スレッドのこともある）をそこで待たせないため、`wait` は
-/// 刈り取り係が持つ。刈り取らないとゾンビが残るので、手放しはしない
-fn reap_in_background(mut child: Child) {
+/// 呼び手は 2 つ:
+///
+/// - 打ち切った子（#1979）: kill した子は普通はすぐ終わるが、カーネルの中で止まっている子は
+///   出てくるまで終わらない。呼び手（UI スレッドのこともある）をそこで待たせないため、`wait` は
+///   刈り取り係が持つ
+/// - 待たずに起こす子（#3048）: 境界 B8（`tako_control::platform::os_integration`）が起こす
+///   `open` / `osascript` / `explorer.exe` / `xdg-open`。呼び手は結果を待たないが、`Child` は drop で
+///   wait しない（std の仕様）。tako には子をまとめて刈る仕組み（`waitpid(-1)`・SIGCHLD の無視）が
+///   無いので、捨てると unix では終わった子がゾンビ（`<defunct>`）として親（GUI / remote daemon）の
+///   終了まで残り、利用者ごとのプロセス数の上限の枠を 1 つずつ占める
+///
+/// 刈り取らないとゾンビが残るので、手放しはしない
+pub fn reap_in_background(mut child: Child) {
     let spawned = std::thread::Builder::new()
         .name("tako-probe-reap".into())
         .spawn(move || {
@@ -930,44 +984,23 @@ fn reap_in_background(mut child: Child) {
 /// （SIGTTIN）メンバーもここで消える。
 ///
 /// **頭は判定が済むまで刈り取らない**: 刈り取ると頭の番号（= グループの番号）が空き、後から生まれた
-/// 別のグループへ SIGKILL を送りうる。生き死には `kill(-pgid, 0)` で見る（生きたメンバーが居る間だけ
-/// 0。macOS は刈り取り前の頭だけが残ると EPERM、刈り取った後は ESRCH を返す = どちらも「居ない」）
-#[cfg(unix)]
+/// 別のグループへ SIGKILL を送りうる。見張りと SIGKILL（OS 差）は境界
+/// （[`crate::platform::process::await_group_or_kill`] / [`crate::platform::process::kill_group`]。#2860）が持つ。
+/// unix 以外はグループを分けない（[`kill_on_timeout`] が `true` を返さない）ので、ここへは来ない
+/// （来ても境界は待たずに返る = [`reap_in_background`] と同じ刈り取りになる）
 fn reap_group_in_background(mut child: Child) {
-    let pgid = libc::pid_t::try_from(child.id()).ok();
+    let pgid = child.id();
     let spawned = std::thread::Builder::new()
         .name("tako-probe-reap".into())
         .spawn(move || {
-            if let Some(pgid) = pgid {
-                let start = Instant::now();
-                // SAFETY: グループ宛てに 0 番（居るかどうかの確かめ）を送るだけでメモリには触れない
-                while unsafe { libc::kill(-pgid, 0) } == 0 {
-                    if start.elapsed() >= GROUP_TERM_GRACE {
-                        // SAFETY: 頭はまだ刈り取っていない = グループの番号は使い回されていない
-                        unsafe {
-                            libc::kill(-pgid, libc::SIGKILL);
-                        }
-                        break;
-                    }
-                    std::thread::sleep(POLL);
-                }
-            }
+            crate::platform::process::await_group_or_kill(pgid, GROUP_TERM_GRACE, POLL);
             let _ = child.wait();
         });
     // スレッドを作れない（資源切れ）ときは猶予を諦めてその場で畳む。子は刈り取られずにゾンビとして
     // 残る（= 番号は使い回されない。[`reap_in_background`] と同じくゾンビ 1 つを残すほうを選ぶ）
-    if let (Err(_), Some(pgid)) = (spawned, pgid) {
-        // SAFETY: 負の pid（= グループ宛て）へシグナルを送るだけでメモリには触れない
-        unsafe {
-            libc::kill(-pgid, libc::SIGKILL);
-        }
+    if spawned.is_err() {
+        crate::platform::process::kill_group(pgid);
     }
-}
-
-/// unix 以外はグループを分けない（[`kill_on_timeout`] が `true` を返さない）ので、ここへは来ない
-#[cfg(not(unix))]
-fn reap_group_in_background(child: Child) {
-    reap_in_background(child);
 }
 
 /// パイプを吸い出す係。**join しない**のが要点（孫が書き手として残っていると
@@ -1191,6 +1224,56 @@ mod tests {
         assert!(
             holder_alive,
             "孫がパイプを手放す（= 終わる）まで待ってから返った = `output()` と同じ待ち方"
+        );
+    }
+
+    /// #2942: グループを率いさせて起こした問い合わせは、打ち切ると**子が起こした孫まで**止まる
+    /// （エージェント CLI の問い合わせ = `agent_probe::output_within` の口。直接の子だけを kill する
+    /// [`output_with_timeout`] では孫が孤児として残る = モジュール冒頭の「分かっている限界」）。
+    ///
+    /// 孫の生死は時計ではなく**状態**で待つ（グループへの SIGTERM の後、刈り取り係が猶予の後に残りを畳む）
+    #[cfg(unix)]
+    #[test]
+    fn グループを率いさせた問い合わせは打ち切ると孫まで止まる() {
+        let dir = crate::test_residue::ScratchDir::new("probe-2942-grouped");
+        let pid_file = dir.path().join("grandchild.pid");
+        // 孫（sleep）を起こして pid を書き、子（sh）は孫を待って止まる = 返らない CLI の包みの形
+        let script = format!("/bin/sleep 600 & echo $! > '{}'; wait", pid_file.display());
+        let outcome =
+            output_with_timeout_grouped("/bin/sh", &["-c", &script], Duration::from_millis(500));
+        let notice = outcome.timeout_notice();
+        let grandchild: Option<i32> = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse().ok());
+        // SAFETY: シグナル 0 は送らずに生存だけを見る
+        let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
+        let deadline = Instant::now() + GROUP_TERM_GRACE + Duration::from_secs(10);
+        let mut still_alive = grandchild.is_some_and(alive);
+        while still_alive && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            still_alive = grandchild.is_some_and(alive);
+        }
+        if still_alive {
+            if let Some(pid) = grandchild {
+                // SAFETY: 自分が起こした sleep だけを落とす（落ちたテストの後始末）
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+        assert!(notice.is_some(), "上限で打ち切っていない: {outcome:?}");
+        assert_eq!(
+            notice.map(|n| n.label),
+            Some("sh -c".to_string() + " " + &script),
+            "名札は実行ファイル名と引数（パスを含めない = #927）"
+        );
+        assert!(
+            grandchild.is_some(),
+            "孫の pid を書けていない（注入が効いていない）"
+        );
+        assert!(
+            !still_alive,
+            "打ち切った問い合わせの孫（sleep）が残った = グループごと畳めていない（#2942）"
         );
     }
 

@@ -22,6 +22,18 @@
 //! 設定ファイル（projects.yaml / profiles/*.yaml / config.yaml）の書き込みは
 //! すべてここを経由すること。読み取り側はロック不要（rename により常に
 //! 完全なスナップショットが見えるため）。
+//!
+//! **tako 自身のデータファイル**（settings.json / layout.json / recent.json / remote/shortcuts.json）は
+//! [`write_data_file`] で書き、読んで変えて書く口は [`lock_data_file`]（上限つきの錠）を取ってから読む（#3046）。
+//! 以前は各モジュールが固定の `<名前>.json.tmp` か本体への直書きで、fsync も錠もなかった（GUI と CLI の
+//! 保存が重なると片方の変更が消え、電源断の後に 0 バイトが残りえた）。
+//! 番犬 `crates/tako-control/tests/issue3046_data_file_writer_watchdog.rs`
+//!
+//! **利用者のエージェントの設定ファイル**（claude の `.claude.json`・codex の `config.toml`・
+//! agy の `settings.json`）へ書くとき（事前信頼・Bypass Permissions の事前承認）は
+//! [`update_agent_config`] を通す（#3045）。claude / codex / agy 本体も同じファイルを読み書きするので、
+//! `<path>.lock` の flock（本体と衝突しうる名前を置く）は使わず、プロセス内の錠 + rename 直前の
+//! 読み直しで守る。番犬 `crates/tako-control/tests/issue3045_agent_config_write_watchdog.rs`
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -49,6 +61,47 @@ pub fn lock_exclusive(target: &Path) -> Result<ConfigLock, String> {
 
 /// [`lock_exclusive`] の本体。断りを型で返す（文は [`LockError::text_in`] で言語を選んで引く）
 pub fn lock_exclusive_typed(target: &Path) -> Result<ConfigLock, LockError> {
+    let (lock_path, file) = open_lock_file(target)?;
+    file.lock().map_err(|e| LockError::Acquire {
+        path: lock_path.display().to_string(),
+        error: e.to_string(),
+    })?;
+    Ok(ConfigLock { _file: file })
+}
+
+/// [`lock_exclusive_typed`] の上限つき版（#3046）。`wait` のあいだに取れなければ `Ok(None)`。
+/// 待つあいだは短い間隔で `try_lock` を打ち直す（UI スレッドから呼ぶ書き手が、錠を持ったまま止まった
+/// 別プロセスに付き合って無期限に止まらないようにする）
+pub fn lock_exclusive_within(
+    target: &Path,
+    wait: std::time::Duration,
+) -> Result<Option<ConfigLock>, LockError> {
+    use std::time::{Duration, Instant};
+    let (lock_path, file) = open_lock_file(target)?;
+    let deadline = Instant::now() + wait;
+    let mut pause = Duration::from_millis(2);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(ConfigLock { _file: file })),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(LockError::Acquire {
+                    path: lock_path.display().to_string(),
+                    error: e.to_string(),
+                })
+            }
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(pause.min(left));
+        pause = (pause * 2).min(Duration::from_millis(20));
+    }
+}
+
+/// `<target>.lock` を開く（無ければ作る）。錠の 2 つの口が共有する
+fn open_lock_file(target: &Path) -> Result<(PathBuf, File), LockError> {
     let lock_path = sibling_with_suffix(target, ".lock");
     if let Some(parent) = lock_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| LockError::CreateDir(e.to_string()))?;
@@ -62,11 +115,7 @@ pub fn lock_exclusive_typed(target: &Path) -> Result<ConfigLock, LockError> {
             path: lock_path.display().to_string(),
             error: e.to_string(),
         })?;
-    file.lock().map_err(|e| LockError::Acquire {
-        path: lock_path.display().to_string(),
-        error: e.to_string(),
-    })?;
-    Ok(ConfigLock { _file: file })
+    Ok((lock_path, file))
 }
 
 /// 排他ロックを取れなかった理由（`error` は OS のエラー文。言語に依らずそのまま載せる）
@@ -129,6 +178,12 @@ pub fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
 
 /// [`atomic_write`] の本体。断りを型で返す（文は [`WriteError::text_in`] で言語を選んで引く）
 pub fn atomic_write_typed(path: &Path, content: &str) -> Result<(), WriteError> {
+    atomic_write_in_window(path, content, &|| {})
+}
+
+/// 書き出しの本体（#1313 / #3046）。`window` は一時ファイルを書き終えて `sync_all` した後・rename の前に
+/// 呼ぶ注入（本番は何もしない。[`write_data_file`] が A/B と窓の注入を渡す）
+fn atomic_write_in_window(path: &Path, content: &str, window: &dyn Fn()) -> Result<(), WriteError> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -158,6 +213,7 @@ pub fn atomic_write_typed(path: &Path, content: &str) -> Result<(), WriteError> 
             error: e.to_string(),
         });
     }
+    window();
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         WriteError::Rename {
@@ -249,6 +305,25 @@ impl WriteError {
 impl std::fmt::Display for WriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.text_in(tako_core::i18n::lang()))
+    }
+}
+
+impl WriteError {
+    /// OS のエラー文だけを `io::Error` に包む（#3046）。`io::Error` を返してきた口（settings.json / layout.json /
+    /// recent.json / remote/shortcuts.json）が、共通の書き手へ寄せた後も修正前（素の `io::Error` = 言語に依らない
+    /// OS の文）と同じ文を返すのに使う（枠の文は呼び手が表示言語で付ける）
+    pub fn into_os_io_error(self) -> std::io::Error {
+        match self {
+            Self::NoParent(_) => std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                self.text_in(tako_core::i18n::Lang::Ja),
+            ),
+            Self::CreateDir(error)
+            | Self::TmpWrite { error, .. }
+            | Self::Rename { error, .. }
+            | Self::BackupShift { error, .. }
+            | Self::BackupCreate { error, .. } => std::io::Error::other(error),
+        }
     }
 }
 
@@ -374,6 +449,659 @@ fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
+// ------------------------------------------- tako 自身のデータファイル（#3046）
+
+/// #3046 の A/B。`TAKO_3046_LEGACY=1` で、settings.json / layout.json / recent.json /
+/// remote/shortcuts.json の書き手を修正前の書き方（[`LegacyShape`] の形・fsync なし・錠なし）へ戻す。
+/// **検証プロセスでだけ読む**（`tako_core::paths::is_verification_process`。本番の GUI は env があっても修正後のまま）
+pub const DATA_FILE_LEGACY_ENV: &str = "TAKO_3046_LEGACY";
+
+/// #3046 の窓を広げる注入（ミリ秒）。一時ファイルを書き終えた後・置き換える前でこの時間だけ止まる
+/// （read-modify-write の口は錠を持ったまま止まる）。**検証プロセスでだけ読む**
+pub const DATA_FILE_WINDOW_ENV: &str = "TAKO_3046_WINDOW_MS";
+
+/// データファイルの read-modify-write の錠（`<path>.lock`）を待つ上限（#3046）。
+///
+/// 錠を持つのは tako のプロセス（GUI のスレッド・CLI・remote daemon・`tako migrate`）が読んで書く間だけで、
+/// 長くても書き出しの `sync_all` の分（数 ms〜数十 ms）。GUI の UI スレッドからも取るので、錠を持ったまま
+/// 止まったプロセス（SIGSTOP など）に付き合って無期限に止まらないよう上限を置く。超えたら
+/// [`lock_data_file`] が persist.log へ 1 行残して錠なしで進む（= 修正前と同じ書き方で、それより悪くはしない）
+pub const DATA_FILE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// 修正前の書き方の形（[`DATA_FILE_LEGACY_ENV`] の旧アームだけが使う）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyShape {
+    /// 拡張子を `json.tmp` に替えた**固定の名前**へ書いて rename（settings.json / layout.json）
+    FixedTmp,
+    /// 本体へ直に `std::fs::write`（切り詰めてから書く。recent.json / remote/shortcuts.json）
+    Direct,
+}
+
+/// [`write_data_file`] / [`lock_data_file`] の書き方（A/B と注入）。本番は [`DataFileWrite::from_env`]
+#[derive(Default)]
+pub struct DataFileWrite<'a> {
+    /// 修正前の書き方（[`DATA_FILE_LEGACY_ENV`]）
+    pub legacy: bool,
+    /// 窓で止まる時間（[`DATA_FILE_WINDOW_ENV`]）
+    pub delay: Option<std::time::Duration>,
+    /// 窓で呼ぶ注入（テストが「別の書き手」を差し込む口）
+    pub hook: Option<&'a (dyn Fn() + Sync)>,
+}
+
+impl DataFileWrite<'static> {
+    /// env から決める（検証プロセスでだけ読む。本番は既定 = 修正後・注入なし）
+    pub fn from_env() -> Self {
+        if !tako_core::paths::is_verification_process() {
+            return Self::default();
+        }
+        Self {
+            legacy: std::env::var_os(DATA_FILE_LEGACY_ENV).is_some_and(|v| !v.is_empty()),
+            delay: std::env::var(DATA_FILE_WINDOW_ENV)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|ms| *ms > 0)
+                .map(std::time::Duration::from_millis),
+            hook: None,
+        }
+    }
+}
+
+impl DataFileWrite<'_> {
+    /// 窓（一時ファイルを書き終えた後・置き換える前）
+    fn window(&self) {
+        if let Some(delay) = self.delay {
+            std::thread::sleep(delay);
+        }
+        if let Some(hook) = self.hook {
+            hook();
+        }
+    }
+}
+
+/// tako 自身のデータファイル（settings.json / layout.json / recent.json / remote/shortcuts.json）を
+/// 丸ごと書き出す口（#3046）。書き方は [`atomic_write`] と同じ 1 実装（書き込みごとに固有の tmp 名・
+/// `sync_all` してから rename）で、A/B の旧アーム（`legacy`）だけが `shape` の形で書く。
+///
+/// 読んで変えて書く呼び手は、この前に [`lock_data_file`] を取ってから読む（読む口は各モジュールの
+/// `mutate` 系。番犬 `crates/tako-control/tests/issue3046_data_file_writer_watchdog.rs`）
+pub fn write_data_file(
+    path: &Path,
+    content: &str,
+    shape: LegacyShape,
+    w: &DataFileWrite<'_>,
+) -> Result<(), WriteError> {
+    if w.legacy {
+        return write_data_file_legacy(path, content, shape, w);
+    }
+    atomic_write_in_window(path, content, &|| w.window())
+}
+
+/// #3046 より前の書き方（A/B の旧アーム）。fsync も錠もない
+fn write_data_file_legacy(
+    path: &Path,
+    content: &str,
+    shape: LegacyShape,
+    w: &DataFileWrite<'_>,
+) -> Result<(), WriteError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| WriteError::CreateDir(e.to_string()))?;
+    }
+    match shape {
+        LegacyShape::FixedTmp => {
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, content).map_err(|e| WriteError::TmpWrite {
+                path: tmp.display().to_string(),
+                error: e.to_string(),
+            })?;
+            w.window();
+            std::fs::rename(&tmp, path).map_err(|e| WriteError::Rename {
+                from: tmp.display().to_string(),
+                to: path.display().to_string(),
+                error: e.to_string(),
+            })
+        }
+        LegacyShape::Direct => {
+            w.window();
+            std::fs::write(path, content).map_err(|e| WriteError::TmpWrite {
+                path: path.display().to_string(),
+                error: e.to_string(),
+            })
+        }
+    }
+}
+
+/// データファイルの read-modify-write の錠（#3046）。`<path>.lock` の flock を [`DATA_FILE_LOCK_WAIT`] まで待つ。
+/// GUI と CLI・remote daemon・`tako migrate` のどれが読んで書いても直列になる（flock は同じプロセスの
+/// 別スレッドも直列にする）。取れなければ（上限を超えた・錠のファイルを作れない）理由を persist.log へ
+/// 1 行残し、錠なしで進む。A/B の旧アームは取らない。
+///
+/// **錠の内側で同じファイルの錠を取り直さない**（同じスレッドでも別の open になるので、上限まで待ってしまう）
+pub fn lock_data_file(path: &Path, w: &DataFileWrite<'_>) -> Option<ConfigLock> {
+    if w.legacy {
+        return None;
+    }
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    match lock_exclusive_within(path, DATA_FILE_LOCK_WAIT) {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => {
+            crate::diag::persist_log(&format!(
+                "{file} の錠を {} ms で取れないので錠なしで書く（#3046）: {}",
+                DATA_FILE_LOCK_WAIT.as_millis(),
+                path.display()
+            ));
+            None
+        }
+        Err(e) => {
+            crate::diag::persist_log(&format!(
+                "{file} の錠を取れないので錠なしで書く（#3046）: {}",
+                e.text_in(tako_core::i18n::Lang::Ja)
+            ));
+            None
+        }
+    }
+}
+
+// ------------------------------------------- 利用者のエージェントの設定ファイル（#3045）
+
+/// #3045 の A/B。`TAKO_3045_LEGACY=1` で修正前の書き方（固定の tmp 名・錠なし・fsync なし・
+/// mode は umask まかせ・読み直しなし）へ戻す。**検証プロセスでだけ読む**
+/// （`tako_core::paths::is_verification_process`。本番の GUI は env があっても修正後のまま）
+pub const AGENT_CONFIG_LEGACY_ENV: &str = "TAKO_3045_LEGACY";
+
+/// #3045 の窓を広げる注入（ミリ秒）。一時ファイルを書き終えた後・置き換える前（修正後は読み直しの前）で
+/// この時間だけ止まる。**検証プロセスでだけ読む**
+pub const AGENT_CONFIG_WINDOW_ENV: &str = "TAKO_3045_WINDOW_MS";
+
+/// 読み直しで他の書き手（claude / codex / agy 本体・別の tako のプロセス）の書き換えを見つけたときに、
+/// 読み直した中身から組み直す回数の上限。超えたら**何も書かずに**断る（相手の書き込みを消さない）
+pub const AGENT_CONFIG_ATTEMPTS: u32 = 5;
+
+/// 修正前の固定の tmp 名（`.claude.json.tako-tmp` / `config.toml.tako-tmp` / `settings.json.tako-tmp`）。
+/// A/B の旧アームだけが使う
+const LEGACY_AGENT_TMP_SUFFIX: &str = ".tako-tmp";
+
+/// [`update_agent_config_with`] の書き方（A/B と注入）。本番は [`AgentConfigWrite::from_env`]
+#[derive(Default)]
+pub struct AgentConfigWrite<'a> {
+    /// 修正前の書き方（[`AGENT_CONFIG_LEGACY_ENV`]）
+    pub legacy: bool,
+    /// 窓で止まる時間（[`AGENT_CONFIG_WINDOW_ENV`]）
+    pub delay: Option<std::time::Duration>,
+    /// 窓で呼ぶ注入（テストが「別の書き手」を差し込む口）
+    pub hook: Option<&'a (dyn Fn() + Sync)>,
+}
+
+impl AgentConfigWrite<'static> {
+    /// env から決める（検証プロセスでだけ読む。本番は既定 = 修正後・注入なし）
+    pub fn from_env() -> Self {
+        if !tako_core::paths::is_verification_process() {
+            return Self::default();
+        }
+        Self {
+            legacy: std::env::var_os(AGENT_CONFIG_LEGACY_ENV).is_some_and(|v| !v.is_empty()),
+            delay: std::env::var(AGENT_CONFIG_WINDOW_ENV)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|ms| *ms > 0)
+                .map(std::time::Duration::from_millis),
+            hook: None,
+        }
+    }
+}
+
+impl AgentConfigWrite<'_> {
+    /// 窓（一時ファイルを書き終えた後・置き換える前）
+    fn window(&self) {
+        if let Some(delay) = self.delay {
+            std::thread::sleep(delay);
+        }
+        if let Some(hook) = self.hook {
+            hook();
+        }
+    }
+}
+
+/// [`update_agent_config`] の断り。`E` は呼び手の組み立て（`edit`）の断り。
+/// 文は呼び手が自分の理由の型へ写して引く（`orchestrator::agent::TrustWriteError::from_config_write`）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentConfigError<E> {
+    /// 呼び手の組み立ての断り（解釈できない・形が違う・直列化できない）
+    Edit(E),
+    /// 元のファイルを読めない（無いのは断りではない = `None` を渡す）
+    Read(String),
+    /// 一時ファイルを作れない・書けない・同期できない（`tmp` は一時ファイル）
+    TmpWrite { tmp: String, error: String },
+    /// 一時ファイルで置き換えられない
+    Rename(String),
+    /// 読み直すたびに他の書き手が書き換えていた（`attempts` 回組み直して諦めた = 何も書いていない）
+    Contended { attempts: u32 },
+}
+
+/// 利用者のエージェントの設定ファイルを read-modify-write で書き換える（#3045）。
+///
+/// `edit` は今の中身（無ければ `None`）を受け、書く中身を `Some` で、書かなくてよい（既に済んでいる）
+/// なら `None` を返す。読み直しで組み直すときにもう一度呼ぶので、副作用を持たせない。
+/// 戻り値は書いたか（`false` = 既に済んでいて触らなかった）。
+///
+/// - **一時ファイルの名前は書き込みごとに固有**（`<名前>.tako.tmp.<pid>.<連番>`）。#3045 より前は
+///   `<名前>.tako-tmp` に固定で、同じファイルへ 2 本が同時に書くと同じ tmp を `O_TRUNC` で開き合い、
+///   「どちらでもない中身」が置かれるか、後から rename する方が ENOENT で落ちた（#1313 と同じ形）
+/// - **置き換える前に `sync_all`**。電源断の直後に設定ファイルが 0 バイトや古い中身になる窓を閉じる
+/// - **元のファイルの permissions を引き継ぐ**。中身を書く前に一時ファイルへ当てる。元が無ければ
+///   本人だけ（境界 B32 `platform::private_file::create_new` = unix は 0600）。#3045 より前は
+///   `std::fs::write` の 0644（umask 022）がそのまま本体になり、0600 の `config.toml` が広がっていた
+/// - **tako の中の並行はパスごとの錠で直列化**する（spawn の記録の段は GPUI の背景スレッドプールで
+///   並んで走る）。claude 本体の錠には乗らない（使うかが未確認で、`.claude.json.lock` のような名前は
+///   本体と衝突しうる）
+/// - **置き換える直前に読み直し**、読んだ時から変わっていたら（claude 本体が書いた）一時ファイルを捨てて
+///   読み直した中身から組み直す（[`AGENT_CONFIG_ATTEMPTS`] 回まで）。lost update の窓を
+///   「読み直し → rename」の間だけへ縮める
+/// - **`path` が symlink なら辿った先を置き換える**（#3061）。利用者が dotfiles で張った symlink
+///   （`~/.claude/settings.json` → `~/dotfiles/...` ほか）を実体のファイルで置き換えない。一時ファイルは
+///   辿った先の隣に作るので、rename は同じファイルシステムの中で済む
+pub fn update_agent_config<E>(
+    path: &Path,
+    edit: impl FnMut(Option<&str>) -> Result<Option<String>, E>,
+) -> Result<bool, AgentConfigError<E>> {
+    update_agent_config_with(path, &AgentConfigWrite::from_env(), edit)
+}
+
+/// [`update_agent_config`] の書き方を引数で受ける版（テストが A/B の腕と注入を渡す口）
+pub fn update_agent_config_with<E>(
+    path: &Path,
+    w: &AgentConfigWrite<'_>,
+    mut edit: impl FnMut(Option<&str>) -> Result<Option<String>, E>,
+) -> Result<bool, AgentConfigError<E>> {
+    if w.legacy {
+        return update_agent_config_legacy(path, w, edit);
+    }
+    // symlink は辿った先を書く（#3061。修正前の `fs::write` の直書きと同じく利用者の symlink を保つ）
+    let target = follow_symlinks(path);
+    let path = target.as_path();
+    let lock = agent_config_lock(path);
+    let _held = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for _ in 0..AGENT_CONFIG_ATTEMPTS {
+        let before = read_agent_config(path)?;
+        let Some(content) = edit(before.as_deref()).map_err(AgentConfigError::Edit)? else {
+            return Ok(false);
+        };
+        // 元の permissions は中身と同じ時点で読む（無ければ本人だけで作る）
+        let perms = before
+            .as_ref()
+            .and_then(|_| std::fs::metadata(path).ok())
+            .map(|m| m.permissions());
+        let tmp = write_agent_config_tmp(path, &content, perms)?;
+        w.window();
+        let now = match read_agent_config(path) {
+            Ok(now) => now,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        if now != before {
+            // 読んだ後に他の書き手が書いた = この中身で置き換えるとその書き込みが消える
+            let _ = std::fs::remove_file(&tmp);
+            continue;
+        }
+        return std::fs::rename(&tmp, path).map(|()| true).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            AgentConfigError::Rename(e.to_string())
+        });
+    }
+    Err(AgentConfigError::Contended {
+        attempts: AGENT_CONFIG_ATTEMPTS,
+    })
+}
+
+/// #3045 より前の書き方（A/B の旧アーム）。固定の tmp 名へ `std::fs::write` して rename するだけ
+fn update_agent_config_legacy<E>(
+    path: &Path,
+    w: &AgentConfigWrite<'_>,
+    mut edit: impl FnMut(Option<&str>) -> Result<Option<String>, E>,
+) -> Result<bool, AgentConfigError<E>> {
+    let before = read_agent_config(path)?;
+    let Some(content) = edit(before.as_deref()).map_err(AgentConfigError::Edit)? else {
+        return Ok(false);
+    };
+    let tmp = sibling_with_suffix(path, LEGACY_AGENT_TMP_SUFFIX);
+    std::fs::write(&tmp, content).map_err(|e| AgentConfigError::TmpWrite {
+        tmp: tmp.display().to_string(),
+        error: e.to_string(),
+    })?;
+    w.window();
+    std::fs::rename(&tmp, path)
+        .map(|()| true)
+        .map_err(|e| AgentConfigError::Rename(e.to_string()))
+}
+
+/// symlink を辿った先のパス（symlink でなければ `path` のまま = 正規化しない）。
+/// 辿った先が無い（壊れた symlink）ときもその先を返す（修正前の `fs::write` と同じく先を作る）。
+/// 輪になった symlink は [`SYMLINK_HOPS`] 回で打ち切り、その時点のパスを返す（読みの段が断る）
+fn follow_symlinks(path: &Path) -> PathBuf {
+    let mut cur = path.to_path_buf();
+    for _ in 0..SYMLINK_HOPS {
+        let is_link = std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink());
+        if !is_link {
+            break;
+        }
+        let Ok(next) = std::fs::read_link(&cur) else {
+            break;
+        };
+        cur = match cur.parent() {
+            Some(dir) if next.is_relative() => dir.join(next),
+            _ => next,
+        };
+    }
+    cur
+}
+
+/// [`follow_symlinks`] が辿る段数の上限（Linux の `MAXSYMLINKS` = 40 と同じ）
+const SYMLINK_HOPS: u32 = 40;
+
+// ------------------------------------------- MCP の登録の書き手（#3061）
+
+/// #3061 の A/B。`TAKO_3061_LEGACY=1` で MCP の登録の書き手（codex の `config.toml` へ `env_vars` を足す・
+/// claude の CLI が無いときの `.claude.json` / `.mcp.json` の直書き・旧 `~/.claude/settings.json` の掃除）を
+/// 修正前の直書き（読む → 組み立て → `std::fs::write` でその場を切り詰めて書く。錠・tmp・fsync・読み直し
+/// なし）へ戻す。**検証プロセスでだけ読む**（本番の GUI は env があっても修正後のまま）
+pub const MCP_WRITE_LEGACY_ENV: &str = "TAKO_3061_LEGACY";
+
+/// [`MCP_WRITE_LEGACY_ENV`] を読む（検証プロセスでだけ。本番は常に `false`）
+pub fn mcp_write_legacy() -> bool {
+    tako_core::paths::is_verification_process()
+        && std::env::var_os(MCP_WRITE_LEGACY_ENV).is_some_and(|v| !v.is_empty())
+}
+
+/// MCP の登録の書き手（#3061）の入口。`legacy` が偽なら [`update_agent_config_with`]
+/// （事前信頼と同じ 1 実装）、真なら #3061 より前の直書き（A/B の旧アーム）。
+///
+/// 呼び手は `AgentConfigWrite::from_env()` と [`mcp_write_legacy`] を渡す。テストは腕と注入を渡す。
+/// 旧アームも `w` の窓（読んだ後・書く前）を通るので、同じ注入で修正前の落ち方（lost update）を再現できる
+pub fn update_mcp_config_with<E>(
+    path: &Path,
+    w: &AgentConfigWrite<'_>,
+    legacy: bool,
+    edit: impl FnMut(Option<&str>) -> Result<Option<String>, E>,
+) -> Result<bool, AgentConfigError<E>> {
+    if legacy {
+        return update_mcp_config_direct_legacy(path, w, edit);
+    }
+    update_agent_config_with(path, w, edit)
+}
+
+/// #3061 より前の MCP の登録の書き方（A/B の旧アーム）。読む → 組み立て → `std::fs::write`
+/// （`O_TRUNC` でその場を切り詰めて書く = 途中で失敗すると空か途中までの設定が残る）
+fn update_mcp_config_direct_legacy<E>(
+    path: &Path,
+    w: &AgentConfigWrite<'_>,
+    mut edit: impl FnMut(Option<&str>) -> Result<Option<String>, E>,
+) -> Result<bool, AgentConfigError<E>> {
+    let before = read_agent_config(path)?;
+    let Some(content) = edit(before.as_deref()).map_err(AgentConfigError::Edit)? else {
+        return Ok(false);
+    };
+    w.window();
+    std::fs::write(path, content)
+        .map(|()| true)
+        .map_err(|e| AgentConfigError::TmpWrite {
+            tmp: path.display().to_string(),
+            error: e.to_string(),
+        })
+}
+
+/// 今の中身（無ければ `None`）
+fn read_agent_config<E>(path: &Path) -> Result<Option<String>, AgentConfigError<E>> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(AgentConfigError::Read(e.to_string())),
+    }
+}
+
+/// 書き込みごとに固有の一時ファイルへ書いて `sync_all` まで済ませ、そのパスを返す。
+/// `perms` は元のファイルの permissions（中身を書く前に当てる）。`None` は本人だけで作る
+fn write_agent_config_tmp<E>(
+    path: &Path,
+    content: &str,
+    perms: Option<std::fs::Permissions>,
+) -> Result<PathBuf, AgentConfigError<E>> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    /// 落ちたプロセスの残した同じ名前（pid の再利用）に当たったら次の連番で作り直す回数
+    const NAME_TRIES: u32 = 4;
+
+    let mut tries = 0;
+    let (tmp, mut file) = loop {
+        tries += 1;
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = sibling_with_suffix(
+            path,
+            &format!(".tako{}", tmp_suffix(std::process::id(), seq, false)),
+        );
+        let opened = match &perms {
+            Some(_) => OpenOptions::new().write(true).create_new(true).open(&tmp),
+            None => tako_core::platform::private_file::create_new(&tmp),
+        };
+        match opened {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < NAME_TRIES => {}
+            Err(e) => {
+                return Err(AgentConfigError::TmpWrite {
+                    tmp: tmp.display().to_string(),
+                    error: e.to_string(),
+                })
+            }
+        }
+    };
+    let written = (|| -> std::io::Result<()> {
+        if let Some(perms) = perms {
+            file.set_permissions(perms)?;
+        }
+        file.write_all(content.as_bytes())?;
+        file.sync_all()
+    })();
+    drop(file);
+    match written {
+        Ok(()) => Ok(tmp),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(AgentConfigError::TmpWrite {
+                tmp: tmp.display().to_string(),
+                error: e.to_string(),
+            })
+        }
+    }
+}
+
+/// パスごとの錠（tako の中の書き手どうしを直列化する。鍵は絶対パス）
+fn agent_config_lock(path: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut locks = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(locks.entry(key).or_default())
+}
+
+/// #3045 のテストの共有部品（claude / codex / agy の書き手のテストも使う）
+#[cfg(test)]
+pub(crate) mod agent_config_testing {
+    use std::path::Path;
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+
+    /// 書く前に、書き先が一時ディレクトリの中（砂場）にあることを確かめる。
+    /// 本物の `~/.claude.json`・`~/.claude/`・`~/.codex/`・agy の設定へは絶対に書かない
+    pub(crate) fn assert_sandboxed(path: &Path) {
+        assert!(
+            path.starts_with(std::env::temp_dir()),
+            "#3045 のテストが砂場の外へ書こうとしている: {}",
+            path.display()
+        );
+    }
+
+    /// 書き手の一時ファイル（修正後の `.tako.tmp.` / 修正前の `.tako-tmp`）が残っていないこと
+    pub(crate) fn assert_no_tmp(dir: &Path) {
+        let left: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tako.tmp.") || n.contains(".tako-tmp"))
+            .collect();
+        assert!(left.is_empty(), "一時ファイルが残った: {left:?}");
+    }
+
+    /// 2 本の書き手を窓（一時ファイルを書いた後・置き換える前）で出会わせる注入。
+    /// 相手が来るまで最長 `wait` 待つ（錠で直列化される修正後は、先の 1 本が待ちきってから進む）
+    pub(crate) struct Rendezvous {
+        arrived: Mutex<u32>,
+        cv: Condvar,
+        wait: Duration,
+    }
+
+    impl Rendezvous {
+        pub(crate) fn new(wait: Duration) -> Self {
+            Self {
+                arrived: Mutex::new(0),
+                cv: Condvar::new(),
+                wait,
+            }
+        }
+
+        pub(crate) fn meet(&self) {
+            let mut n = self.arrived.lock().unwrap();
+            *n += 1;
+            self.cv.notify_all();
+            let _ = self
+                .cv
+                .wait_timeout_while(n, self.wait, |n| *n < 2)
+                .unwrap();
+        }
+    }
+
+    /// 置き場を読み取り専用（0500）にし、抜けるときに 0700 へ戻す（#3061。`ScratchDir` が消せるように）
+    #[cfg(unix)]
+    pub(crate) fn readonly_dir(dir: &Path) -> ReadonlyDir {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        ReadonlyDir(dir.to_path_buf())
+    }
+
+    /// [`readonly_dir`] の戻し役
+    #[cfg(unix)]
+    pub(crate) struct ReadonlyDir(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for ReadonlyDir {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    /// 一度だけ立つ合図（#3061。立つまで最長 `wait` 待てる）
+    #[derive(Default)]
+    pub(crate) struct Signal {
+        set: Mutex<bool>,
+        cv: Condvar,
+    }
+
+    impl Signal {
+        pub(crate) fn set(&self) {
+            *self.set.lock().unwrap() = true;
+            self.cv.notify_all();
+        }
+
+        /// 立つまで最長 `wait` 待つ（立ったら `true`）
+        pub(crate) fn wait(&self, wait: Duration) -> bool {
+            let set = self.set.lock().unwrap();
+            *self
+                .cv
+                .wait_timeout_while(set, wait, |set| !*set)
+                .unwrap()
+                .0
+        }
+    }
+
+    /// 窓に割り込む別の書き手（#3061）
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum OtherWriter {
+        /// 同じプロセスの別スレッドの共通の書き手（事前信頼の `ensure_codex_trusted_at` /
+        /// `write_claude_json` と同じ口 = 修正後はパスごとの錠で直列化される）
+        Thread,
+        /// 別のプロセス（claude / codex 本体・別の tako のプロセス）の書き込み（錠に乗らない。
+        /// 修正後は置き換える直前の読み直しで見つける）
+        Process,
+    }
+
+    /// #3061 の注入: `run_writer(hook)` が窓（読んだ後・書く前）に入ったところで、`other` の書き手が
+    /// `other_edit` で鍵を足す。`run_writer` は窓で `hook` を呼ぶ書き手（MCP の登録の書き手）を走らせる。
+    ///
+    /// `Thread` は別スレッドから修正後の共通の書き手で足す。書き手が窓に居る間は `other_wait` だけ相手の
+    /// 書き終わりを待つ（修正後は錠で相手が入れないので待ちきってから進み、相手は錠が空いてから読み直して足す。
+    /// 修正前は錠が無いので相手が先に書き終え、書き手がそれを古い中身で上書きする）。
+    /// `Process` は窓の中で 1 回だけ素の `std::fs::write` で足す
+    pub(crate) fn race_in_window<R>(
+        path: &Path,
+        other: OtherWriter,
+        other_edit: impl Fn(Option<&str>) -> Option<String> + Sync,
+        run_writer: impl FnOnce(&(dyn Fn() + Sync)) -> R,
+    ) -> R {
+        assert_sandboxed(path);
+        let other_wait = Duration::from_millis(300);
+        match other {
+            OtherWriter::Process => {
+                let fired = std::sync::atomic::AtomicBool::new(false);
+                let hook = || {
+                    if fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    let now = std::fs::read_to_string(path).ok();
+                    if let Some(next) = other_edit(now.as_deref()) {
+                        std::fs::write(path, next).unwrap();
+                    }
+                };
+                run_writer(&hook)
+            }
+            OtherWriter::Thread => {
+                let in_window = Signal::default();
+                let other_done = Signal::default();
+                std::thread::scope(|s| {
+                    let other_thread = s.spawn(|| {
+                        assert!(
+                            in_window.wait(Duration::from_secs(10)),
+                            "書き手が窓に来ない"
+                        );
+                        let w = super::AgentConfigWrite::default();
+                        let r = super::update_agent_config_with(path, &w, |text| {
+                            Ok::<_, ()>(other_edit(text))
+                        });
+                        other_done.set();
+                        r
+                    });
+                    let hook = || {
+                        in_window.set();
+                        other_done.wait(other_wait);
+                    };
+                    let r = run_writer(&hook);
+                    let other_result = other_thread.join().unwrap();
+                    assert!(
+                        other_result.is_ok(),
+                        "別スレッドの書き手が断られた: {other_result:?}"
+                    );
+                    r
+                })
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,5 +1213,408 @@ mod tests {
         drop(lock1);
         handle.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------- #3045 利用者のエージェントの設定ファイル
+
+    use super::agent_config_testing::{assert_no_tmp, assert_sandboxed, Rendezvous};
+    use std::time::Duration;
+    use tako_core::test_residue::ScratchDir;
+
+    /// 並べて書く 2 本（鍵の名前と、足す値の大きさ。大きさを変えて書き終わる時刻をずらす）
+    const CONCURRENT_WRITERS: [(&str, usize); 2] = [("long", 64 * 1024), ("short", 16)];
+
+    /// 読んだ中身へ `who` の鍵を `pad` 文字の値で足す組み立て（並べた spawn の事前信頼と同じ
+    /// 読む → 足す → 書くの形）。読んだ中身が JSON として読めなければ断る
+    fn add_padded_key(text: Option<&str>, who: &str, pad: usize) -> Result<Option<String>, ()> {
+        let mut root: serde_json::Value =
+            serde_json::from_str(text.unwrap_or("{}")).map_err(|_| ())?;
+        root[who] = serde_json::json!("x".repeat(pad));
+        Ok(Some(serde_json::to_string(&root).unwrap()))
+    }
+
+    /// `CONCURRENT_WRITERS` の 2 本を別スレッドから同時に書く。2 本とも読んで一時ファイルへ書いた後の窓で
+    /// 出会わせる（修正前は 2 本とも元の中身から組み、同じ tmp を奪い合う形が必ず起きる）
+    fn write_concurrently(path: &Path, legacy: bool) -> Vec<Result<bool, AgentConfigError<()>>> {
+        let meet = Rendezvous::new(Duration::from_millis(500));
+        let hook = || meet.meet();
+        std::thread::scope(|s| {
+            let handles: Vec<_> = CONCURRENT_WRITERS
+                .iter()
+                .map(|&(who, pad)| {
+                    let hook = &hook;
+                    s.spawn(move || {
+                        let w = AgentConfigWrite {
+                            legacy,
+                            delay: None,
+                            hook: Some(hook),
+                        };
+                        update_agent_config_with(path, &w, |text| add_padded_key(text, who, pad))
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    }
+
+    /// 2 本の鍵が両方とも書いた大きさのまま残った、完全な JSON か
+    fn both_keys_kept(now: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(now).is_ok_and(|root| {
+            CONCURRENT_WRITERS
+                .iter()
+                .all(|&(who, pad)| root[who].as_str().map(str::len) == Some(pad))
+        })
+    }
+
+    /// 受け入れ条件 1: 同じ `.claude.json` へ 2 本が違う大きさの鍵を同時に足しても、両方が成功し、
+    /// 両方の鍵が残った完全な JSON になる。腕は env（`TAKO_3045_LEGACY=1` で修正前 = ここが落ちる）
+    #[test]
+    fn issue3045_同じ設定ファイルへ同時に書いても壊れない() {
+        let dir = ScratchDir::new("issue3045-concurrent");
+        let path = dir.join(".claude.json");
+        assert_sandboxed(&path);
+        std::fs::write(&path, "{}").unwrap();
+        let results = write_concurrently(&path, AgentConfigWrite::from_env().legacy);
+        let now = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            results.iter().all(|r| r.is_ok()),
+            "同時に書いた片方が断られた（固定の tmp を奪い合って rename が ENOENT）: {results:?}"
+        );
+        assert!(
+            both_keys_kept(&now),
+            "同時に書いた片方の鍵が消えたか、完全な JSON でない（{} バイト）",
+            now.len()
+        );
+        assert_no_tmp(&dir);
+    }
+
+    /// 番犬自身の検査: 修正前の腕は同じ注入で必ず壊れる（= 上の検査の窓が本物）。2 本とも同じ元の中身から
+    /// 組むので、残るのは片方の鍵だけになる。壊れ方の見え方は OS で違う。unix の rename は名前で引くので、
+    /// 後の 1 本が ENOENT で断られる。Windows の std の rename は元のファイルを開いてから置き換えるので、
+    /// 2 本とも開いた後なら 2 本とも成功する（Windows CI で `[Ok(true), Ok(true)]` を観測した）
+    #[test]
+    fn issue3045_修正前の腕は同時の書き込みで壊れる() {
+        let dir = ScratchDir::new("issue3045-concurrent-legacy");
+        let path = dir.join(".claude.json");
+        assert_sandboxed(&path);
+        std::fs::write(&path, "{}").unwrap();
+        let results = write_concurrently(&path, true);
+        let now = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !both_keys_kept(&now),
+            "修正前の腕なのに 2 本の鍵が両方残った（注入の窓が効いていない）: {results:?}"
+        );
+        #[cfg(unix)]
+        assert!(
+            results
+                .iter()
+                .any(|r| matches!(r, Err(AgentConfigError::Rename(_)))),
+            "unix の修正前の腕は後の 1 本の rename が ENOENT で断られるはず: {results:?}"
+        );
+    }
+
+    /// claude 本体の書き込みを模す（窓で 1 回だけ `claudeWrote` を足す）
+    fn other_writer_once(path: &Path, fired: &std::sync::atomic::AtomicBool) {
+        if fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let mut root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        root["claudeWrote"] = serde_json::json!(true);
+        std::fs::write(path, serde_json::to_string(&root).unwrap()).unwrap();
+    }
+
+    /// `takoWrote` を足す組み立て
+    fn add_tako_key(text: Option<&str>) -> Result<Option<String>, ()> {
+        let mut root: serde_json::Value = serde_json::from_str(text.unwrap_or("{}")).unwrap();
+        root["takoWrote"] = serde_json::json!(true);
+        Ok(Some(serde_json::to_string(&root).unwrap()))
+    }
+
+    /// 受け入れ条件 2: 読んだ後・置き換える前に別の書き手が足したキーを消さない。
+    /// 腕は env（`TAKO_3045_LEGACY=1` で修正前 = `claudeWrote` が消えてここが落ちる）
+    #[test]
+    fn issue3045_置き換える直前に他の書き手が足したキーを消さない() {
+        let dir = ScratchDir::new("issue3045-lost-update");
+        let path = dir.join(".claude.json");
+        assert_sandboxed(&path);
+        std::fs::write(&path, r#"{"projects":{}}"#).unwrap();
+        let fired = std::sync::atomic::AtomicBool::new(false);
+        let other = || other_writer_once(&path, &fired);
+        let env = AgentConfigWrite::from_env();
+        let w = AgentConfigWrite {
+            legacy: env.legacy,
+            delay: env.delay,
+            hook: Some(&other),
+        };
+        assert_eq!(update_agent_config_with(&path, &w, add_tako_key), Ok(true));
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["takoWrote"], true, "tako の書き込みが残る");
+        assert_eq!(
+            root["claudeWrote"], true,
+            "読んだ後に他の書き手が足したキーが消えた（lost update）: {root}"
+        );
+        assert_eq!(root["projects"], serde_json::json!({}), "元のキーも残る");
+        assert_no_tmp(&dir);
+    }
+
+    /// 番犬自身の検査: 修正前の腕は同じ注入で他の書き手のキーを消す
+    #[test]
+    fn issue3045_修正前の腕は他の書き手が足したキーを消す() {
+        let dir = ScratchDir::new("issue3045-lost-update-legacy");
+        let path = dir.join(".claude.json");
+        assert_sandboxed(&path);
+        std::fs::write(&path, r#"{"projects":{}}"#).unwrap();
+        let fired = std::sync::atomic::AtomicBool::new(false);
+        let other = || other_writer_once(&path, &fired);
+        let w = AgentConfigWrite {
+            legacy: true,
+            delay: None,
+            hook: Some(&other),
+        };
+        assert_eq!(update_agent_config_with(&path, &w, add_tako_key), Ok(true));
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            root.get("claudeWrote").is_none(),
+            "修正前の腕なのに他の書き手のキーが残った（注入の窓が効いていない）: {root}"
+        );
+    }
+
+    /// 他の書き手が書き換え続けたら、上限まで組み直して**書かずに**断る（相手の中身を消さない）
+    #[test]
+    fn issue3045_読み直しのたびに書き換えられ続けたら書かずに断る() {
+        let dir = ScratchDir::new("issue3045-contended");
+        let path = dir.join(".claude.json");
+        assert_sandboxed(&path);
+        std::fs::write(&path, r#"{"n":0}"#).unwrap();
+        let count = std::sync::atomic::AtomicU32::new(0);
+        let busy = || {
+            let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            std::fs::write(&path, format!("{{\"n\":{n}}}")).unwrap();
+        };
+        let w = AgentConfigWrite {
+            legacy: false,
+            delay: None,
+            hook: Some(&busy),
+        };
+        assert_eq!(
+            update_agent_config_with(&path, &w, add_tako_key),
+            Err(AgentConfigError::Contended {
+                attempts: AGENT_CONFIG_ATTEMPTS
+            })
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{{\"n\":{AGENT_CONFIG_ATTEMPTS}}}"),
+            "他の書き手の最後の中身がそのまま残る"
+        );
+        assert_no_tmp(&dir);
+    }
+
+    /// 受け入れ条件 4 の土台: 組み立てが「書かなくてよい」と返したらファイルに触らない
+    #[test]
+    fn issue3045_書かなくてよいときはファイルに触らない() {
+        let dir = ScratchDir::new("issue3045-untouched");
+        let path = dir.join(".claude.json");
+        assert_sandboxed(&path);
+        std::fs::write(&path, r#"{"done":true}"#).unwrap();
+        let past = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        let w = AgentConfigWrite::from_env();
+        assert_eq!(
+            update_agent_config_with(&path, &w, |_| Ok::<Option<String>, ()>(None)),
+            Ok(false)
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            past,
+            "書かなくてよいのに置き換えた"
+        );
+        assert_no_tmp(&dir);
+    }
+
+    /// 受け入れ条件 3 の土台（unix）: 元の mode を引き継ぐ（0600 も 0644 も変えない）。元が無ければ 0600
+    #[cfg(unix)]
+    #[test]
+    fn issue3045_元のmodeを引き継ぎ無ければ本人だけで作る() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = ScratchDir::new("issue3045-mode");
+        let w = AgentConfigWrite::from_env();
+        for (name, mode) in [("owner-only.json", 0o600), ("shared.json", 0o644)] {
+            let path = dir.join(name);
+            assert_sandboxed(&path);
+            std::fs::write(&path, "{}").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(update_agent_config_with(&path, &w, add_tako_key), Ok(true));
+            let now = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                now, mode,
+                "{name}: {mode:o} の設定ファイルが {now:o} になった"
+            );
+        }
+        let fresh = dir.join("fresh.json");
+        assert_sandboxed(&fresh);
+        assert_eq!(update_agent_config_with(&fresh, &w, add_tako_key), Ok(true));
+        let now = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(now, 0o600, "無いところへ作った設定ファイルが {now:o}");
+        assert_no_tmp(&dir);
+    }
+
+    /// 一時ファイルの名前は書き込みごとに固有で、修正前の固定名（`.tako-tmp`）を使わない
+    #[test]
+    fn issue3045_一時ファイルの名前は書き込みごとに固有() {
+        let dir = ScratchDir::new("issue3045-tmp-name");
+        let path = dir.join("settings.json");
+        assert_sandboxed(&path);
+        let names = std::sync::Mutex::new(Vec::new());
+        let collect = || {
+            let found: Vec<String> = std::fs::read_dir(&*dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.contains(".tako.tmp.") || n.contains(".tako-tmp"))
+                .collect();
+            names.lock().unwrap().extend(found);
+        };
+        let w = AgentConfigWrite {
+            legacy: false,
+            delay: None,
+            hook: Some(&collect),
+        };
+        for _ in 0..2 {
+            assert_eq!(update_agent_config_with(&path, &w, add_tako_key), Ok(true));
+        }
+        let names = names.into_inner().unwrap();
+        assert_eq!(
+            names.len(),
+            2,
+            "窓で一時ファイルが 1 つずつ見える: {names:?}"
+        );
+        assert_ne!(names[0], names[1], "書き込みごとに名前が変わる");
+        assert!(
+            names
+                .iter()
+                .all(|n| n.starts_with("settings.json.tako.tmp.")),
+            "{names:?}"
+        );
+        assert_no_tmp(&dir);
+    }
+
+    /// #3061（unix）: symlink の設定ファイル（dotfiles で張ったもの）は辿った先を置き換え、symlink を
+    /// 実体のファイルで置き換えない。相対の symlink・段の連なり・先が無い symlink（先を作る）を見る。
+    /// 一時ファイルは辿った先の隣に作る（symlink の側の dir に残さない）
+    #[cfg(unix)]
+    #[test]
+    fn issue3061_symlinkは辿った先を書きsymlinkを残す() {
+        use std::os::unix::fs::symlink;
+        let dir = ScratchDir::new("issue3061-symlink");
+        let dotfiles = dir.join("dotfiles");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let w = AgentConfigWrite::default();
+
+        // 相対の symlink が 2 段（home/settings.json → mid.json → ../dotfiles/settings.json）
+        let real = dotfiles.join("settings.json");
+        std::fs::write(&real, r#"{"keep":1}"#).unwrap();
+        symlink("../dotfiles/settings.json", home.join("mid.json")).unwrap();
+        symlink("mid.json", home.join("settings.json")).unwrap();
+        let link = home.join("settings.json");
+        assert_sandboxed(&link);
+        assert_eq!(update_agent_config_with(&link, &w, add_tako_key), Ok(true));
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink が実体のファイルで置き換わった"
+        );
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&real).unwrap()).unwrap();
+        assert_eq!(root["takoWrote"], true, "辿った先へ書いていない: {root}");
+        assert_eq!(root["keep"], 1);
+        assert_no_tmp(&home);
+        assert_no_tmp(&dotfiles);
+
+        // 先が無い symlink は先を作る（修正前の `fs::write` と同じ）
+        let dangling = home.join("fresh.json");
+        symlink(dotfiles.join("fresh.json"), &dangling).unwrap();
+        assert_eq!(
+            update_agent_config_with(&dangling, &w, add_tako_key),
+            Ok(true)
+        );
+        assert!(std::fs::symlink_metadata(&dangling)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(dotfiles.join("fresh.json").is_file(), "先を作っていない");
+    }
+
+    /// #3061: 輪になった symlink は段数の上限で打ち切り、読みの段で断る（止まらない・何も書かない）
+    #[cfg(unix)]
+    #[test]
+    fn issue3061_輪になったsymlinkは断る() {
+        use std::os::unix::fs::symlink;
+        let dir = ScratchDir::new("issue3061-symlink-loop");
+        let a = dir.join("a.json");
+        symlink("b.json", &a).unwrap();
+        symlink("a.json", dir.join("b.json")).unwrap();
+        assert_sandboxed(&a);
+        let r = update_agent_config_with(&a, &AgentConfigWrite::default(), add_tako_key);
+        assert!(matches!(r, Err(AgentConfigError::Read(_))), "{r:?}");
+        assert_no_tmp(&dir);
+    }
+
+    /// #3061 の A/B の旧アーム: 修正前の直書きは窓（読んだ後・書く前）に足されたキーを消し、一時ファイルを
+    /// 作らない（その場を切り詰めて書く）。修正後の口は同じ注入で両方残す
+    #[test]
+    fn issue3061_mcpの書き手の旧アームは直書き() {
+        for legacy in [true, false] {
+            let dir = ScratchDir::new("issue3061-direct-legacy");
+            let path = dir.join(".claude.json");
+            assert_sandboxed(&path);
+            std::fs::write(&path, r#"{"projects":{}}"#).unwrap();
+            let fired = std::sync::atomic::AtomicBool::new(false);
+            let tmp_seen = std::sync::atomic::AtomicBool::new(false);
+            let other = || {
+                let seen = std::fs::read_dir(&*dir).unwrap().any(|e| {
+                    e.unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".tako.tmp.")
+                });
+                tmp_seen.fetch_or(seen, std::sync::atomic::Ordering::SeqCst);
+                other_writer_once(&path, &fired);
+            };
+            let w = AgentConfigWrite {
+                hook: Some(&other),
+                ..Default::default()
+            };
+            assert_eq!(
+                update_mcp_config_with(&path, &w, legacy, add_tako_key),
+                Ok(true)
+            );
+            let root: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(root["takoWrote"], true);
+            assert_eq!(
+                root.get("claudeWrote").is_some(),
+                !legacy,
+                "legacy={legacy}: {root}"
+            );
+            assert_eq!(
+                tmp_seen.load(std::sync::atomic::Ordering::SeqCst),
+                !legacy,
+                "legacy={legacy}: 旧アームは一時ファイルを作らず、修正後は作る"
+            );
+            assert_no_tmp(&dir);
+        }
     }
 }

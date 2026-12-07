@@ -63,17 +63,17 @@ P0 完了以降、`cargo check --target x86_64-pc-windows-msvc` は **macOS 上�
 | B2 | 永続化バックエンド | `trait SessionBackend`（create / attach / detach / capture / send_keys / list / kill / resize） | `tako-core/src/tmux_backend.rs`、`tmux.rs`、`scroll_mirror.rs`、`pane_log.rs` + 呼び出し側 350+ 箇所 | `TmuxBackend` | `NullBackend`（構造のみ永続化）→ 将来 ConPTY ホスト |
 | B3 | 制御 IPC トランスポート | `trait ControlTransport`（listen / accept / connect）+ `PeerIdentity` | `tako-control/src/ipc.rs:51-64`、`tako-cli/src/main.rs:5249-5320`、`discovery.rs:145-169` | Unix domain socket + `SO_PEERCRED` | named pipe + `GetNamedPipeClientProcessId` |
 | B4 | リモート ローカルエンドポイント | `platform::local_endpoint`（`bind` / `probe_alive` / `request_raw` / `path_byte_limit`）**［P0 で新設済み］** | `tako-control/src/remote.rs:943, 956, 1395, 1559, 1754` | UDS（現行のまま） | loopback TCP + トークン |
-| B5 | プロセス検査・制御 | 検査: `platform::procinfo`（`all_pids` / `parent_of` / `name_of` / `descendants_of` / `listening_ports_of_pid` / `image_path` **［実行中プロセスの実行ファイルパス。#936］**）／制御: `platform::process::terminate` **［制御側は P0 で新設済み］** | `tako-core/src/ports.rs`、`tako-control/src/agents.rs:81`、`sleep_guard.rs:829`、`remote.rs`（signal 送出）、`stale_binary.rs`（`pidpath`） | libproc（`proc_pidpath` 含む） / `kill(2)` | Toolhelp32 + `GetExtendedTcpTable` + `QueryFullProcessImageNameW` / `TerminateProcess` |
+| B5 | プロセス検査・制御 | 検査: `platform::procinfo`（`all_pids` / `parent_of` / `name_of` / `descendants_of` / `listening_ports_of_pid` / `image_path` **［実行中プロセスの実行ファイルパス。#936］**）／制御: `platform::process::terminate` **［制御側は P0 で新設済み］**／グループ・打ち切り・終了シグナル・daemon 化（**#2860**）: `tako_core::platform::process` の `lead_own_group` / `signal_own_group` / `await_group_or_kill` / `kill_group` / `exit_signal` / `force_kill_pid` と `tako_control::platform::process` の `watch_shutdown_signals` / `configure_daemon_child` / `signal_relay` / `terminate_child_tree` | `tako-core/src/ports.rs`（**#2856 で集約済み**: libproc の実装は `platform/procinfo/macos.rs`、Windows / その他の腕と `pane_key` は `platform/procinfo.rs`。`ports.rs` は公開の名前の re-export だけで OS の `cfg` を持たず、境界は `crate::ports` を呼ばない = 番犬 `platform_parity.rs`）、`tako-control/src/agents.rs:81`、`sleep_guard.rs:829`、`remote.rs`（signal 送出・SIGTERM / SIGINT の受け口・daemon の `setsid` = **#2860 で境界へ**）、`probe.rs` / `queue_wrapper.rs` / `tmux_cleanup.rs` / `backend_reattach.rs`（プロセスグループ・打ち切り・終了シグナル = **#2860 で境界へ**。呼び手は境界の口を 1 本呼ぶだけで、`process_group` / `getpgid` / `pre_exec` / `ExitStatusExt` の直呼びが境界の外に増えないことを番犬 `platform_parity.rs` が件数で見る）、`stale_binary.rs`（`pidpath`） | libproc（`proc_pidpath` 含む） / `kill(2)` / `setpgid`・`kill(-pgid)`・`setsid` | Toolhelp32 + `GetExtendedTcpTable` + `QueryFullProcessImageNameW` / `TerminateProcess`（グループは分けない・終了シグナルは `None`・器の回収は `taskkill /T /F`。Job Object = B30 へ寄せるかは別 Issue） |
 | B6 | データ配置 | `paths::data_dir()` | `tako-core/src/paths.rs` | `~/Library/Application Support/tako` | `%APPDATA%\tako` |
 | B7 | ファイルロック | `platform::flock::lock_exclusive()` | `tako-control/src/config_io.rs:17,217` | `flock` | `LockFileEx` |
 | B8 | OS 連携（開く・ゴミ箱） | `platform::os_integration`（**［#617 で Windows 実装済み］** `reveal` = `explorer /select,` / `open_default` / `open_with` / `open_with_dialog` / `open_url`（**［#1371］** `cmd /C start` から移した）= `ShellExecuteW` / `move_to_trash` = `SHFileOperationW` + `FOF_ALLOWUNDO` / `file_manager()` = 表記の出し分け。`notify` は Windows 未実装で `false` を返す） | `dispatch.rs:1691,6246-`、`sidebar.rs:1438,1450`、`main.rs:568-575` ほか `open` 16 / `osascript` 6 箇所 | `open` / AppleScript | `ShellExecuteW` / `SHFileOperation` |
-| B9 | スリープ防止 | `trait SleepGuardBackend`（`apply` / `status`） | `tako-control/src/sleep_guard.rs:364-501` | IOKit + pmset | `SetThreadExecutionState`（蓋閉じ・sudoers は macOS 固有 capability） |
+| B9 | スリープ防止 | `tako_control::platform::power`（電源要求 `set_hold` / `is_held`・`on_ac_power`・`battery_percent`・`thermal_state`・`check_qos`）と `platform::lid`（蓋閉じ継続の OS をまたぐ口 `control_supported` / `apply_override` / `override_active` / `override_holder` / `clear_startup_residual` / `restore_on_exit` ほか）。sudoers の手段の有無は能力 `lid::requires_privileged_setup` で表す。**どちらの腕も倒した主の記録（`lid-guard.json`）を持ち、自分が倒した上書きだけを戻す**（Windows = #1373・macOS = #2904 の `method: pmset`。`lid::restores_while_mode_off` は A/B の旧い macOS の腕のときだけ false） | `tako-control/src/sleep_guard.rs`（**#2857 で集約済み**: IOKit の FFI は `platform/power/iokit.rs`、sudoers + `pmset disablesleep` は `platform/lid/pmset.rs`、OS ごとの腕の選択は `platform/power.rs` / `platform/lid.rs`。`sleep_guard.rs` は OS を意識しない判断と記録だけで本番コードに OS の `cfg` を持たない = 番犬 `platform_parity.rs`） | IOKit（`PreventUserIdleSystemSleep`）+ sudoers + `pmset disablesleep`（#2904 から所有者つきの記録で自分の上書きだけ戻す） | `PowerCreateRequest` + `PowerSetRequest`（#524。`SetThreadExecutionState` はスレッドに縛られるので使わない）+ 電源プランの lid action（#697。権限不要・所有者つきの記録で残留を戻す） |
 | B10 | ロケール検出 | `platform::locale::system_languages()` | `tako-core/src/i18n.rs:106,132-147` | `defaults read AppleLanguages` | `GetUserDefaultLocaleName` |
-| B11 | Web ビュー ホスト | `trait WebviewHost`（attach / detach / resize / key monitor） | `tako-app/src/webview.rs:467-470` | WKWebView 子ビュー | WebView2 子 HWND |
+| B11 | Web ビュー ホスト | `trait WebviewHost`（attach / detach / resize / key monitor）。**#2429 / #2430 で `tako-app/src/platform/webview_host.rs` を新設**: 描画の合成 `prepare_compositor`（Windows は gpui の初期化の間だけ `GPUI_DISABLE_DIRECT_COMPOSITION=1`）とキー入力の宛先の Win32 の腕（`win32_child_holds_key_focus` / `win32_return_key_focus` / `win32_key_focus_owner`）。**#2948 でページが宛先のあいだの tako のショートカットの先取り `watch_app_shortcuts`**（判定は macOS の #326 と同じ 1 実装 `tako_core::platform::keys::webview_key_route`） | `tako-app/src/webview.rs`（macOS の `key_monitor` と生成・位置合わせ = #1538 の K521 で寄せる残り。宛先の公開口は親の窓のハンドルの種類で振り分け、OS の cfg を足さない） | WKWebView 子ビュー（first responder） | WebView2 子 HWND（DirectComposition を切る・`GetGUIThreadInfo` + `IsChild` / `SetFocus`・`AcceleratorKeyPressed` で先取りして `Handled`） |
 | B12 | ドキュメントレンダラ | `trait PdfRenderer` / `trait VideoPlayer` | `tako-app/src/preview.rs:745,821,1039`、`video_player.rs:11-24`、`tako-core/src/pdf_links.rs`、`preview_outline.rs` | PDFKit / CoreGraphics / AVFoundation | pdfium 等 or `Unsupported` 明示 |
 | B13 | シェル統合 | `shell_integration::script_for(shell)` + 注入先解決 | `tako-core/shell-integration/{zshenv.zsh,tako.bash,tako.fish}` | 既存 3 種 | PowerShell profile |
 | B14 | 配布・自動更新 | `trait UpdateChannel`（detect / download / apply / restart） | `tako-app/src/update_checker.rs:261-286,707-733` | .app / Caskroom | **［#2434 で適用を実装］** Inno Setup のインストーラーを検査して無言で起こす（`tako-app/src/platform/installer_update.rs` + `tako.iss` の `InitializeSetup` / `DeinitializeSetup`）。winget / scoop は未着手 |
-| B15 | プライバシー許可ガイド | `trait PermissionGuide` | `tako-control/src/fda.rs` | TCC / FDA | `Unsupported`（Windows に TCC 相当なし） |
+| B15 | プライバシー許可ガイド | `tako_control::platform::fda`（対象か `supported`・付与の判定 `is_granted`・設定画面 `open_settings_typed`） | `tako-control/src/fda.rs`（**#2859 で集約済み**: OS の腕は `platform/fda.rs`。`fda.rs` は境界の口の re-export と OS を意識しない層 = 日本語の口 `open_settings`・CLI / MCP の `status_info` / `FdaStatus` だけで OS の `cfg` を持たない。診断の `fda` 項目と `tako setup` の FDA の段は `supported` の答えを見る 1 本の経路で、対象外なら項目を出さない = 番犬 `platform_parity.rs`） | TCC / FDA（保護下のパスへの `read_dir` で判定・システム設定の URL スキーム） | 対象外（`supported` が false。判定は常に付与済み・設定画面は `OsRefusal::FdaMacOnly`。Windows に TCC 相当なし） |
 
 ### 2.1 モジュール配置の規約
 
@@ -86,7 +86,7 @@ crates/tako-core/src/platform/
 └── unix/           ← macOS 以外の unix と共有する部分
 ```
 
-`tako-control` / `tako-app` 固有の境界（B3・B4・B9・B11・B12・B14・B15）は
+`tako-control` / `tako-app` 固有の境界（B3・B4・B9・B11・B12・B14・B15・B36）は
 各クレート内に同じ形の `platform/` を置く。**新規に `cfg` を書きたくなったら、
 まずその境界が既にあるかを探し、無ければ境界を作るところから始める。**
 
@@ -172,7 +172,7 @@ UI・dispatch のエラー・system prompt がすべてそこから引く。
 | テスト | 場所 | 内容 | 落ちる状況 |
 |---|---|---|---|
 | T1 被覆 | `tako-control/tests/platform_parity.rs` | `mcp::tools()` の全ツール名が `MATRIX` に存在する | **新機能を足してマトリクスに分類し忘れた** |
-| T2 逆被覆 | 同上 | `MATRIX` の全キーが `mcp::tools()` に存在する | 機能を消したのにマトリクスに残っている |
+| T2 逆被覆 | 同上 | `MATRIX` の全キーが `mcp::tools()` に存在する（引数の行 `<ツール名>.<引数名>` はそのツールの inputSchema に引数が在る。#2824） | 機能・引数を消したのにマトリクスに残っている |
 | T3 CLI 表 | `tako-cli`（clap を歩く） | 全 CLI リーフコマンドがマトリクスのキーへ写像できる（規則 + `CLI_KEY_OVERRIDES` + 意図的な `CLI_ONLY`） | CLI だけ足して MCP を足していない（1:1 違反の検出） |
 | T4 説明必須 | `tako-core/platform/support.rs` | 理由文が日英そろっている・英語に日本語が残っていない・絵文字なし・`Pending` は `issue != 0` | 理由も追跡先も無い縮退／訳し漏れ |
 | T5 診断一致 | 同上 | `gate()` のエラー文字列がマトリクスの `note` と `issue` 由来であること | メッセージの二重管理 |
@@ -180,6 +180,13 @@ UI・dispatch のエラー・system prompt がすべてそこから引く。
 | （追加）スナップショット同期 | 同上 | `mcp::tools()` とセルフテスト用スナップショットが一致する | ツールを足してスナップショットを再生成し忘れた |
 
 **すべて macOS 上で `cargo test` で実行でき、Windows 実機を必要としない。**
+
+**引数の行（#2824）**: ツールを増やさず引数で足した機能（`tako_send_input` の `keys` / `attachments` = #2743）は、
+親のツールの行とは別に Windows の対応を宣言・実証したいときだけ `<ツール名>.<引数名>` の行を置く
+（例: `tako_send_input.keys`）。親のツールの行は必ず残す（T1 は従来どおりツール名で見る）。
+T2 は引数がそのツールの inputSchema に在ることを見るので、引数を消す・改名したのに行が残ると落ちる。
+形の検査は T4（`<ツール名>` / `<ツール名>.<snake_case>`・親の行が在る）。`gate` はツール名で引くので
+引数の行は実行時の門にならない（宣言・`tako platform`・docs の表・system prompt の縮退理由にだけ効く）。
 
 ### 3.3 実行時の縮退
 

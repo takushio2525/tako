@@ -24,6 +24,14 @@
 //!    同じ固定幅の窓（#2043）。直し方は std の `ceil_char_boundary` / `floor_char_boundary` で
 //!    端を外側へ丸める（`byte_window` は `crates/*/tests/` からしか取り込めない）
 //!
+//! 3. **本番の領域の `split_at` 系**（#3031。[`cut_sites`]）: `split_at(n)` / `split_at_mut(n)` /
+//!    `split_off(n)` / `truncate(n)` も受け手が文字列なら `n` が文字の途中で panic する。
+//!    #3031 は `path.split_at(prefix.len())`（前置きの長さで切ってから一致を見る）が
+//!    `C:\作業\repo` の 8 バイト目で落ちた。数値の長さで切る形（数値・定数の位置・`.min(`・
+//!    `len()` から引く / 割る・**受け手とは別の値の長さ**）を落とし、境界を確かめる形
+//!    （`split_at_checked` / 位置の丸め / 手前 5 行以内の `.is_char_boundary(`）・受け手を削った
+//!    長さ（`s.trim_end().len()` / `s.len() - s.trim_start().len()`）・`Vec` / スライスの受け手は通す
+//!
 //! 通すもの: `floor_char_boundary(` / `ceil_char_boundary(` で丸めてある・同じ行か 1 行上に
 //! `// 切り出し安全: <理由>`・受け手が文字列ではない（宣言の型が `Vec` / スライス / 配列・
 //! `vec![…]` / `collect::<Vec<…>>()` / `….to_vec()` / `….as_bytes()` / `[0u8; N]` で作った・
@@ -35,7 +43,8 @@
 //!
 //! [`走査が空振りしていない`] で列挙・テスト専用ファイルの見分け・形の判定が実ファイルで
 //! 生きていることを、[`修正前の形を実際に落とす`] で #1790 で直した形が `file:line` で
-//! 名指しされることを、[`直した実ファイルを直書きへ戻すと名指しする`] で**実際のファイルの
+//! 名指しされることを、[`split_at系の修正前の形を名指しする`] で #3031 の形と `split_at` 系の危ない形が
+//! 名指しされ安全な形が通ることを、[`直した実ファイルを直書きへ戻すと名指しする`] で**実際のファイルの
 //! 1 行を修正前へ戻した本文**が落ちることを確かめる。[`テストの窓の直し方は端の多バイト文字で落ちない`]
 //! は修正前の式が panic し直した式が通ることを、[`手の丸めを置き換えた式は同じ位置を返す`] は
 //! 手書きの丸めを std へ置き換えた 4 か所が挙動を変えないことを確かめる（注入は `cargo test` の
@@ -54,7 +63,7 @@ mod production_range;
 mod range_index;
 
 use production_range::code_view;
-use range_index::{sites, Rule, Site, Verdict, REASON_MARK};
+use range_index::{cut_sites, sites, Rule, Site, Verdict, REASON_MARK};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -69,21 +78,38 @@ fn read(rel: &str) -> String {
 
 // --------------------------------------------------------------- 判定
 
-/// 1 ファイルの判定（本番の領域は [`Rule::Risky`]・テストの領域は [`Rule::FixedWindow`]）。
-/// 返すのは `(テストの領域か, 判定)` を行の順に
-fn file_sites(raw: &str, test_only: bool) -> Vec<(bool, Site)> {
+/// 判定した場所の種類（直し方の案内と、空振りの検査の数え分けに使う）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// 本番の領域の範囲添字（[`Rule::Risky`]）
+    Range,
+    /// テストの領域の固定幅の窓（[`Rule::FixedWindow`]）
+    TestWindow,
+    /// 本番の領域の `split_at` 系の呼び出し（#3031。[`cut_sites`]）
+    Cut,
+}
+
+/// 1 ファイルの判定（本番の領域は [`Rule::Risky`] と `split_at` 系・テストの領域は
+/// [`Rule::FixedWindow`]）。返すのは `(種類, 判定)` を行の順に
+fn file_sites(raw: &str, test_only: bool) -> Vec<(Kind, Site)> {
     let code = code_view::code_view(raw);
     let regions = production_range::scan(raw).regions;
     let in_tests = |line: usize| test_only || regions.iter().any(|&(s, e)| s <= line && line <= e);
-    let mut out: Vec<(bool, Site)> = sites(raw, &code, Rule::Risky)
+    let mut out: Vec<(Kind, Site)> = sites(raw, &code, Rule::Risky)
         .into_iter()
         .filter(|s| !in_tests(s.line))
-        .map(|s| (false, s))
+        .map(|s| (Kind::Range, s))
         .chain(
             sites(raw, &code, Rule::FixedWindow)
                 .into_iter()
                 .filter(|s| in_tests(s.line))
-                .map(|s| (true, s)),
+                .map(|s| (Kind::TestWindow, s)),
+        )
+        .chain(
+            cut_sites(raw, &code)
+                .into_iter()
+                .filter(|s| !in_tests(s.line))
+                .map(|s| (Kind::Cut, s)),
         )
         .collect();
     out.sort_by_key(|(_, s)| s.line);
@@ -96,12 +122,23 @@ fn offenders(raw: &str, rel: &str, test_only: bool) -> Vec<String> {
 }
 
 /// 判定済みの 1 ファイルから違反の見出しを作る
-fn offenders_of(rel: &str, sites: &[(bool, Site)]) -> Vec<String> {
+fn offenders_of(rel: &str, sites: &[(Kind, Site)]) -> Vec<String> {
     sites
         .iter()
         .filter(|(_, s)| s.verdict == Verdict::Offender)
-        .map(|(in_tests, s)| {
-            let how = if *in_tests {
+        .map(|(kind, s)| {
+            if *kind == Kind::Cut {
+                return format!(
+                    "{rel}:{} — `split_at` 系の呼び出しが文字の境界を確かめずに数値の長さで切る（{}: `{}`）。\
+                     文字列なら位置が多バイト文字の途中に当たると panic する（#3031: \
+                     `path.split_at(prefix.len())` が `C:\\作業\\repo` で落ちた）。境界でなければ切らない形\
+                     （`s.split_at_checked(n)` / `s.get(..n)`）か、`floor_char_boundary` で丸めてから切る。\
+                     `Vec` / スライスなら宣言に型（`Vec<…>` / `&[…]`）を書く。ASCII と分かっている位置\
+                     なら同じ行か 1 行上に `// {REASON_MARK} <理由>` を書く",
+                    s.line, s.shape, s.text
+                );
+            }
+            let how = if *kind == Kind::TestWindow {
                 "テストの窓は端を外側へ丸める（終端は `s.ceil_char_boundary(at + N)`・始端は \
                  `s.floor_char_boundary(at.saturating_sub(N))`。`crates/*/tests/` なら \
                  `tests/common/byte_window.rs`）"
@@ -124,8 +161,8 @@ fn offenders_of(rel: &str, sites: &[(bool, Site)]) -> Vec<String> {
 struct Scanned {
     files: Vec<String>,
     test_only: BTreeSet<String>,
-    /// ファイルごとの判定（`(テストの領域か, 判定)`）
-    sites: Vec<(String, Vec<(bool, Site)>)>,
+    /// ファイルごとの判定（`(種類, 判定)`）
+    sites: Vec<(String, Vec<(Kind, Site)>)>,
 }
 
 fn scanned() -> &'static Scanned {
@@ -199,13 +236,17 @@ fn 走査が空振りしていない() {
     }
 
     let (mut risky_row, mut risky_reason, mut test_row, mut test_reason) = (0, 0, 0, 0);
+    let (mut cut_row, mut cut_checked, mut cut_reason) = (0, 0, 0);
     for (_, file) in sites {
-        for (in_tests, s) in file {
-            match (*in_tests, s.verdict) {
-                (false, Verdict::RowWindow) => risky_row += 1,
-                (false, Verdict::Reason) => risky_reason += 1,
-                (true, Verdict::RowWindow) => test_row += 1,
-                (true, Verdict::Reason) => test_reason += 1,
+        for (kind, s) in file {
+            match (*kind, s.verdict) {
+                (Kind::Range, Verdict::RowWindow) => risky_row += 1,
+                (Kind::Range, Verdict::Reason) => risky_reason += 1,
+                (Kind::TestWindow, Verdict::RowWindow) => test_row += 1,
+                (Kind::TestWindow, Verdict::Reason) => test_reason += 1,
+                (Kind::Cut, Verdict::RowWindow) => cut_row += 1,
+                (Kind::Cut, Verdict::Rounded) => cut_checked += 1,
+                (Kind::Cut, Verdict::Reason) => cut_reason += 1,
                 _ => {}
             }
         }
@@ -223,6 +264,14 @@ fn 走査が空振りしていない() {
     assert!(
         test_row >= 20 && test_reason >= 8,
         "テストの領域の判定が見えない（行の窓 {test_row} / 理由 {test_reason}）"
+    );
+    // #3031: `split_at` 系も形と受け手の判定が実ファイルで生きている（2026-12-06 の実測は
+    // 受け手が `Vec` / スライス 20 件・理由コメント 4 件・境界を確かめてから切る 1 件 =
+    // claude_mod の `clip`）
+    assert!(
+        cut_row >= 15 && cut_reason >= 3 && cut_checked >= 1,
+        "`split_at` 系の判定が見えない（Vec / スライス {cut_row} / 理由 {cut_reason} / \
+         境界を確かめた {cut_checked}）"
     );
 }
 
@@ -360,6 +409,105 @@ fn ok(s: &str, v: &[u8], argv: Vec<String>, at: usize) {
     );
 }
 
+/// #3031: 境界を確かめずに数値の長さで切る `split_at` 系の呼び出しを `file:line` で名指しし、
+/// 境界を確かめる形・文字列ではない受け手・理由つきは通す
+#[test]
+fn split_at系の修正前の形を名指しする() {
+    let bad: &[(&str, &str, usize)] = &[
+        (
+            "⑩ #3031 の形（別の値の長さ）",
+            "fn s(path: &str, prefix: &str) -> usize {\n    let (_h, r) = path.split_at(prefix.len());\n    r.len()\n}\n",
+            2,
+        ),
+        (
+            "⑪ 数値の位置で truncate",
+            "fn t(text: &mut String) {\n    text.truncate(80);\n}\n",
+            2,
+        ),
+        (
+            "⑫ 半分で split_off",
+            "fn u(s: &mut String) -> String {\n    s.split_off(s.len() / 2)\n}\n",
+            2,
+        ),
+        (
+            "⑬ 定数の位置で split_at",
+            "const MAX: usize = 8;\nfn v(s: &str) -> &str {\n    s.split_at(MAX).0\n}\n",
+            3,
+        ),
+        (
+            "⑭ let を遡る `.min(`",
+            "fn w(s: &mut String) {\n    let end = s.len().min(120);\n    s.truncate(end);\n}\n",
+            3,
+        ),
+        (
+            "⑮ len() から引く split_at_mut",
+            "fn x(s: &mut str) {\n    let _ = s.split_at_mut(s.len() - 2);\n}\n",
+            2,
+        ),
+    ];
+    for (label, src, line) in bad {
+        let found = offenders(src, "注入.rs", false);
+        let want = format!("注入.rs:{line} —");
+        assert!(
+            found.len() == 1 && found[0].starts_with(&want),
+            "{label} を `{want}` で名指ししていない: {found:?}"
+        );
+        assert!(
+            found[0].contains("split_at_checked"),
+            "split_at 系の直し方を案内していない: {found:?}"
+        );
+    }
+
+    // 境界を確かめる形・文字列ではない受け手・理由つき・境界になる長さは通す
+    let ok = "
+struct Rows {
+    items: Vec<String>,
+}
+struct Report {
+    rows: Vec<u32>,
+}
+const MAX: usize = 8;
+fn ok(path: &str, prefix: &str, line: &str, v: &[u8], mut bytes: Vec<u8>, rows: &mut Rows, report: &mut Report, mut text: String) {
+    let _ = path.split_at_checked(prefix.len());
+    let _ = path.split_at(path.floor_char_boundary(8));
+    bytes.truncate(4);
+    let _ = v.split_at(2);
+    let mut out = Vec::new();
+    out.truncate(MAX);
+    rows.items.truncate(MAX);
+    report.rows.truncate(MAX);
+    text.truncate(text.trim_end().len());
+    let _ = line.split_at(line.len() - line.trim_start_matches(' ').len());
+    let _ = line.split_at(line.len());
+    let at = line.find(':').unwrap_or(0);
+    let _ = line.split_at(at);
+    let mut end = MAX;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    // 切り出し安全: 先頭 2 バイトは ASCII の `~/`
+    let _ = line.split_at(2);
+    let _ = std::fs::OpenOptions::new().truncate(false);
+    let _ = std::fs::OpenOptions::new().truncate(true);
+}
+";
+    let found = offenders(ok, "注入.rs", false);
+    assert!(found.is_empty(), "通すべき形まで落とした: {found:?}");
+
+    // 理由コメントは 2 行以上離すと効かない（範囲添字と同じそばに置く規約）
+    let far = "fn far(s: &str) {\n    // 切り出し安全: 離れた理由\n    let x = 1;\n    let _ = s.split_at(3);\n}\n";
+    let found = offenders(far, "注入.rs", false);
+    assert!(
+        found.len() == 1 && found[0].starts_with("注入.rs:4 —"),
+        "離れた理由コメントで通してしまった: {found:?}"
+    );
+
+    // テストの領域は数えない（#1790 の本番の領域の規則だけに足す）
+    let test_mod = "#[cfg(test)]\nmod tests {\n    fn t(s: &str) {\n        let _ = s.split_at(3);\n    }\n}\n";
+    assert!(offenders(test_mod, "注入.rs", false).is_empty());
+}
+
 /// 実際のファイルの 1 行を修正前へ戻した本文を、その `file:line` で名指しすること
 #[test]
 fn 直した実ファイルを直書きへ戻すと名指しする() {
@@ -375,6 +523,12 @@ fn 直した実ファイルを直書きへ戻すと名指しする() {
             "crates/tako-control/src/bin/tako-lsp-fake.rs",
             "u8::from_str_radix(hex, 16)",
             "            if let Ok(b) = u8::from_str_radix(&rest[i + 1..i + 3], 16) {",
+        ),
+        // #3031: 前置きの長さで境界を確かめずに切る形（`C:\作業\repo` の 8 バイト目で panic した）
+        (
+            "crates/tako-core/src/platform/path.rs",
+            "let (head, rest) = path.split_at_checked(prefix.len())?;",
+            "    let (head, rest) = path.split_at(prefix.len());",
         ),
     ];
     for (rel, now, before) in cases {

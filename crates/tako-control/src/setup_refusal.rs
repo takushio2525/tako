@@ -1,4 +1,4 @@
-//! setup 系（claude への MCP 登録・`tako setup` の非対話実行と answers の検証・setup の設定 config.yaml・
+//! setup 系（claude への MCP 登録・`tako setup` の非対話実行と answers の読み込みと検証・setup の設定 config.yaml・
 //! 共通ルール同期・依存の導入・エージェント CLI の導入の系統名とホーム）の断り（#2365）。
 //!
 //! dispatch の `tako_setup_mcp` / `tako_setup` / `tako_setup_changes` / `tako_agents_sync_rules` /
@@ -16,6 +16,8 @@
 //! （CLI の `tako setup` は枠が日本語の手元の処理 = FR-2.42.21 の「setup は日本語」）。断りを表示言語で
 //! 返す dispatch だけが型の口（`*_typed`）を通す。CLI の `tako setup-mcp` は dispatch の
 //! `setup_mcp_agents` を手元で呼ぶので、呼ぶ前に表示言語を決める（`init_local_lang`）。
+//! 例外は `--answers` の読み取りの段（`setup::SetupAnswers::from_bytes`）の符号化と空の断りで、
+//! 何の形と見たかと直し方を表示言語で言う（#2789。Windows の手順書の利用者へ向けた文）。
 //!
 //! codex / agy への MCP 登録の断りは [`crate::agent_mcp::AgentMcpError`]（同じ網羅 match の形）が持つ。
 //! エージェント名の検証は orchestrator の [`crate::orchestrator::ConfigError`] を使う。
@@ -31,8 +33,10 @@ use tako_core::load_issue::{JsonReason, YamlReason};
 use tako_core::platform::user_path::UserPathError;
 use tako_core::shell_profile::PathBlockError;
 use tako_core::tako_cli_path::LinkError;
+use tako_core::text::TextDecodeError;
 
 use crate::orchestrator::ConfigError;
+use crate::setup::AnswersSource;
 use crate::DispatchError;
 
 /// setup 系の断り。`error` / `detail` / `stderr` / `output` / `log` は OS・外部コマンド・serde のエラー文と
@@ -44,6 +48,9 @@ pub enum SetupRefusal {
     ClaudeMcpAddSpawn(String),
     /// `claude mcp add` が非ゼロ終了（`status` は終了状態の表示 = `exit status: 1`）
     ClaudeMcpAddFailed { status: String, stderr: String },
+    /// `claude mcp remove` / `claude mcp add` が上限の時間内に返らなかったので打ち切った（#2967）。
+    /// 登録できたかは確かめられていない。`step` は `remove` / `add`（tako の実体のパスは載せない = #927）
+    ClaudeMcpTimedOut { step: String, waited_secs: u64 },
     /// MCP の設定ファイル（`~/.claude.json` / `.mcp.json`）を読めない
     McpConfigRead { path: String, error: String },
     /// MCP の設定ファイルを JSON として解釈できない（書き換えを中止した）
@@ -56,6 +63,10 @@ pub enum SetupRefusal {
     McpConfigSerialize(String),
     /// MCP の設定ファイルへ書けない
     McpConfigWrite { path: String, error: String },
+    /// MCP の設定ファイル（claude の `.claude.json` / `.mcp.json` / 旧 `~/.claude/settings.json`）を置き換える
+    /// 直前に読み直すたびに claude 本体が書き換えていたので、本体の書き込みを消さないよう書かずに諦めた
+    /// （#3061。共通の書き手の `Contended`）
+    McpConfigContended { path: String, attempts: u32 },
 
     // ---- `tako setup` の非対話実行（MCP の `tako_setup`） ----
     /// answers が JSON の形として読めない（`error` は serde の文）
@@ -72,6 +83,15 @@ pub enum SetupRefusal {
     SetupWaitFailed(String),
     /// 子の `tako setup` が非ゼロ終了（`output` は子の出力 = setup の枠なので日本語のまま）
     SetupFailed { code: i32, output: String },
+
+    // ---- answers の読み込み（CLI `tako setup --answers @<file>` / `-`。`setup::decode_answers`。#2789） ----
+    /// answers のバイト列を文字列にできない（BOM の無い UTF-16・不正な UTF-8・UTF-32 ほか）
+    AnswersUnreadable {
+        source: AnswersSource,
+        reason: TextDecodeError,
+    },
+    /// answers が空（0 バイト・BOM と空白だけ）
+    AnswersEmpty(AnswersSource),
 
     // ---- answers の検証（`setup::SetupAnswers::validate`） ----
     /// `selected_agent` が claude / codex / agy のどれでもない
@@ -130,6 +150,22 @@ pub enum SetupRefusal {
     },
     /// 導入器は正常終了したのにコマンドを引けない
     DepMissingAfterInstall { command: String, bin: String },
+    /// 利用者が管理者の確認（Windows の UAC）で導入を取り消した（#2433。winget の終了コードで読む）
+    DepElevationDeclined { bin: String },
+    /// 導入器が取得元に届かない（#2433。`code` は終了コードの 16 進の表記 = `0x80072EFD`）
+    DepSourceUnreachable {
+        command: String,
+        code: String,
+        log: String,
+    },
+    /// 導入器が tako の渡す引数を受け付けない（#2433。winget の版が古い）
+    DepInstallerTooOld { command: String, log: String },
+    /// winget が途中で失敗した（#2433。`code` は終了コードの 16 進の表記 = `0x8A150006`）
+    DepWingetFailed {
+        command: String,
+        code: String,
+        log: String,
+    },
 
     // ---- エージェント CLI の導入（`setup_bootstrap`。系統名とホームの解決） ----
     /// 不明な系統名（`allowed` は系統を ` / ` で並べたもの）
@@ -204,6 +240,32 @@ impl FetchDetail {
 }
 
 impl SetupRefusal {
+    /// 共通の書き手（`config_io::update_mcp_config_with`）の断りをこの型へ写す（#3061）。
+    /// 組み立ての断り（`Edit`）はそのまま返す。一時ファイルへ書けないときは一時ファイルのパスを載せる
+    pub(crate) fn from_config_write(
+        path: &std::path::Path,
+        e: crate::config_io::AgentConfigError<SetupRefusal>,
+    ) -> Self {
+        use crate::config_io::AgentConfigError as E;
+        let shown = || path.display().to_string();
+        match e {
+            E::Edit(e) => e,
+            E::Read(error) => Self::McpConfigRead {
+                path: shown(),
+                error,
+            },
+            E::TmpWrite { tmp, error } => Self::McpConfigWrite { path: tmp, error },
+            E::Rename(error) => Self::McpConfigWrite {
+                path: shown(),
+                error,
+            },
+            E::Contended { attempts } => Self::McpConfigContended {
+                path: shown(),
+                attempts,
+            },
+        }
+    }
+
     /// 表示言語を明示しての文言。(バリアント, 言語) の網羅 match なので、バリアントを足すと
     /// 日英の両方を書くまでコンパイルが通らない。日本語は #2365 より前の固定文とバイト一致
     pub fn text_in(&self, lang: Lang) -> String {
@@ -217,6 +279,17 @@ impl SetupRefusal {
             (Self::ClaudeMcpAddFailed { status, stderr }, En) => {
                 format!("claude mcp add failed ({status}): {stderr}")
             }
+            (Self::ClaudeMcpTimedOut { step, waited_secs }, Ja) => format!(
+                "claude mcp {step} が {waited_secs} 秒で応答しなかったので打ち切りました（MCP の登録は確かめられませんでした）。\
+                 次の一手: 同じコマンド（claude mcp {step}）を端末で手で実行して止まる理由（ログイン・ネットワーク・設定ファイルの錠）を\
+                 確かめてから、tako setup-mcp をやり直してください"
+            ),
+            (Self::ClaudeMcpTimedOut { step, waited_secs }, En) => format!(
+                "claude mcp {step} did not respond within {waited_secs} seconds, so tako stopped waiting \
+                 (the MCP registration could not be confirmed). \
+                 Next step: run the same command (claude mcp {step}) by hand in a terminal to see what it waits on \
+                 (login, network, a lock on its config file), then run tako setup-mcp again"
+            ),
             (Self::McpConfigRead { path, error }, Ja) => format!("{path} の読み取りに失敗: {error}"),
             (Self::McpConfigRead { path, error }, En) => format!("failed to read {path}: {error}"),
             (Self::McpConfigNotJson { path, reason }, Ja) => format!(
@@ -245,6 +318,16 @@ impl SetupRefusal {
             (Self::McpConfigWrite { path, error }, En) => {
                 format!("failed to write {path}: {error}")
             }
+            (Self::McpConfigContended { path, attempts }, Ja) => format!(
+                "{path} を書き換えようとするたびに claude 自身が書き換えていたので、{attempts} 回で諦めました\
+                 （claude の書き込みを消さないため、何も書いていません）。\
+                 次の一手: 動いている claude が落ち着いてから tako setup-mcp をやり直してください"
+            ),
+            (Self::McpConfigContended { path, attempts }, En) => format!(
+                "claude kept rewriting {path} each time tako tried to update it, so tako gave up after {attempts} attempts \
+                 (nothing was written, so claude's own changes are kept). \
+                 Next step: wait until the running claude settles, then run tako setup-mcp again"
+            ),
 
             (Self::AnswersMalformed(e), Ja) => format!("setup answers が不正: {e}"),
             (Self::AnswersMalformed(e), En) => format!("the setup answers are malformed: {e}"),
@@ -252,6 +335,26 @@ impl SetupRefusal {
             (Self::AnswersEncode(e), En) => {
                 format!("failed to encode the setup answers as JSON: {e}")
             }
+            (Self::AnswersUnreadable { source, reason }, Ja) => format!(
+                "setup answers（{}）を読めません: {}。{}",
+                source.text_in(lang),
+                reason.text_in(lang),
+                source.fix_in(lang)
+            ),
+            (Self::AnswersUnreadable { source, reason }, En) => format!(
+                "cannot read the setup answers ({}): {}. {}",
+                source.text_in(lang),
+                reason.text_in(lang),
+                source.fix_in(lang)
+            ),
+            (Self::AnswersEmpty(source), Ja) => format!(
+                "setup answers（{}）が空です。JSON のオブジェクトを渡してください（既定のままなら `{{}}`）",
+                source.text_in(lang)
+            ),
+            (Self::AnswersEmpty(source), En) => format!(
+                "the setup answers ({}) are empty. Pass a JSON object (`{{}}` to keep the defaults)",
+                source.text_in(lang)
+            ),
             (Self::SetupSpawn(e), Ja) => format!("tako setup の起動に失敗: {e}"),
             (Self::SetupSpawn(e), En) => format!("failed to start tako setup: {e}"),
             (Self::SetupStdinUnavailable, Ja) => "tako setup の標準入力を開けない".to_string(),
@@ -386,6 +489,42 @@ impl SetupRefusal {
             (Self::DepMissingAfterInstall { command, bin }, En) => format!(
                 "{command} finished without errors, but {bin} cannot be located.\n\
                  Reopen the terminal, then check with `tako setup deps`"
+            ),
+            (Self::DepElevationDeclined { bin }, Ja) => format!(
+                "{bin} の導入は管理者の確認（UAC）で取り消されました。\
+                 入れるときは、もう一度実行して確認の画面で「はい」を選んでください"
+            ),
+            (Self::DepElevationDeclined { bin }, En) => format!(
+                "installing {bin} was cancelled at the administrator prompt (UAC). \
+                 To install it, run it again and choose Yes on the prompt"
+            ),
+            (Self::DepSourceUnreachable { command, code, log }, Ja) => format!(
+                "{command} が取得元に届きませんでした（exit {code}）。\
+                 ネットワークとプロキシの設定を確かめてから、もう一度実行してください{}",
+                log_detail(log)
+            ),
+            (Self::DepSourceUnreachable { command, code, log }, En) => format!(
+                "{command} could not reach the download source (exit {code}). \
+                 Check the network and proxy settings, then run it again{}",
+                log_detail(log)
+            ),
+            (Self::DepInstallerTooOld { command, log }, Ja) => format!(
+                "winget が tako の渡す引数を受け付けませんでした（版が古い可能性があります）。\
+                 Microsoft Store の「アプリ インストーラー」を更新してから、もう一度実行してください: {command}{}",
+                log_detail(log)
+            ),
+            (Self::DepInstallerTooOld { command, log }, En) => format!(
+                "winget did not accept the arguments tako passes (it may be too old). \
+                 Update \"App Installer\" from the Microsoft Store, then run it again: {command}{}",
+                log_detail(log)
+            ),
+            (Self::DepWingetFailed { command, code, log }, Ja) => format!(
+                "{command} が失敗しました（exit {code}）。上に出ているエラーを確認してください{}",
+                log_detail(log)
+            ),
+            (Self::DepWingetFailed { command, code, log }, En) => format!(
+                "{command} failed (exit {code}). Check the error shown above{}",
+                log_detail(log)
             ),
 
             (Self::UnknownBootstrapAgent { got, allowed }, Ja) => {

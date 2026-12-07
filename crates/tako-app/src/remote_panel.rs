@@ -75,6 +75,13 @@ pub struct RemoteUiState {
     pub stop_error: Option<String>,
     /// 自動復帰（#1485）を既に走らせたか。**1 起動につき 1 回**だけ回す
     pub autostart_ran: bool,
+    /// daemon が自分で降りたときの起こし直し（#3060）を見張り始めた時刻（unix epoch ミリ秒）。
+    /// 起動時の自動復帰（`TakoApp::spawn_remote_autostart`）が置く。0 = 見張らない（セカンダリ）
+    pub recover_since_ms: u64,
+    /// 起こし直しに使った降りた記録の時刻（#3060。同じ記録で 2 度起こさない）
+    pub recover_handled_at_ms: Option<u64>,
+    /// 次の `spawn_remote_autostart` が起こし直す理由（#3060。`maybe_recover_remote_daemon` が積む）
+    pub recover_pending: Option<tako_control::remote_autostart::DaemonExit>,
     /// 直近の `start_error` が自動復帰の失敗か（#1485）。押していない失敗を
     /// 「起動に失敗しました」と出すと、ユーザーは自分の操作の失敗だと読むので
     /// 見出しだけ差し替える（枠・色・場所は起動失敗と同じ = 出し先を増やさない）
@@ -297,13 +304,23 @@ impl TakoApp {
     /// UI スレッドをブロックしない（#168 の方針: 外部 I/O は UI スレッドで同期実行しない）
     pub(crate) fn refresh_remote_state(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let value = cx
+            let (value, recover) = cx
                 .background_executor()
                 // daemon 稼働中のときだけ admin state を取得する。生死は PID ファイルだけで見る
                 // （#2539。`daemon_status` は表示の欄のために tailscale を起こすので、2 秒ごとに引かない）
-                .spawn(async move { tako_control::remote::poll_admin_state() })
+                .spawn(async move {
+                    let value = tako_control::remote::poll_admin_state();
+                    // #3060: daemon が居ないときだけ、自分で降りた記録と「起動していた」の記録を読む
+                    // （ファイル 2 つ。tailscale は起こさない）
+                    let running = matches!(&value, Ok(v) if v["running"].as_bool() == Some(true));
+                    let recover = (!running).then(tako_control::remote::recover_facts);
+                    (value, recover)
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if let Some(facts) = recover {
+                    app.maybe_recover_remote_daemon(facts, cx);
+                }
                 let before_running = app.remote.running;
                 let before_pending = app.remote.pending.len();
                 let before_connected = app.remote.connected_count();
@@ -354,15 +371,30 @@ impl TakoApp {
     /// ここで立て直す（`spawn_daemon` が止めて起こし直す）。スマホの接続は一瞬切れるが、
     /// 利用者の操作の切れ目は待たない: daemon はスマホの操作を GUI へ中継するので、
     /// GUI の再起動の間はもともと操作が通らない。その切れ目に重ねるのがいちばん短い
+    ///
+    /// daemon が動いている途中で**自分で降りた**（待ち受けを諦めた。#3060）ときも、2 秒の確認
+    /// （[`Self::maybe_recover_remote_daemon`]）が理由を積んでここを呼び、起動時と同じ試行・バックオフ・
+    /// 記録で起こし直す（起動時の 1 回の止め `autostart_ran` とは別に入る）
     pub(crate) fn spawn_remote_autostart(&mut self, cx: &mut Context<Self>) {
         use tako_control::remote_autostart as autostart;
 
-        if self.remote.autostart_ran {
-            return;
+        // #3060: 起こし直しの理由が積まれていれば、起動時の 1 回の止めを通らずに入る
+        let recover = self.remote.recover_pending.take();
+        if recover.is_none() {
+            if self.remote.autostart_ran {
+                return;
+            }
+            self.remote.autostart_ran = true;
+            // この時刻より後に daemon が自分で降りた分を 2 秒の確認が起こし直す（前の分はここが受け持つ）
+            self.remote.recover_since_ms = autostart::now_epoch_millis();
         }
-        self.remote.autostart_ran = true;
 
         cx.spawn(async move |this, cx| {
+            if let Some(exit) = recover.clone() {
+                cx.background_executor()
+                    .spawn(async move { autostart::log_recover_start(&exit) })
+                    .await;
+            }
             // 早い見送り: 記録が無い環境（= remote を一度も使っていない / stop 済み）
             // では待たずに降りる。**ここで待つと、関係ない人の起動に毎回 2 秒の
             // 背景タスクがぶら下がる**
@@ -415,14 +447,19 @@ impl TakoApp {
                 let (err, shown) = match result {
                     Ok(info) => {
                         let n = attempts;
+                        let recovered = recover.clone();
                         cx.background_executor()
                             .spawn(async move {
-                                // 旧版を入れ替えた（#2518）ならそのことも残す
-                                autostart::record_outcome(&autostart::LastAutostart::started_from(
-                                    autostart::now_epoch_secs(),
-                                    n,
-                                    &info,
-                                ));
+                                // 旧版を入れ替えた（#2518）ならそのことも残す。daemon が自分で降りたので
+                                // 起こし直した（#3060）ならその理由も残す
+                                let at = autostart::now_epoch_secs();
+                                let last = match &recovered {
+                                    Some(exit) => {
+                                        autostart::LastAutostart::recovered_from(at, n, &info, exit)
+                                    }
+                                    None => autostart::LastAutostart::started_from(at, n, &info),
+                                };
+                                autostart::record_outcome(&last);
                             })
                             .await;
                         let _ = this.update(cx, |app, cx| {
@@ -480,6 +517,41 @@ impl TakoApp {
             }
         })
         .detach();
+    }
+
+    /// daemon が自分で降りた（待ち受けを諦めた。#3060）なら起こし直す。2 秒ごとの
+    /// [`Self::refresh_remote_state`] が、daemon が居ないときに集めた材料で呼ぶ。
+    ///
+    /// 判断は `remote_autostart::recover_decision` の 1 実装（「起動していた」の記録が在る・この GUI が
+    /// 見張っている間に降りた・同じ記録で 2 度起こさない・起動ボタン / 自動復帰と重ねない）。
+    /// ユーザーの `tako remote stop` は「起動していた」の記録を消すので起こし直さない。
+    /// 起こし直しは起動時と同じ [`Self::spawn_remote_autostart`] の試行・バックオフ・記録を通る
+    pub(crate) fn maybe_recover_remote_daemon(
+        &mut self,
+        facts: tako_control::remote::RecoverFacts,
+        cx: &mut Context<Self>,
+    ) {
+        use tako_control::remote_autostart as autostart;
+        // 起動時の自動復帰を通っていない GUI（セカンダリ）は見張らない（プライマリの資源を二重に触る）
+        if self.remote.recover_since_ms == 0 {
+            return;
+        }
+        let input = autostart::RecoverInput {
+            legacy: tako_control::remote_accept::issue3060_legacy(),
+            desired: facts.desired,
+            daemon_running: false,
+            in_flight: self.remote.starting || self.remote.stopping,
+            exit_at_ms: facts.exit.as_ref().map(|e| e.at_ms),
+            exit_restartable: facts.exit.as_ref().is_some_and(|e| e.restartable),
+            watching_since_ms: self.remote.recover_since_ms,
+            handled_at_ms: self.remote.recover_handled_at_ms,
+        };
+        let (Some(at), Some(exit)) = (autostart::recover_decision(&input), facts.exit) else {
+            return;
+        };
+        self.remote.recover_handled_at_ms = Some(at);
+        self.remote.recover_pending = Some(exit);
+        self.spawn_remote_autostart(cx);
     }
 
     /// 自動復帰を見送ったときの後始末（#1485）。記録と、出すべき理由だけを画面へ。

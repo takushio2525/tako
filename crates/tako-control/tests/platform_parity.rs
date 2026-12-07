@@ -57,17 +57,50 @@ fn t1_全mcpツールがマトリクスに分類されている() {
     );
 }
 
-/// T2 逆被覆: マトリクスに、もう存在しない機能が残っていないこと
+/// T2 逆被覆: マトリクスに、もう存在しない機能が残っていないこと。
+/// 引数の行（`<ツール名>.<引数名>`。#2824）は、ツールが公開されていて、その inputSchema に
+/// 引数が在ることを見る（引数を消す・改名したのに行が残ると落ちる）
 #[test]
 fn t2_マトリクスに存在しない機能が残っていない() {
+    let tools = advertised_tools();
     let stale: Vec<_> = matrix_keys()
-        .difference(&advertised_tools())
-        .cloned()
+        .into_iter()
+        .filter(|key| match key.split_once('.') {
+            None => !tools.contains(key),
+            Some((tool, arg)) => !tool_has_argument(tool, arg),
+        })
         .collect();
     assert!(
         stale.is_empty(),
         "MCP に存在しないキーがマトリクスに残っている: {stale:?}\n\
-         → 機能を削除したなら MATRIX からも消してください"
+         → 機能を削除したなら MATRIX からも消してください（引数の行は <ツール名>.<引数名> で、\n\
+         その引数がツールの inputSchema に在ること）"
+    );
+}
+
+/// `tool` が公開されていて、その inputSchema の properties に `arg` が在るか
+fn tool_has_argument(tool: &str, arg: &str) -> bool {
+    mcp::tools()
+        .iter()
+        .find(|t| t["name"].as_str() == Some(tool))
+        .is_some_and(|t| t["inputSchema"]["properties"].get(arg).is_some())
+}
+
+/// #2824: 引数の行の判定が空振りしていない（実在の引数は通し、無い引数・無いツールは落とす）
+#[test]
+fn t2_引数の行はツールのinputschemaの引数で判定する() {
+    assert!(tool_has_argument("tako_send_input", "keys"));
+    assert!(tool_has_argument("tako_send_input", "attachments"));
+    assert!(!tool_has_argument("tako_send_input", "no_such_argument"));
+    assert!(!tool_has_argument("tako_no_such_tool", "keys"));
+    let rows: Vec<_> = matrix_keys()
+        .into_iter()
+        .filter(|k| k.contains('.'))
+        .collect();
+    assert!(
+        rows.iter().any(|k| k == "tako_send_input.keys")
+            && rows.iter().any(|k| k == "tako_send_input.attachments"),
+        "send_input の keys / attachments の行が無い（#2824）: {rows:?}"
     );
 }
 
@@ -918,10 +951,29 @@ fn コンソール窓を抑止していない子プロセス起動が増えて�
              製品コードの起動ではないので Windows の GUI からは到達しない",
         ),
         (
+            "crates/tako-control/src/platform/lid/pmset.rs",
+            1,
+            "境界 B9 の蓋ぶんの macOS の手段 `sudo -n pmset -a disablesleep`（#2857 で `sleep_guard.rs` から移した。\
+             起こすのは macOS の腕だけ）",
+        ),
+        (
             "crates/tako-control/src/platform/os_integration.rs",
             7,
             "境界 B8 の macOS / Linux 実装（open / osascript / xdg-open）+ テストの osascript 1 件。\
              Windows 側（explorer / cmd start）は #617 で適用済みなので数に入らない",
+        ),
+        (
+            "crates/tako-control/src/platform/power/iokit.rs",
+            1,
+            "境界 B9 の macOS の腕のディスプレイ消灯 `pmset displaysleepnow`（#311。#2857 で `sleep_guard.rs` から移した。\
+             `cfg(target_os = \"macos\")` のモジュール）",
+        ),
+        (
+            "crates/tako-control/src/platform/process.rs",
+            2,
+            "境界 B5 の制御側のテストモジュール内（`#[cfg(unix)]` の `/bin/sh`）。daemon の切り離し \
+             `configure_daemon_child` の単体 2 件（シグナルマスクの継承 #590・fd の継承 #1768）で、\
+             #2860 で本体と一緒に `remote.rs` から移した（製品コードの起動ではない）",
         ),
         (
             "crates/tako-control/src/queue.rs",
@@ -939,15 +991,17 @@ fn コンソール窓を抑止していない子プロセス起動が増えて�
         ),
         (
             "crates/tako-control/src/remote.rs",
-            6,
-            "`/bin/sh` / `/bin/sleep`（`#[cfg(unix)]` とテスト。#1768 の daemon の子の fd 検査で \
-             1 件増えた）。ゾンビ判定の `/bin/ps` は              #1067 で境界（`platform::process::is_zombie`）へ移し、抑止を通している。\
+            4,
+            "`/bin/sh` / `/bin/sleep`（`#[cfg(unix)]` とテスト）。daemon の切り離しの単体 2 件（#590 / #1768 の \
+             `/bin/sh`）は #2860 で `configure_daemon_child` と一緒に境界 `platform/process.rs` へ移した（6 → 4）。\
+             ゾンビ判定の `/bin/ps` は              #1067 で境界（`platform::process::is_zombie`）へ移し、抑止を通している。\
              停止のテストの使い捨ての子（`spawn_disposable_sleep`）は #1599 で両 OS 化して抑止を通した（1 件減った）",
         ),
         (
             "crates/tako-control/src/sleep_guard.rs",
-            4,
-            "macOS 限定（pmset / osascript / sudo。#1926 で defaults を、#1984 で ps を消した）",
+            2,
+            "macOS 限定の sudoers の登録・削除（osascript。#1926 で defaults を、#1984 で ps を消し、\
+             #2857 で pmset / sudo を境界 B9 の `platform/power/iokit.rs` / `platform/lid/pmset.rs` へ移した）",
         ),
         (
             "crates/tako-control/src/test_write_isolation.rs",
@@ -1502,4 +1556,1169 @@ fn collect_unguarded_spawns(
             }
         }
     }
+}
+
+/// **#2856 の番犬**: listen ポート検知とプロセス検査の OS 実装は境界 B5
+/// （`tako_core::platform::procinfo`）の内側だけに置き、境界は境界の外を呼ばない。
+///
+/// ## なぜ止めるのか
+///
+/// #2856 まで macOS の実装（libproc）は `tako-core/src/ports.rs` にあり、境界の側
+/// （`platform::procinfo` / `platform::resources`）が `crate::ports::short_info` などを呼ぶ
+/// **逆向きの依存**になっていた。`ports.rs` は境界の外の production の OS 分岐が
+/// いちばん多いファイルで（#1538 の集計で 45 塊）、9/22 から 2 か月で +16 塊増えた
+/// （#1993 の資源の計測が、境界ではなく `ports.rs` に libproc の口を足したため）。
+/// 戻る形は 2 つで、どちらも macOS / Windows のビルドとテストは緑のまま通る:
+///
+/// 1. `ports.rs` に OS の `cfg`（`#[cfg]` / `cfg!` / `cfg_attr`）を足す
+///    → 境界の外に OS 分岐が増え、片方の腕が黙って何もしない形を生む
+/// 2. 境界の中から `crate::ports` を呼ぶ → 境界が外の実装に依存し、`ports.rs` が
+///    また「macOS の実装の正」になる
+///
+/// 見るのは本番コードだけ（`production_range::scan` の眺め。テスト領域・コメント・
+/// 文字列の中は数えない）。`ports.rs` は公開の名前の re-export だけを持つ
+const PORTS_RS: &str = "crates/tako-core/src/ports.rs";
+
+/// 境界 B5 の検査側（`crate::ports` を呼んではいけない側）。`procinfo/` の下は全部
+const PROCINFO_BOUNDARY: [&str; 2] = [
+    "crates/tako-core/src/platform/procinfo.rs",
+    "crates/tako-core/src/platform/resources.rs",
+];
+const PROCINFO_SUBDIR: &str = "crates/tako-core/src/platform/procinfo";
+
+/// cfg 述語に現れたら「OS の分岐」とみなす原子（#1538 の集計器と同じ）
+const OS_ATOMS: [&str; 6] = [
+    "windows",
+    "unix",
+    "target_os",
+    "target_family",
+    "target_vendor",
+    "target_env",
+];
+
+fn read_rel(rel: &str) -> String {
+    let path = repo_root().join(rel);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!("{rel} が読めない（消した / 改名したなら #2856 の番犬も直す）: {e}")
+    })
+}
+
+/// 本番コードの「コードだけの眺め」（テスト領域・コメント・文字列を空白へ潰す。行番号は保たれる）
+fn production_code_view(src: &str) -> String {
+    production_range::code_view_of(&production_range::scan(src).text)
+}
+
+/// 述語に OS の原子が**識別子として**現れるか（`windows_sys` などの部分一致は除く）
+fn mentions_os_atom(pred: &str) -> bool {
+    let bytes = pred.as_bytes();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    OS_ATOMS.iter().any(|atom| {
+        pred.match_indices(atom).any(|(s, _)| {
+            let e = s + atom.len();
+            (s == 0 || !is_id(bytes[s - 1])) && (e >= bytes.len() || !is_id(bytes[e]))
+        })
+    })
+}
+
+fn close_paren(view: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, &b) in view.iter().enumerate().skip(open) {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// コードの眺めの中の OS の cfg（`#[cfg(…)]` / `#![cfg(…)]` / `#[cfg_attr(述語, …)]` / `cfg!(…)`）の
+/// `(行番号, 原文の頭)`。`cfg_attr` は先頭の引数（述語）だけを見る
+fn os_cfg_sites(view: &str) -> Vec<(usize, &'static str)> {
+    const HEADS: [(&str, bool); 5] = [
+        ("#![cfg_attr(", true),
+        ("#[cfg_attr(", true),
+        ("#![cfg(", false),
+        ("#[cfg(", false),
+        ("cfg!(", false),
+    ];
+    let bytes = view.as_bytes();
+    let mut sites = std::collections::BTreeSet::new();
+    for (head, is_attr) in HEADS {
+        for (at, _) in view.match_indices(head) {
+            // `cfg!(` は識別子の途中（`my_cfg!(`）を除く
+            if head == "cfg!(" && at > 0 && {
+                let b = bytes[at - 1];
+                b.is_ascii_alphanumeric() || b == b'_'
+            } {
+                continue;
+            }
+            let open = at + head.len() - 1;
+            let Some(close) = close_paren(bytes, open) else {
+                continue;
+            };
+            let inner = &view[open + 1..close];
+            let pred = if is_attr {
+                let mut depth = 0usize;
+                let end = inner
+                    .char_indices()
+                    .find(|&(_, c)| {
+                        match c {
+                            '(' => depth += 1,
+                            ')' => depth = depth.saturating_sub(1),
+                            ',' if depth == 0 => return true,
+                            _ => {}
+                        }
+                        false
+                    })
+                    .map_or(inner.len(), |(i, _)| i);
+                &inner[..end]
+            } else {
+                inner
+            };
+            if mentions_os_atom(pred) {
+                sites.insert((view[..at].matches('\n').count() + 1, head));
+            }
+        }
+    }
+    sites.into_iter().collect()
+}
+
+/// コードの眺めの中で `crate::ports` / `super::ports` のように**パスの途中の `ports`** を指す行と、
+/// `ports` を含む `use` 文の行。ローカル変数の `ports`（`let mut ports` / `insert(root, ports)`）は当たらない
+fn ports_path_sites(view: &str) -> Vec<usize> {
+    let bytes = view.as_bytes();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let line_of = |at: usize| view[..at].matches('\n').count() + 1;
+    let mut lines = std::collections::BTreeSet::new();
+    for (at, _) in view.match_indices("ports") {
+        let end = at + "ports".len();
+        if (at > 0 && is_id(bytes[at - 1])) || (end < bytes.len() && is_id(bytes[end])) {
+            continue; // `listen_ports` / `ports_x` などの別の識別子
+        }
+        // 直前（空白を飛ばして）が `::` = パスの途中の `ports`
+        let before = view[..at].trim_end();
+        if before.ends_with("::") {
+            lines.insert(line_of(at));
+        }
+    }
+    // `use crate::{ports::x, …};` のようにまとめた形
+    for (at, _) in view.match_indices("use ") {
+        if at > 0 && is_id(bytes[at - 1]) {
+            continue;
+        }
+        let Some(semi) = view[at..].find(';') else {
+            continue;
+        };
+        let stmt = &view[at..at + semi];
+        let names = stmt.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+        if names.into_iter().any(|w| w == "ports") {
+            lines.insert(line_of(at));
+        }
+    }
+    lines.into_iter().collect()
+}
+
+fn check_ports_rs_has_no_os_cfg(src: &str, rel: &str) {
+    let sites = os_cfg_sites(&production_code_view(src));
+    assert!(
+        sites.is_empty(),
+        "{} — `ports.rs` の本番コードに OS の cfg が戻っている（#2856）。\n\
+         OS ごとの実装は境界 B5 `tako_core::platform::procinfo` の内側\
+         （macOS は `procinfo/macos.rs`）へ置き、`ports.rs` からは名前を re-export するだけにする",
+        sites
+            .iter()
+            .map(|(line, head)| format!("{rel}:{line} `{head}…`"))
+            .collect::<Vec<_>>()
+            .join(" / ")
+    );
+}
+
+fn check_boundary_not_calling_ports(src: &str, rel: &str) {
+    let lines = ports_path_sites(&production_code_view(src));
+    assert!(
+        lines.is_empty(),
+        "{} — 境界 B5 の内側から境界の外の `crate::ports` を参照している（#2856）。\n\
+         `ports.rs` は公開の名前を re-export するだけの層で、実装は境界の側にある。\
+         境界の内側の口（`procinfo` の関数・`procinfo/macos.rs` の libproc の口）を呼ぶこと",
+        lines
+            .iter()
+            .map(|line| format!("{rel}:{line}"))
+            .collect::<Vec<_>>()
+            .join(" / ")
+    );
+}
+
+/// 境界 B5 の検査側のファイル（`procinfo.rs`・`procinfo/` の下すべて・`resources.rs`）
+fn procinfo_boundary_files() -> Vec<String> {
+    let root = repo_root();
+    let mut files: Vec<String> = PROCINFO_BOUNDARY.iter().map(|s| s.to_string()).collect();
+    let dir = root.join(PROCINFO_SUBDIR);
+    let mut sub: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{PROCINFO_SUBDIR} が読めない（#2856 の置き場）: {e}"))
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
+        .map(|p| {
+            p.strip_prefix(&root)
+                .unwrap_or(&p)
+                .display()
+                .to_string()
+                .replace('\\', "/")
+        })
+        .collect();
+    sub.sort();
+    assert!(
+        sub.iter().any(|f| f.ends_with("/procinfo/macos.rs")),
+        "{PROCINFO_SUBDIR}/macos.rs が無い（macOS の腕の置き場を変えたなら #2856 の番犬も直す）: {sub:?}"
+    );
+    files.extend(sub);
+    files
+}
+
+#[test]
+fn ports_rsの本番コードにosのcfgが戻っていない() {
+    check_ports_rs_has_no_os_cfg(&read_rel(PORTS_RS), PORTS_RS);
+}
+
+#[test]
+fn 境界のprocinfoとresourcesがportsを呼んでいない() {
+    for rel in procinfo_boundary_files() {
+        check_boundary_not_calling_ports(&read_rel(&rel), &rel);
+    }
+}
+
+/// 番犬に検出力があること: 戻した形の断片を同じ検査へ通し、落ちる / 落ちないを確かめる
+/// （リポジトリのファイルは触らない）
+#[test]
+fn 番犬2856は戻した形を実際に落とす() {
+    let caught = |f: &dyn Fn()| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err();
+    // 1. ports.rs に OS の cfg を戻す 3 つの形は落ちる
+    for legacy in [
+        "#[cfg(target_os = \"macos\")]\npub fn other_tako_pids() -> Vec<u32> { Vec::new() }\n",
+        "#[cfg_attr(not(windows), allow(dead_code))]\nfn group_by_root() {}\n",
+        "pub fn alive(pid: u32) -> bool { if cfg!(unix) { true } else { pid == 0 } }\n",
+    ] {
+        assert!(
+            caught(&|| check_ports_rs_has_no_os_cfg(legacy, "注入")),
+            "ports.rs の OS の cfg を見逃した: {legacy}"
+        );
+    }
+    // OS でない cfg・テスト領域・コメント・文字列の中は当たらない
+    check_ports_rs_has_no_os_cfg(
+        "pub use crate::platform::procinfo::scan;\n\
+         #[cfg(feature = \"x\")]\nfn f() {}\n\
+         // #[cfg(unix)] は説明\n\
+         const S: &str = \"#[cfg(windows)]\";\n\
+         #[cfg(test)]\nmod tests {\n    #[cfg(target_os = \"macos\")]\n    fn t() {}\n}\n",
+        "注入",
+    );
+    // 2. 境界から crate::ports を呼ぶ形は落ちる（直呼び・use・まとめた use・super 越し）
+    for legacy in [
+        "fn parent_pid(pid: u32) -> Option<u32> {\n    crate::ports::short_info(pid as i32).map(|(p, _, _)| p)\n}\n",
+        "use crate::ports::argv0_name;\n",
+        "use crate::{paths, ports::short_info};\n",
+        "fn f() { super::super::ports::scan(&[]); }\n",
+    ] {
+        assert!(
+            caught(&|| check_boundary_not_calling_ports(legacy, "注入")),
+            "境界からの crate::ports の参照を見逃した: {legacy}"
+        );
+    }
+    // ローカル変数の `ports`・別の識別子・コメント・テスト領域は当たらない
+    check_boundary_not_calling_ports(
+        "fn g(root: u64) {\n    let mut ports = Vec::new();\n    ports.push(1);\n\
+         let mut result = std::collections::HashMap::new();\n    result.insert(root, ports);\n\
+         let listen_ports = 0;\n    let _ = listen_ports;\n}\n\
+         // crate::ports は re-export の層\n\
+         #[cfg(test)]\nmod tests {\n    use crate::ports::scan;\n}\n",
+        "注入",
+    );
+}
+
+/// **#2858 の番犬**: 窓の枠まわりの OS 差（位置・寸法の適用・最大化のトグル・元に戻す・
+/// アプリメニュー・枠の寸法と表記）が、境界 B36（`tako-app/src/platform/window_chrome.rs`）の外へ
+/// 戻っていないこと。
+///
+/// 以前は `main.rs` / `menu_bar.rs` / `tab_bar.rs` に `#[cfg]` の腕が並んでいて、macOS の CI では
+/// Windows の腕が型検査されないので、片方を直しても他方が壊れていることに気付けなかった
+/// （#1538 の S3）。腕を境界の内側に閉じ、呼び手は `platform::window_chrome::…` を名指す 1 経路にした。
+/// ソースの走査なので **macOS からも Windows CI からも同じ判定が走る**。見るのは 5 つ:
+///
+/// 1. 移した名前の定義が tako-app の境界の外の本番コードに無い（`cfg` の有無を問わない。
+///    2 つ目の定義は「片方の OS の経路だけ直る」分岐の芽）
+/// 2. その定義が境界の中に在る（改名・削除でこの番犬が何も見ていない形を止める）
+/// 3. `cfg!` を移した元の関数（`window_menu` / `format_keystroke`）に OS の `cfg!` が戻っていない
+/// 4. 塊が 0 になった `menu_bar.rs` / `tab_bar.rs` の本番コードに OS の cfg が増えていない
+/// 5. `ui_text/menu.rs` に残す OS の cfg は `cfg_attr(not(target_os = "macos"), allow(dead_code))`
+///    の形だけで、#2858 の時点の 5 つから増えない（macOS のアプリ名メニューだけが使う i18n の文言。
+///    コードの分岐ではなく lint の属性 = 理由は同ファイルの冒頭の注記）
+#[test]
+fn 窓の枠のos差が境界の外に戻っていない() {
+    use production_range::code_view::code_view;
+
+    const BOUNDARY: &str = "crates/tako-app/src/platform/window_chrome.rs";
+    /// 境界へ移した名前（定数・関数）。`cfg!` を包む 2 つ（`zoom_label` / `platform_modifier_prefix`）も含む
+    const NAMES: &[&str] = &[
+        "set_window_frame",
+        "toggle_window_zoom",
+        "restore_window",
+        "app_menus",
+        "MENU_BAR_HEIGHT",
+        "WINDOW_CONTROLS_PX",
+        "TRAFFIC_LIGHTS_SPACER",
+        "zoom_label",
+        "platform_modifier_prefix",
+    ];
+    /// `cfg!` を境界へ移した元の関数（ファイル, 関数名）
+    const CFG_MACRO_MOVED_FROM: &[(&str, &str)] = &[
+        ("crates/tako-app/src/main.rs", "window_menu"),
+        ("crates/tako-app/src/menu_bar.rs", "format_keystroke"),
+    ];
+    /// 窓の枠の塊が 0 になったファイル（OS の cfg を増やさない）
+    const NO_OS_CFG: &[&str] = &[
+        "crates/tako-app/src/menu_bar.rs",
+        "crates/tako-app/src/tab_bar.rs",
+    ];
+    const UI_TEXT_MENU: &str = "crates/tako-app/src/ui_text/menu.rs";
+    const UI_TEXT_ALLOWED: &str = "#[cfg_attr(not(target_os = \"macos\"), allow(dead_code))]";
+    const UI_TEXT_MAX: usize = 5;
+
+    /// その行が名前を定義しているか（コードの眺めの行。`fn 名前(` / `fn 名前<` / `const 名前:` / `static 名前:`）
+    fn defines(line: &str, name: &str) -> bool {
+        [
+            format!("fn {name}("),
+            format!("fn {name}<"),
+            format!("const {name}:"),
+            format!("static {name}:"),
+        ]
+        .iter()
+        .any(|p| {
+            line.match_indices(p.as_str()).any(|(i, _)| {
+                i == 0 || {
+                    let b = line.as_bytes()[i - 1];
+                    !(b.is_ascii_alphanumeric() || b == b'_')
+                }
+            })
+        })
+    }
+    /// OS の述語を含む cfg（`#[cfg(…)]` / `#[cfg_attr(…)]` / `cfg!(…)`）の開始位置（バイト）
+    fn os_cfgs(code: &str) -> Vec<usize> {
+        const ATOMS: &[&str] = &[
+            "windows",
+            "unix",
+            "target_os",
+            "target_family",
+            "target_vendor",
+            "target_env",
+        ];
+        let b = code.as_bytes();
+        let mut out = Vec::new();
+        for head in ["#[cfg(", "#![cfg(", "#[cfg_attr(", "#![cfg_attr(", "cfg!("] {
+            for (at, _) in code.match_indices(head) {
+                if head == "cfg!("
+                    && at > 0
+                    && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_')
+                {
+                    continue;
+                }
+                let open = at + head.len() - 1;
+                let mut depth = 0usize;
+                let mut close = None;
+                for (k, &c) in b.iter().enumerate().skip(open) {
+                    match c {
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = Some(k);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let Some(close) = close else { continue };
+                let pred = &code[open + 1..close];
+                let hit = ATOMS.iter().any(|a| {
+                    pred.match_indices(a).any(|(i, _)| {
+                        let pb = pred.as_bytes();
+                        let before =
+                            i == 0 || !(pb[i - 1].is_ascii_alphanumeric() || pb[i - 1] == b'_');
+                        let e = i + a.len();
+                        let after =
+                            e >= pb.len() || !(pb[e].is_ascii_alphanumeric() || pb[e] == b'_');
+                        before && after
+                    })
+                });
+                if hit && !out.contains(&at) {
+                    out.push(at);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+    fn line_of(text: &str, at: usize) -> usize {
+        text[..at].matches('\n').count() + 1
+    }
+    /// 本番コードの「コードだけの眺め」（テスト領域・コメント・文字列を空白へ潰す。行番号は原文と同じ）
+    fn product_code(rel: &str) -> (String, String) {
+        let raw = std::fs::read_to_string(repo_root().join(rel))
+            .unwrap_or_else(|e| panic!("{rel} を読めない: {e}"));
+        let code = code_view(&production_range::scan(&raw).text);
+        (raw, code)
+    }
+
+    let mut violations: Vec<String> = Vec::new();
+
+    // 1. 境界の外（tako-app の本番コード）に定義が無い
+    let product = production_range::product_sources();
+    let test_only = production_range::test_only_files(&product);
+    let outside: Vec<&String> = product
+        .iter()
+        .filter(|r| r.starts_with("crates/tako-app/src/"))
+        .filter(|r| !r.starts_with("crates/tako-app/src/platform/"))
+        .filter(|r| !test_only.contains(*r))
+        .collect();
+    assert!(
+        outside
+            .iter()
+            .any(|r| r.as_str() == "crates/tako-app/src/main.rs"),
+        "tako-app の本番コードの列挙が空振りしている（main.rs が無い）"
+    );
+    for rel in &outside {
+        let (_, code) = product_code(rel);
+        for (idx, line) in code.lines().enumerate() {
+            for name in NAMES {
+                if defines(line, name) {
+                    violations.push(format!(
+                        "{rel}:{}: `{name}` を境界の外で定義している（1）",
+                        idx + 1
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. 境界の中に在る
+    let (_, boundary) = product_code(BOUNDARY);
+    for name in NAMES {
+        if !boundary.lines().any(|l| defines(l, name)) {
+            violations.push(format!(
+                "{BOUNDARY}: `{name}` の定義が無い（改名・削除したならこの番犬の NAMES も直す。2）"
+            ));
+        }
+    }
+
+    // 3. cfg! を移した元の関数に OS の cfg! が戻っていない
+    for (rel, func) in CFG_MACRO_MOVED_FROM {
+        let (_, code) = product_code(rel);
+        let sig = format!("fn {func}(");
+        let Some(start) = code.find(&sig) else {
+            violations.push(format!(
+                "{rel}: `{sig}` が見つからない（改名したならこの番犬も直す。3）"
+            ));
+            continue;
+        };
+        let b = code.as_bytes();
+        let open = start + code[start..].find('{').expect("関数の本体の開き");
+        let mut depth = 0usize;
+        let mut end = b.len();
+        for (k, &c) in b.iter().enumerate().skip(open) {
+            match c {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = k;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for at in os_cfgs(&code[open..end]) {
+            violations.push(format!(
+                "{rel}:{}: `{func}` の中に OS の cfg がある（3）",
+                line_of(&code, open + at)
+            ));
+        }
+    }
+
+    // 4. 塊が 0 になったファイルに OS の cfg が増えていない
+    for rel in NO_OS_CFG {
+        let (_, code) = product_code(rel);
+        for at in os_cfgs(&code) {
+            violations.push(format!(
+                "{rel}:{}: OS の cfg がある（4）",
+                line_of(&code, at)
+            ));
+        }
+    }
+
+    // 5. ui_text/menu.rs の OS の cfg は lint の属性の形だけ・5 つまで
+    let (raw, code) = product_code(UI_TEXT_MENU);
+    let raw_lines: Vec<&str> = raw.lines().collect();
+    let found = os_cfgs(&code);
+    for &at in &found {
+        let n = line_of(&code, at);
+        let text = raw_lines.get(n - 1).map(|l| l.trim()).unwrap_or("");
+        if text != UI_TEXT_ALLOWED {
+            violations.push(format!(
+                "{UI_TEXT_MENU}:{n}: 許すのは `{UI_TEXT_ALLOWED}` の形だけ（5）: {text}"
+            ));
+        }
+    }
+    if found.len() > UI_TEXT_MAX {
+        violations.push(format!(
+            "{UI_TEXT_MENU}: OS の cfg が {} 個（#2858 の時点の {UI_TEXT_MAX} 個から増えた。5）",
+            found.len()
+        ));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "窓の枠の OS 差が境界 B36 の外にある:\n  {}\n\
+         → `{BOUNDARY}` に置き、呼び手は `platform::window_chrome::…` を名指してください。\
+         `cfg` を書いてよいのは境界の中の実装選択だけです（#2858 / 設計 §2.1）",
+        violations.join("\n  ")
+    );
+}
+
+/// **#2857 の番犬**: スリープ防止（境界 B9）の OS の腕は `tako_control::platform::power` /
+/// `platform::lid` の内側だけに置き、`sleep_guard.rs` は OS を意識しない判断と記録だけを持つ。
+///
+/// ## なぜ止めるのか
+///
+/// #2857 まで macOS の腕（IOKit の電源アサーション・`pmset disablesleep`・QoS の確認・`mod iokit`）は
+/// `sleep_guard.rs` の中に `#[cfg(target_os = "macos")]` で 29 塊並び（#1538 の集計）、関数ごとに
+/// 「macOS の塊で IOKit / pmset を直に呼ぶ・`not(macos)` の塊で `platform::…` を呼ぶ」の対になっていた。
+/// macOS の CI では Windows の腕が型検査されない（逆も同じ）ので、片方の腕を直しても他方が壊れて
+/// いることに気付けない。戻る形は `sleep_guard.rs` の本番コードに OS の `cfg`（`#[cfg]` / `cfg!` /
+/// `cfg_attr`）を足すことで、macOS / Windows のビルドとテストは緑のまま通る。
+/// OS ごとに手段が違うところは境界の能力（`lid::requires_privileged_setup` = sudoers の手段を使うか・
+/// `power::reason_accepts_non_ascii` ほか）で分け、呼び手に `cfg` を戻さない。
+///
+/// 見るのは本番コードだけ（テスト領域・コメント・文字列の中は数えない。#2856 の番犬と同じ眺め）
+const SLEEP_GUARD_RS: &str = "crates/tako-control/src/sleep_guard.rs";
+
+fn check_sleep_guard_has_no_os_cfg(src: &str, rel: &str) {
+    let sites = os_cfg_sites(&production_code_view(src));
+    assert!(
+        sites.is_empty(),
+        "{} — `sleep_guard.rs` の本番コードに OS の cfg が戻っている（#2857）。\n\
+         OS ごとの実装は境界 B9 の `tako_control::platform::power`（電源要求・電源の状態・QoS の確認。\
+         macOS の FFI は `power/iokit.rs`）/ `platform::lid`（蓋閉じ継続。macOS の手段は `lid/pmset.rs`）の\
+         内側へ置き、手段の違いは境界の能力（`lid::requires_privileged_setup` ほか）で分ける",
+        sites
+            .iter()
+            .map(|(line, head)| format!("{rel}:{line} `{head}…`"))
+            .collect::<Vec<_>>()
+            .join(" / ")
+    );
+}
+
+#[test]
+fn sleep_guard_rsの本番コードにosのcfgが戻っていない() {
+    // 検出力: 戻した形の断片は落ち、当たってはいけない形は通る（リポジトリのファイルは触らない）
+    let caught = |f: &dyn Fn()| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err();
+    for legacy in [
+        // #2857 より前の対の形（関数の中の塊）
+        "pub fn lid_control_supported() -> bool {\n    #[cfg(target_os = \"macos\")]\n    {\n        true\n    }\n    \
+         #[cfg(not(target_os = \"macos\"))]\n    {\n        crate::platform::lid::supported()\n    }\n}\n",
+        // 値の分岐・モジュールごと・属性の出し分け
+        "pub fn lid_state_detectable() -> bool {\n    cfg!(target_os = \"macos\")\n}\n",
+        "#[cfg(target_os = \"macos\")]\nmod iokit {}\n",
+        "#[cfg_attr(windows, allow(dead_code))]\nfn assertion_reason() {}\n",
+    ] {
+        assert!(
+            caught(&|| check_sleep_guard_has_no_os_cfg(legacy, "注入")),
+            "sleep_guard.rs の OS の cfg を見逃した: {legacy}"
+        );
+    }
+    check_sleep_guard_has_no_os_cfg(
+        "pub use crate::platform::power::ThermalState;\n\
+         #[cfg(feature = \"x\")]\nfn f() {}\n\
+         // #[cfg(target_os = \"macos\")] は説明\n\
+         const S: &str = \"cfg!(windows)\";\n\
+         #[cfg(test)]\nmod tests {\n    #[cfg(target_os = \"macos\")]\n    #[test]\n    fn t() {}\n}\n",
+        "注入",
+    );
+    check_sleep_guard_has_no_os_cfg(&read_rel(SLEEP_GUARD_RS), SLEEP_GUARD_RS);
+}
+
+/// **#2859 の番犬**: フルディスクアクセスの案内（境界 B15）の OS の腕は `tako_control::platform::fda` の
+/// 内側だけに置き、呼び手（`fda.rs` の OS を意識しない層・診断の `fda` 項目・`tako setup` の FDA の段）は
+/// 境界の答え `platform::fda::supported` を見る 1 本の経路にする。
+///
+/// ## なぜ止めるのか
+///
+/// #2859 まで `fda.rs` に 7 塊、`diagnostics.rs`（`fda_item` の対と `lines_of`）に 3 塊、
+/// `tako-cli/src/setup.rs`（`run_fda_check` の定義と呼び出し）に 2 塊の OS の `cfg` があり（#1538 の集計）、
+/// 「Windows に TCC 相当は無い = 対象外」の判断が 3 ファイルに散っていた。macOS の CI では Windows の腕が
+/// 型検査されない（逆も同じ）ので、片方を直しても他方が壊れていることに気付けない。戻る形は 3 ファイルの
+/// 本番コードに OS の `cfg`（`#[cfg]` / `cfg!` / `cfg_attr`）を足すことで、両 OS のビルドとテストは緑のまま通る。
+///
+/// 見るのは 3 つ（本番コードだけ。テスト領域・コメント・文字列の中は数えない = #2856 の番犬と同じ眺め）:
+/// 1. 3 ファイルに OS の `cfg` が無い
+/// 2. 境界の口（`supported` / `is_granted` / `open_settings_typed`）を境界の外で定義していない
+///    （2 つ目の定義は「片方の OS の経路だけ直る」分岐の芽）。境界の中には在る（改名で空振りしない）
+/// 3. 診断の `fda_item` と setup の `run_fda_check` が境界の答え `platform::fda::supported()` を見ている。
+///    外すと Windows では `is_granted` が常に true なので「付与済み」の行が出る（#2859 の前は出さなかった）
+const FDA_RS: &str = "crates/tako-control/src/fda.rs";
+const FDA_BOUNDARY_RS: &str = "crates/tako-control/src/platform/fda.rs";
+/// 境界の答えを見る呼び手（ファイル, 関数名）
+const FDA_CALLERS: [(&str, &str); 2] = [
+    ("crates/tako-control/src/diagnostics.rs", "fda_item"),
+    ("crates/tako-cli/src/setup.rs", "run_fda_check"),
+];
+/// 境界の口（定義は境界のファイルだけ）
+const FDA_BOUNDARY_FNS: [&str; 3] = ["supported", "is_granted", "open_settings_typed"];
+
+/// コードの眺めの行が `fn 名前(` を定義しているか（`my_fn 名前` などの部分一致は除く）
+fn fda_defines_fn(line: &str, name: &str) -> bool {
+    let pat = format!("fn {name}(");
+    line.match_indices(pat.as_str()).any(|(i, _)| {
+        i == 0 || {
+            let b = line.as_bytes()[i - 1];
+            !(b.is_ascii_alphanumeric() || b == b'_')
+        }
+    })
+}
+
+/// コードの眺めの中の `fn 名前(` の本体（波括弧の内側）。見つからなければ `None`
+fn fda_fn_body<'a>(view: &'a str, name: &str) -> Option<&'a str> {
+    let bytes = view.as_bytes();
+    let start = view
+        .match_indices(&format!("fn {name}("))
+        .map(|(i, _)| i)
+        .find(|&i| i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))?;
+    let open = start + view[start..].find('{')?;
+    let mut depth = 0usize;
+    for (k, &c) in bytes.iter().enumerate().skip(open) {
+        match c {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&view[open + 1..k]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 1 ファイル分の違反（1・2 と、呼び手なら 3）を `file:line` つきで返す。
+/// `answer_in` = 境界の答えを見ているはずの関数名
+fn fda_violations(src: &str, rel: &str, answer_in: Option<&str>) -> Vec<String> {
+    let view = production_code_view(src);
+    let mut violations: Vec<String> = os_cfg_sites(&view)
+        .iter()
+        .map(|(line, head)| format!("{rel}:{line} `{head}…` — OS の cfg（1）"))
+        .collect();
+    for (idx, line) in view.lines().enumerate() {
+        for name in FDA_BOUNDARY_FNS {
+            if fda_defines_fn(line, name) {
+                violations.push(format!(
+                    "{rel}:{} `fn {name}` を境界の外で定義している（2）",
+                    idx + 1
+                ));
+            }
+        }
+    }
+    if let Some(func) = answer_in {
+        match fda_fn_body(&view, func) {
+            None => violations.push(format!(
+                "{rel}: `fn {func}(` が見つからない（改名したならこの番犬の FDA_CALLERS も直す。3）"
+            )),
+            Some(body) if !body.contains("platform::fda::supported()") => violations.push(format!(
+                "{rel}: `{func}` が境界の答え `platform::fda::supported()` を見ていない（3）"
+            )),
+            Some(_) => {}
+        }
+    }
+    violations
+}
+
+#[test]
+fn fdaの案内のos差が境界の外に戻っていない() {
+    // 検出力: 戻した形の断片は名指される（リポジトリのファイルは触らない）
+    for (legacy, answer_in) in [
+        // #2859 より前の診断の対（cfg の対・境界の答えを見ない）
+        (
+            "#[cfg(target_os = \"macos\")]\nfn fda_item(lang: Lang) -> Vec<Item> {\n    \
+             if crate::fda::is_granted() { return Vec::new(); }\n    Vec::new()\n}\n\
+             #[cfg(not(target_os = \"macos\"))]\nfn fda_item(_lang: Lang) -> Vec<Item> {\n    Vec::new()\n}\n",
+            Some("fda_item"),
+        ),
+        // #2859 より前の setup の呼び出し（関数の中の塊）
+        (
+            "fn run_dependency_check(mode: DepCheckMode) {\n    #[cfg(target_os = \"macos\")]\n    {\n        \
+             run_fda_check(mode.review_settings);\n    }\n}\n\
+             fn run_fda_check(interactive: bool) {\n    if !tako_control::platform::fda::supported() {\n        \
+             return;\n    }\n}\n",
+            Some("run_fda_check"),
+        ),
+        // 値の分岐・属性の出し分け
+        (
+            "pub fn status_info() -> FdaStatus {\n    FdaStatus { granted: is_granted(), \
+             platform_supported: cfg!(target_os = \"macos\") }\n}\n",
+            None,
+        ),
+        (
+            "#[cfg_attr(windows, allow(dead_code))]\nfn lines_of(self, text: &str) -> Self { self }\n",
+            None,
+        ),
+        // cfg を使わずに境界の外へ 2 つ目の定義を置く
+        ("pub fn is_granted() -> bool {\n    true\n}\n", None),
+        // ガードを落とした呼び手（Windows で「付与済み」の行が出る）
+        (
+            "fn run_fda_check(interactive: bool) {\n    if tako_control::fda::is_granted() {\n        \
+             eprintln!(\"[OK]\");\n    }\n}\n",
+            Some("run_fda_check"),
+        ),
+        // 呼び手の関数が無い（改名で空振りしない）
+        ("fn other() {}\n", Some("fda_item")),
+    ] {
+        assert!(
+            !fda_violations(legacy, "注入", answer_in).is_empty(),
+            "#2859 の番犬が戻した形を見逃した: {legacy}"
+        );
+    }
+    // 当たってはいけない形は通る（OS でない cfg・コメント・文字列・テスト領域・境界の答えを見る呼び手）
+    let clean = fda_violations(
+        "pub use crate::platform::fda::{is_granted, open_settings_typed};\n\
+         #[cfg(feature = \"x\")]\nfn f() {}\n\
+         // #[cfg(target_os = \"macos\")] は説明。fn is_granted() も説明\n\
+         const S: &str = \"cfg!(windows) fn supported() {}\";\n\
+         fn fda_item(lang: Lang) -> Vec<Item> {\n    if !crate::platform::fda::supported() {\n        \
+         return Vec::new();\n    }\n    if crate::fda::is_granted() { return Vec::new(); }\n    Vec::new()\n}\n\
+         #[cfg(test)]\nmod tests {\n    #[cfg(target_os = \"macos\")]\n    #[test]\n    fn is_granted() {}\n}\n",
+        "注入",
+        Some("fda_item"),
+    );
+    assert!(
+        clean.is_empty(),
+        "当たってはいけない形を名指した: {clean:?}"
+    );
+
+    // 本物のファイル（3 ファイル分をまとめて名指す）
+    let mut violations = fda_violations(&read_rel(FDA_RS), FDA_RS, None);
+    for (rel, func) in FDA_CALLERS {
+        violations.extend(fda_violations(&read_rel(rel), rel, Some(func)));
+    }
+    let boundary = production_code_view(&read_rel(FDA_BOUNDARY_RS));
+    for name in FDA_BOUNDARY_FNS {
+        if !boundary.lines().any(|l| fda_defines_fn(l, name)) {
+            violations.push(format!(
+                "{FDA_BOUNDARY_RS}: `fn {name}` の定義が無い（改名・削除したならこの番犬の FDA_BOUNDARY_FNS も直す。2）"
+            ));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "フルディスクアクセスの案内の OS 差が境界 B15 の外にある（#2859）:\n  {}\n\
+         → OS ごとの実装は `{FDA_BOUNDARY_RS}`（`tako_control::platform::fda`）の内側へ置き、\
+         呼び手は `platform::fda::supported()` の答えを見て対象外なら項目を出さない 1 本の経路で組む。\
+         `cfg` を書いてよいのは境界の中の実装選択だけ（設計 §2.1）",
+        violations.join("\n  ")
+    );
+}
+
+/// **#2860 の番犬**（#1538 の表の S5）: 子プロセスを**グループで起こす・打ち切る・刈り取る・
+/// 終了シグナルを読む・daemon として切り離す**ための unix の API（`process_group` / `getpgid` /
+/// `pre_exec` / `ExitStatusExt`）の直呼びが、境界 B5 の `platform::process` の外の本番コードに
+/// **増えていない**こと。
+///
+/// ## なぜ要るか
+///
+/// どれも unix にしか無い API なので、呼び手に `#[cfg(unix)]` で直に書くと Windows の腕は
+/// 「何もしない」か別の手段になり、**コンパイルもテストも通ったうえで黙って弱い動きになる**
+/// （#1538 / #1374 の実害の形）。#2860 で `tako_core::platform::process`（`lead_own_group` /
+/// `signal_own_group` / `await_group_or_kill` / `kill_group` / `exit_signal` / `force_kill_pid`）と
+/// `tako_control::platform::process`（`watch_shutdown_signals` / `configure_daemon_child` /
+/// `signal_relay` / `terminate_child_tree`）へ寄せ、呼び手は境界の口を 1 本呼ぶだけになった。
+///
+/// ## なぜ「件数」で見るのか
+///
+/// `canonicalizeの直呼びが境界の外に残っていない` と同じ形。ファイル単位の許可にすると
+/// 「そのファイルなら何個でも増やせる」穴になるので、ファイルごとの件数を理由つきで固定する。
+/// 数えるのは本番コードだけ（テスト領域・`#[cfg(test)] mod x;` で読むファイル・コメント・文字列を
+/// 除いた眺め = #2856 の番犬と同じ）。#2860 の時点で境界の外は 0 件なので、表は空。
+///
+/// 落ちたときの直し方:
+/// - グループで起こす / 打ち切る / 終了シグナルを読む / daemon にするなら境界の口を呼ぶ（件数は増えない）
+/// - 境界の口で表せない使い方なら境界へ口を足す。どうしても境界の外に置くなら、この表へ件数を
+///   **理由つきで**足す（減ったら表から外してよい）
+const S5_PROCESS_APIS: [&str; 4] = ["process_group", "getpgid", "pre_exec", "ExitStatusExt"];
+/// 境界の外の本番コードに残してよい直呼び (パス, 件数, 理由)。#2860 の時点で 0 件
+const S5_BASELINE: &[(&str, usize, &str)] = &[];
+/// 境界の中に在るはずの直呼び（改名・移動で走査が空振りし、0 件のまま緑になるのを防ぐ）
+const S5_BOUNDARY: [(&str, &str); 4] = [
+    ("crates/tako-core/src/platform/process.rs", "process_group"),
+    ("crates/tako-core/src/platform/process.rs", "getpgid"),
+    ("crates/tako-core/src/platform/process.rs", "ExitStatusExt"),
+    ("crates/tako-control/src/platform/process.rs", "pre_exec"),
+];
+
+/// コードの眺めの中の API の直呼び `(行番号, API)`。識別子として現れるものだけ
+/// （`my_pre_exec` / `process_group_id` などの部分一致は除く）
+fn s5_api_sites(view: &str) -> Vec<(usize, &'static str)> {
+    let bytes = view.as_bytes();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut sites = Vec::new();
+    for api in S5_PROCESS_APIS {
+        for (at, _) in view.match_indices(api) {
+            let end = at + api.len();
+            if (at == 0 || !is_id(bytes[at - 1])) && (end >= bytes.len() || !is_id(bytes[end])) {
+                sites.push((view[..at].matches('\n').count() + 1, api));
+            }
+        }
+    }
+    sites.sort();
+    sites
+}
+
+#[test]
+fn プロセスグループと終了シグナルの直呼びが境界の外に増えていない() {
+    // 検出力: #2860 より前の呼び手の形は数えられ、当たってはいけない形は数えない（リポジトリは触らない）
+    for (legacy, want) in [
+        // probe::group_output_with_timeout のグループの頭
+        (
+            "fn f(command: &mut Command) {\n    #[cfg(unix)]\n    {\n        \
+             use std::os::unix::process::CommandExt;\n        command.process_group(0);\n    }\n}\n",
+            1,
+        ),
+        // probe::kill_on_timeout のグループの判定
+        (
+            "fn f(pid: i32) -> bool {\n    unsafe { libc::getpgid(pid) == pid }\n}\n",
+            1,
+        ),
+        // remote::configure_daemon_child の切り離し
+        (
+            "fn f(cmd: &mut Command) {\n    unsafe {\n        cmd.pre_exec(|| {\n            \
+             libc::setsid();\n            Ok(())\n        });\n    }\n}\n",
+            1,
+        ),
+        // queue_wrapper::exit_code_of / backend_reattach の終了シグナルの読み取り
+        (
+            "fn f(status: ExitStatus) -> Option<i32> {\n    \
+             use std::os::unix::process::ExitStatusExt;\n    status.signal()\n}\n",
+            1,
+        ),
+        // 当たってはいけない形: コメント・文字列・部分一致・境界の口の呼び出し・テスト領域
+        (
+            "// process_group(0) と pre_exec は説明\nconst S: &str = \"getpgid ExitStatusExt\";\n\
+             fn my_pre_exec_like(process_group_id: u32) {}\n\
+             fn g(command: &mut Command) {\n    crate::platform::process::lead_own_group(command);\n}\n\
+             #[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        \
+             use std::os::unix::process::ExitStatusExt;\n    }\n}\n",
+            0,
+        ),
+    ] {
+        let got = s5_api_sites(&production_code_view(legacy)).len();
+        assert_eq!(
+            got, want,
+            "#2860 の番犬の数え方がずれた（{want} 件のはずが {got} 件）: {legacy}"
+        );
+    }
+
+    // 本物のファイル: 境界（`crates/*/src/platform/`）の外の本番コード
+    let files = production_range::product_sources();
+    let test_files = production_range::test_only_files(&files);
+    let mut actual: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for rel in &files {
+        if rel.contains("/src/platform/") || test_files.contains(rel) {
+            continue;
+        }
+        for (line, api) in s5_api_sites(&production_code_view(&read_rel(rel))) {
+            actual
+                .entry(rel.clone())
+                .or_default()
+                .push(format!("{rel}:{line} `{api}`"));
+        }
+    }
+    let expected: std::collections::BTreeMap<&str, usize> =
+        S5_BASELINE.iter().map(|(p, n, _)| (*p, *n)).collect();
+    let mut diffs = Vec::new();
+    for (path, sites) in &actual {
+        let want = expected.get(path.as_str()).copied().unwrap_or(0);
+        if sites.len() > want {
+            diffs.push(format!(
+                "{path}: {want} 件のはずが {} 件（増えている）:\n    {}",
+                sites.len(),
+                sites.join("\n    ")
+            ));
+        }
+    }
+    for (path, want) in &expected {
+        let got = actual.get(*path).map_or(0, Vec::len);
+        if got < *want {
+            diffs.push(format!(
+                "{path}: {want} 件の想定だが {got} 件（減ったので表を更新してよい）"
+            ));
+        }
+    }
+    // 境界の中には在る（走査の空振りで 0 件のまま緑にならない）
+    for (rel, api) in S5_BOUNDARY {
+        if !s5_api_sites(&production_code_view(&read_rel(rel)))
+            .iter()
+            .any(|(_, a)| *a == api)
+        {
+            diffs.push(format!(
+                "{rel}: `{api}` が境界の本番コードに無い（改名・移動したならこの番犬の S5_BOUNDARY も直す）"
+            ));
+        }
+    }
+    assert!(
+        diffs.is_empty(),
+        "子プロセスのグループ・打ち切り・終了シグナル・daemon 化の unix の API の直呼びが、境界 B5 の外で\
+         想定と違う（#2860）:\n  {}\n\
+         → `tako_core::platform::process`（lead_own_group / signal_own_group / await_group_or_kill / \
+         kill_group / exit_signal / force_kill_pid）か `tako_control::platform::process`\
+         （watch_shutdown_signals / configure_daemon_child / signal_relay / terminate_child_tree）の口を呼んでください。\
+         `cfg` を書いてよいのは境界の中の実装選択だけ（設計 §2.1）",
+        diffs.join("\n  ")
+    );
+}
+
+/// **#2861 の番犬**（#1538 の表の S6）: ファイルのメタデータの unix の拡張
+/// （`std::os::unix::fs` の `MetadataExt` / `PermissionsExt` / `symlink`）の直呼びが、境界 B37 の
+/// `tako_core::platform::fs_meta`（ほか `crates/*/src/platform/` の境界）の外の本番コードに
+/// **増えていない**こと。
+///
+/// ## なぜ要るか
+///
+/// どれも unix にしか無い API なので、呼び手に `#[cfg(unix)]` で直に書くと Windows の腕は
+/// 「0 を返す」「何もしない」になり、**コンパイルもテストも通ったうえで黙って弱い動きになる**
+/// （#1538 / #1374 の実害の形。usage の索引は Windows で同一性が常に 0 = 同じ大きさ・更新時刻のまま
+/// 差し替わったファイルを見分けられない、がどこにも宣言されていなかった）。#2861 で同一性
+/// （`identity` = Windows は `None`）・状態変更時刻（`change_time_secs`）・実行ビット
+/// （`is_executable` / `make_executable` / `EXECUTABLE_BY_MODE`）・symlink（`make_symlink` = Windows は
+/// `None`）・置き換え保存（`save_replacing`）を境界へ寄せ、縮退は境界の型と doc に出した。
+///
+/// ## 数え方
+///
+/// `MetadataExt` / `PermissionsExt` は識別子として現れるたびに 1 件（`use` でも完全修飾の呼び出しでも）。
+/// `symlink` は `unix::fs::` の直後（`unix::fs::{…}` の中を含む）に現れたものだけを 1 件
+/// （`symlink_metadata` / `is_symlink` / 境界の口 `make_symlink` は数えない）。数えるのは本番コードだけ
+/// （テスト領域・`#[cfg(test)] mod x;` で読むファイル・コメント・文字列を除いた眺め = #2856 / #2860 の
+/// 番犬と同じ）。`canonicalizeの直呼びが境界の外に残っていない` と同じく、ファイルごとの件数を
+/// 理由つきで固定する（ファイル単位の許可は「そのファイルなら何個でも増やせる」穴になる）。
+///
+/// 落ちたときの直し方:
+/// - ファイルの同一性・実行ビット・symlink・置き換え保存なら境界の口を呼ぶ（件数は増えない）
+/// - 境界の口で表せない使い方なら境界へ口を足す。どうしても境界の外に置くなら、この表へ件数を
+///   **理由つきで**足す（減ったら表から外してよい）
+const S6_FS_META_APIS: [&str; 3] = ["MetadataExt", "PermissionsExt", "symlink"];
+/// 境界の外の本番コードに残してよい直呼び (パス, 件数, 理由)
+const S6_BASELINE: &[(&str, usize, &str)] = &[
+    (
+        "crates/tako-app/src/main.rs",
+        2,
+        "セルフテストの #772 の項目（偽 claude の symlink を張る・差し替える）。製品バイナリの中の \
+         検証コード = #1538 の表の X5（#1564 の判断待ち）",
+    ),
+    (
+        "crates/tako-control/src/ipc.rs",
+        2,
+        "IPC の受け口の unix の実装 `mod unix_imp`（ソケットファイルの権限・lstat の同一性で張り直しを \
+         見る）。#1538 の表の F1（IPC トランスポート B3。#2847 の着地後に寄せる）",
+    ),
+    (
+        "crates/tako-core/src/ipc_socket.rs",
+        1,
+        "IPC のソケットの置き場の指し札を本人だけの権限にする（`write_pointer`）。#1538 の表の F1 \
+         （IPC トランスポートと一緒に寄せる。B32 の `private_file` の口が受け皿の候補）",
+    ),
+];
+/// 境界の中に在るはずの直呼び（改名・移動で走査が空振りし、件数が減ったまま緑になるのを防ぐ）
+const S6_BOUNDARY: [(&str, &str); 3] = [
+    ("crates/tako-core/src/platform/fs_meta.rs", "MetadataExt"),
+    ("crates/tako-core/src/platform/fs_meta.rs", "PermissionsExt"),
+    ("crates/tako-core/src/platform/fs_meta.rs", "symlink"),
+];
+
+/// コードの眺めの中のメタデータの unix の拡張の直呼び `(行番号, API)`
+fn s6_api_sites(view: &str) -> Vec<(usize, &'static str)> {
+    let bytes = view.as_bytes();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let line_of = |at: usize| view[..at].matches('\n').count() + 1;
+    let word_at = |at: usize, word: &str| {
+        bytes[at..].starts_with(word.as_bytes())
+            && (at == 0 || !is_id(bytes[at - 1]))
+            && bytes.get(at + word.len()).is_none_or(|b| !is_id(*b))
+    };
+    let skip_ws = |mut i: usize| {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        i
+    };
+    let mut sites = Vec::new();
+    for api in ["MetadataExt", "PermissionsExt"] {
+        for (at, _) in view.match_indices(api) {
+            if word_at(at, api) {
+                sites.push((line_of(at), api));
+            }
+        }
+    }
+    // `unix :: fs ::` の直後の `symlink`、または直後の `{…}` の中の `symlink`
+    for (at, _) in view.match_indices("unix") {
+        if !word_at(at, "unix") {
+            continue;
+        }
+        let mut i = at + "unix".len();
+        let mut path_ok = true;
+        for tok in ["::", "fs", "::"] {
+            i = skip_ws(i);
+            if !bytes[i..].starts_with(tok.as_bytes()) || (tok == "fs" && !word_at(i, "fs")) {
+                path_ok = false;
+                break;
+            }
+            i += tok.len();
+        }
+        if !path_ok {
+            continue;
+        }
+        let i = skip_ws(i);
+        if word_at(i, "symlink") {
+            sites.push((line_of(i), "symlink"));
+        } else if bytes.get(i) == Some(&b'{') {
+            let mut depth = 0usize;
+            for (j, b) in bytes.iter().enumerate().skip(i) {
+                match *b {
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ if word_at(j, "symlink") => sites.push((line_of(j), "symlink")),
+                    _ => {}
+                }
+            }
+        }
+    }
+    sites.sort();
+    sites
+}
+
+#[test]
+fn ファイルのメタデータのunix拡張の直呼びが境界の外に増えていない() {
+    // 検出力: #2861 より前の呼び手の形は数えられ、当たってはいけない形は数えない（リポジトリは触らない）
+    for (legacy, want) in [
+        // usage::index の ino_of / dev_of
+        (
+            "#[cfg(unix)]\nfn ino_of(m: &std::fs::Metadata) -> u64 {\n    \
+             use std::os::unix::fs::MetadataExt as _;\n    m.ino()\n}\n",
+            1,
+        ),
+        // user_tasks::store_stamp の完全修飾の呼び出し
+        (
+            "fn f(meta: &Metadata) -> u64 {\n    std::os::unix::fs::MetadataExt::ino(meta)\n}\n",
+            1,
+        ),
+        // lsp::archive / fake_exec の実行ビット
+        (
+            "fn f(path: &Path) {\n    use std::os::unix::fs::PermissionsExt;\n    \
+             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));\n}\n",
+            1,
+        ),
+        // tako_cli_path::create_symlink（完全修飾 / use の group / 空白を挟んだ path）
+        (
+            "fn f(t: &Path, l: &Path) {\n    let _ = std::os::unix::fs::symlink(t, l);\n}\n",
+            1,
+        ),
+        (
+            "use std::os::unix::fs::{\n    MetadataExt,\n    symlink,\n};\n",
+            2,
+        ),
+        ("fn f() { let _ = std::os::unix :: fs :: symlink(a, b); }\n", 1),
+        // 当たってはいけない形: コメント・文字列・部分一致・別の名前・境界の口の呼び出し・テスト領域
+        (
+            "// MetadataExt と std::os::unix::fs::symlink は説明\n\
+             const S: &str = \"PermissionsExt std::os::unix::fs::symlink\";\n\
+             fn my_MetadataExt_like(m: &Metadata) -> bool { m.file_type().is_symlink() }\n\
+             fn g(p: &Path) { let _ = std::fs::symlink_metadata(p); let _ = std::os::unix::fs::lchown(p, None, None); }\n\
+             fn h(t: &Path, l: &Path) { let _ = crate::platform::fs_meta::make_symlink(t, l); \
+             let _ = tako_core::platform::fs_meta::identity(p, &m); }\n\
+             use std::os::unix::fsx::symlink;\n\
+             #[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        \
+             use std::os::unix::fs::{PermissionsExt, symlink};\n    }\n}\n",
+            0,
+        ),
+    ] {
+        let got = s6_api_sites(&production_code_view(legacy)).len();
+        assert_eq!(
+            got, want,
+            "#2861 の番犬の数え方がずれた（{want} 件のはずが {got} 件）: {legacy}"
+        );
+    }
+
+    // 本物のファイル: 境界（`crates/*/src/platform/`）の外の本番コード
+    let files = production_range::product_sources();
+    let test_files = production_range::test_only_files(&files);
+    let mut actual: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for rel in &files {
+        if rel.contains("/src/platform/") || test_files.contains(rel) {
+            continue;
+        }
+        for (line, api) in s6_api_sites(&production_code_view(&read_rel(rel))) {
+            actual
+                .entry(rel.clone())
+                .or_default()
+                .push(format!("{rel}:{line} `{api}`"));
+        }
+    }
+    let expected: std::collections::BTreeMap<&str, usize> =
+        S6_BASELINE.iter().map(|(p, n, _)| (*p, *n)).collect();
+    let mut diffs = Vec::new();
+    for (path, sites) in &actual {
+        let want = expected.get(path.as_str()).copied().unwrap_or(0);
+        if sites.len() > want {
+            diffs.push(format!(
+                "{path}: {want} 件のはずが {} 件（増えている）:\n    {}",
+                sites.len(),
+                sites.join("\n    ")
+            ));
+        }
+    }
+    for (path, want) in &expected {
+        let got = actual.get(*path).map_or(0, Vec::len);
+        if got < *want {
+            diffs.push(format!(
+                "{path}: {want} 件の想定だが {got} 件（減ったので表を更新してよい）"
+            ));
+        }
+    }
+    // 境界の中には在る（走査の空振りで 0 件のまま緑にならない）
+    for (rel, api) in S6_BOUNDARY {
+        if !s6_api_sites(&production_code_view(&read_rel(rel)))
+            .iter()
+            .any(|(_, a)| *a == api)
+        {
+            diffs.push(format!(
+                "{rel}: `{api}` が境界の本番コードに無い（改名・移動したならこの番犬の S6_BOUNDARY も直す）"
+            ));
+        }
+    }
+    assert!(
+        diffs.is_empty(),
+        "ファイルのメタデータの unix の拡張（{}）の直呼びが、境界 B37 の外で想定と違う（#2861）:\n  {}\n\
+         → `tako_core::platform::fs_meta`（identity / change_time_secs / is_executable / make_executable / \
+         EXECUTABLE_BY_MODE / make_symlink / save_replacing）の口を呼んでください。Windows の縮退は境界の型と \
+         doc に出す（同一性は `None` = 比較に使わない）。`cfg` を書いてよいのは境界の中の実装選択だけ（設計 §2.1）",
+        S6_FS_META_APIS.join(" / "),
+        diffs.join("\n  ")
+    );
 }

@@ -59,6 +59,10 @@ use crate::DispatchError;
 /// daemon の admin API が「登録されていない端末」で断ったときの `kind`（本文の `device_id` と組で返す）
 pub const KIND_DEVICE_NOT_REGISTERED: &str = "device_not_registered";
 
+/// serve 経由を名乗る接続を接続元検証（#841）で断ったときの `kind`（本文の `code` = 理由コードと組で返す）。
+/// 起動時の自己疎通（#1038）がこれで「届いているが接続元検証で断られている」を見分ける（#2786）
+pub const KIND_PEER_UNVERIFIED: &str = "peer_unverified";
+
 /// remote 系の断り。`error` は OS / serde のエラー文（言語に依らずそのまま載せる）、
 /// ID・パス・名前は表記のまま埋める
 #[derive(Debug, Clone, PartialEq)]
@@ -183,6 +187,12 @@ pub enum RemoteRefusal {
     DaemonExitedSilently(String),
     /// 子から起動情報が時間内に来なかった
     DaemonStartTimeout,
+    /// 画面を外から読める器が無いので daemon を起こさなかった（門は `remote_backend_gate`。#2771）。
+    /// `container` はこの OS の器の名前（`tako setup deps install` が入れるもの）、`label` はいまの永続バックエンド
+    DaemonNoScreenCapture {
+        container: &'static str,
+        label: &'static str,
+    },
     /// 止める daemon が居ない（PID ファイルが無い）
     StopNoPidFile,
     /// 止める daemon が居ない（PID ファイルの pid は既に終わっている）
@@ -321,6 +331,8 @@ pub enum RemoteRefusal {
     UploadWrite(String),
     /// 書いた先が置き場の外だった
     UploadTraversal,
+    /// 置き場に同じ名前が多すぎてずらせない（`名前-99` まで在る。#3055）
+    UploadNamesExhausted,
     /// tmux を起こせない（OS のエラー文）
     TmuxSpawn(String),
     /// tmux の出力を読むスレッドを起こせない（`stream` は `stdout` / `stderr`）
@@ -793,6 +805,9 @@ impl RemoteRefusal {
             (Self::DaemonStartTimeout, En) => {
                 "did not receive the startup info from the daemon (timed out after 30 s)".to_string()
             }
+            (Self::DaemonNoScreenCapture { container, label }, _) => {
+                no_screen_capture_text(container, label, lang)
+            }
             (Self::StopNoPidFile, Ja) => {
                 "リモートサーバーが起動していない（PID ファイルが無い）".to_string()
             }
@@ -1130,6 +1145,13 @@ impl RemoteRefusal {
             (Self::UploadWrite(error), En) => format!("failed to write the file: {error}"),
             (Self::UploadTraversal, Ja) => "パス traversal が検出されました".to_string(),
             (Self::UploadTraversal, En) => "path traversal detected".to_string(),
+            (Self::UploadNamesExhausted, Ja) => {
+                "置き場に同じ名前のファイルが多すぎます（名前を変えて送ってください）".to_string()
+            }
+            (Self::UploadNamesExhausted, En) => {
+                "too many files with the same name in the upload folder (send it under another name)"
+                    .to_string()
+            }
             (Self::TmuxSpawn(error), Ja) => format!("tmux コマンドの起動に失敗: {error}"),
             (Self::TmuxSpawn(error), En) => format!("failed to start the tmux command: {error}"),
             (Self::TmuxDrainThread { stream, error }, Ja) => {
@@ -1385,6 +1407,18 @@ impl RemoteRefusal {
         body
     }
 
+    /// PWA の API（層①・層②の認可ほか）が断るときの本文。`error` は daemon の表示言語の文で、接続元検証の
+    /// 断りだけ `kind`（[`KIND_PEER_UNVERIFIED`]）と理由コードの `code` を添える（#2786。起動時の自己疎通が
+    /// 字面に依らず読む = `remote_self_check::peer_reject_of_body`）。それ以外は `{"error": …}` のまま
+    pub fn http_body(&self) -> serde_json::Value {
+        let mut body = serde_json::json!({ "error": self.to_string() });
+        if let Self::PeerUnverified(reject) = self {
+            body["kind"] = serde_json::json!(KIND_PEER_UNVERIFIED);
+            body["code"] = serde_json::json!(reject.code());
+        }
+        body
+    }
+
     /// ファイル API・人がやること・コマンドカードの断りの本文（`error` = 表示言語・`error_en` = 英語・
     /// `kind`。PWA は `kind` で出し分け `error` を表示する）。キーの並びは #2365 より前と同じ
     pub fn kind_body(&self, kind: &str) -> serde_json::Value {
@@ -1498,7 +1532,8 @@ impl ShutdownReject {
 /// 子は親（`remote::spawn_daemon`）が env [`crate::remote::SERVE_REFUSAL_ENV`] で頼んだときだけ、これを
 /// 印つきの JSON 1 行で stderr へ渡す（[`crate::remote::serve_failure_text`]）。親は型へ戻して
 /// [`RemoteRefusal::DaemonServeRefused`] にし、利用者へ返す口は親の表示言語、自動復帰の記録は日本語で文にする。
-/// 頼まれていない（手で叩いた・旧版の親）ときの子の文は日本語（#2365 より前とバイト一致）。
+/// 頼まれていない（手で叩いた・旧版の親）ときの子の文は従来どおり（器の門 = #2771 は子の表示言語、それ以外は
+/// #2365 より前の日本語の固定文とバイト一致）。
 /// 中に入る OS のエラー文と tailscale の状態名は言語に依らずそのまま載せる
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1517,8 +1552,9 @@ pub enum ServeRefusal {
     SocketBusy { path: String },
     /// ポートファイルを書けない（OS のエラー文）
     PortFileUnwritable { error: String },
-    /// 永続バックエンドに tako-app の外から届く手段が無い（`backend` は backend の名前）
-    NoDetachedAccess { backend: String },
+    /// 画面を外から読める器が無い（門は `remote_backend_gate`。#2771。文は [`RemoteRefusal::DaemonNoScreenCapture`]
+    /// と同じ）。`container` はこの OS の器の名前、`label` はいまの永続バックエンド
+    NoScreenCapture { container: String, label: String },
     /// 隔離中に本物の tailscale の serve を張らなかった（[`RemoteRefusal::IsolatedServe`] と同じ文）
     IsolatedServe,
     /// Tailscale の setup の不足項目がある
@@ -1583,16 +1619,9 @@ impl ServeRefusal {
             (Self::PortFileUnwritable { error }, En) => {
                 format!("failed to write the port file: {error}")
             }
-            (Self::NoDetachedAccess { backend }, Ja) => format!(
-                "永続バックエンド（{backend}）にアウトオブプロセス到達手段が無い。\
-                 remote サーバーは tako-app の外からペインを操作するため到達手段が必須です\
-                 （macOS / Linux では tmux をインストールすると有効になります）"
-            ),
-            (Self::NoDetachedAccess { backend }, En) => format!(
-                "the persistent backend ({backend}) cannot be reached from outside the app. \
-                 The remote server operates panes from outside tako-app, so it needs that access \
-                 (on macOS / Linux, installing tmux enables it)"
-            ),
+            (Self::NoScreenCapture { container, label }, _) => {
+                no_screen_capture_text(container, label, lang)
+            }
             (Self::IsolatedServe, _) => RemoteRefusal::IsolatedServe.text_in(lang),
             (Self::TailscaleSetupIncomplete { missing }, Ja) => format!(
                 "Tailscale のセットアップが完了していないため、remote サーバーを起動できません。\n\
@@ -1694,6 +1723,23 @@ impl ServeRefusal {
                 }
             }
         }
+    }
+}
+
+/// 画面を外から読める器が無い断りの文（#2771）。門の型（[`RemoteRefusal::DaemonNoScreenCapture`]）と、子がそれを
+/// 親へ渡す型（[`ServeRefusal::NoScreenCapture`]）が同じ文を出す（言語の網羅 match）
+fn no_screen_capture_text(container: &str, label: &str, lang: Lang) -> String {
+    match lang {
+        Lang::Ja => format!(
+            "リモートサーバーはペインの画面を tako の外から読むので、画面を読める器（{container}）が要ります\
+             （いまの永続バックエンド: {label}）。入っていなければ `tako setup deps install` で入れてから、\
+             もう一度 `tako remote start` を実行してください"
+        ),
+        Lang::En => format!(
+            "The remote server reads pane screens from outside tako, so it needs a session container \
+             that can capture them ({container}; current persistence backend: {label}). If it is not \
+             installed, run `tako setup deps install`, then run `tako remote start` again"
+        ),
     }
 }
 

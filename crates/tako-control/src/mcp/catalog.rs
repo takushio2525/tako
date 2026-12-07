@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use crate::protocol::PanelViewWire;
 
 /// リンクを開く「修飾 + クリック」の表記（実行プラットフォーム。Issue #763）。
+/// 確認ダイアログのスキップ（× の修飾 + クリック。#1601）も同じ表なのでここを引く。
 ///
 /// macOS は `⌘+クリック` / Windows は `Ctrl+クリック`。**直書きしない**:
 /// カタログは MCP を繋いだエージェント全員が起動時に読むので、Windows へ
@@ -85,6 +86,22 @@ pub fn tools() -> Vec<Value> {
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
         }),
         json!({
+            "name": "tako_events",
+            "description": "ペインの増減・role・タブ名・ターン状態の変化を since より後から返す（ポーリングの代わり）。\
+                該当が無ければ wait_ms（上限 30000）まで待つ。cursor を次の since に渡し、epoch が変わるか \
+                dropped なら tako_list_panes で読み直す。種類は kinds_known。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since": { "type": "integer", "minimum": 0 },
+                    "kinds": { "type": "array", "items": { "type": "string" } },
+                    "panes": { "type": "array", "items": { "type": "integer" } },
+                    "wait_ms": { "type": "integer", "minimum": 0 },
+                },
+                "additionalProperties": false,
+            },
+        }),
+        json!({
             "name": "tako_split_pane",
             "description": "ペインを分割して新しいターミナルペインを作り、新ペイン ID を返す。\
                 command を指定するとシェルの代わりにそれを実行する（dev サーバー・`git diff`・\
@@ -134,6 +151,7 @@ pub fn tools() -> Vec<Value> {
                 改行つき送信は送達確認ループで配送され（マルチライン可）、応答は queued: true で即座に返る。\
                 顛末は tako_read_pane の delivery で追う（読み方もそちら）。応答の delivery には積む前に\
                 **未決着**（queued / waiting）だったフローだけが出る = この送達はその後ろに並ぶ（決着済みは出ない）。\
+                作りたてのシェルへの改行つき 1 行は準備を待って送る（応答に shell_wait）。\
                 text を空にして newline: true で Enter 単独送信（入力欄が空へ戻るまで再送）。\
                 **選択肢ダイアログ表示中は送信を拒否してエラーを返す**（数字なら選択が確定してしまう）。\
                 エラー本文の選択肢を見て tako_orchestrator_respond で応答する。\
@@ -153,6 +171,18 @@ pub fn tools() -> Vec<Value> {
                         "required": ["row", "col"],
                         "additionalProperties": false,
                         "description": "左クリックするセル（tako_read_pane の行・桁）",
+                    },
+                    "keys": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "生のキー名を順に送る（text / click と排他）。[\"Escape\"] で生成を止める。\
+                            Enter/S-Enter(改行)/Tab/Space/Up/Down/Left/Right/C-c 等/1 文字",
+                    },
+                    "attachments": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "添付の絶対パス（各 20MB まで）。ペインの cwd/.tako-remote-uploads/ へ写し、\
+                            text の後ろにそのパスを足して送る",
                     },
                     "newline": {
                         "type": "boolean",
@@ -883,7 +913,8 @@ pub fn tools() -> Vec<Value> {
             "name": "tako_preview_reload",
             "description": "表示中プレビューファイルのライブリロードを設定する。enabled 省略は現在状態を返す。\
                 有効時は外部変更をイベント駆動で検知し、デバウンス後に background で再構築する。\
-                編集中の外部変更は表示内容を上書きせず競合として通知する。",
+                編集中の外部変更は表示内容を上書きせず競合として通知する。\
+                unwatched は監視できないファイルと理由（親が戻れば true で付け直す）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1317,16 +1348,16 @@ pub fn tools() -> Vec<Value> {
                 "additionalProperties": false,
             },
         }),
-        // 出自: #763
+        // 出自: #763 / #1601（スキップの修飾はリンクと同じ表 = 実行 OS の打鍵）
         json!({
             "name": "tako_confirm_close",
-            "description": "タブ / ペインを閉じる際の確認ダイアログの ON/OFF を\
+            "description": format!("タブ / ペインを閉じる際の確認ダイアログの ON/OFF を\
                 切り替える（enabled 省略は現在状態の取得のみ）。有効時、× クリックとペインを閉じる\
-                キーで「失われるもの」を要約した確認ダイアログを表示する（macOS のみ command キー +\
-                クリックでスキップできる。Windows は Win キーになるため非対応）。\
+                キーで「失われるもの」を要約した確認ダイアログを表示する（× を {lc}すると\
+                確認なしで閉じる）。\
                 確認が入るのは role 付き（エージェント）ペインと実行中プロセスを持つペインだけで、\
                 空のシェルペインは従来どおり即クローズする。CLI / MCP からの close は\
-                確認なし（AI フルコントロール）。設定は config.yaml に永続化される。",
+                確認なし（AI フルコントロール）。設定は config.yaml に永続化される。", lc = link_click()),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1683,7 +1714,7 @@ pub fn tools() -> Vec<Value> {
             "description": "エージェント CLI へ tako MCP サーバーの接続設定を足す（初回セットアップ時に呼ぶ。設定済みなら\
                 何もしない）。agent 省略で claude + 導入済みの codex / agy へまとめて登録し（未導入は理由つきで \
                 skip）、明示したときだけ未導入・非対応スコープをエラーで返す。書き込み先は \
-                claude = ~/.claude.json、codex = codex mcp add（~/.codex/config.toml。トークンは残らない）、\
+                claude = ~/.claude.json、codex = codex mcp add（$CODEX_HOME か ~/.codex の config.toml。トークンは残らない）、\
                 agy = agy mcp add（~/.gemini/config/mcp_config.json）。scope=project は呼び出し元ペインの cwd の \
                 .mcp.json（claude のみ）。応答の agents 配列が各エージェントの結果（skipped / error_kind つき）。",
             "inputSchema": {
@@ -1764,7 +1795,8 @@ pub fn tools() -> Vec<Value> {
                 model 省略は CLI の既定モデル（推奨）。[1m] モデルは set で明示したときだけ使う\
                 （Max / API 限定。Pro は起動不能）。master の model / effort は master_agent の\
                 ネイティブ表記（codex: gpt-5.6-sol / xhigh）で、claude 以外なら worker へ継承しない。\
-                worker は worker_agent と agent + agent_* で指定する。閾値の実効値は応答の \
+                worker は worker_agent と agent + agent_* で指定する。spawn の実効値は応答の \
+                resolved_worker_* / resolved_workers（出どころつき）。閾値の実効値は応答の \
                 resolved_ctx_threshold / ctx_threshold_source / resolved_auto_handoff。\
                 remote_control_effective=false なら remote_control_blocked\
                 （kind / detail / reason / next_step）の next_step に従う。",
@@ -1798,7 +1830,7 @@ pub fn tools() -> Vec<Value> {
                     "worker_model": { "type": "string", "description": "worker_model_policy=fixed の worker モデル" },
                     "clear_worker_model": { "type": "boolean" },
                     "effort": { "type": "string", "description": "master の thinking effort" },
-                    "worker_effort": { "type": "string", "description": "worker の thinking effort" },
+                    "worker_effort": { "type": "string", "description": "worker_model_policy=fixed の worker effort" },
                     "worker_agent": {
                         "type": "string",
                         "enum": ["claude", "codex", "agy"],
@@ -2813,12 +2845,12 @@ pub fn tools() -> Vec<Value> {
         // 出自: #549
         json!({
             "name": "tako_welcome",
-            "description": "初回起動のバナーと導線。初回起動で副作用の小さい setup の段（PATH・MCP 登録・\
-                指示ファイル。ネットワークからの導入はしない）を自動で走らせ、残り作業（エージェント CLI の\
-                導入・ログイン）のあいだは「次にやること」を、済んだら master の起動を出す。\
-                status（既定）: 表示状態と onboarding（auto = 自動の段の結果 / step = 次にやることと最簡の command）。\
-                next: 次にやることを押す（導入・ログインはタブを開いてコマンドを打つ。ユーザーに頼まれたときだけ）。\
-                auto: 自動の段をもう一度。show / hide（いまだけ閉じる）/ dismiss（以後出さない）。\
+            "description": "初回起動のバナーと導線。起動しただけでは何も走らせず「次にやること」を出す: \
+                setup（タブで tako setup。最後に対話のアシスタント）→ 要れば install / login → \
+                continue（tako setup をもう一度）→ master。running は setup・対話の途中。\
+                status（既定）: 表示状態と onboarding（step = 次にやることと最簡の command）。\
+                next: 次にやることを押す（タブを開いてコマンドを打つ。ユーザーに頼まれたときだけ）。\
+                auto: 対話なしの setup を走らせる。show / hide（いまだけ閉じる）/ dismiss（以後出さない）。\
                 何から始めればいいか迷っているユーザーには status の step.command を案内する。",
             "inputSchema": {
                 "type": "object",
@@ -3218,7 +3250,7 @@ pub fn tools() -> Vec<Value> {
                 "additionalProperties": false,
             },
         }),
-        // 出自: #868 / #989 / #525 / #1057
+        // 出自: #868 / #989 / #525 / #1057 / #2791（Windows も 3 系統とも代行する）
         json!({
             "name": "tako_setup_bootstrap",
             "description": "エージェント CLI（claude / codex / agy）のゼロスタート導入（CLI が無い環境で \
@@ -3228,7 +3260,6 @@ pub fn tools() -> Vec<Value> {
                 status-all は 3 系統ぶん。install は公式インストーラを実行する。\
                 **実行前に install_plan（製品名・公式コマンド・取得元・置き場所・更新のされ方）を\
                 必ずユーザーへ提示する**（dry_run=true で計画だけ）。\
-                **Windows で代行できるのは claude だけ**（codex / agy は can_run=false）。\
                 path はランチャーの置き場所を新しいターミナルの PATH へ通す（冪等）、undo-path はその取り消し。\
                 handoff（読むだけ）は自動導入が通らなかったときの計画: candidates と prompt があれば \
                 tako_orchestrator_spawn / tako_run でその CLI に代行させ、available=false なら \
@@ -3266,8 +3297,8 @@ pub fn tools() -> Vec<Value> {
                 どれも**無くても tako 自体は動く**が、欠けるとリモート接続・セッション完全復元・\
                 git パネルが使えない。status（既定・読むだけ）は各依存の found / install_command / \
                 can_run（tako が導入を代行できるか）/ hint。install は未導入のものを導入する（dep で 1 件に絞れる。\
-                dry_run=true で計画だけ。**導入済みは触らない** = 冪等）。代行できない環境（Windows の winget）や\
-                導入手段が無いものは実行せず skipped に理由つきで載る。名前はプラットフォームで変わる\
+                dry_run=true で計画だけ。**導入済みは触らない** = 冪等）。privilege=elevated（Windows の UAC が出る）は \
+                consent=true のときだけ入れ、無ければ consent_required に載る。入れないものは skipped に理由つき。名前はプラットフォームで変わる\
                 （永続化の器は macOS = tmux / Windows = psmux）ので、推測せず status の bin を使う。",
             "inputSchema": {
                 "type": "object",
@@ -3285,6 +3316,10 @@ pub fn tools() -> Vec<Value> {
                         "type": "boolean",
                         "description": "action=install で実行せず計画だけ返す",
                     },
+                    "consent": {
+                        "type": "boolean",
+                        "description": "UAC の出る導入への利用者の同意（本人に確かめてから true）",
+                    },
                 },
                 "additionalProperties": false,
             },
@@ -3298,7 +3333,7 @@ pub fn tools() -> Vec<Value> {
                 （opus / sonnet / fable）+ ローカルキャッシュを返す（failure.kind = no_list_command）。\
                 各モデルの efforts が受け付ける effort 語彙（codex はモデルごとに違う）なので effort はここから選ぶ。\
                 failure.kind = cli_not_found（未導入・install に導入手順）/ not_authenticated / \
-                no_list_command / command_failed / parse_failed。**反映はこのツールではしない**: \
+                no_list_command / command_failed / parse_failed / timed_out。**反映はこのツールではしない**: \
                 tako_orchestrator_profiles の model / effort へ書く（apply_command が形を示す）。",
             "inputSchema": {
                 "type": "object",
@@ -3319,6 +3354,11 @@ pub fn tools() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "undo": {
+                        "type": "boolean",
+                        "description": "true で逆に tako の連携（MCP 登録・同期ブロック・mod の skills・PATH）を外す。data dir は残す（アンインストール前）",
+                    },
+                    "dry_run": {"type": "boolean", "description": "undo で外さず判断だけ返す"},
                     "selected_agent": {
                         "type": "string",
                         "enum": ["claude", "codex", "agy"],

@@ -437,6 +437,12 @@ pub mod notes {
         "agy's live log (brain/<id>/.system_generated/logs/transcript.jsonl) carries no token counts equivalent to codex's token_count, and the headroom is not permanently on screen either, so there is no way to read it (all step types verified on agy 1.1.27 in #1033)",
     );
 
+    /// agy 1.5 系は 5h / 週の枠を持つが、値は対話の `/usage` の画面にしか出ない
+    pub const AGY_LIMITS_FROM_USAGE_SCREEN: Note = Note::new(
+        "agy 1.5 系は claude と同じく 5h / 週の枠を持つが、残量はディスクにもログにも残らず対話の /usage の画面にしか出ない。tako は agy のペインで /usage が開かれたときに読み、リセットまで覚えて出す（一度も開いていなければ --）",
+        "agy 1.5.x has 5h and weekly windows like claude, but the remaining quota is neither written to disk nor logged and only appears on the interactive /usage screen. tako reads it whenever /usage is open in an agy pane and keeps showing it until the reset (-- if /usage has never been opened)",
+    );
+
     /// #985 の再調査（agy 1.1.22）。**窓つきの利用上限という概念自体が無い**
     pub const AGY_CREDITS_NOT_WINDOWED: Note = Note::new(
         "agy の残量は前払いの AI クレジット残高で、5h / 週のような枠とリセット時刻が無い。残高も対話の /credits モーダルの中にしか出ないので、worker の画面を乱さずに読む口が無い（#985 で agy 1.1.22 を再調査）",
@@ -487,10 +493,20 @@ pub mod notes {
         "State is inferred from the screen only, so completion is confirmed slowly; a footer string has also caused false busy detection before (#120)",
     );
 
-    /// #512 / #558。claude だけが config dir 切替に追従する
-    pub const FIXED_CONFIG_PATH: Note = Note::new(
-        "設定ファイルの場所が固定なので、tako のアカウント切替がこの系統には効かない",
-        "The config file location is fixed, so tako's account switching has no effect for this agent",
+    /// #2820: codex の置き場は固定ではない（`CODEX_HOME` から解決する = #2798）が、
+    /// アカウントが注入するのは `CLAUDE_CONFIG_DIR` だけ（#512 / #558）
+    pub const CODEX_HOME_NOT_SWITCHED: Note = Note::new(
+        "tako のアカウント切替は CLAUDE_CONFIG_DIR しか動かさないので、codex の置き場（CODEX_HOME）は切り替わらない",
+        "tako's account switching only changes CLAUDE_CONFIG_DIR, so codex's home (CODEX_HOME) is not switched",
+    );
+
+    /// #2829: agy は `CLAUDE_CONFIG_DIR` を読まず、ログインの切替は agy の中で行う
+    /// （agy 1.5.3 の `--help` と同梱の changelog で確認）。前は「設定ファイルの場所が固定」と
+    /// 言っていたが、効かない理由は置き場ではなく、アカウントが注入する env が
+    /// `CLAUDE_CONFIG_DIR` だけ（#512 / #558）なこと
+    pub const AGY_SIGN_IN_NOT_SWITCHED: Note = Note::new(
+        "tako のアカウント切替は CLAUDE_CONFIG_DIR しか動かさず、agy はそれを読まないので、agy のログインは切り替わらない（agy のログインの切替は agy の中の /logout → /login）",
+        "tako's account switching only changes CLAUDE_CONFIG_DIR, which agy does not read, so agy's sign-in is not switched (agy switches accounts with /logout then /login inside agy)",
     );
 
     /// #985: codex はクレジット切れの出口が課金しか無い
@@ -529,10 +545,11 @@ pub mod notes {
         "codex does have an (experimental) remote-control, but it is a self-hosted app-server daemon that a TUI connects to over websocket with a bearer token: it does not surface the conversation in a vendor mobile app. tako has no plumbing for it either",
     );
 
-    /// #1068 の実測（agy 1.1.23）。フラグ・サブコマンドの全件にリモート操作が無い
-    pub const AGY_NO_REMOTE_CONTROL: Note = Note::new(
-        "agy の `--help` 全件（フラグ 24 / サブコマンド 11）にリモート操作の口が無い（`mic-serve` はマイクを別ホストへ配るだけ）ので、会話を外の端末から操作する手段がそもそも無い",
-        "The full agy `--help` surface (24 flags, 11 subcommands) has no remote-control entry point at all (`mic-serve` only shares a microphone with another host), so there is no way to drive the conversation from another device",
+    /// #2831 の確認（agy 1.5.3）。上流には公式の手段がある（#1068 の時点の 1.1.23 には無かった）。
+    /// tako のプロファイルの opt-in（FR-2.34）を agy へ広げるかの判断ごと #2835 で配線する
+    pub const AGY_REMOTE_CONTROL_NOT_WIRED: Note = Note::new(
+        "agy にも公式のリモート操作がある（1.2.6 からの `--remote-control`。同じ Google アカウントで antigravity.google.com から会話を操作する）が、tako の起動コマンドへの配線がまだ無い（プロファイルの `remote_control` は claude の起動にだけ効く。agy のペインの中で `/remote-control` を打てば手で繋げる）",
+        "agy has an official remote control too (`--remote-control` since 1.2.6: the conversation is driven from antigravity.google.com with the same Google account), but tako does not wire it into the launch command yet (the profile's `remote_control` only affects claude launches; typing `/remote-control` inside the agy pane connects it by hand)",
     );
 
     /// ローカルで動かすモデルにベンダーの権利（座席 / クレジット / 組織ポリシー）が無い
@@ -547,10 +564,10 @@ pub mod notes {
         "The model runs on your own machine, so there is no vendor login to expire in the first place",
     );
 
-    /// #2412: agy は起動ごとに MCP を絞る手段が CLI に無い
+    /// #2412: agy は起動ごとに MCP を絞る手段が CLI に無い（#2831 で agy 1.5.3 の `--settings` を確かめた）
     pub const AGY_NO_PER_LAUNCH_MCP: Note = Note::new(
-        "起動ごとに MCP を絞る手段が CLI に無い（agy 1.4.7 の `--help` に `-c` / `--mcp-config` / `--settings` が無い。`agy mcp disable` は利用者自身の agy の設定を書き換えるので使わない）",
-        "The CLI has no per-launch way to narrow MCP servers (agy 1.4.7 `--help` lists no `-c` / `--mcp-config` / `--settings`; `agy mcp disable` would rewrite the user's own agy config, so it is not used)",
+        "起動ごとに MCP を絞る手段が CLI に無い（agy 1.5.3 の `--settings` はその回だけの settings.json のキーを受けるが、MCP の定義は別ファイルの `mcp_config.json` で、`--settings` に `mcpServers` を渡すと未知の設定として断られる。`agy mcp disable` は利用者自身の agy の設定を書き換えるので使わない）",
+        "The CLI has no per-launch way to narrow MCP servers (agy 1.5.3's `--settings` takes settings.json keys for that session only, but MCP servers are defined in the separate `mcp_config.json`, and `mcpServers` passed to `--settings` is rejected as an unknown setting; `agy mcp disable` would rewrite the user's own agy config, so it is not used)",
     );
 
     /// #757: 失効の文言を実物で採っていない（無いと確定したわけではない）
@@ -786,13 +803,19 @@ pub const MATRIX: &[AgentFeature] = &[
             "Honours tako's account (credential) switching",
         ),
         claude: S::Supported,
-        codex: pending(notes::FIXED_CONFIG_PATH, 975),
-        agy: pending(notes::FIXED_CONFIG_PATH, 975),
+        codex: pending(notes::CODEX_HOME_NOT_SWITCHED, 975),
+        agy: pending(notes::AGY_SIGN_IN_NOT_SWITCHED, 975),
         local: local_pending(),
         evidence: AgentEvidence::Source(
-            "orchestrator/agent.rs の事前信頼は claude だけ CLAUDE_CONFIG_DIR（#512 / #558）を \
-             見て書き先を決め、codex は ~/.codex/config.toml、agy は \
-             ~/.gemini/antigravity-cli/settings.json を固定で開く（同ファイルのコメントが明示）",
+            "accounts.yaml のアカウントは CLAUDE_CONFIG_DIR だけを注入・解除する \
+             （orchestrator/mod.rs の resolved_env_plan_with_account。#512 / #558）。AccountEntry に \
+             env の欄は無い。codex の置き場（CODEX_HOME）はアカウントでは切り替わらず、事前信頼は\
+             プロファイルの env の CODEX_HOME に追従するだけ（orchestrator/agent.rs の \
+             ensure_trusted_in。#2816）。agy は CLAUDE_CONFIG_DIR を読まず、agy 1.5.3 の --help に\
+             置き場やアカウントを選ぶフラグが無い。ログインの切替は agy の中の /logout → /login で、\
+             起動ごとに資格情報を変える口は env の AGY_ADC_AUTH と GEMINI_API_KEY（settings の \
+             modelProvider と組む）だけ（同梱の changelog。AGY_ACCOUNT は Plugins Manager で繋いだ\
+             アカウントを選ぶもので agy 自身のログインではない）。#2829",
         ),
     },
     AgentFeature {
@@ -1010,14 +1033,18 @@ pub const MATRIX: &[AgentFeature] = &[
         ),
         claude: S::Supported,
         codex: S::Supported,
-        agy: unsupported(notes::AGY_CREDITS_NOT_WINDOWED),
+        agy: degraded(notes::AGY_LIMITS_FROM_USAGE_SCREEN),
         local: local_pending(),
         evidence: AgentEvidence::Measured(
             "#985: ステータスバーの codex 表示は rollout の構造化データ（`rate_limits`）を \
-             読む形になり、有料プランの実データが出る。agy は取得不能を再確認して \
-             unsupported の明示表示のまま（#357 の判断は理由を差し替えて維持）。\
+             読む形になり、有料プランの実データが出る。\
              #1903（claude）: tako mod の報告があれば 5h / 7d はその値、無ければ画面 \
-             （取得元は tako limit-service --refresh の claude.source）",
+             （取得元は tako limit-service --refresh の claude.source）。\
+             agy 1.5.18 実測（2026-11-27）: `/usage`（見出し `Models & Quota`）に \
+             GEMINI MODELS / CLAUDE AND GPT MODELS の 2 系統ごとの `Five Hour Limit Remaining` / \
+             `Weekly Limit Remaining` が残りの % と `Refreshes in …` で出る。`~/.gemini/antigravity-cli/` の \
+             ファイルとログには値が無い（ログは `doRefreshQuota` の開始行だけ）。画面の読みは \
+             単体テスト tako_core::agy_quota::tests::実測のusage画面から両系統の枠を読む",
         ),
     },
     AgentFeature {
@@ -1169,7 +1196,7 @@ pub const MATRIX: &[AgentFeature] = &[
         ),
         claude: S::Supported,
         codex: pending(notes::CODEX_SELF_HOSTED_REMOTE, 1059),
-        agy: unsupported(notes::AGY_NO_REMOTE_CONTROL),
+        agy: pending(notes::AGY_REMOTE_CONTROL_NOT_WIRED, 2835),
         local: local_pending_first_class(),
         evidence: AgentEvidence::Measured(
             "#1068 の実測（2026-09-02）: claude 2.1.232 の `--help` に \
@@ -1177,7 +1204,14 @@ pub const MATRIX: &[AgentFeature] = &[
              tako は build_master_cmd_in / build_worker_cmd_in の claude 分岐でこれを渡す。\
              codex 0.150.1 の `--help` には `remote-control  [experimental] Manage the app-server daemon \
              with remote control enabled` と `--remote <ADDR>` があるが自前ホストの app-server 経路で別物。\
-             agy 1.1.23 の `--help` 全件にはリモート操作の口が無い",
+             agy は 1.1.23 の `--help` 全件にリモート操作の口が無かったが、#2831 の確認（2026-11-09 / \
+             agy 1.5.3 の `--help`・同梱の CHANGELOG・公式 docs の remote-control.md。外部サービスへは繋いでいない）で、\
+             1.2.6 から `--remote-control`（`Create a remote connection for the CLI session on start up`。\
+             その会話だけを同じ Google アカウントのブラウザ = antigravity.google.com から操作し、会話の終了で\
+             トンネルも閉じる）が在ると分かった。`agy remote-control start|status|stop`（1.2.0）は機械全体を\
+             OS のサービスとして常時公開するデーモンで会話単位ではない。ADC（`AGY_ADC_AUTH`）のログインでは \
+             1.3.3 からフラグが起動時にエラーで終わる。tako は build_worker_cmd_in の claude 分岐でしか渡さず、\
+             claude_remote::eligibility が claude 以外を AgentUnsupported で断る（配線と opt-in の範囲は #2835）",
         ),
     },
     AgentFeature {
@@ -1335,8 +1369,11 @@ pub const MATRIX: &[AgentFeature] = &[
         evidence: AgentEvidence::Measured(
             "#989: platform/agent_install.rs の recipe() が 3 系統 × 2 プラットフォームぶんの \
              公式手順を持ち、まっさら HOME + PATH 剥ぎで 3 系統とも \
-             `tako setup bootstrap install` が通る（実測）。**Windows の実行代行は claude だけ** \
-             （codex / agy は can_run=false = 状態照会と案内まで。#525）",
+             `tako setup bootstrap install` が通る（実測）。#2791 で Windows も 3 系統とも \
+             公式の install.ps1 で代行する（codex / agy は Windows の CI のランナーで実走。\
+             Windows 実機は claude だけ = platform::support の tako_setup_bootstrap）。\
+             #2433: Windows の claude は Git for Windows が無くても入り・起動して 1 ターン走る\
+             （コマンドは PowerShell。CI のランナーで 2.1.319 を実走）",
         ),
     },
     AgentFeature {
@@ -1365,7 +1402,8 @@ pub const MATRIX: &[AgentFeature] = &[
         local: local_pending(),
         evidence: AgentEvidence::Measured(
             "#979（main の 63a7c26）で `tako setup-mcp` が 3 系統へ登録するようになった。\
-             書き先は claude = ~/.claude.json / codex = ~/.codex/config.toml の \
+             書き先は claude = ~/.claude.json / codex = $CODEX_HOME/config.toml（既定 ~/.codex。\
+             置き場は解決の正本 codex_session::codex_home = #2798）の \
              [mcp_servers.tako] / agy = ~/.gemini/config/mcp_config.json で、codex は \
              env_vars 許可リストまで足して実セッションから tako_list_panes が通ることを実測。\
              正本は tako-control::agent_mcp",
@@ -1444,7 +1482,7 @@ pub const MATRIX: &[AgentFeature] = &[
         local: local_pending_first_class(),
         evidence: AgentEvidence::Source(
             "agents_sync.rs の AgentKind が 3 系統ぶんの書き先を持つ \
-             （~/.claude/CLAUDE.md / ~/.codex/AGENTS.md / ~/.gemini/GEMINI.md）",
+             （~/.claude/CLAUDE.md / $CODEX_HOME/AGENTS.md（既定 ~/.codex）/ ~/.gemini/GEMINI.md）",
         ),
     },
     AgentFeature {
@@ -1810,7 +1848,14 @@ pub const MATRIX: &[AgentFeature] = &[
              `codex resume <id>` / `claude --resume <id>` だけで組まれ、spawn の断片（codex 9〜13 個・claude の `--settings`）が \
              0 個になり、止めたはずの user 設定の MCP が立っていた。いまは復元とカタログの再開も spawn と同じ \
              worker_mcp::prepare_for_resume（判断）と orchestrator::agent::worker_mcp_args（断片）を通る \
-             （`codex resume` は `-c` を受ける = 0.154.0 の --help）。agy 1.4.7 は起動ごとの手段が無い",
+             （`codex resume` は `-c` を受ける = 0.154.0 の --help）。agy は #2831 の実測（2026-11-09 / agy 1.5.3・\
+             一時の HOME で `agy --settings <JSON> mcp list` = セッションを起こさない）: `--settings` は未知のキーを \
+             `Error: --settings: unknown setting \"<キー>\"` で断るので、バイナリに在る JSON のキー名の候補を 1 本ずつ渡して \
+             受けるキーを数えると 37 個（公式 docs の reference.md の settings.json の表の 32 個を全部含む）で、MCP のキーは \
+             無い（`mcpServers` も unknown）。MCP の定義は `~/.gemini/config/mcp_config.json`・`<workspace>/.agents/mcp_config.json`・\
+             プラグインの `mcp_config.json` だけで、公式 docs（settings.md）は同名ならすでに起きている方が勝つと書く = \
+             ワークスペース側の定義で利用者の server を止められない。`permissions` は道具の呼び出しの許可規則で、\
+             server を起こすかどうかの設定ではない（同 docs）",
         ),
     },
     AgentFeature {
@@ -2085,13 +2130,20 @@ pub const MATRIX: &[AgentFeature] = &[
             "The working folder is marked trusted before launch, so no trust dialog blocks start-up",
         ),
         claude: S::Supported,
-        codex: degraded(notes::FIXED_CONFIG_PATH),
-        agy: degraded(notes::FIXED_CONFIG_PATH),
+        codex: S::Supported,
+        agy: S::Supported,
         local: pending(notes::LOCAL_HARNESS_UNDECIDED, 990),
         evidence: AgentEvidence::Source(
-            "orchestrator/agent.rs の ensure_trusted_in が 3 系統ぶん書き分けてある \
-             （claude = <config dir>/.claude.json / codex = ~/.codex/config.toml / \
-             agy = ~/.gemini/antigravity-cli/settings.json）。claude 以外は固定パス",
+            "orchestrator/agent.rs の ensure_trusted_in が worker に渡る env 計画から 3 系統ぶん \
+             書き分けてある（claude = <config dir>/.claude.json = アカウントの CLAUDE_CONFIG_DIR / \
+             codex = $CODEX_HOME/config.toml = worker_mcp::codex_home_for（プロファイルの env → \
+             tako の CODEX_HOME → ~/.codex。#2816）/ agy = ~/.gemini/antigravity-cli/settings.json の \
+             trustedWorkspaces）。codex は #2816 から worker が読む置き場へ書く（前は \
+             ~/.codex/config.toml の決め打ちで縮退）。agy の書き先は固定だが、agy もこの 1 か所しか\
+             読まない（agy 1.5.3 の --help に置き場を動かすフラグが無く、同梱の文書も設定の置き場を\
+             このファイルと書き、設定の型に trustedWorkspaces の欄がある）ので縮退ではない（#2829。\
+             前は「claude 以外は固定パス」の類推で縮退としていた）。書けなかったときは 3 系統とも\
+             信頼ダイアログの検出 → 承諾へ落ちる",
         ),
     },
 ];
@@ -2347,6 +2399,144 @@ mod tests {
                 assert_ne!(note.ja(), note.en(), "{} の日英が同一", f.key);
             }
         }
+    }
+
+    /// #2820 / #2829: 「設定ファイルの場所が固定」をどの系統の理由にもしない。
+    /// codex の置き場は `CODEX_HOME` から解決し（#2798 / #2810 / #2816）、agy の置き場は固定でも
+    /// agy 自身がそこしか読まない。どちらも効かない・落ちる理由は置き場ではなかった
+    /// （理由文 `FIXED_CONFIG_PATH` は #2829 で使い手が無くなったので消した。文で見る）
+    #[test]
+    fn issue2820_置き場が固定という理由をどの系統にも付けない() {
+        for f in MATRIX {
+            for agent in Agent::ALL {
+                let Some(note) = f.on(agent).note() else {
+                    continue;
+                };
+                assert!(
+                    !note.ja().contains("場所が固定") && !note.en().contains("location is fixed"),
+                    "{} の {} の理由が「設定ファイルの場所が固定」になっている。\
+                     tako の書き先・アカウントの注入と CLI の読み先を確かめて、本当の理由を書くこと\
+                     （#2820 / #2829）: {}",
+                    f.key,
+                    agent.as_str(),
+                    note.ja()
+                );
+            }
+        }
+    }
+
+    /// #2829: 事前信頼は「tako の書き先 = CLI が読む先」なら claude と同じに効く。
+    /// agy の書き先（`~/.gemini/antigravity-cli/settings.json` の `trustedWorkspaces`）は固定だが、
+    /// agy 自身もそこしか読まないので、固定パスであることだけを理由に縮退へ戻さない
+    /// （戻すなら書き先と読み先がずれる実例を根拠に書く）
+    #[test]
+    fn issue2829_事前信頼は書き先と読み先が一致する3系統とも対応() {
+        for agent in Agent::TUI {
+            assert_eq!(
+                support_for(agent, keys::WORKER_TRUST),
+                Some(AgentSupport::Supported),
+                "worker_trust の {} が Supported ではない。tako は agent ごとに CLI が読む設定へ\
+                 信頼を書く（orchestrator/agent.rs の ensure_trusted_in）。縮退させるなら書き先と\
+                 読み先がずれる実例を根拠に書くこと（#2829）",
+                agent.as_str()
+            );
+        }
+    }
+
+    /// #2829: アカウント切替が claude 以外に効かない理由は「置き場が固定」ではなく、
+    /// tako のアカウントが注入する env が `CLAUDE_CONFIG_DIR` だけ（#512 / #558）なこと。
+    /// codex（置き場は CODEX_HOME から解決 = #2798）も agy（ログインの切替は agy の中）も、
+    /// 理由文の日英でその仕組みを名指す（別の理由へ戻すと docs と診断が実装と食い違う）
+    #[test]
+    fn issue2829_アカウント切替の理由はclaude_config_dirしか動かないことを言う() {
+        for agent in [Agent::Codex, Agent::Agy] {
+            let note = support_for(agent, keys::ACCOUNT_SWITCH)
+                .and_then(AgentSupport::note)
+                .unwrap_or_else(|| panic!("account_switch の {} に理由文が無い", agent.as_str()));
+            for text in [note.ja(), note.en()] {
+                assert!(
+                    text.contains("CLAUDE_CONFIG_DIR"),
+                    "account_switch の {} の理由が、tako のアカウントは CLAUDE_CONFIG_DIR しか\
+                     動かさないことを言っていない（#2829）: {text}",
+                    agent.as_str()
+                );
+            }
+        }
+    }
+
+    /// #2831: agy の起動ごとの MCP は、1.5.3 の `--settings` を確かめたうえで unsupported。
+    /// 理由文は「`--settings` は在るが MCP のキーが無い（MCP は別ファイルの `mcp_config.json`）」を
+    /// 日英で言う。旧版の `--help` に `--settings` が無いことを根拠に戻すと、1.5.3 で `--help` を
+    /// 読んだ人には嘘になる
+    #[test]
+    fn issue2831_agyの起動ごとのmcpは_settingsにmcpのキーが無いことを言う() {
+        let s = support_for(Agent::Agy, keys::WORKER_MCP_SCOPE).expect("キーが在る");
+        assert_eq!(
+            s.status(),
+            "unsupported",
+            "worker_mcp_scope の agy が unsupported ではない。起動ごとに MCP を絞る口が agy に \
+             見つかったなら、worker_mcp::prepare の agy 分岐と起動コマンドの配線を足してから上げること（#2831）"
+        );
+        let note = s.note().expect("unsupported なら理由文を持つ");
+        for text in [note.ja(), note.en()] {
+            for needle in ["1.5.3", "--settings", "mcp_config.json", "mcpServers"] {
+                assert!(
+                    text.contains(needle),
+                    "worker_mcp_scope の agy の理由が `{needle}` を言っていない。agy 1.5.3 の `--settings` は \
+                     settings.json のキーだけを受け、MCP は別ファイルの mcp_config.json なので `mcpServers` を \
+                     渡せない、が #2831 の実測（#2831）: {text}"
+                );
+            }
+            assert!(
+                !text.contains("1.4.7"),
+                "worker_mcp_scope の agy の理由が旧版（1.4.7）の `--help` を根拠にしている（#2831）: {text}"
+            );
+        }
+        assert!(
+            MATRIX
+                .iter()
+                .find(|f| f.key == keys::WORKER_MCP_SCOPE)
+                .and_then(|f| f.evidence.citation())
+                .is_some_and(|c| c.contains("#2831") && c.contains("agy 1.5.3")),
+            "worker_mcp_scope の根拠に #2831 の agy 1.5.3 の実測が無い"
+        );
+    }
+
+    /// #2831: agy には 1.2.6 から公式の `--remote-control` がある（同じ Google アカウントの
+    /// ブラウザから会話を操作する）。「上流に手段が無い」（Unsupported）へ戻さない。
+    /// tako の起動コマンドへの配線が無い間は Pending で、理由文はそのフラグを名指す
+    #[test]
+    fn issue2831_agyのリモート操作は上流に手段があるのでunsupportedにしない() {
+        let s = support_for(Agent::Agy, keys::REMOTE_CONTROL).expect("キーが在る");
+        assert_ne!(
+            s.status(),
+            "unsupported",
+            "remote_control の agy が unsupported になっている。agy 1.2.6 以降には公式の \
+             `--remote-control` がある（#2831）。tako が配線していないだけなら pending（#2835）"
+        );
+        if let AgentSupport::Pending { note, issue } = s {
+            assert_ne!(
+                issue, 0,
+                "remote_control の agy が pending なのに追跡 Issue が無い"
+            );
+            for text in [note.ja(), note.en()] {
+                for needle in ["--remote-control", "1.2.6"] {
+                    assert!(
+                        text.contains(needle),
+                        "remote_control の agy の理由が `{needle}` を言っていない。上流の手段と \
+                         入った版を名指して、足りないのが tako の配線だと分かるように書く（#2831）: {text}"
+                    );
+                }
+            }
+        }
+        assert!(
+            MATRIX
+                .iter()
+                .find(|f| f.key == keys::REMOTE_CONTROL)
+                .and_then(|f| f.evidence.citation())
+                .is_some_and(|c| c.contains("#2831") && c.contains("agy 1.5.3")),
+            "remote_control の根拠に #2831 の agy 1.5.3 の確認が無い"
+        );
     }
 
     /// claude は tako の実装基準。**基準系が縮退している行を黙って作らない**

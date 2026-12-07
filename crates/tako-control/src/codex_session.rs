@@ -57,16 +57,42 @@ use serde_json::Value;
 /// ターンの開始・完了は末尾に来るので全文を読む必要が無い（発話本文は別途 tail する）
 const STATE_TAIL_BYTES: u64 = 256 * 1024;
 
+/// codex の設定の置き場を指す環境変数の名前
+pub const CODEX_HOME_ENV: &str = "CODEX_HOME";
+
 /// `CODEX_HOME`（既定 `~/.codex`）。
-/// **環境変数を先に見る**のは codex 自身がそうしているため（`--help` の記述）
+/// **環境変数を先に見る**のは codex 自身がそうしているため（`--help` の記述）。
+///
+/// **`CODEX_HOME` の解決の正本はここ 1 本**（#2798）。前は診断・setup・認証の読み取り・MCP の
+/// 片付けがそれぞれ素の `var_os("CODEX_HOME")` を読み、空の値を置き場として join していた
+/// （= 作業 dir の `config.toml` / `AGENTS.md` / `auth.json` を見る。#2788 で 1 か所だけ直した）。
+/// 素の読み出しを外で書く形は番犬 `issue2798_codex_home_resolution_watchdog` が名指す
 pub fn codex_home() -> Option<PathBuf> {
-    if let Some(v) = std::env::var_os("CODEX_HOME") {
-        let p = PathBuf::from(v);
-        if !p.as_os_str().is_empty() {
-            return Some(p);
-        }
-    }
-    tako_core::paths::home_dir().map(|h| h.join(".codex"))
+    codex_home_from(
+        std::env::var_os(CODEX_HOME_ENV),
+        tako_core::paths::home_dir(),
+    )
+}
+
+/// [`codex_home`] の規則（env に触らない純粋関数）。値が置き場を指さなければ `<home>/.codex`
+pub fn codex_home_from(
+    codex_home: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    codex_home
+        .as_deref()
+        .and_then(codex_home_value)
+        .or_else(|| home.map(|h| h.join(".codex")))
+}
+
+/// `CODEX_HOME` の値を置き場として読む。**空・空白だけは未設定と同じ**（`None`）。
+///
+/// codex の導入スクリプトも `${CODEX_HOME:-$HOME/.codex}`（Windows は「空なら `%USERPROFILE%\.codex`」）で
+/// 空を既定へ倒す。Windows では PowerShell が `$null` を空文字列で渡し、env を外したつもりの
+/// 空の `CODEX_HOME` が立つ（#2788 で CI が実際に踏んだ）。それ以外（相対パス・前後に空白のある値）は
+/// 手を加えずそのまま使う（codex 自身と同じ読み方）
+pub fn codex_home_value(value: &std::ffi::OsStr) -> Option<PathBuf> {
+    (!value.to_string_lossy().trim().is_empty()).then(|| PathBuf::from(value))
 }
 
 /// codex のターン状態（claude の `agents --json` に相当するもの）
@@ -490,7 +516,8 @@ pub fn rate_limits_for_backend(backend_session: &str) -> Option<RateLimits> {
 pub fn last_assistant_texts(thread_id: &str, limit: usize) -> Result<Vec<String>, String> {
     let path = find_rollout(thread_id)
         .ok_or_else(|| format!("codex の会話ログが見つからない: {thread_id}"))?;
-    let text = std::fs::read_to_string(&path)
+    // 会話ログの読みは 1 実装（UTF-8 でないバイトがあっても読める。#3050）
+    let text = crate::transcript_lines::read_to_string(&path)
         .map_err(|e| format!("codex の会話ログを読めない {}: {e}", path.display()))?;
     let lines: Vec<&str> = text.lines().collect();
     Ok(parse_assistant_texts(&lines, limit.max(1)))
@@ -595,6 +622,73 @@ pub fn resolve_thread_id_for_backend(backend_session: &str) -> Option<String> {
         sticky_insert(backend_session, id);
     }
     resolved
+}
+
+/// 器を持たないペイン → thread_id の解決（#2805）。**sticky**。
+///
+/// [`resolve_thread_id_for_backend`] は器のセッション名からペインの pid を引くので、
+/// 器の無い構成（tmux 不在 / persist OFF の macOS）では必ず空振りし、report の第 2 層も
+/// worker_status の一次シグナルも素通りしていた。#728 の claude と同じ二段構えで、
+/// 器なしのペインは PTY 直下の子 pid を根にして同じ辿り方（子孫の codex → ロック）をする。
+///
+/// `TAKO_2805_LEGACY=1` で修正前（器なしでは引かない）へ戻せる
+pub fn resolve_thread_id_for_pty(pane: u64, pty_pid: u32) -> Option<String> {
+    if legacy_screen_only() || legacy_2805() {
+        return None;
+    }
+    static STICKY: PtySticky = PtySticky::new();
+    STICKY.resolve(pane, pty_pid, find_codex_pid, thread_id_for_pid)
+}
+
+/// #2805 の A/B。`TAKO_2805_LEGACY=1` で器なしのペインの codex / agy の会話 ID を引かない
+/// （修正前 = report は失敗・status は画面の推定）。テストが子で切り替えられるよう毎回読む
+pub fn legacy_2805() -> bool {
+    std::env::var_os("TAKO_2805_LEGACY").is_some_and(|v| !v.is_empty())
+}
+
+/// 根の pid から agent の pid を選ぶ探索（[`find_codex_pid`] / `agy_session::find_agy_pid`）
+pub(crate) type FindAgentPid = fn(u32, &HashMap<u32, u32>, &HashMap<u32, String>) -> Option<u32>;
+
+/// 器を持たないペインの会話 ID の記憶（#2805。codex / agy が 1 つずつ持つ）。
+///
+/// 器のペインの記憶（[`sticky`]）は器のセッション名で持ち、器の一覧から消えたら捨てる。
+/// 器なしのペインには器のセッション名が無いので (tako のペイン ID, PTY 直下の子 pid) で持ち、
+/// 子 pid が居なくなったら捨てる（ペイン ID か pid の片方だけが使い回されても別のペインと分かる）
+pub(crate) struct PtySticky(std::sync::OnceLock<std::sync::Mutex<HashMap<(u64, u32), String>>>);
+
+impl PtySticky {
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+
+    /// 根 `pty_pid` とその子孫から `find` で agent の pid を選び、`id_for_pid`（`lsof`）で会話 ID を引く。
+    /// 当てた対応は持ち続ける（照会のたびに `lsof` を起こさない = 器のペインと同じ方針）。
+    /// プロセス表は [`crate::agents::with_shared_scan`] の内側なら codex / agy で 1 回を共有する
+    pub(crate) fn resolve(
+        &self,
+        pane: u64,
+        pty_pid: u32,
+        find: FindAgentPid,
+        id_for_pid: fn(u32) -> Option<String>,
+    ) -> Option<String> {
+        let map = self.0.get_or_init(Default::default);
+        {
+            let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
+            map.retain(|(_, pid), _| tako_core::platform::process::pid_alive(*pid));
+            if let Some(id) = map.get(&(pane, pty_pid)) {
+                return Some(id.clone());
+            }
+        }
+        if !tako_core::platform::process::pid_alive(pty_pid) {
+            return None;
+        }
+        let (parents, commands) = crate::agents::capture_process_table();
+        let id = id_for_pid(find(pty_pid, &parents, &commands)?)?;
+        map.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((pane, pty_pid), id.clone());
+        Some(id)
+    }
 }
 
 /// 器のペイン一覧（`session:window.pane`, pane_pid）から、そのセッションの
@@ -888,5 +982,113 @@ mod pane_lookup_tests {
         );
         assert_eq!(pane_pid_of(&panes, "tako-missing"), None);
         assert!(!session_has_pane(&panes, "tako-missing"));
+    }
+}
+
+/// `CODEX_HOME` の解決の正本（#2798）
+#[cfg(test)]
+mod codex_home_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    /// 空・空白だけは未設定と同じ = `<home>/.codex`。空でない値は相対パスも前後の空白も手を加えない
+    #[test]
+    fn issue2798_空と空白だけは未設定と同じで空でない値はそのまま() {
+        let home = Some(PathBuf::from("/h"));
+        let default = Some(PathBuf::from("/h/.codex"));
+        for blank in ["", " ", " \t ", "\n", "\u{3000}"] {
+            assert_eq!(
+                codex_home_from(Some(OsString::from(blank)), home.clone()),
+                default,
+                "{blank:?} は未設定と同じ"
+            );
+            assert_eq!(codex_home_value(OsString::from(blank).as_os_str()), None);
+        }
+        assert_eq!(codex_home_from(None, home.clone()), default);
+        for kept in ["/c", "rel/codex", " /c ", "."] {
+            assert_eq!(
+                codex_home_from(Some(OsString::from(kept)), home.clone()),
+                Some(PathBuf::from(kept)),
+                "{kept:?} は値のまま"
+            );
+        }
+        // ホームも決められなければ決めない（相対の `.codex` を組まない）
+        assert_eq!(codex_home_from(Some("".into()), None), None);
+        assert_eq!(codex_home_from(None, None), None);
+        assert_eq!(
+            codex_home_from(Some("/c".into()), None),
+            Some(PathBuf::from("/c"))
+        );
+    }
+
+    /// UTF-8 でない値は空白だけになりえない（置き場として値のまま使う）
+    #[cfg(unix)]
+    #[test]
+    fn issue2798_utf8でない値は値のまま() {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = OsString::from_vec(vec![b' ', 0xff, b' ']);
+        assert_eq!(
+            codex_home_from(Some(raw.clone()), Some(PathBuf::from("/h"))),
+            Some(PathBuf::from(raw))
+        );
+    }
+
+    /// 実際の env を読む入口も同じ規則（env を書き換えるのでこの 1 本だけの子で走らせる。#2400）
+    #[test]
+    fn issue2798_codex_homeは空のenvで既定の置き場を返す() {
+        if tako_core::run_alone!(issue2798_codex_homeは空のenvで既定の置き場を返す) {
+            return;
+        }
+        let scratch = tako_core::test_residue::ScratchDir::new("codex-home-2798");
+        let home = scratch.path().join("home");
+        let _home = crate::test_home::HomeGuard::set(&home);
+        for (label, value, dir) in crate::test_home::codex_home_cases(&home, scratch.path()) {
+            crate::test_home::set_codex_home(value.as_deref());
+            assert_eq!(codex_home(), Some(dir), "{label}");
+        }
+    }
+
+    /// #3050: rollout に UTF-8 でない行があっても report の本文を読む（修正前の `read_to_string` は
+    /// ファイル全体を読めず `Err` を返していた。A/B `TAKO_3050_LEGACY=1` で同じ `Err` へ戻る）
+    #[test]
+    fn issue3050_utf8でない行があるrolloutもreportの本文を読む() {
+        if tako_core::run_alone!(issue3050_utf8でない行があるrolloutもreportの本文を読む)
+        {
+            return;
+        }
+        let scratch = tako_core::test_residue::ScratchDir::new("codex-3050");
+        let day = scratch
+            .path()
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("07");
+        std::fs::create_dir_all(&day).unwrap();
+        let tid = "30500000-0000-4000-8000-00000000c0de";
+        let message = |text: &str| {
+            serde_json::json!({"type": "response_item", "payload": {"type": "message",
+                "role": "assistant", "content": [{"type": "output_text", "text": text}]}})
+            .to_string()
+        };
+        let mut bytes = format!("{}\n", message("架空の前の応答")).into_bytes();
+        bytes.extend_from_slice(
+            b"{\"type\":\"response_item\",\"payload\":{\"text\":\"\xe3\x81\n\xff\n",
+        );
+        bytes.extend_from_slice(format!("{}\n", message("架空の後の応答")).as_bytes());
+        std::fs::write(
+            day.join(format!("rollout-2026-12-07T00-00-00-{tid}.jsonl")),
+            bytes,
+        )
+        .unwrap();
+        crate::test_home::set_codex_home(Some(scratch.path().as_os_str()));
+        let fixed = last_assistant_texts(tid, 5);
+        std::env::set_var(crate::transcript_lines::LEGACY_ENV, "1");
+        let legacy = last_assistant_texts(tid, 5);
+        std::env::remove_var(crate::transcript_lines::LEGACY_ENV);
+        assert_eq!(
+            fixed.unwrap(),
+            vec!["架空の前の応答".to_string(), "架空の後の応答".to_string()]
+        );
+        assert!(legacy.unwrap_err().contains("codex の会話ログを読めない"));
     }
 }

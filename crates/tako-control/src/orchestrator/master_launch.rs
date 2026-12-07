@@ -191,9 +191,16 @@ pub fn plan(profile_name: &str) -> Result<MasterLaunchPlan, String> {
     let role_env = tako_core::handoff::master_role_env(profile_name);
     let pane_role = tako_core::handoff::master_pane_role(profile_name);
     let tako_bin = crate::dispatch::resolve_tako_binary();
-    let command =
-        orchestrator::build_master_cmd_typed(&role_env, &profile, &prompt_path, &tako_bin)
-            .map_err(|e| e.text_in(lang))?;
+    // tako の MCP を起動の行で渡す（#2912。書けなければ付けず、設定 dir の登録に頼る）
+    let mcp_config = crate::worker_mcp::ready_tako_launch_config(&tako_bin, "master");
+    let command = orchestrator::build_master_cmd_typed(
+        &role_env,
+        &profile,
+        &prompt_path,
+        &tako_bin,
+        mcp_config.as_deref(),
+    )
+    .map_err(|e| e.text_in(lang))?;
     let remote_control = orchestrator::master_remote_control_decision_typed(&profile)
         .map_err(|e| e.text_in(lang))?;
 
@@ -521,6 +528,46 @@ pub fn solo_tab_naming(suffix: Option<&str>, dir: Option<&std::path::Path>) -> O
         })
 }
 
+/// master / solo を**新しいタブで**立てるとき、そのタブを開くフォルダ（#2989）。
+///
+/// 起動コマンドには `cd` が入らないので、master / solo の作業フォルダは流し込み先のペインの
+/// シェルの cwd で決まる。新しいタブをどこで開くかをここ 1 か所で決め、CLI の `tako master --tab` /
+/// `tako solo --tab`（と呼び出し元ペインが解けず新しいタブへ立てる #567 の経路）・返答の配送で
+/// 立てる master（#2182）が同じ表を通る。
+///
+/// | 起動 | プロファイルの `cwd` あり | `cwd` なし |
+/// |---|---|---|
+/// | master | その `cwd` | `None` = アプリの既定 |
+/// | solo | その `cwd` | `work_dir`（立てたフォルダ = タブ名を付けたフォルダ。#2127） |
+///
+/// `profile_cwd` は [`Profile::resolve_cwd_typed`] の結果（`~` 展開済み・在ることを確かめ済み。
+/// 無いフォルダはそこで断るので、ここへは来ない）。`work_dir` は呼び手が立てたフォルダ
+/// （CLI は cwd を移した後のプロセスの cwd、呼び出し元の無い経路は `None`）。
+///
+/// master は `cwd` が無ければアプリの既定のまま（#2989 の Issue の指定。master のタブ名は管轄
+/// プロジェクトから付けるのでフォルダに縛られず、スマホの「+ master」と返答の配送には立てた
+/// フォルダが無い）。solo はタブ名を立てたフォルダから付けるので、そのフォルダで開かないと
+/// 名前と作業場所が食い違う。#2989 前の CLI の master は `cwd` があってもアプリの既定で開いていた
+/// （A/B は [`legacy_master_new_tab_cwd`]）
+pub fn new_tab_cwd(
+    kind: orchestrator::ProfileKind,
+    profile_cwd: Option<&Path>,
+    work_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let fallback = match kind {
+        orchestrator::ProfileKind::Master => None,
+        orchestrator::ProfileKind::Solo => work_dir,
+    };
+    profile_cwd.or(fallback).map(Path::to_path_buf)
+}
+
+/// #2989 の A/B。`TAKO_2989_LEGACY=1` で、CLI の `tako master --tab`（と #567 の新しいタブ）が
+/// プロファイルの `cwd` を使わずアプリの既定で開く修正前の挙動へ戻る。
+/// 返答の配送で立てる master（#2182）は修正前からプロファイルの `cwd` で開いていたので効かない
+pub fn legacy_master_new_tab_cwd() -> bool {
+    std::env::var_os("TAKO_2989_LEGACY").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -766,5 +813,48 @@ mod tests {
             p.contains("Startup warning") && p.contains("d.yaml を読めない"),
             "{p}"
         );
+    }
+
+    /// #2989: 新しいタブを開くフォルダの表。プロファイルの cwd があれば master も solo もそこ。
+    /// cwd が無いとき master はアプリの既定（`None`）、solo は立てたフォルダ（#2127 のタブ名の元）
+    #[test]
+    fn issue2989_新しいタブのcwdはmasterもsoloもプロファイルのcwd() {
+        let profile = Path::new("/p/profile-cwd");
+        let work = Path::new("/w/caller");
+        for kind in [M, S] {
+            assert_eq!(
+                new_tab_cwd(kind, Some(profile), Some(work)).as_deref(),
+                Some(profile),
+                "{kind:?}: プロファイルの cwd より立てたフォルダを優先した"
+            );
+            assert_eq!(
+                new_tab_cwd(kind, Some(profile), None).as_deref(),
+                Some(profile),
+                "{kind:?}: 呼び出し元の無い経路でプロファイルの cwd を落とした"
+            );
+            assert_eq!(new_tab_cwd(kind, None, None), None, "{kind:?}");
+        }
+        // cwd の無いプロファイル: master はアプリの既定のまま（#2989 の Issue の指定）、
+        // solo は立てたフォルダ（タブ名を付けたフォルダで開く = #2127）
+        assert_eq!(new_tab_cwd(M, None, Some(work)), None);
+        assert_eq!(new_tab_cwd(S, None, Some(work)).as_deref(), Some(work));
+    }
+
+    /// #2989 の A/B の門は `TAKO_2989_LEGACY` の空・`0` を立てない（他の A/B と同じ読み）
+    #[test]
+    fn issue2989_legacyの門は空と0を立てない() {
+        // env を書き換えるので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(issue2989_legacyの門は空と0を立てない) {
+            return;
+        }
+        for (value, expected) in [(None, false), (Some(""), false), (Some("0"), false)] {
+            match value {
+                None => std::env::remove_var("TAKO_2989_LEGACY"),
+                Some(v) => std::env::set_var("TAKO_2989_LEGACY", v),
+            }
+            assert_eq!(legacy_master_new_tab_cwd(), expected, "{value:?}");
+        }
+        std::env::set_var("TAKO_2989_LEGACY", "1");
+        assert!(legacy_master_new_tab_cwd());
     }
 }

@@ -1051,6 +1051,9 @@ struct WordLexer {
     /// 読んだ中の、シェルが待たずに走らせる子（`<( … )` / `>( … )` の `<` / `>`、背景の `&`）の位置
     /// （#2690 の「書き込みの最中に子の SIGCHLD が届く」検査が使う）
     asyncs: Vec<(usize, AsyncChild)>,
+    /// 読んだ中の、`$( … )` / `<( … )` / `>( … )` の中の case の腕のうち、パターンを `(` で開いていない
+    /// ものの先頭の位置（3.2 は腕の `)` を置換の閉じと読み違える。#2996 の検査が使う）
+    bare_arms_in_subst: Vec<usize>,
 }
 
 /// シェルが待たずに走らせる子の種類（終わった時点でシェルへ SIGCHLD が届く）
@@ -1153,7 +1156,16 @@ impl WordLexer {
             word_ctx: None,
             joins: Vec::new(),
             asyncs: Vec::new(),
+            bare_arms_in_subst: Vec::new(),
         }
+    }
+
+    /// いま `$( … )` / `<( … )` / `>( … )` の中か（入れ子の深さ・間の `( … )` を問わない）。3.2 の構文解析は
+    /// その中を、閉じの `)` を数えるだけで切り出す（中のコメントの行継続 = #2352・case の腕の `)` = #2996）
+    fn in_subst(&self) -> bool {
+        self.levels
+            .iter()
+            .any(|lv| matches!(lv.kind, ListKind::CmdSub { .. } | ListKind::ProcSub))
     }
 
     /// `self.i` が行継続（`\` + 改行）なら、3.2 が取り除くものとして控える。`safe` = 取り除いても
@@ -1300,6 +1312,8 @@ impl WordLexer {
         let mut next_exempt = false;
         let mut next_redirect = false; // 直前がリダイレクトの演算子（次の語はその行き先）
         let mut case: Vec<CaseState> = Vec::new();
+        // 次の語（か `(`）が case の腕のパターンの先頭か（`in` / `;;` の直後。#2996）
+        let mut arm_head = false;
         while let Some(ch) = self.peek(0) {
             match ch {
                 '\n' => {
@@ -1319,10 +1333,7 @@ impl WordLexer {
                 '#' => {
                     // `$( … )` / `<( … )` の中のコメントは、3.2 の構文解析が行継続を取り除くので
                     // 次の行まで続く。それ以外（`( … )` の中も）は行末で終わる（#2352）
-                    let joined = self
-                        .levels
-                        .iter()
-                        .any(|lv| matches!(lv.kind, ListKind::CmdSub { .. } | ListKind::ProcSub));
+                    let joined = self.in_subst();
                     while let Some(c) = self.peek(0).filter(|&c| c != '\n') {
                         if joined && c == '\\' && self.peek(1) == Some('\n') {
                             self.note_join(true);
@@ -1341,6 +1352,7 @@ impl WordLexer {
                         }
                         if let Some(s) = case.last_mut() {
                             *s = CaseState::Pattern;
+                            arm_head = true;
                         }
                     } else {
                         self.i += 1;
@@ -1399,6 +1411,7 @@ impl WordLexer {
                         dbl_paren += 1;
                     } else if case.last() == Some(&CaseState::Pattern) {
                         self.i += 1; // 腕のパターンの先頭の `(`
+                        arm_head = false;
                     } else {
                         // `name() {` の `()` の後ろは本体 = 別の単純コマンド（空の `( )` は構文エラー）
                         let fn_def = self.at("()");
@@ -1406,6 +1419,9 @@ impl WordLexer {
                         self.list(true);
                         if fn_def {
                             self.pipe_end(PipeEnd::Plain);
+                            // 本体の `{` の後ろもコマンドの先頭（同じ行の `f() { case …` の case を読む。#2996）
+                            cmd_start = true;
+                            continue;
                         }
                     }
                     cmd_start = false;
@@ -1449,8 +1465,14 @@ impl WordLexer {
                     } else if case.last() == Some(&CaseState::ExpectIn) && text == "in" {
                         *case.last_mut().expect("case") = CaseState::Pattern;
                         expanded = false;
+                        arm_head = true;
                     } else if case.last() == Some(&CaseState::Pattern) {
-                        expanded = false; // 腕のパターン（`esac` で閉じる）
+                        // 腕のパターン（`esac` で閉じる）。`(` で開かずに始まる腕は、置換の中なら
+                        // 3.2 がその `)` で置換を閉じる（#2996）
+                        expanded = false;
+                        if std::mem::take(&mut arm_head) && text != "esac" && self.in_subst() {
+                            self.bare_arms_in_subst.push(start);
+                        }
                         if text == "esac" {
                             case.pop();
                         }
@@ -5680,7 +5702,7 @@ const SIGCHLD_OK_MARKER: &str = "tako:sigchld-ok";
 /// （スクリプトごと。例外宣言のものは数えない）。
 ///
 /// **増やさない**。減らしたら表も同じ数へ減らす（余りを残すと同じファイルの別の行で増やせる）。
-/// 0 になったら行ごと消す。PR の CI 待ちと merge の 4 本（`PR_GATE_SCRIPTS`）は載せない。
+/// 0 になったら行ごと消す。PR の CI 待ちと merge の 5 本（`PR_GATE_SCRIPTS`）は載せない。
 /// ここに載っているのは「`find -print0` の NUL 区切り（置換は NUL を運べない）」「起こしたまま
 /// 残す常駐（隔離 GUI・caffeinate・消し続けるループ）」を含む既存分で、1 本ずつ直す義務は無い
 /// （`.agent/conventions.md` の #2690 / #2736 の節に、実害の条件ごとの棚卸しの表）
@@ -5704,6 +5726,7 @@ const PR_GATE_SCRIPTS: &[&str] = &[
     "scripts/merge-pr.sh",
     "scripts/lib/gh-retry.sh",
     "scripts/lib/pr-conflict.sh",
+    "scripts/lib/pr-workflow-gap.sh",
 ];
 
 fn sigchld_exception(lines: &[&str], line_no: usize) -> bool {
@@ -5992,5 +6015,307 @@ fn 番犬は書き込みの最中に届く子の形をfile_lineで名指しす�
             "scripts/lib/x.sh:1: 背景の &（set -e を宣言した側から source される・0 → 1 箇所）"
         ),
         "{v:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// bash 3.2 は置換の中の case の腕の `)` で置換を閉じる（Issue #2996）
+// ---------------------------------------------------------------------------
+
+/// 1 ファイルの、`$( … )` / `<( … )` / `>( … )` の中で**パターンを `(` で開いていない case の腕**が
+/// 始まる行（例外宣言のものを除く・昇順・重複なし）。
+///
+/// macOS 同梱の bash 3.2 は置換の中身を、閉じの `)` を数えるだけで切り出す（case を知らない）。
+/// `"$(case "$x" in a*) …;; esac)"` は `a*)` の `)` で置換が閉じ、中身の `case "$x" in a*` が実行時に
+/// `syntax error near unexpected token` で落ちる（置換は空になり、続きは文字のまま残る）。
+/// クォートの外の置換なら残りが構文エラーになってスクリプトごと読めない。`"…"` の中の置換は
+/// **`bash -n` も bash 5 も通す**ので、3.2 でその行を走らせたときにだけ見つかる（#2986 で踏んだ）。
+/// 腕を `(a*)` と開けば括弧の数が合うので 3.2 でも通る。バッククォートの中・素の `( … )` の中・
+/// クォートされたヒアドキュメントの本文は括弧を数えないので通る（どの形が落ちるかの表は `CASE_SUBST_FORMS`。
+/// `置換の中のcaseの読みは実のbash32と食い違わない` が実の 3.2 と突き合わせる）
+fn bare_case_arm_lines(src: &str) -> Vec<usize> {
+    let chars: Vec<char> = src.chars().collect();
+    let lines: Vec<&str> = src.lines().collect();
+    let line_of = |pos: usize| {
+        chars[..pos.min(chars.len())]
+            .iter()
+            .filter(|&&c| c == '\n')
+            .count()
+            + 1
+    };
+    let exempt = |n: usize| {
+        let at = |k: usize| k.checked_sub(1).and_then(|i| lines.get(i));
+        at(n).is_some_and(|l| audited_exception(l))
+            || at(n.wrapping_sub(1)).is_some_and(|l| audited_exception(l))
+    };
+    // 行継続を取り除いてから読む（3.2 も取り除いてから読む = #2352）。名指す行は原文の行
+    let (text, origin) = join_continuations32(src);
+    let mut lx = WordLexer::new(&text);
+    lx.list(false);
+    lx.bare_arms_in_subst
+        .iter()
+        .map(|&pos| line_of(origin.get(pos).copied().unwrap_or(chars.len())))
+        .collect::<std::collections::BTreeSet<usize>>()
+        .into_iter()
+        .filter(|&n| !exempt(n))
+        .collect()
+}
+
+/// 1 ファイルぶんの違反（file:line で名指しする文言）
+fn bare_case_arm_violations(rel: &str, src: &str) -> Vec<String> {
+    let lines: Vec<&str> = src.lines().collect();
+    bare_case_arm_lines(src)
+        .into_iter()
+        .map(|n| {
+            format!(
+                "{rel}:{n}: `$( … )` / `<( … )` の中の case の腕のパターンが `(` で開いていない（3.2 は腕の `)` で置換を閉じる）: {}",
+                lines.get(n - 1).map_or("", |l| l.trim())
+            )
+        })
+        .collect()
+}
+
+/// 形の表: (スクリプト, 番犬が名指す行, 正しく読んだときの標準出力)。名指す行が空の形は 3.2 でも
+/// 同じ出力になり、名指す形は 3.2 だと出力が化ける（`/bin/bash` 3.2.57 で 1 つずつ確かめた。
+/// `置換の中のcaseの読みは実のbash32と食い違わない` が常設で突き合わせる）
+const CASE_SUBST_FORMS: &[(&str, &[usize], &str)] = &[
+    // 落ちる形（#2996 の残りの 3 本の形を含む）
+    (
+        r#"x=a; echo "$(case "$x" in a*) echo in ;; *) echo out ;; esac)""#,
+        &[1],
+        "in",
+    ),
+    (
+        "x=a; y=$(\ncase \"$x\" in\n  a*) echo in ;;\n  (*) echo out ;;\nesac\n); echo \"$y\"",
+        &[3],
+        "in",
+    ),
+    (
+        "x=a; y=\"$(case \"$x\" in\n  (b) echo b ;;\n  a) echo in ;;\nesac)\"; echo \"$y\"",
+        &[3],
+        "in",
+    ),
+    (r#"x=a; cat <(case "$x" in a) echo in ;; esac)"#, &[1], "in"),
+    (
+        r#"x=a; echo "$([ 1 = 1 ] && case "$x" in a*) true ;; *) false ;; esac && echo 1 || echo 0)""#,
+        &[1],
+        "1",
+    ),
+    (
+        r#"x=a; echo "$(printf 'a\nb\n' | while read -r p; do case "$p" in a) echo A ;; esac; done)""#,
+        &[1],
+        "A",
+    ),
+    (
+        r#"x=a; echo "$(f() { case "$1" in a) echo F ;; esac; }; f a)""#,
+        &[1],
+        "F",
+    ),
+    (
+        r#"x=a; echo "${u:-$(case "$x" in a) echo D ;; esac)}""#,
+        &[1],
+        "D",
+    ),
+    (
+        r#"x=a; echo "$(case "$x" in (a) echo in ;; b) echo b ;; esac)""#,
+        &[1],
+        "in",
+    ),
+    (
+        r#"x=a; echo "$(case "$x" in a|b) echo in ;; esac)""#,
+        &[1],
+        "in",
+    ),
+    (
+        r#"x=a; echo "$(echo "$(case "$x" in a) echo in ;; esac)")""#,
+        &[1],
+        "in",
+    ),
+    (
+        r#"x=a; echo "$( ( case "$x" in a) echo in ;; esac ) )""#,
+        &[1],
+        "in",
+    ),
+    (
+        r#"x=a; echo "$(case "$x" in (a) case b in b) echo nest ;; esac ;; esac)""#,
+        &[1],
+        "nest",
+    ),
+    (
+        "x=a; cat <<EOF\nv=$(case \"$x\" in a) echo in ;; *) echo out ;; esac)\nEOF",
+        &[2],
+        "v=in",
+    ),
+    (
+        r#"x=a; arr=( $(case "$x" in a) echo in ;; esac) ); echo "${arr[0]}""#,
+        &[1],
+        "in",
+    ),
+    (
+        "x=a; echo \"$(case \"$x\" in \\\na) echo in ;; esac)\"",
+        &[2],
+        "in",
+    ),
+    // 通る形
+    (
+        r#"x=a; echo "$(case "$x" in (a*) echo in ;; (*) echo out ;; esac)""#,
+        &[],
+        "in",
+    ),
+    (r#"x=a; cat <(case "$x" in (a) echo in ;; esac)"#, &[], "in"),
+    (
+        r#"x=a; echo "$(f() { case "$1" in (a) echo F ;; esac; }; f a)""#,
+        &[],
+        "F",
+    ),
+    (
+        "x=a; echo `case \"$x\" in a*) echo in ;; *) echo out ;; esac`",
+        &[],
+        "in",
+    ),
+    (r#"x=a; ( case "$x" in a) echo SUB ;; esac )"#, &[], "SUB"),
+    (r#"x=a; echo "[$(case "$x" in esac)]""#, &[], "[]"),
+    (r#"x=a; case "$x" in a) echo top ;; esac"#, &[], "top"),
+    (
+        r#"x=a; case "$(echo "$x")" in *"$(echo a)"*) echo pat ;; esac"#,
+        &[],
+        "pat",
+    ),
+    (
+        r#"x=a; f() { case "$1" in a) echo F ;; esac; }; f a"#,
+        &[],
+        "F",
+    ),
+    (
+        "x=a; cat <<'EOF'\nv=$(case \"$x\" in a) echo in ;; esac)\nEOF",
+        &[],
+        "v=$(case \"$x\" in a) echo in ;; esac)",
+    ),
+    (
+        r#"echo 'v=$(case a in b) c;; esac)'"#,
+        &[],
+        "v=$(case a in b) c;; esac)",
+    ),
+    (
+        r#"x=a; echo in # $(case "$x" in a) echo in ;; esac)"#,
+        &[],
+        "in",
+    ),
+    (r#"echo "$(echo case x in a)""#, &[], "case x in a"),
+];
+
+#[test]
+fn 置換の中のcaseの腕はパターンを括弧で開く() {
+    let mut violations = Vec::new();
+    for (rel, src) in all_shell_scripts() {
+        violations.extend(bare_case_arm_violations(&rel, &src));
+    }
+    assert!(
+        violations.is_empty(),
+        "`$( … )` / `<( … )` の中の case で、腕のパターンを `(` で開いていない（#2996）。CI の macOS の\n\
+         /bin/bash 3.2 は置換の中身を閉じの `)` の数だけで切り出すので、`a*)` の `)` で置換が閉じ、\n\
+         実行時に構文エラーになる（`bash -n` と bash 5 は通す）。腕を `(a*)` / `(*)` と開くか、置換の外\n\
+         （関数・if）で判定する。監査して確かめた箇所だけ、その行か直前の行に `# tako:bash32-ok <理由>` で外せる）:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn 検査は置換の中で括弧で開かない腕だけを名指す() {
+    for (src, lines, _) in CASE_SUBST_FORMS {
+        assert_eq!(
+            bare_case_arm_lines(src),
+            lines.to_vec(),
+            "名指す行が違う: {src}"
+        );
+    }
+    // 表は落ちる形と通る形の両方を持つ（片方だけだと過大・過小の片側しか見ない）
+    assert!(CASE_SUBST_FORMS.iter().any(|(_, l, _)| l.is_empty()));
+    assert!(CASE_SUBST_FORMS.iter().any(|(_, l, _)| !l.is_empty()));
+}
+
+#[test]
+fn 番犬は置換の中のcaseの腕をfile_lineで名指しする() {
+    let bad = r#"check "$(case "$out" in *IDLE*) echo 1 ;; *) echo 0 ;; esac)" "idle""#;
+    let src = format!("#!/bin/bash\nset -euo pipefail\n{bad}\n");
+    let v = bare_case_arm_violations("scripts/x.sh", &src);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(
+        v[0].starts_with(
+            "scripts/x.sh:3: `$( … )` / `<( … )` の中の case の腕のパターンが `(` で開いていない"
+        ),
+        "{v:?}"
+    );
+    assert!(v[0].ends_with(bad), "{v:?}");
+    // 1 行に腕が 2 つあっても 1 件。直した形は名指さない
+    let fixed = r#"check "$(case "$out" in (*IDLE*) echo 1 ;; (*) echo 0 ;; esac)" "idle""#;
+    assert!(bare_case_arm_violations("scripts/x.sh", fixed).is_empty());
+
+    // 例外宣言は理由つきのときだけ効く（その行か直前の行）
+    let lib = "scripts/lib/x.sh";
+    assert!(bare_case_arm_violations(
+        lib,
+        &format!("# tako:bash32-ok bash 5 だけで走る（Windows の Git Bash）\n{bad}")
+    )
+    .is_empty());
+    assert!(
+        bare_case_arm_violations(lib, &format!("{bad}  # tako:bash32-ok bash 5 だけで走る"))
+            .is_empty()
+    );
+    assert_eq!(
+        bare_case_arm_violations(lib, &format!("# tako:bash32-ok\n{bad}")).len(),
+        1
+    );
+    // 2 行前の宣言は効かない
+    assert_eq!(
+        bare_case_arm_violations(lib, &format!("# tako:bash32-ok 理由\n:\n{bad}")).len(),
+        1
+    );
+}
+
+#[test]
+fn 置換の中のcaseの読みは実のbash32と食い違わない() {
+    let bash = std::env::var(BASH32_ENV)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "/bin/bash".to_string());
+    match bash32_gate(cfg!(target_os = "macos"), &bash, bash_version(&bash)) {
+        Bash32Gate::Run => {}
+        Bash32Gate::Skip(reason) => {
+            eprintln!("skip（置換の中の case の突き合わせ。#2996）: {reason}");
+            return;
+        }
+        Bash32Gate::Fail(reason) => panic!("置換の中の case の突き合わせ（#2996）: {reason}"),
+    }
+    let mut problems = Vec::new();
+    for (src, lines, want) in CASE_SUBST_FORMS {
+        let out = clean_bash(&bash)
+            .args(["-c", src])
+            .output()
+            .expect("bash 3.2 を起こす");
+        let got = String::from_utf8_lossy(&out.stdout);
+        let reads_right = got.trim_end_matches('\n') == *want;
+        // 番犬が名指さない形 = 3.2 でも正しく読める・名指す形 = 3.2 では出力が化ける
+        if reads_right != lines.is_empty() {
+            problems.push(format!(
+                "{src}\n  番犬: {}・3.2: {}（出力 {got:?}・stderr {:?}）",
+                if lines.is_empty() {
+                    "名指さない"
+                } else {
+                    "名指す"
+                },
+                if reads_right {
+                    "正しく読む"
+                } else {
+                    "読み違える"
+                },
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "置換の中の case の表が実の bash 3.2（{bash}）と食い違う:\n{}",
+        problems.join("\n")
     );
 }

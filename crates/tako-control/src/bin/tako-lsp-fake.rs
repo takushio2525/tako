@@ -261,6 +261,7 @@ impl Out {
         let mut stdout = std::io::stdout().lock();
         if self.split {
             // ヘッダを 2 回に分けて書く（間を空けて、読み手の 1 回の read に乗らないように）
+            // 切り出し安全: ヘッダは `Content-Length: <数字>` の ASCII だけ
             let (a, b) = header.split_at(9);
             let _ = stdout.write_all(a.as_bytes());
             let _ = stdout.flush();

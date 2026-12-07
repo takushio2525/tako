@@ -27,11 +27,14 @@
 //! 伸びた分は `pty_read` の最後に初期サイズへ戻すので、一度混雑したペインが
 //! 1 MiB を抱えたままにはならない。
 //!
-//! 意図して変えたのは「子の終了を必ず `ChildExit` で知らせる」ための 1 点（#2114）:
-//! unix で書き込みが EIO（子の側 = スレーブが全部閉じた）になっても**ループを畳まない**。
-//! upstream はここで畳むので、子の終了の合図（SIGCHLD）より先に書き込みが失敗した回は
-//! `Pty` の drop が子を回収し、子の終了が誰にも届かない。tako は書けない入力を捨て、
-//! PTY の fd を監視から外して合図を待つ。
+//! 意図して変えたのは「子の終了を必ず `ChildExit` で知らせる」ための 2 点:
+//!
+//! - unix で書き込みが EIO（子の側 = スレーブが全部閉じた）になっても**ループを畳まない**（#2114）。
+//!   upstream はここで畳むので、子の終了の合図（SIGCHLD）より先に書き込みが失敗した回は
+//!   `Pty` の drop が子を回収し、子の終了が誰にも届かない。tako は書けない入力を捨て、
+//!   PTY の fd を監視から外して合図を待つ
+//! - Windows で PTY を監視へ登録した直後に、子の終了の合図を**1 度見に行く**（#2729。
+//!   [`arm_child_event`]）。登録より前に子が終わっていると、upstream の合図は誰も起こさない
 //!
 //! # 由来とライセンス
 //!
@@ -104,6 +107,36 @@ fn legacy_2114_break_on_closed_write() -> bool {
     std::env::var("TAKO_2114_LEGACY").is_ok_and(|v| v == "1")
 }
 
+/// A/B の旧経路アーム（`TAKO_2729_LEGACY=1`）。PTY を監視へ登録した直後に子の終了の合図を
+/// **見に行かない** = #2729 の前の形（upstream と同じ）へ戻す。検証専用で、既定では通らない
+fn legacy_2729_skip_child_arm() -> bool {
+    std::env::var("TAKO_2729_LEGACY").is_ok_and(|v| v == "1")
+}
+
+/// PTY を監視へ登録した直後に、子の終了の合図を 1 度見に行かせる（#2729）。
+///
+/// Windows の合図（alacritty の `ChildExitWatcher`）は、子が終わった時点で登録が無ければ
+/// `ChildEvent::Exited` を内側のチャネルへ積むだけで poller を起こさない（読み取り側の
+/// `UnblockedReader::register` は初回の登録で必ず 1 回起こすが、子の側にはその段が無い）。
+/// このループは PTY を張った後に別スレッドで登録するので、すぐ終わる子（`cmd.exe /c exit 0` は
+/// 数十 ms）が登録より先に終わると、積まれた合図を誰も読まず `ChildExit` が永久に届かない
+/// （Windows CI の `tick_screens` のテストが 30 秒待って落ちた形）。ここで子のトークンの
+/// 完了パケットを 1 つ置けば、ループの子の腕が `next_child_event` で積まれた合図を拾う
+/// （子が生きていれば `None` で何もしない = 余分に 1 回起きるだけ）。
+///
+/// unix は不要: 合図は SIGCHLD のパイプに 1 バイト残り、level の poll が登録の後に拾う
+#[cfg(windows)]
+fn arm_child_event(poll: &Poller) {
+    use polling::os::iocp::{CompletionPacket, PollerIocpExt};
+    let packet = CompletionPacket::new(PollingEvent::readable(PTY_CHILD_EVENT_TOKEN));
+    if let Err(err) = poll.post(packet) {
+        tracing::warn!("子の終了の合図を見に行けない（登録より前に終わった子は届かない）: {err}");
+    }
+}
+
+#[cfg(not(windows))]
+fn arm_child_event(_poll: &Poller) {}
+
 /// 注入（`TAKO_2114_INJECT_CHILD_EVENT_DELAY_MS=<ms>`）。子の終了の合図（SIGCHLD）を受けてから
 /// 処理するまでを指定の時間だけ遅らせる = 負荷の下で合図の処理が遅れた回を再現する。
 /// その間も PTY の読み書きは回る。検証専用で、既定では通らない（#2114）
@@ -136,12 +169,34 @@ fn is_peer_closed(err: &io::Error) -> bool {
 /// [`Msg::HangUpAndDrain`] で子の側が全部閉じるのを待つ上限（#2625）。
 ///
 /// 器（tmux）の attach クライアントなら、SIGHUP から子の側が全部閉じるまでは実測 10〜25ms。
-/// 上限に達したら従来どおり閉じる（= tmux サーバーが最後の close で止まりうる形へ戻るだけ）
+/// 上限に達したら回線を切ってから閉じる（#2803。子の側を開いたまま SIGHUP を無視するものが居る形。
+/// `TAKO_2803_LEGACY=1` では従来どおり閉じる = tmux サーバーが最後の close で止まりうる形へ戻るだけ）
 pub const HANG_UP_DRAIN_MAX: Duration = Duration::from_secs(2);
 
 /// 同上の待ちで、読むものが無いときに次に読むまで寝る間隔
 #[cfg(unix)]
 const HANG_UP_DRAIN_POLL: Duration = Duration::from_millis(2);
+
+/// #2803 の A/B（`TAKO_2803_LEGACY=1`）。同一バイナリのまま修正前の閉じ方へ戻す: 器なしのペインは
+/// [`Msg::Shutdown`]（読むのをやめる → SIGHUP → 子を wait → 親側を閉じる）・[`Msg::HangUpAndDrain`] の
+/// 読み捨てが上限を過ぎても回線を切らない。**ゲートはこの 1 か所**
+pub fn issue2803_legacy() -> bool {
+    std::env::var("TAKO_2803_LEGACY").is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "on"))
+}
+
+/// 器なしのペイン（PTY 直下の子がログインシェル）の端末を、閉じるときに [`Msg::HangUpAndDrain`] で
+/// 閉じるか（#2803。立てるのは [`crate::TerminalSession::hang_up_client_on_close`]）。
+///
+/// [`Msg::Shutdown`] の後の `Pty` の drop は「SIGHUP → 子を wait → 親側を閉じる」の順で、そのとき親側は
+/// もう誰も読んでいない。シェルが SIGHUP で終わる間際に端末へ書くと（zsh は前景のジョブが残っていれば
+/// `zsh: warning: 1 jobs SIGHUPed` / `zsh: hangup …` を書く）、セッションリーダーの exit は端末の出力が
+/// 読まれるまで待つ（macOS）ので、シェルは exit の途中（`ps` の STAT が `?Es`）で止まり、PTY のスレッドは
+/// その wait で止まり、親側の fd も閉じない（互いに待つ。GUI を終了するまで残る）。
+///
+/// 偽: unix 以外（ConPTY には tty の close が無い）・A/B
+pub fn hang_up_direct_on_close() -> bool {
+    cfg!(unix) && !issue2803_legacy()
+}
 
 /// 読み取りバッファの初期サイズ。`MAX_LOCKED_READ` 以上の最小の 2 冪（64 KiB）。
 /// ロックが取れている通常経路はこのサイズで完結する
@@ -179,7 +234,10 @@ pub enum Msg {
     /// クライアントの tty は tmux サーバーも開いていて、その**最後の close はサーバーの中**
     /// （`server_client_lost`）で起き、読まれない出力が残った tty の close が約 600ms 戻らない
     /// = 器のサーバー全体（他の器のペインの画面・tako が器へ打つ命令）がその間止まる。
-    /// 親側を読み続けたまま閉じさせれば止まらない。`limit` を過ぎたら待たずに閉じる
+    /// 親側を読み続けたまま閉じさせれば止まらない。`limit` を過ぎたら回線を切ってから閉じる（#2803）。
+    ///
+    /// 器なしのペインも使う（#2803。[`hang_up_direct_on_close`]）: シェルが SIGHUP で終わる間際に
+    /// 端末へ書くと、読まれるまでシェルの exit が止まり、`Shutdown` の後の wait と互いに待つ
     HangUpAndDrain { child: u32, limit: Duration },
     /// PTY をリサイズする
     Resize(WindowSize),
@@ -388,6 +446,13 @@ pub struct PtyLoop<T: EventedPty, U: EventListener> {
     /// [`Msg::HangUpAndDrain`] を受けて抜けたときの子の pid と待つ上限（#2625）。
     /// **立つのは閉じる知らせで抜けたときだけ**（子の終了の腕・読み書きの失敗で抜けたら立たない）
     hang_up: Option<(u32, Duration)>,
+    /// 登録の直後に子の終了の合図を見に行くか（#2729。[`arm_child_event`]）。
+    /// 既定は真・`TAKO_2729_LEGACY=1` で偽（テストは値で渡す = #2395）
+    arm_child: bool,
+    /// PTY の親側の fd（#2803。[`Self::with_master_fd`] で渡す）。持ち主は `pty` で、`pty` を落とすまで有効。
+    /// 読み捨てが上限を過ぎたときに回線を切る（[`Self::hang_up_line`]）ためだけに使う
+    #[cfg(unix)]
+    master_fd: Option<std::os::fd::RawFd>,
 }
 
 impl<T, U> PtyLoop<T, U>
@@ -412,7 +477,25 @@ where
             event_proxy,
             wakeup_pending,
             hang_up: None,
+            arm_child: !legacy_2729_skip_child_arm(),
+            #[cfg(unix)]
+            master_fd: None,
         })
+    }
+
+    /// 登録の直後に子の終了の合図を見に行くかを値で決める（#2729 の A/B をテストが env なしで渡す）
+    #[cfg(all(test, windows))]
+    fn with_child_arm(mut self, on: bool) -> Self {
+        self.arm_child = on;
+        self
+    }
+
+    /// PTY の親側の fd を渡す（#2803）。`fd` は `pty` が持つ親側の fd でなければならない
+    /// （`pty` を落とすまで有効 = このループが持ち続ける）。渡さなければ回線を切る段は何もしない
+    #[cfg(unix)]
+    pub fn with_master_fd(mut self, fd: std::os::fd::RawFd) -> Self {
+        self.master_fd = Some(fd);
+        self
     }
 
     /// 未処理の `Wakeup` が無いときだけ送る（#816）
@@ -573,9 +656,12 @@ where
     /// 器（tmux）の attach クライアントは SIGHUP で抜け、tmux サーバーがその tty を閉じる。
     /// その間も親側を読んでいるので、サーバーの close は読まれない出力を抱えて待たない。
     /// 読んだバイトは捨てる（閉じたペインの画面はもう描かない・UI へイベントも送らない）。
-    /// 子の側が全部閉じたら macOS は EOF（0）、Linux は EIO が返る。`limit` を過ぎたら待たずに戻る
+    /// 子の側が全部閉じたら macOS は EOF（0）、Linux は EIO が返る。`limit` を過ぎたら待たずに戻る。
+    ///
+    /// 返り値は子の側が全部閉じた（か、もう読めない）なら真・`limit` を過ぎたら偽（#2803。偽なら
+    /// 呼び手が回線を切ってから `Pty` を落とす = [`Self::hang_up_line`]）
     #[cfg(unix)]
-    fn hang_up_and_drain(&mut self, child: u32, limit: Duration) {
+    fn hang_up_and_drain(&mut self, child: u32, limit: Duration) -> bool {
         // SAFETY: kill(2) へ値を渡すだけ。子を回収する（= pid を手放す）のはこのループの
         // 子の終了の腕と `Pty` の drop だけで、ここへ来るのは閉じる知らせで抜けたとき
         // （子の終了の腕を通っていない）かつ `Pty` の drop より前 = pid はまだこの子のもの
@@ -588,20 +674,20 @@ where
             // 上限は毎回見る（相手が書き続けても抜ける）
             if started.elapsed() >= limit {
                 tracing::warn!(
-                    "PTY の子の側が {}ms で閉じなかったので待たずに閉じる（#2625）",
+                    "PTY の子の側が {}ms で閉じなかったので回線を切って閉じる（#2625 / #2803）",
                     limit.as_millis()
                 );
-                return;
+                return false;
             }
             match self.pty.reader().read(&mut buf) {
                 // 子の側が全部閉じた（macOS）
-                Ok(0) => return,
+                Ok(0) => return true,
                 Ok(_) => {}
                 Err(err) => match err.kind() {
                     ErrorKind::Interrupted => {}
                     ErrorKind::WouldBlock => std::thread::sleep(HANG_UP_DRAIN_POLL),
                     // 子の側が全部閉じた（Linux の EIO）か、もう読めない
-                    _ => return,
+                    _ => return true,
                 },
             }
         }
@@ -609,7 +695,55 @@ where
 
     /// Windows（ConPTY）は従来どおり閉じる（#2625 は unix の tty の close の話）
     #[cfg(not(unix))]
-    fn hang_up_and_drain(&mut self, _child: u32, _limit: Duration) {}
+    fn hang_up_and_drain(&mut self, _child: u32, _limit: Duration) -> bool {
+        true
+    }
+
+    /// PTY の親側を `/dev/null` に差し替えて回線を切る（#2803）。読み捨てが上限を過ぎても子の側が
+    /// 閉じないとき、`Pty` を落とす（= SIGHUP → 子を wait → 親側を閉じる）前に通る。
+    ///
+    /// 子の側を開いたまま SIGHUP を無視するもの（`trap '' HUP` のシェル・`nohup` の子）が居ると、
+    /// 親側を閉じるのは子を wait した後なので、シェルが HUP を無視していれば wait が返らない
+    /// （シェルは誰も閉じない端末を読み続ける）。先に親側を閉じれば回線断になり（子の側の read は EOF・
+    /// write は EIO・セッションリーダーへ SIGHUP）、シェルは終わり、その exit も端末の吐き出しを待たない。
+    /// HUP を無視して子の側を開いたまま走り続けるもの（`nohup` の子）は、他の端末と同じく走り続ける。
+    ///
+    /// fd の番号は `dup2` で中身だけ差し替える（番号は `Pty` を落とすまで埋まったまま = 他のスレッドが
+    /// 開いた fd と取り違えない）。`Pty` の drop がその番号（`/dev/null`）を閉じる
+    #[cfg(unix)]
+    fn hang_up_line(&mut self) {
+        let Some(master) = self.master_fd else {
+            return;
+        };
+        // SAFETY: open(2) へ固定のパスを渡すだけ
+        let null = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if null < 0 {
+            tracing::warn!(
+                "PTY の回線を切れない（/dev/null を開けない: {}。#2803）",
+                io::Error::last_os_error()
+            );
+            return;
+        }
+        // SAFETY: `master` は `self.pty` が持つ親側の fd で、`self.pty` を落とすのはこの後
+        // （`with_master_fd` の約束）。差し替えた後も番号は埋まったままで、`Pty` の drop が閉じる
+        let replaced = unsafe { libc::dup2(null, master) };
+        let err = io::Error::last_os_error();
+        // SAFETY: 開いた /dev/null を閉じ、差し替えた番号にも close-on-exec を付け直す
+        // （dup2 は付けない。`Pty` を落とすまでの間に他のスレッドが起こす子へ漏らさない）
+        unsafe {
+            libc::close(null);
+            if replaced >= 0 {
+                libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+        }
+        if replaced < 0 {
+            tracing::warn!("PTY の回線を切れない（{err}。#2803）");
+        }
+    }
+
+    /// Windows（ConPTY）は読み捨て自体を行わない（[`Self::hang_up_and_drain`] が常に真）ので来ない
+    #[cfg(not(unix))]
+    fn hang_up_line(&mut self) {}
 
     #[inline]
     fn pty_write(&mut self, state: &mut State) -> io::Result<()> {
@@ -659,6 +793,10 @@ where
                 if let Err(err) = unsafe { self.pty.register(&self.poll, interest, poll_opts) } {
                     tracing::error!("PTY イベントループの登録に失敗した: {err}");
                     return;
+                }
+                // #2729: 登録より前に子が終わっていた回も、子の腕が積まれた合図を拾う
+                if self.arm_child {
+                    arm_child_event(&self.poll);
                 }
 
                 let mut events =
@@ -813,13 +951,20 @@ where
                 }
 
                 // #2625: 閉じる知らせが器のクライアントを先に帰す形なら、子の側が全部閉じるまで
-                // 親側を読み捨ててから閉じる（`Pty` の drop より前 = 親側がまだ開いている）
+                // 親側を読み捨ててから閉じる（`Pty` の drop より前 = 親側がまだ開いている）。
+                // #2803: 器なしのペインも同じ形。上限までに子の側が閉じなければ回線を切る
+                let mut cut_line = false;
                 if let Some((child, limit)) = self.hang_up.take() {
-                    self.hang_up_and_drain(child, limit);
+                    cut_line = !self.hang_up_and_drain(child, limit) && !issue2803_legacy();
                 }
 
                 // 監視対象はここでは drop されないので明示的に外す
                 let _ = self.pty.deregister(&self.poll);
+
+                // #2803: 監視から外した後に親側を差し替える（`Pty` の drop の wait が返らない形を作らない）
+                if cut_line {
+                    self.hang_up_line();
+                }
             })
             .expect("PTY reader スレッドの起動")
     }
@@ -1259,5 +1404,185 @@ mod tests {
             "ChildExit の後はループが畳まれる"
         );
         assert_eq!(ps_stat(pid), None, "子は回収済み");
+    }
+
+    /// #2729 の単体テスト用の部品（Windows）。登録より前に積まれた子の終了の合図を預かる PTY
+    #[cfg(windows)]
+    mod exited_first {
+        use super::*;
+        use alacritty_terminal::term::{test::TermSize, Config, Term};
+        use alacritty_terminal::tty::{self, EventedReadWrite, Options, Pty, Shell};
+
+        /// 子の終了の合図をテストが先に読み取って預かる PTY。預かった合図は次の
+        /// `next_child_event` で返す（= 合図は積まれているが、誰も poller を起こしていない形）
+        struct ExitedFirst {
+            inner: Pty,
+            pending: Option<ChildEvent>,
+        }
+
+        impl EventedReadWrite for ExitedFirst {
+            type Reader = <Pty as EventedReadWrite>::Reader;
+            type Writer = <Pty as EventedReadWrite>::Writer;
+
+            unsafe fn register(
+                &mut self,
+                poll: &Arc<Poller>,
+                interest: PollingEvent,
+                mode: PollMode,
+            ) -> io::Result<()> {
+                // Safety: 呼び手の約束（登録元は deregister まで生きる）をそのまま引き継ぐ
+                unsafe { self.inner.register(poll, interest, mode) }
+            }
+
+            fn reregister(
+                &mut self,
+                poll: &Arc<Poller>,
+                interest: PollingEvent,
+                mode: PollMode,
+            ) -> io::Result<()> {
+                self.inner.reregister(poll, interest, mode)
+            }
+
+            fn deregister(&mut self, poll: &Arc<Poller>) -> io::Result<()> {
+                self.inner.deregister(poll)
+            }
+
+            fn reader(&mut self) -> &mut Self::Reader {
+                self.inner.reader()
+            }
+
+            fn writer(&mut self) -> &mut Self::Writer {
+                self.inner.writer()
+            }
+        }
+
+        impl EventedPty for ExitedFirst {
+            fn next_child_event(&mut self) -> Option<ChildEvent> {
+                self.pending
+                    .take()
+                    .or_else(|| self.inner.next_child_event())
+            }
+        }
+
+        impl event::OnResize for ExitedFirst {
+            fn on_resize(&mut self, window_size: WindowSize) {
+                self.inner.on_resize(window_size);
+            }
+        }
+
+        /// 端末のイベントをそのまま流す受け手
+        #[derive(Clone)]
+        struct Chan(mpsc::Sender<Event>);
+
+        impl EventListener for Chan {
+            fn send_event(&self, event: Event) {
+                let _ = self.0.send(event);
+            }
+        }
+
+        /// `cmd.exe /c exit 7` を ConPTY で起こし、**子の終了の合図が積まれたのを見届けてから**
+        /// ループへ渡す。返すのはループが送った `ChildExit`（届かなければ None）。
+        /// `arm` はループの [`PtyLoop::with_child_arm`]（偽 = #2729 の前の形）
+        pub(super) fn child_exit_after_late_register(
+            arm: bool,
+        ) -> Option<std::process::ExitStatus> {
+            let options = Options {
+                shell: Some(Shell::new(
+                    "cmd.exe".to_string(),
+                    vec!["/c".to_string(), "exit 7".to_string()],
+                )),
+                ..Options::default()
+            };
+            let window_size = WindowSize {
+                num_lines: 24,
+                num_cols: 80,
+                cell_width: 8,
+                cell_height: 16,
+            };
+            let mut pty = tty::new(&options, window_size, 0).expect("ConPTY を張れる");
+            let budget = crate::wait_budget::state_wait_budget(
+                Duration::from_secs(30),
+                crate::wait_budget::machine_busy(),
+            );
+            // 前提: まだ誰も登録していない PTY で、子の終了の合図が積まれる（= alacritty の合図は
+            // poller を起こさなかった）。時間ではなく合図そのもので待つ
+            let deadline = Instant::now() + budget;
+            let pending = loop {
+                if let Some(event) = pty.next_child_event() {
+                    break event;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "前提: 子（cmd.exe /c exit 7）の終了の合図が {budget:?} 以内に積まれない"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert!(
+                matches!(pending, ChildEvent::Exited(Some(_))),
+                "前提: 積まれた合図は終了コードつきの終了: {pending:?}"
+            );
+
+            let (tx, rx) = mpsc::channel();
+            let listener = Chan(tx);
+            let term = Arc::new(FairMutex::new(Term::new(
+                Config::default(),
+                &TermSize::new(80, 24),
+                listener.clone(),
+            )));
+            let pty = ExitedFirst {
+                inner: pty,
+                pending: Some(pending),
+            };
+            let event_loop = PtyLoop::new(term, listener, pty, Arc::new(AtomicBool::new(false)))
+                .expect("ループを作れる")
+                .with_child_arm(arm);
+            let sender = event_loop.channel();
+            let handle = event_loop.spawn();
+            // 届くのを状態で待つ（上限は安全弁。旧経路は何も起こされないので上限まで届かない）
+            let mut status = None;
+            while let Ok(event) = rx.recv_timeout(budget) {
+                if let Event::ChildExit(exit) = event {
+                    status = Some(exit);
+                    break;
+                }
+            }
+            // 届かなかった回（旧経路）もループを畳んで子と ConPTY を片付ける
+            let _ = sender.send(Msg::Shutdown);
+            handle.join().expect("PTY のスレッドが畳まれる");
+            status
+        }
+    }
+
+    /// #2729: Windows で、PTY を監視へ登録するより前に子が終わっていても `ChildExit` が届く。
+    ///
+    /// alacritty の `ChildExitWatcher` は、子が終わった時点で登録が無ければ合図をチャネルへ
+    /// 積むだけで poller を起こさない。CI ではループのスレッドの登録が遅れた回だけ当たり、
+    /// `tick_screens` のテストが `cmd.exe /c exit 0` の終わりを 30 秒待って落ちた。ここでは
+    /// **合図が積まれたのを見届けてから**ループへ渡し、その順を時間ではなく状態で必ず作る。
+    /// 修正前の形は下の `issue2729_旧経路は登録より前に終わった子のchildexitを落とす`（手元の A/B）
+    #[cfg(windows)]
+    #[test]
+    fn issue2729_登録より前に終わった子でもchildexitが届く() {
+        let status = exited_first::child_exit_after_late_register(true).expect(
+            "登録より前に終わった子の ChildExit が届かない（#2729: 子の合図を見に行っていない）",
+        );
+        assert_eq!(status.code(), Some(7), "子の終了コードがそのまま届く");
+    }
+
+    /// #2729 の A/B: 修正前の形（登録の後に子の合図を見に行かない = `TAKO_2729_LEGACY=1`）は
+    /// 登録より前に終わった子の `ChildExit` を落とす = 上の網が効いていることの確かめ。
+    ///
+    /// **CI からは外してある**（`#[ignore]`）: 届かないことは上限まで待たないと言えないので、
+    /// 1 回に状態待ちの上限（素の 30 秒）を使い切る。手元で
+    /// `cargo test -p tako-core --lib issue2729 -- --ignored` で回す
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "旧経路の A/B。上限まで待つので手元で --ignored で回す"]
+    fn issue2729_旧経路は登録より前に終わった子のchildexitを落とす() {
+        assert_eq!(
+            exited_first::child_exit_after_late_register(false),
+            None,
+            "旧経路でも届いた = 登録より前に終わった形を作れていない（網の前提が崩れている）"
+        );
     }
 }

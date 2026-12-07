@@ -57,8 +57,11 @@ winget install --id Git.Git
 winget install --id OpenJS.NodeJS.LTS
 ```
 
-Node.js が要るのは、リモート用 PWA（`web/tako-remote`）を `rust_embed` でバイナリに
-埋め込むため。**`dist` が無いと `tako-control` がコンパイルできない。**
+Node.js（npm）が要るのは、リモート用のスマホ画面（PWA・`web/tako-remote`）をビルドして
+`rust_embed` でバイナリに組み込むため。LTS 版（22 系・24 系で確かめている = #2930 以後）。
+clone 直後は `web/tako-remote/dist/` が無いので、最初の `cargo build` が `npm ci` と
+`npm run build` を自動で走らせる（#1309）。**npm が無いと `tako-control` のビルドがそこで止まる。**
+docs の「ビルド方法」（`docs/src/content/docs/development/building.md`）の前提条件と同じ言い方に揃えてある（#2943）。
 
 ## 4. リポジトリの取得
 
@@ -130,4 +133,5 @@ Windows 側で機能実装に入るときは、次を読む。
 - `.agent/plans/2026-07-windows-port-survey.md` — 何が動かないかの全数調査
 
 macOS 側で開発している人は、コミット前に `scripts/check-windows.sh` を回すと
-Windows のコンパイル崩れを持ち込まずに済む。
+Windows のコンパイル崩れと警告・clippy の指摘（どちらも 0 件に保つ。CI の Windows ジョブと、並走する
+clippy のジョブも同じ数え方で落とす = #1537 / #2850）を持ち込まずに済む。

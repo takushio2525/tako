@@ -11,8 +11,8 @@
 //!   `?lines=N` で履歴 N 行込み。cursor / size も返す）
 //! - `GET  /api/panes/:id/scrollback` — スクロールバック履歴（プレーンテキスト。
 //!   `?lines=N` で履歴 N 行。CLI `tako remote scrollback` / MCP 用）
-//! - `POST /api/panes/:id/input` — テキスト送信（tmux send-keys。`{text, newline}` か
-//!   `{keys: "..."}` で生キーシーケンス送信）
+//! - `POST /api/panes/:id/input` — テキスト送信（dispatch `Send`。`{text, newline}`）か
+//!   生のキー送信（`{keys: "Escape"}`・空白区切りで列 `"C-c C-c"`。dispatch `SendKeys` = #2765）
 //! - `POST /api/panes/:id/close` — ペインを閉じる（tmux kill-pane）
 //! - `POST /api/panes/:id/resize` — 明示リサイズ（`{cols, rows}` で tmux resize-window、
 //!   `{reset: true}` で manual 解除。CLI `tako tmux resize` / MCP 用。
@@ -284,6 +284,24 @@ pub struct PeerGuardState {
     /// 直近の拒否の時刻（UNIX 秒）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_at: Option<u64>,
+    /// 接続元の実行ファイル名を在籍表から引いて通した最初の時刻（UNIX 秒。#2773）。
+    /// Windows の `OpenProcess` で開けない接続元（LocalSystem の tailscaled）が名前ゲートを
+    /// 通った印。無い = 名前は全部パスから引けた（または #2773 以前の daemon）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_from_roster_at: Option<u64>,
+    /// 接続元の pid をソケット表で引けず、nettop で引いて通した最初の時刻（UNIX 秒。#3010）。
+    /// ソケット表が呼び手自身のソケットしか返さない環境（macOS 27）で serve の中継元が検証を通った印。
+    /// 無い = pid は全部ソケット表から引けた（または #3010 以前の daemon）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_from_nettop_at: Option<u64>,
+    /// 起動時の自己疎通（#1038）が接続元検証で断られた理由コード（#2786）。serve の中継元（tailscale
+    /// デーモン）を信じられていない = スマホからの要求も全部 403 になる。後で serve 経由の接続が検証を
+    /// 通ったら下ろす。無い = 断られていない（または #2786 以前の daemon）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_check_rejected: Option<String>,
+    /// その時刻（UNIX 秒）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_check_rejected_at: Option<u64>,
 }
 
 /// 接続元検証の状態ファイル（#841）
@@ -349,10 +367,68 @@ pub fn set_desired() {
 }
 
 /// 「起動していた」を消す（#1485。`daemon_stop` の成功時だけが呼ぶ）。
-/// 直近の結果も一緒に消す（停止済みの環境に古い自動復帰の記録を残さない）
+/// 直近の結果も一緒に消す（停止済みの環境に古い自動復帰の記録・降りた理由の記録を残さない）
 pub fn clear_desired() {
     let _ = std::fs::remove_file(desired_path());
     let _ = std::fs::remove_file(autostart_path());
+    let _ = std::fs::remove_file(exit_path());
+}
+
+/// daemon が自分で降りた理由の記録（#3060）。daemon が待ち受けを諦めて降りるときに書き、
+/// GUI の 2 秒の確認（起こし直すか）と `tako remote status` の `last_exit` が読む。
+/// daemon が死んでも消えない（[`cleanup_state_files`] の対象外）。`tako remote stop` が消す（[`clear_desired`]）
+pub fn exit_path() -> std::path::PathBuf {
+    state_dir().join("tako-remote.exit")
+}
+
+/// 降りた理由の記録を読む（無い・読めない = None）
+pub fn read_daemon_exit() -> Option<crate::remote_autostart::DaemonExit> {
+    let raw = std::fs::read_to_string(exit_path()).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// 降りた理由の記録を書く（0600。他の state ファイルと揃える）
+fn write_daemon_exit(exit: &crate::remote_autostart::DaemonExit) {
+    if let Ok(json) = serde_json::to_string(exit) {
+        let _ = ensure_state_dir();
+        let _ = write_secret_file(&exit_path(), &json);
+    }
+}
+
+/// HTTP 受信ループが返った理由を audit.log へ 1 行残し、待ち受けを諦めたときは理由の記録も書く（#3060）。
+/// 修正前の形（A/B の旧アーム）は理由を残さなかったので何も書かない
+fn record_serve_exit(exit: &ServeExit) {
+    match exit {
+        ServeExit::Shutdown => audit_serve("daemon_serve_exit", json!({ "reason": "shutdown" })),
+        ServeExit::AcceptFailed(gave_up) if gave_up.legacy() => {}
+        ServeExit::AcceptFailed(gave_up) => {
+            let mut fields = gave_up.fields();
+            fields["reason"] = json!(crate::remote_autostart::EXIT_REASON_ACCEPT_FAILED);
+            audit_serve("daemon_serve_exit", fields);
+            write_daemon_exit(&crate::remote_autostart::DaemonExit::accept_failed(
+                std::process::id(),
+                gave_up,
+            ));
+        }
+    }
+}
+
+/// fd の soft 上限を GUI と同じ規則で引き上げ、結果を audit.log へ 1 行残す（#3060）。
+/// 修正前の形（A/B の旧アーム）は引き上げない（受け継いだ値のまま = 修正前と同じ）
+fn audit_fd_limit() {
+    if crate::remote_accept::issue3060_legacy() {
+        return;
+    }
+    let report = tako_core::platform::fd_limit::raise_at_startup();
+    audit_serve(
+        "daemon_fd_limit",
+        json!({
+            "outcome": report.outcome.as_str(),
+            "soft_at_launch": report.soft_at_launch,
+            "soft": report.soft,
+            "target": report.target,
+        }),
+    );
 }
 
 /// 自動復帰の直近の結果を読む（無い・壊れている = 記録なし）
@@ -931,6 +1007,13 @@ struct DaemonCtx {
 struct PeerRejectState {
     total: u64,
     last: Option<(&'static str, u64)>,
+    /// 実行ファイル名を在籍表から引いて通した最初の時刻（#2773）
+    roster_name_at: Option<u64>,
+    /// 接続元の pid を nettop で引いて通した最初の時刻（#3010）
+    nettop_pid_at: Option<u64>,
+    /// 起動時の自己疎通が接続元検証で断られた理由コードと時刻（#2786）。後で serve 経由の接続が
+    /// 検証を通ったら下ろす
+    self_check: Option<(&'static str, u64)>,
 }
 
 /// デバイスごとの WS 接続状態
@@ -1021,14 +1104,118 @@ impl DaemonCtx {
         write_peer_guard(&self.peer_guard_state());
     }
 
+    /// 接続元の実行ファイル名を在籍表から引いて通したことを記録する（#2773）。
+    ///
+    /// 正規の tailscaled が `OpenProcess` で開けない環境では**全リクエスト**がここを通るので、
+    /// 記録するのは daemon ごとに最初の 1 回だけ（`persist.log` の 1 行と status の時刻）。
+    /// 残すのは引き元の語だけで、接続元の名前・パス・ヘッダの中身は載せない
+    fn record_roster_name(&self) {
+        let at = now_epoch_secs();
+        let first = {
+            let mut st = self
+                .peer_rejects
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let first = st.roster_name_at.is_none();
+            if first {
+                st.roster_name_at = Some(at);
+            }
+            first
+        };
+        if !first {
+            return;
+        }
+        crate::diag::persist_log(&format!(
+            "remote 接続元検証: 実行ファイル名を在籍表から引いて通した name_from={} endpoint_kind={}\
+             （OpenProcess で開けない接続元。この daemon では以後記録しない）",
+            local_endpoint::ImageNameSource::Roster.code(),
+            self.endpoint.kind_str()
+        ));
+        write_peer_guard(&self.peer_guard_state());
+    }
+
+    /// 接続元の pid をソケット表で引けず nettop で引いて通したことを記録する（#3010）。
+    ///
+    /// ソケット表が呼び手自身のソケットしか返さない環境（macOS 27）では**全リクエスト**がここを通るので、
+    /// 記録するのは daemon ごとに最初の 1 回だけ（`persist.log` の 1 行と status の時刻）。
+    /// 残すのは引き元の語だけで、接続元の pid・名前・ヘッダの中身は載せない
+    fn record_nettop_pid(&self) {
+        let at = now_epoch_secs();
+        let first = {
+            let mut st = self
+                .peer_rejects
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let first = st.nettop_pid_at.is_none();
+            if first {
+                st.nettop_pid_at = Some(at);
+            }
+            first
+        };
+        if !first {
+            return;
+        }
+        crate::diag::persist_log(&format!(
+            "remote 接続元検証: 接続元の pid をソケット表で引けず nettop で引いて通した pid_from={} endpoint_kind={}\
+             （ソケット表が自分のソケットしか返さない環境。この daemon では以後記録しない）",
+            local_endpoint::PeerLookup::Nettop.code(),
+            self.endpoint.kind_str()
+        ));
+        write_peer_guard(&self.peer_guard_state());
+    }
+
+    /// 起動時の自己疎通が接続元検証で断られたことを残す（#2786）。status の
+    /// `peer_verification.self_check_rejected` と persist.log の 1 行。**daemon は止めない**
+    fn record_self_check_peer_reject(&self, reject: local_endpoint::PeerReject) {
+        {
+            let mut st = self
+                .peer_rejects
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.self_check = Some((reject.code(), now_epoch_secs()));
+        }
+        crate::diag::persist_log(&format!(
+            "remote 自己疎通: 接続元検証で断られた code={} endpoint_kind={}\
+             （daemon は止めない。スマホからの要求も 403 になる）",
+            reject.code(),
+            self.endpoint.kind_str()
+        ));
+        write_peer_guard(&self.peer_guard_state());
+    }
+
+    /// serve 経由の接続が接続元検証を通った（#2786）。自己疎通の断りが残っていれば、中継元を信じられる
+    /// ようになったので下ろす（status が「全部断られている」と言い続けない）。普段は何も書かない
+    fn record_peer_trusted(&self) {
+        let cleared = {
+            let mut st = self
+                .peer_rejects
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.self_check.take()
+        };
+        let Some((code, _)) = cleared else {
+            return;
+        };
+        crate::diag::persist_log(&format!(
+            "remote 自己疎通: 接続元検証の断り（code={code}）が解けた（serve 経由の接続が検証を通った）"
+        ));
+        write_peer_guard(&self.peer_guard_state());
+    }
+
     /// status へ出す接続元検証の状態（#841）
     fn peer_guard_state(&self) -> PeerGuardState {
-        let (total, last) = {
+        let (total, last, roster_name_at, nettop_pid_at, self_check) = {
             let st = self
                 .peer_rejects
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (st.total, st.last)
+            (
+                st.total,
+                st.last,
+                st.roster_name_at,
+                st.nettop_pid_at,
+                st.self_check,
+            )
         };
         PeerGuardState {
             enforced: matches!(self.endpoint, local_endpoint::Endpoint::Loopback(_))
@@ -1037,6 +1224,10 @@ impl DaemonCtx {
             rejected: total,
             last_code: last.map(|(c, _)| c.to_string()),
             last_at: last.map(|(_, at)| at),
+            name_from_roster_at: roster_name_at,
+            pid_from_nettop_at: nettop_pid_at,
+            self_check_rejected: self_check.map(|(c, _)| c.to_string()),
+            self_check_rejected_at: self_check.map(|(_, at)| at),
         }
     }
 
@@ -1072,8 +1263,8 @@ fn notify_desktop(message: &str) -> bool {
 enum AuthDecision {
     /// 承認済みデバイスとして許可
     Allowed(crate::remote_auth::Device),
-    /// 拒否（HTTP status, エラーメッセージ）
-    Rejected(u16, String),
+    /// 拒否（HTTP status, 断り）。本文は [`refuse`] が組む（接続元検証の断りは `kind` / `code` つき。#2786）
+    Rejected(u16, crate::RemoteRefusal),
 }
 
 /// **`X-Forwarded-For` / `X-Forwarded-Host` を identity として読む唯一の入口**（#841）。
@@ -1095,7 +1286,7 @@ enum AuthDecision {
 fn forwarded_identity(
     ctx: &DaemonCtx,
     request: &tiny_http::Request,
-) -> Result<(Option<String>, Option<String>), (u16, String)> {
+) -> Result<(Option<String>, Option<String>), (u16, crate::RemoteRefusal)> {
     let forwarded = header_value(request, "x-forwarded-for");
     if forwarded.is_none() {
         return Ok((None, None));
@@ -1103,10 +1294,22 @@ fn forwarded_identity(
     let trust = local_endpoint::verify_peer(&ctx.endpoint, request.remote_addr().copied());
     if let Some(reject) = trust.reject() {
         ctx.record_peer_reject(reject);
-        return Err((
-            403,
-            crate::RemoteRefusal::PeerUnverified(reject).to_string(),
-        ));
+        return Err((403, crate::RemoteRefusal::PeerUnverified(reject)));
+    }
+    if matches!(trust, local_endpoint::PeerTrust::Trusted { .. }) {
+        ctx.record_peer_trusted();
+    }
+    if let local_endpoint::PeerTrust::Trusted {
+        name_from,
+        pid_from,
+    } = trust
+    {
+        if name_from == local_endpoint::ImageNameSource::Roster {
+            ctx.record_roster_name();
+        }
+        if pid_from == local_endpoint::PeerLookup::Nettop {
+            ctx.record_nettop_pid();
+        }
     }
     Ok((forwarded, header_value(request, "x-forwarded-host")))
 }
@@ -1141,18 +1344,13 @@ fn authorize_device(
                     crate::RemoteRefusal::RoleTooLow {
                         required,
                         current: device.role,
-                    }
-                    .to_string(),
+                    },
                 ),
-                None => {
-                    AuthDecision::Rejected(403, crate::RemoteRefusal::DeviceNotPaired.to_string())
-                }
+                None => AuthDecision::Rejected(403, crate::RemoteRefusal::DeviceNotPaired),
             }
         }
-        Ok(Identity::Local) => {
-            AuthDecision::Rejected(401, crate::RemoteRefusal::ServeOnly.to_string())
-        }
-        Err(e) => AuthDecision::Rejected(401, e.to_string()),
+        Ok(Identity::Local) => AuthDecision::Rejected(401, crate::RemoteRefusal::ServeOnly),
+        Err(e) => AuthDecision::Rejected(401, e),
     }
 }
 
@@ -1161,7 +1359,7 @@ fn authorize_device(
 fn identify_tailnet(
     ctx: &DaemonCtx,
     request: &tiny_http::Request,
-) -> Result<crate::tailscale::WhoisInfo, (u16, String)> {
+) -> Result<crate::tailscale::WhoisInfo, (u16, crate::RemoteRefusal)> {
     let (forwarded, forwarded_host) = forwarded_identity(ctx, request)?;
     match crate::remote_auth::identify(
         &ctx.registry,
@@ -1171,8 +1369,8 @@ fn identify_tailnet(
         &ctx.expected_host,
     ) {
         Ok(Identity::Tailnet(who)) => Ok(who),
-        Ok(Identity::Local) => Err((401, crate::RemoteRefusal::ServeOnly.to_string())),
-        Err(e) => Err((401, e.to_string())),
+        Ok(Identity::Local) => Err((401, crate::RemoteRefusal::ServeOnly)),
+        Err(e) => Err((401, e)),
     }
 }
 
@@ -1198,11 +1396,21 @@ fn check_admin(ctx: &DaemonCtx, request: &tiny_http::Request) -> bool {
 
 // --- IPC クライアント（daemon → app の正規 dispatch 経路。#281 H-7）---
 
+/// daemon → app の IPC で応答を待つ上限（読み取り 1 回あたり）。
+///
+/// **両 OS がこの 1 つを引く**（#2774）。unix はソケットの `set_read_timeout`、Windows は
+/// 名前付きパイプの overlapped 読み取り（`platform::named_pipe::PipeStream`）で同じ値を付ける。
+/// GUI が固まっても daemon の HTTP ワーカーがこの時間で戻り、通信失敗（`Reason::ReceiveFailed`）
+/// として返す。#2774 まで Windows は同期の `File` で読んでいて上限が無く、ワーカーが戻らなかった
+pub(crate) const APP_IPC_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// daemon から tako-app の IPC ソケットへ接続し、Request を dispatch 経由で実行する。
 /// discovery::read_candidates で接続情報を自動発見する
 pub(crate) struct AppIpcClient {
     socket: String,
     token: String,
+    /// 応答を待つ上限（本番は [`APP_IPC_READ_TIMEOUT`]。テストは短い値を入れて上限の経路を見る）
+    read_timeout: std::time::Duration,
 }
 
 impl AppIpcClient {
@@ -1214,6 +1422,7 @@ impl AppIpcClient {
                 return Some(Self {
                     socket: info.socket,
                     token: info.token,
+                    read_timeout: APP_IPC_READ_TIMEOUT,
                 });
             }
         }
@@ -1222,12 +1431,18 @@ impl AppIpcClient {
 
     /// ソケットが生きていてトークンが通るかプローブする
     fn probe(socket: &str, token: &str) -> bool {
-        Self::roundtrip_raw(socket, token, crate::protocol::Request::List).is_ok()
+        Self::roundtrip_raw(
+            socket,
+            token,
+            crate::protocol::Request::List,
+            APP_IPC_READ_TIMEOUT,
+        )
+        .is_ok()
     }
 
     /// IPC に Request を送り、結果を返す
     pub(crate) fn request(&self, request: crate::protocol::Request) -> Result<Value, String> {
-        Self::roundtrip_raw(&self.socket, &self.token, request)
+        Self::roundtrip_raw(&self.socket, &self.token, request, self.read_timeout)
     }
 
     /// 失敗の**種別つき**で送る（#1078）。
@@ -1236,7 +1451,7 @@ impl AppIpcClient {
     /// 通信そのものが失敗したのを区別する。前者で接続を捨てると
     /// **健全な IPC 接続を利用者の入力ミスで落とす**ことになる
     fn request_checked(&self, request: crate::protocol::Request) -> Result<Value, AppCallError> {
-        Self::roundtrip_checked(&self.socket, &self.token, request)
+        Self::roundtrip_checked(&self.socket, &self.token, request, self.read_timeout)
     }
 
     /// [`Self::roundtrip_raw`] の種別つき版。**同じワイヤ経路**を通す
@@ -1245,8 +1460,9 @@ impl AppIpcClient {
         socket: &str,
         token: &str,
         request: crate::protocol::Request,
+        read_timeout: std::time::Duration,
     ) -> Result<Value, AppCallError> {
-        match Self::roundtrip_detailed(socket, token, request) {
+        match Self::roundtrip_detailed(socket, token, request, read_timeout) {
             Ok(Ok(v)) => Ok(v),
             // app が答えた = 接続は健全
             Ok(Err(e)) => Err(AppCallError::Rejected {
@@ -1263,8 +1479,9 @@ impl AppIpcClient {
         socket: &str,
         token: &str,
         request: crate::protocol::Request,
+        read_timeout: std::time::Duration,
     ) -> Result<Value, String> {
-        match Self::roundtrip_detailed(socket, token, request) {
+        match Self::roundtrip_detailed(socket, token, request, read_timeout) {
             Ok(Ok(v)) => Ok(v),
             Ok(Err(e)) => Err(e.message),
             Err(e) => Err(e),
@@ -1291,46 +1508,55 @@ impl AppIpcClient {
         socket: &str,
         token: &str,
         request: crate::protocol::Request,
+        read_timeout: std::time::Duration,
     ) -> Result<Result<Value, crate::protocol::RpcError>, String> {
-        Self::roundtrip_typed(socket, token, request)
+        Self::roundtrip_typed(socket, token, request, read_timeout)
             .map_err(|reason| reason.text_in(crate::settings::client_lang()))
     }
 
-    /// [`Self::roundtrip_detailed`] の本体。通信の断りを型で返す（文は言語を選んで引く）
+    /// [`Self::roundtrip_detailed`] の本体。通信の断りを型で返す（文は言語を選んで引く）。
+    /// `read_timeout` を過ぎても app が答えなければ [`crate::Reason::ReceiveFailed`]（両 OS 同じ。#2774）
     fn roundtrip_typed(
         socket: &str,
         token: &str,
         request: crate::protocol::Request,
+        read_timeout: std::time::Duration,
     ) -> Result<Result<Value, crate::protocol::RpcError>, crate::Reason> {
-        let (read_half, write_half) = Self::connect_stream(socket)?;
+        let (read_half, write_half) = Self::connect_stream(socket, read_timeout)?;
         Self::roundtrip_on(read_half, write_half, token, request)
     }
 
     #[cfg(unix)]
-    fn connect_stream(socket: &str) -> Result<(impl Read, impl Write), crate::Reason> {
+    fn connect_stream(
+        socket: &str,
+        read_timeout: std::time::Duration,
+    ) -> Result<(impl Read, impl Write), crate::Reason> {
         use std::os::unix::net::UnixStream;
 
         let stream = UnixStream::connect(socket).map_err(|e| crate::Reason::AppCannotConnect {
             socket: socket.to_string(),
             error: e.to_string(),
         })?;
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-            .ok();
+        stream.set_read_timeout(Some(read_timeout)).ok();
         let read_half = stream
             .try_clone()
             .map_err(|e| crate::Reason::ConnectionCloneFailed(e.to_string()))?;
         Ok((read_half, stream))
     }
 
+    /// unix と同じ形（上限を付けてから読みの半分を複製する）。上限は overlapped の読み取りで
+    /// 効かせる（境界 B3 の `PipeStream`。#2774 まで同期の `File` で上限が無かった）
     #[cfg(windows)]
-    fn connect_stream(socket: &str) -> Result<(impl Read, impl Write), crate::Reason> {
-        let stream = crate::platform::named_pipe::connect_client(socket, 3_000).map_err(|e| {
-            crate::Reason::AppCannotConnect {
+    fn connect_stream(
+        socket: &str,
+        read_timeout: std::time::Duration,
+    ) -> Result<(impl Read, impl Write), crate::Reason> {
+        let mut stream = crate::platform::named_pipe::connect_client_stream(socket, 3_000)
+            .map_err(|e| crate::Reason::AppCannotConnect {
                 socket: socket.to_string(),
                 error: e.to_string(),
-            }
-        })?;
+            })?;
+        stream.set_read_timeout(Some(read_timeout)).ok();
         let read_half = stream
             .try_clone()
             .map_err(|e| crate::Reason::ConnectionCloneFailed(e.to_string()))?;
@@ -1571,11 +1797,22 @@ impl PaneMapping {
 
 /// ペインごとの共有 broadcaster。1 つの capture ループを共有し、複数 WS クライアントへ配信する。
 /// subscriber はデバイス ID つきで登録し、revoke 時に該当デバイスの接続だけを
-/// 即時切断できる（#283 受け入れ条件: revoke 即時反映）
+/// 即時切断できる（#283 受け入れ条件: revoke 即時反映）。
+///
+/// 購読ごとのキューは**上限つき**（`remote_ws_feed::FEED_QUEUE_CAP`。#3047）。送り出しが追いつかずに
+/// 溢れた購読は差分を捨てて「init 待ち」になり、broadcaster が次の採取でその購読へだけ新しい init を送る
 struct PaneBroadcaster {
-    subscribers: Vec<(String, std::sync::mpsc::Sender<String>)>,
+    subscribers: Vec<WsSubscriber>,
     /// 最新の init メッセージ。新規 subscriber に即送するためキャッシュする
     last_init: Option<String>,
+}
+
+/// 購読 1 本（#3047）
+struct WsSubscriber {
+    device_id: String,
+    /// PWA のタブごとの印（`/ws?client=`）。同じ端末・同じ印の購読が来たら、つなぎ直しとして前の購読を外す
+    client: Option<String>,
+    tx: crate::remote_ws_feed::FeedTx,
 }
 
 impl PaneBroadcaster {
@@ -1586,38 +1823,88 @@ impl PaneBroadcaster {
         }
     }
 
-    /// 新しい subscriber を登録し、受信チャンネルを返す。
-    /// キャッシュ済みの init があれば即座に送信する（画面変化がない間に
-    /// サブスクライブした subscriber が init を受け取れないのを防ぐ）
-    fn subscribe(&mut self, device_id: &str) -> std::sync::mpsc::Receiver<String> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        if let Some(ref init) = self.last_init {
-            let _ = tx.send(init.clone());
+    /// 新しい subscriber を登録し、受け取り口を返す。
+    /// キャッシュ済みの init があれば即座に積む（画面変化がない間に
+    /// サブスクライブした subscriber が init を受け取れないのを防ぐ）。
+    ///
+    /// 同じ端末・同じ `client`（印なし同士を含む）の購読があれば、つなぎ直しとして**前の購読を外す**（#3047。
+    /// 前の送り出しは受け取り口が閉じたのを見てすぐ抜け、接続を閉じる）。A/B の旧アームは外さない
+    fn subscribe(
+        &mut self,
+        device_id: &str,
+        client: Option<&str>,
+        cfg: &crate::remote_ws_feed::FeedConfig,
+    ) -> crate::remote_ws_feed::FeedRx {
+        if !cfg.legacy {
+            self.cancel_where(|s| s.device_id == device_id && s.client.as_deref() == client);
         }
-        self.subscribers.push((device_id.to_string(), tx));
+        let (tx, rx) = crate::remote_ws_feed::feed(cfg);
+        if let Some(ref init) = self.last_init {
+            tx.push_init(init);
+        }
+        self.subscribers.push(WsSubscriber {
+            device_id: device_id.to_string(),
+            client: client.map(str::to_string),
+            tx,
+        });
         rx
     }
 
-    /// 指定デバイスの subscriber を除去する（Sender の drop で受信側が
-    /// Disconnected を検知し、WS 転送スレッドが即座に接続を閉じる）
+    /// 指定デバイスの subscriber を除去する（送り口の `cancel` で受け取り側が
+    /// Disconnected を検知し、WS 転送スレッドが即座に接続を閉じる。積んであった画面は渡さない = #3047）
     fn drop_device(&mut self, device_id: &str) {
-        self.subscribers.retain(|(id, _)| id != device_id);
+        self.cancel_where(|s| s.device_id == device_id);
     }
 
-    /// 全 subscriber にメッセージを配信。切断済みの subscriber は除去する
+    /// 条件に合う購読を外す（#3047。送り口の `cancel` = 送り出しは積んであった分を待たずに抜ける）
+    fn cancel_where(&mut self, mut gone: impl FnMut(&WsSubscriber) -> bool) {
+        let (out, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.subscribers)
+            .into_iter()
+            .partition(|s| gone(s));
+        self.subscribers = keep;
+        for s in out {
+            s.tx.cancel();
+        }
+    }
+
+    /// 全 subscriber にメッセージを配信。切断済みの subscriber は除去する。
+    /// init 待ち（溢れた）の購読には差分を積まない（`FeedTx::push`）
     fn broadcast(&mut self, msg: &str) {
         self.subscribers
-            .retain(|(_, tx)| tx.send(msg.to_string()).is_ok());
+            .retain(|s| s.tx.push(msg) != crate::remote_ws_feed::Push::Closed);
     }
 
     /// init メッセージをキャッシュして全 subscriber に配信する
     fn broadcast_init(&mut self, msg: &str) {
         self.last_init = Some(msg.to_string());
-        self.broadcast(msg);
+        self.subscribers
+            .retain(|s| s.tx.push_init(msg) != crate::remote_ws_feed::Push::Closed);
     }
 
+    /// 溢れて init を待っている購読があるか（#3047。broadcaster が新しい init を作るかを決める）
+    fn needs_resync(&self) -> bool {
+        self.subscribers.iter().any(|s| s.tx.awaiting_init())
+    }
+
+    /// init を待っている購読へだけ新しい init を積む（#3047）。ほかの購読は差分のまま
+    fn resync(&mut self, msg: &str) {
+        self.last_init = Some(msg.to_string());
+        self.subscribers.retain(|s| {
+            if s.tx.awaiting_init() {
+                s.tx.push_init(msg) != crate::remote_ws_feed::Push::Closed
+            } else {
+                !s.tx.is_closed()
+            }
+        });
+    }
+
+    /// 生きている購読の数。送り出しが抜けて受け取り口を落とした購読は数えない
+    /// （= 送り出しが抜けた時点で購読は外れる。次の配信で一覧からも消える）
     fn subscriber_count(&self) -> usize {
-        self.subscribers.len()
+        self.subscribers
+            .iter()
+            .filter(|s| !s.tx.is_closed())
+            .count()
     }
 }
 
@@ -1643,12 +1930,11 @@ fn get_or_create_broadcaster(
     map: &BroadcasterMap,
     pane: &str,
     device_id: &str,
+    client: Option<&str>,
     tmux_socket: &str,
     shutdown: Arc<AtomicBool>,
-) -> (
-    Arc<Mutex<PaneBroadcaster>>,
-    std::sync::mpsc::Receiver<String>,
-) {
+    cfg: &crate::remote_ws_feed::FeedConfig,
+) -> (Arc<Mutex<PaneBroadcaster>>, crate::remote_ws_feed::FeedRx) {
     let mut map_guard = map.lock().unwrap();
     let broadcaster = map_guard
         .entry(pane.to_string())
@@ -1667,7 +1953,10 @@ fn get_or_create_broadcaster(
             bc
         })
         .clone();
-    let rx = broadcaster.lock().unwrap().subscribe(device_id);
+    let rx = broadcaster
+        .lock()
+        .unwrap()
+        .subscribe(device_id, client, cfg);
     (broadcaster, rx)
 }
 
@@ -1722,23 +2011,54 @@ fn broadcaster_loop(
             }
         };
 
+        // 溢れて init を待っている購読がいれば（#3047）、この回は履歴入りで 1 回だけ採り、ほかの購読への
+        // 差分とその購読への init を**同じ採取から**組む（採取が 2 回だと、間に流れた行がその購読の履歴で
+        // 重なるか抜ける）
+        let resync = !need_init && broadcaster.lock().unwrap().needs_resync();
+        let mut resync_init: Option<String> = None;
+
         let msg = if need_init {
             match ws_snapshot(tmux_socket, &target, WS_INIT_HISTORY) {
                 Ok(full) => {
-                    let payload = json!({
-                        "type": "init",
-                        "history": full.history(),
-                        "screen": full.screen(),
-                        "cursor": { "x": full.cursor_x, "y": full.cursor_y },
-                        "size": { "cols": full.cols, "rows": full.rows },
-                    })
-                    .to_string();
+                    let payload = ws_init_payload(&full);
                     prev = Some(WsPrevState {
                         history_size: full.history_size,
                         size: (full.cols, full.rows),
                         screen_hash: full.screen_hash(),
                     });
                     Some(payload)
+                }
+                Err(e) => {
+                    let msg = json!({ "type": "error", "message": e }).to_string();
+                    broadcaster.lock().unwrap().broadcast(&msg);
+                    if let Some(map) = map_weak.upgrade() {
+                        map.lock().unwrap().remove(pane);
+                    }
+                    break;
+                }
+            }
+        } else if resync {
+            match ws_snapshot(tmux_socket, &target, WS_INIT_HISTORY) {
+                Ok(full) => {
+                    let p = prev.as_mut().unwrap();
+                    let need = full.history_size.saturating_sub(p.history_size) as usize;
+                    if full.history_size < p.history_size
+                        || need > full.history_lines
+                        || need as u64 > WS_INIT_HISTORY
+                        || (full.cols, full.rows) != p.size
+                    {
+                        // 差分で追えない = 次の回で全員へ init（init を待っている購読もそこで戻る）
+                        prev = None;
+                        None
+                    } else {
+                        resync_init = Some(ws_init_payload(&full));
+                        let hash = full.screen_hash();
+                        let update = (need > 0 || hash != p.screen_hash)
+                            .then(|| ws_pushed_update_payload(&full, need));
+                        p.history_size = full.history_size;
+                        p.screen_hash = hash;
+                        update
+                    }
                 }
                 Err(e) => {
                     let msg = json!({ "type": "error", "message": e }).to_string();
@@ -1763,13 +2083,7 @@ fn broadcaster_loop(
                             prev = None;
                             None
                         } else {
-                            let payload = json!({
-                                "type": "update",
-                                "pushed": full.lines[full.history_lines - need..full.history_lines],
-                                "screen": full.screen(),
-                                "cursor": { "x": full.cursor_x, "y": full.cursor_y },
-                            })
-                            .to_string();
+                            let payload = ws_pushed_update_payload(&full, need);
                             p.history_size = full.history_size;
                             p.screen_hash = full.screen_hash();
                             Some(payload)
@@ -1815,8 +2129,35 @@ fn broadcaster_loop(
             broadcaster.lock().unwrap().broadcast(&keepalive);
             last_sent = std::time::Instant::now();
         }
+        // 溢れた購読へだけ新しい init（ほかの購読は上の差分のまま。#3047）
+        if let Some(init) = resync_init {
+            broadcaster.lock().unwrap().resync(&init);
+        }
         std::thread::sleep(WS_POLL_INTERVAL);
     }
+}
+
+/// init の本文（履歴 + 現画面 + カーソル + 大きさ）
+fn ws_init_payload(full: &PaneSnapshot) -> String {
+    json!({
+        "type": "init",
+        "history": full.history(),
+        "screen": full.screen(),
+        "cursor": { "x": full.cursor_x, "y": full.cursor_y },
+        "size": { "cols": full.cols, "rows": full.rows },
+    })
+    .to_string()
+}
+
+/// 押し出し行つきの update の本文（`need` 行 = 前回から履歴へ押し出された行）
+fn ws_pushed_update_payload(full: &PaneSnapshot, need: usize) -> String {
+    json!({
+        "type": "update",
+        "pushed": full.lines[full.history_lines - need..full.history_lines],
+        "screen": full.screen(),
+        "cursor": { "x": full.cursor_x, "y": full.cursor_y },
+    })
+    .to_string()
 }
 
 /// Tailscale setup の不足項目を列挙した起動拒否エラーを組み立てる。
@@ -1833,8 +2174,22 @@ fn serve_refused(refusal: ServeRefusal) -> io::Error {
     io::Error::other(refusal)
 }
 
+/// 器の門（`remote_backend_gate::check_current`。#2771）の断りを起動の前の断りへ移す（親が表示言語で文にする）
+fn gate_refused(refusal: crate::RemoteRefusal) -> io::Error {
+    match refusal {
+        crate::RemoteRefusal::DaemonNoScreenCapture { container, label } => {
+            serve_refused(ServeRefusal::NoScreenCapture {
+                container: container.to_string(),
+                label: label.to_string(),
+            })
+        }
+        // 門はこの種別しか返さない。増えたら型へ足すまでは従来どおり子の表示言語の文で渡す
+        other => io::Error::other(other.to_string()),
+    }
+}
+
 /// 親（[`spawn_daemon`]）が子へ「起動の前の断りを型で渡して」と頼む env（#2365 の続き）。値は `json`。
-/// 旧版の親は付けないので、そのとき子は従来どおり日本語の文を書く
+/// 旧版の親は付けないので、そのとき子は従来どおりの文を書く（[`serve_failure_text`]）
 pub const SERVE_REFUSAL_ENV: &str = "TAKO_REMOTE_SERVE_REFUSAL";
 
 /// 子が断りを渡す行の印（CLI の `main` が前に `error: ` を付ける）
@@ -1858,7 +2213,12 @@ pub fn serve_failure_text(e: &io::Error) -> String {
         let envelope = json!({ "refusal": refusal, "ja": ja });
         return format!("{SERVE_REFUSAL_MARK}{envelope}");
     }
-    ja
+    // 頼まれていない子は種別ごとに従来の文: 器の門（#2771）は門の型を子の表示言語で文にしていたのでそのまま、
+    // それ以外は #2365 より前の日本語の固定文
+    match refusal {
+        ServeRefusal::NoScreenCapture { .. } => refusal.to_string(),
+        _ => ja,
+    }
 }
 
 /// 子の stderr から、起動の前の断りの印つきの 1 行（[`serve_failure_text`]）を拾って型へ戻す。
@@ -1883,10 +2243,15 @@ fn serve_refusal_in(stderr: &str) -> Option<crate::RemoteRefusal> {
 /// 返り値: (tailscale CLI パス, 固定 URL)。
 /// 既存の serve 設定が tako 管理形式（HTTPS:443 の "/" 単純プロキシ）で自 socket を
 /// 向いている場合は再利用し、それ以外の設定は上書きせず拒否する。
-/// 旧 TCP 形式（`http://127.0.0.1:*`）は tako の残骸と判定して自動移行する
+/// 旧 TCP 形式（`http://127.0.0.1:*`）は tako の残骸と判定して自動移行する。
+///
+/// #2793: serve を読んだ後・張る前にガード（`owned`）へ「張った serve」を持たせる。ここから先の `run_daemon` の
+/// どの出口で断っても、自分の到達先を向いている設定はガードが外す。返す handle はガードと共有する
+/// （稼働中の自己検査が相手を張り替えたら、外すときも同じ相手へ話す）
 fn establish_tailscale_serve(
     endpoint: &local_endpoint::Endpoint,
-) -> io::Result<(crate::tailscale::ServeHandle, String)> {
+    owned: &mut OwnedDaemonFiles,
+) -> io::Result<(Arc<Mutex<crate::tailscale::ServeHandle>>, String)> {
     // #2619: daemon の中の最後の守り（`tako remote serve` を直に起こした隔離の砂場）。
     // 起動の入口 `spawn_daemon` が先に断るので、ここで断るのは入口を通らない起動だけ
     crate::remote_isolated_serve::check()
@@ -1911,7 +2276,12 @@ fn establish_tailscale_serve(
     let socket = socket.as_deref();
 
     let our_target = proxy_target_for(endpoint);
-    match crate::tailscale::serve_state_on(&cli, socket).map_err(io::Error::other)? {
+    let state = crate::tailscale::serve_state_on(&cli, socket).map_err(io::Error::other)?;
+    // #2793: 張る（張り替える・前回の同じ到達先を使う）前に持たせる。tako 管理外の設定で断る出口でも
+    // ガードは外さない（自分の到達先を向いていないので `serve_stop_if_ours_on` が何もしない）
+    let shared = Arc::new(Mutex::new(handle.clone()));
+    owned.hold_serve(shared.clone(), our_target.clone());
+    match state {
         crate::tailscale::ServeState::NotConfigured => {
             crate::tailscale::serve_start_target_on(&cli, socket, &our_target)
                 .map_err(io::Error::other)?;
@@ -1949,7 +2319,7 @@ fn establish_tailscale_serve(
             return Err(serve_refused(ServeRefusal::ServeForeign));
         }
     }
-    Ok((handle, base_url))
+    Ok((shared, base_url))
 }
 
 /// `https://<host>` から host 部分を取り出す
@@ -1988,6 +2358,10 @@ fn serve_handle_for(host: &str, cli: &str, node: Option<String>) -> crate::tails
 pub enum ServeReachability {
     /// serve が backend へ到達できた（認証で 401 / 403 が返るのは正常）
     Reachable(u16),
+    /// serve は backend へ届いたが、接続元検証（#841）が serve の中継を断った（#2786）。
+    /// スマホからの要求も全部 403 になる。中身は daemon が 403 の本文に添えた理由。
+    /// **起動は止めない**（中継元を認めるかは環境の側で直す。理由は start / status で言う）
+    PeerRejected(local_endpoint::PeerReject),
     /// serve は動いているが backend を dial できない（502）。
     /// tailscaled が待ち受け先へ接続できていない = tako 側の設定ミスか
     /// tailscaled の制約（サンドボックス版は unix socket を dial できない）
@@ -2003,6 +2377,54 @@ pub fn classify_self_check(result: Result<u16, String>) -> ServeReachability {
         Ok(502) => ServeReachability::BackendUnreachable,
         Ok(code) => ServeReachability::Reachable(code),
         Err(e) => ServeReachability::Unknown(e),
+    }
+}
+
+/// 自己疎通の判定に 403 の本文も使う形（テスト可能な純関数。#2786）。
+///
+/// 403 の本文が接続元検証の断り（`kind` = `peer_unverified` と理由コード）なら
+/// [`ServeReachability::PeerRejected`]。理由の無い 403・JSON でない本文・それ以外のステータスは
+/// [`classify_self_check`] と同じ答え（401 / 403 / 404 は到達・502 は未到達）
+pub fn classify_self_check_reply(result: Result<(u16, String), String>) -> ServeReachability {
+    if let Ok((403, body)) = &result {
+        if let Some(reject) = crate::remote_self_check::peer_reject_of_body(body) {
+            return ServeReachability::PeerRejected(reject);
+        }
+    }
+    classify_self_check(result.map(|(code, _)| code))
+}
+
+/// 自己疎通が読む 403 の本文の上限（daemon の断りの本文は 1 行の JSON）
+const SELF_CHECK_BODY_LIMIT: u64 = 16 * 1024;
+
+/// 自己疎通が GET する先（#1038）。普段は serve の公開 URL（ts.net）で、検証用の注入
+/// （`remote_self_check::INJECT_ENV` = `direct`。#2786）のときだけ daemon のループバックの待ち受けへ直に打ち、
+/// serve と同じ転送ヘッダを付ける
+struct SelfCheckTarget {
+    url: String,
+    /// (`X-Forwarded-For`, `X-Forwarded-Host`)。直に打つときだけ
+    forwarded: Option<(String, String)>,
+}
+
+impl SelfCheckTarget {
+    fn for_daemon(
+        base_url: &str,
+        endpoint: &local_endpoint::Endpoint,
+        expected_host: &str,
+    ) -> Self {
+        if let local_endpoint::Endpoint::Loopback(port) = endpoint {
+            if crate::remote_self_check::inject_direct() {
+                return Self {
+                    url: format!("http://127.0.0.1:{port}/api/health"),
+                    // tailnet の CGNAT 帯の見本（実在のノードである必要は無い = 接続元検証で先に断られる）
+                    forwarded: Some(("100.64.0.1".to_string(), expected_host.to_string())),
+                };
+            }
+        }
+        Self {
+            url: format!("{}/api/health", base_url.trim_end_matches('/')),
+            forwarded: None,
+        }
     }
 }
 
@@ -2034,8 +2456,9 @@ pub fn unreachable_refusal(endpoint: &local_endpoint::Endpoint, target: &str) ->
 }
 
 /// ts.net URL へ 1 回だけ HTTP GET し、serve が backend へ到達できているかを見る。
-/// 認証は通らなくてよい（401 でも「届いている」証拠になる）ので資格情報は送らない
-fn probe_serve(base_url: &str, timeout: std::time::Duration) -> ServeReachability {
+/// 認証は通らなくてよい（401 でも「届いている」証拠になる）ので資格情報は送らない。
+/// 403 だけは本文も読み、接続元検証の断りを到達と数えない（#2786。A/B `TAKO_2786_LEGACY=1` は修正前の分類）
+fn probe_serve(target: &SelfCheckTarget, timeout: std::time::Duration) -> ServeReachability {
     if env_on(INJECT_UNREACHABLE_ENV) {
         // 故障注入: サンドボックス版 tailscaled に当たった状況を決定的に再現する
         return ServeReachability::BackendUnreachable;
@@ -2045,14 +2468,35 @@ fn probe_serve(base_url: &str, timeout: std::time::Duration) -> ServeReachabilit
         .timeout_global(Some(timeout))
         .build()
         .new_agent();
-    let url = format!("{}/api/health", base_url.trim_end_matches('/'));
-    let result = agent
-        .get(&url)
-        .header("User-Agent", "tako-remote-selfcheck")
+    let mut request = agent
+        .get(&target.url)
+        .header("User-Agent", "tako-remote-selfcheck");
+    if let Some((forwarded_for, forwarded_host)) = &target.forwarded {
+        request = request
+            .header("X-Forwarded-For", forwarded_for)
+            .header("X-Forwarded-Host", forwarded_host);
+    }
+    let result = request
         .call()
-        .map(|r| r.status().as_u16())
+        .map(|mut r| {
+            let code = r.status().as_u16();
+            // 本文を読めなくても状態コードの判定は変えない（理由の無い 403 = 到達）
+            let body = if code == 403 {
+                r.body_mut()
+                    .with_config()
+                    .limit(SELF_CHECK_BODY_LIMIT)
+                    .read_to_string()
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            (code, body)
+        })
         .map_err(|e| e.to_string());
-    classify_self_check(result)
+    if crate::remote_self_check::legacy_mode() {
+        return classify_self_check(result.map(|(code, _)| code));
+    }
+    classify_self_check_reply(result)
 }
 
 // --- HTTP 受信ループの並列化（#1403）---------------------------------------
@@ -2090,8 +2534,17 @@ fn http_worker_count() -> usize {
     }
 }
 
-/// HTTP 受信ループ（#1403）。`workers` 本のスレッドが**同じ [`tiny_http::Server`] から
-/// recv する**ので、遅い 1 本が他のリクエストを塞がない。
+/// HTTP 受信ループが返った理由（#3060）
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ServeExit {
+    /// `shutdown` が立った（SIGTERM / SIGINT = `tako remote stop`・入れ替え）
+    Shutdown,
+    /// 待ち受けを諦めた（張り直しても accept の誤りが続いた等。理由つき）
+    AcceptFailed(crate::remote_accept::GaveUp),
+}
+
+/// HTTP 受信ループ（#1403）。`workers` 本のスレッドが**同じ待ち受けの監督
+/// （[`crate::remote_accept::AcceptSupervisor`]）から要求を受ける**ので、遅い 1 本が他のリクエストを塞がない。
 ///
 /// `tiny_http` の `Server` は `Sync` で、複数スレッドからの `recv` / `recv_timeout` を
 /// 想定している（crate の doc が `Arc<Server>` + 4 スレッドの形をそのまま載せている）。
@@ -2107,40 +2560,42 @@ fn http_worker_count() -> usize {
 ///   これは並列化に伴う後退ではなく改善。握り潰さずに `on_panic` へ渡す
 ///   （daemon は監査ログへ落とす。**stdout / stderr へは書かない** =
 ///   `.agent/plans/tako-remote-plan.md` §10）
-/// - **`recv` が壊れたら全員で降りる**。1 本だけ抜けて残りが回り続けると、
-///   「終了したのに終了しない」状態になる
+/// - **accept の誤り 1 回では降りない**（#3060）。tiny_http の受け入れのスレッドは誤りを 1 回受けると
+///   止まるので、監督が同じソケットで待ち受けを張り直す。降りるのは監督が諦めたとき（[`ServeExit::AcceptFailed`]）
+///   だけで、そのときは**全員で降りる**（1 本だけ抜けて残りが回り続けると「終了したのに終了しない」状態になる）
 ///
 /// daemon → app の IPC を同時に使わないことは、この関数ではなく
 /// [`with_app_ipc`] の 1 実装が担保する（そちらの不変条件を参照）
 fn serve_http_requests<D, P>(
-    server: &Arc<tiny_http::Server>,
+    server: &crate::remote_accept::AcceptSupervisor,
     shutdown: &AtomicBool,
     workers: usize,
     dispatch: D,
     on_panic: P,
-) where
+) -> ServeExit
+where
     D: Fn(tiny_http::Request) + Sync,
     P: Fn(usize, String) + Sync,
 {
+    use crate::remote_accept::Next;
     let workers = workers.clamp(1, MAX_HTTP_WORKERS);
-    // recv が壊れた（= server が閉じた）ことを全ワーカーへ伝える。
-    // 旧実装の `Err(_) => break` を「全員で降りる」へ広げたもの
+    // 監督が待ち受けを諦めたことを全ワーカーへ伝える
     let fatal = AtomicBool::new(false);
     let dispatch = &dispatch;
     let on_panic = &on_panic;
     let fatal = &fatal;
     // ワーカー 1 本ぶんの受信ループ（spawn できなかったときは呼び出し元スレッドで回す）
-    let worker = move |index: usize, server: Arc<tiny_http::Server>| {
+    let worker = move |index: usize| {
         while !shutdown.load(Ordering::Relaxed) && !fatal.load(Ordering::Relaxed) {
-            match server.recv_timeout(std::time::Duration::from_millis(200)) {
-                Ok(Some(request)) => {
+            match server.next(std::time::Duration::from_millis(200)) {
+                Next::Request(request) => {
                     let guarded = std::panic::AssertUnwindSafe(|| dispatch(request));
                     if let Err(payload) = std::panic::catch_unwind(guarded) {
                         on_panic(index, describe_panic(payload.as_ref()));
                     }
                 }
-                Ok(None) => {}
-                Err(_) => {
+                Next::Idle => {}
+                Next::Fatal => {
                     fatal.store(true, Ordering::Relaxed);
                     break;
                 }
@@ -2150,12 +2605,8 @@ fn serve_http_requests<D, P>(
     std::thread::scope(|scope| {
         let mut spawned = 0usize;
         for index in 0..workers {
-            let server = Arc::clone(server);
             let builder = std::thread::Builder::new().name(format!("remote-http-{index}"));
-            if builder
-                .spawn_scoped(scope, move || worker(index, server))
-                .is_err()
-            {
+            if builder.spawn_scoped(scope, move || worker(index)).is_err() {
                 // スレッドを立てられない = 資源が尽きている。立った本数で回す
                 break;
             }
@@ -2164,9 +2615,16 @@ fn serve_http_requests<D, P>(
         if spawned == 0 {
             // 1 本も立たなかったら**呼び出し元スレッドで**回す。
             // ここで諦めると daemon が「起動しているのに何も答えない」形で黙って死ぬ
-            worker(0, Arc::clone(server));
+            worker(0);
         }
     });
+    // 止めるように言われたのなら、その間に監督が諦めていても理由は「止めた」
+    if shutdown.load(Ordering::Relaxed) {
+        return ServeExit::Shutdown;
+    }
+    server
+        .gave_up()
+        .map_or(ServeExit::Shutdown, ServeExit::AcceptFailed)
 }
 
 /// `catch_unwind` が返すペイロードを 1 行の文字列にする（監査ログ用）
@@ -2253,6 +2711,198 @@ fn startup_env_record(
     }))
 }
 
+/// A/B の env（#2781）: 立っていれば daemon が断った出口で自分の起動の痕跡を回収しない（修正前）
+pub const OWNED_FILES_LEGACY_ENV: &str = "TAKO_2781_LEGACY";
+
+/// A/B の env（#2793）: 立っていれば daemon が serve を張った後に断った出口（ガードの Drop）で、張った serve を
+/// 外さない（修正前）。修正前から明示で外していた出口（URL の書き出しの失敗・自己疎通の 502）と正常な終了は、
+/// この env でも外す（修正前と同じ）
+pub const OWNED_SERVE_LEGACY_ENV: &str = "TAKO_2793_LEGACY";
+
+/// 故障注入（#2793）: serve を張った後の断りの出口を踏む。値は `token`（張った直後の最初の出口 = 管理トークンの
+/// 生成）/ `self-check`（自己疎通スレッドの起動）。**検証プロセス**（`TAKO_ISOLATED` 等。
+/// `tako_core::paths::is_verification_process`）でだけ読む = 本番の daemon は env があっても断らない
+pub const INJECT_AFTER_SERVE_ENV: &str = "TAKO_2793_INJECT";
+
+/// [`INJECT_AFTER_SERVE_ENV`] が `point` を指していれば、その位置の出口で断る（#2793。検証プロセスだけ）
+fn inject_after_serve(point: &str) -> io::Result<()> {
+    if tako_core::paths::is_verification_process()
+        && std::env::var(INJECT_AFTER_SERVE_ENV).is_ok_and(|v| v == point)
+    {
+        return Err(io::Error::other(format!(
+            "注入（#2793 の {INJECT_AFTER_SERVE_ENV}={point}）で断った"
+        )));
+    }
+    Ok(())
+}
+
+/// ガードが持つ「張った serve」（#2793）
+struct HeldServe {
+    /// 話しかける相手。稼働中の自己検査（#1049）が相手を張り替えたら同じ共有の handle に反映されるので、
+    /// 外すときも張った相手（いまの相手）へ話す
+    handle: Arc<Mutex<crate::tailscale::ServeHandle>>,
+    /// 自分の到達先（`proxy_target_for`）。serve がこれを向いているときだけ外す
+    target: String,
+}
+
+/// daemon が自分で書いた起動の痕跡を、`run_daemon` のどの出口でも回収するガード（#2781）。
+///
+/// `run_daemon` は待ち受けを開いた**後**にも断る出口を持つ（Tailscale の検証・serve の設定・デバイス
+/// レジストリ・PID / トークンの書き出し・スレッドの起動）。出口ごとに後片付けを書く形では出口を増やすたびに
+/// 抜けが出る（#2781 の前は Tailscale の不足で断るたびに port ファイルが残り、次の start が毎回「stale な
+/// 待ち受け」を言い、そのポートを別のプロセスが取っていれば起動ごと断っていた）。そこで待ち受けを開いた直後に
+/// このガードを置き、Drop で回収する（Err の早期 return でも panic の巻き戻しでも走る）。
+///
+/// 消すのは**自分が書いたままの**ファイルだけ（後から別の daemon が書き直したものは消さない）:
+/// - 書いたファイル（port / PID / トークン / URL）は [`OwnedDaemonFiles::write_secret`] を通して書き、
+///   中身がそのときのままなら消す。port は待ち受けを持っている間は同じポートを他のプロセスが開けないので、
+///   中身の一致で自分のものと言える（ガードを待ち受けより後に宣言する = 先に drop する）
+/// - 中身が動く記録（serve の自己検査 `tako-remote.serve`・接続元検証 `tako-remote.peer`）は、
+///   PID ファイルが自分のままだったときだけ消す（書くのは PID ファイルを書いた daemon だけ）
+///
+/// UDS の socket（`TAKO_REMOTE_ENDPOINT=unix`）は待ち受け（tiny_http の `Server`）の Drop が消すので
+/// ここでは持たない。起こしている途中の印（`tako-remote.starting`。#2608）は書き手が親の `spawn_daemon`
+/// なので触らない。外す条件は持たせない: 正常な終了も `cleanup_state_files()` の後にここを通るが、
+/// 消す相手が残っていないので何もしない（#840 の `EndpointFileGuard` と同じ考え = 出口を増やしても漏れない）。
+/// A/B（`TAKO_2781_LEGACY=1`）は何も消さない = 修正前
+///
+/// **張った serve も持つ**（#2793）: serve を張った後の出口（管理トークンの生成・デバイスレジストリの破損・
+/// PID / トークンの書き出し・スレッドの起動）で断ると、serve の設定（HTTPS:443 → `http://127.0.0.1:<ポート>`）が
+/// 誰も待ち受けていないループバックのポートを向いたまま残り、そのポートを別のローカルのプロセスが取れば tailnet の
+/// HTTPS がそこへ届いた（`.agent/threat-model-remote.md` の緩和は「毎回エフェメラルなポート」に頼っている）。
+/// `establish_tailscale_serve` が serve を読んだ後・張る**前に** [`OwnedDaemonFiles::hold_serve`] で持たせ、
+/// Drop で [`OwnedDaemonFiles::release_serve`] を通す。外すのは serve が**自分の到達先を向いているとき**だけ
+/// （`serve_stop_if_ours_on`。別の daemon が張り直したもの・利用者の設定は外さない）。Drop の中でも待ち受けを
+/// 持ったまま外す（外すまで到達先のポートを他のプロセスが取れない）。明示で外す出口（URL の書き出しの失敗・
+/// 自己疎通の 502・正常な終了）も同じ `release_serve` を通し、外した後のガードは何もしない。
+/// `TAKO_REMOTE_TEST_MODE=1` は serve を張らないので持たせない。A/B（`TAKO_2793_LEGACY=1`）は Drop で外さない = 修正前
+struct OwnedDaemonFiles {
+    legacy: bool,
+    /// 書いたファイルと、書いた中身
+    written: Vec<(std::path::PathBuf, String)>,
+    /// PID ファイルの置き場（自分のままかで `pid_scoped` を消すかを決める）
+    pid_file: std::path::PathBuf,
+    /// PID ファイルが自分のままなら消す記録
+    pid_scoped: Vec<std::path::PathBuf>,
+    /// 張った serve（#2793）。張る前に持たせ、外したら空にする
+    serve: Option<HeldServe>,
+    /// A/B（#2793）: Drop で serve を外さない
+    serve_legacy: bool,
+}
+
+impl OwnedDaemonFiles {
+    /// 待ち受けを開いた直後に置く（`run_daemon` の 1 か所）
+    fn bound() -> Self {
+        let mut owned = Self::new(
+            std::env::var_os(OWNED_FILES_LEGACY_ENV).is_some(),
+            pid_path(),
+            vec![serve_health_path(), peer_guard_path()],
+        );
+        owned.serve_legacy = std::env::var_os(OWNED_SERVE_LEGACY_ENV).is_some();
+        owned
+    }
+
+    fn new(
+        legacy: bool,
+        pid_file: std::path::PathBuf,
+        pid_scoped: Vec<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            legacy,
+            written: Vec::new(),
+            pid_file,
+            pid_scoped,
+            serve: None,
+            serve_legacy: false,
+        }
+    }
+
+    /// 起動の痕跡を書いて覚える（書き方は `write_secret_file` と同じ）。書けなかったものは覚えない
+    fn write_secret(&mut self, path: &std::path::Path, content: &str) -> io::Result<()> {
+        write_secret_file(path, content)?;
+        self.written.push((path.to_path_buf(), content.to_string()));
+        Ok(())
+    }
+
+    /// serve を張る**前に**持たせる（#2793。`establish_tailscale_serve` の 1 か所）。張る途中で断っても
+    /// （`serve --bg` の打ち切りで tailscaled 側だけ設定が入った場合も）自分の到達先を向いていれば外せる
+    fn hold_serve(&mut self, handle: Arc<Mutex<crate::tailscale::ServeHandle>>, target: String) {
+        self.serve = Some(HeldServe { handle, target });
+    }
+
+    /// 持っている serve を外す（#2793。持っていなければ tailscale を呼ばない）。外すのは serve が自分の到達先を
+    /// 向いているときだけで、外した・外せなかったを audit.log へ残す（`cause` = 外した出口）。
+    /// stdout / stderr へは書かない（`spawn_daemon` が pipe を捨てた後は EPIPE で panic する。Drop の中の
+    /// panic は巻き戻しの最中なら abort になる）
+    fn release_serve(&mut self, cause: &str) {
+        let Some(held) = self.serve.take() else {
+            return;
+        };
+        // #1049: 後始末も**張った相手へ**話す。既定探索のまま解除すると、
+        // 相手が入れ替わっていたときに本物の設定が消し残る
+        let handle = lock_handle(&held.handle).clone();
+        match crate::tailscale::serve_stop_if_ours_on(
+            &handle.cli,
+            handle.socket_arg(),
+            Some(&held.target),
+        ) {
+            Ok(true) => audit_serve(
+                "serve_off",
+                serde_json::json!({
+                    "target": held.target,
+                    "handle": handle.describe(),
+                    "cause": cause,
+                }),
+            ),
+            Ok(false) => {}
+            Err(e) => audit_serve(
+                "serve_off_failed",
+                serde_json::json!({
+                    "target": held.target,
+                    "handle": handle.describe(),
+                    "error": e,
+                    "cause": cause,
+                }),
+            ),
+        }
+    }
+}
+
+impl Drop for OwnedDaemonFiles {
+    fn drop(&mut self) {
+        // #2793: 張った serve を先に外す（ファイルの A/B `TAKO_2781_LEGACY` とは別に見る）
+        if !self.serve_legacy {
+            let cause = if std::thread::panicking() {
+                "daemon_panicked"
+            } else {
+                "daemon_refused"
+            };
+            self.release_serve(cause);
+        }
+        if self.legacy {
+            return;
+        }
+        let still_ours = |path: &std::path::Path, content: &str| {
+            std::fs::read_to_string(path).is_ok_and(|now| now == content)
+        };
+        // PID ファイルを消す前に見る
+        let pid_ours = self
+            .written
+            .iter()
+            .any(|(path, content)| *path == self.pid_file && still_ours(path, content));
+        for (path, content) in &self.written {
+            if still_ours(path, content) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        if pid_ours {
+            for path in &self.pid_scoped {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
 /// 独立デーモンとして HTTP サーバーを起動し、SIGTERM まで待機する。
 /// `tako remote serve` から呼ばれる内部用関数。
 ///
@@ -2274,6 +2924,18 @@ pub fn run_daemon() -> io::Result<()> {
     ensure_state_dir()?;
     // #2582: 起動の最初（CLI の main）に外した env を名前だけ残す（待ち受けの前 = 起動に失敗しても残る）
     audit_startup_env();
+    // #3060: fd の soft 上限を GUI と同じ規則で引き上げる（CLI の `tako remote start` から起きた daemon は
+    // 打ったシェルの値 = Finder 起動のペインなら 256 を受け継ぎ、百数十本の同時接続で accept が EMFILE になる）。
+    // 起こす子（tmux・tailscale ほか）へ戻す値も GUI と同じ（`fd_limit::raise_at_startup` の 1 実装）
+    audit_fd_limit();
+    // #2771: 器への到達の門。daemon は tako-app と別プロセスなのでペインの画面を器から読む（操作は
+    // app の IPC へ渡す）= 要るのは採取だけ。**待ち受けを開く前に**置く: 断った後に socket / port ファイルが
+    // 残ると、次の start が「stale な待ち受け」を毎回言い、そのポートを別のプロセスが取っていれば起動ごと断る。
+    // A/B（`TAKO_2771_LEGACY=1`）は修正前の位置（port ファイルの後）で修正前の判定（送出を求める）
+    let gate_legacy = crate::remote_backend_gate::legacy();
+    if !gate_legacy {
+        crate::remote_backend_gate::check_current().map_err(gate_refused)?;
+    }
     // #2365 の続き: 起動の前の断りは `ServeRefusal` で返す（`serve_refused`。親が表示言語で文にする）
     let spec = endpoint_spec().map_err(serve_refused)?;
     if let local_endpoint::EndpointSpec::Unix(ref sock) = spec {
@@ -2300,16 +2962,30 @@ pub fn run_daemon() -> io::Result<()> {
         }
     }
     let (server, endpoint) = local_endpoint::bind(&spec)?;
-    // #1403: 受信は複数ワーカーで行うので共有できる形にする（`tiny_http::Server` は `Sync`）
+    // #3060: 待ち受けは監督に預ける（待ち受けのソケットの持ち手を引き当て、accept の誤りで止まった
+    // tiny_http の受け入れのスレッドを同じソケットで張り直す。失敗しない = ここに断りの出口を作らない）
+    let server = crate::remote_accept::AcceptSupervisor::new(
+        server,
+        &endpoint,
+        crate::remote_accept::AcceptConfig::current(),
+    )
+    .with_audit(audit_serve);
+    // #1403: 受信は複数ワーカーで行うので共有できる形にする
     let server = Arc::new(server);
+    // #2781: ここから先のどの出口でも、自分が書いた起動の痕跡（port / PID / トークン / URL）を回収する。
+    // 待ち受けより後に宣言する（drop は宣言の逆順 = 待ち受けを持ったまま port の中身を突き合わせる）。
+    // 待ち受け（`bind`）とこの行の間に断りの出口を置かない（番犬 `issue2781_daemon_owned_files_watchdog`）
+    let mut owned = OwnedDaemonFiles::bound();
     // 到達先を state ファイルへ残す（CLI / status がここから再構成する）。
     // ループバック TCP はポートが毎回変わるので、これが唯一の手がかりになる
     if let Some(port) = endpoint.port() {
-        write_secret_file(&port_path(), &port.to_string()).map_err(|e| {
-            serve_refused(ServeRefusal::PortFileUnwritable {
-                error: e.to_string(),
-            })
-        })?;
+        owned
+            .write_secret(&port_path(), &port.to_string())
+            .map_err(|e| {
+                serve_refused(ServeRefusal::PortFileUnwritable {
+                    error: e.to_string(),
+                })
+            })?;
     } else {
         // UDS で起動したときに前回の TCP のポートファイルが残っていると誤解決する
         let _ = std::fs::remove_file(port_path());
@@ -2318,12 +2994,8 @@ pub fn run_daemon() -> io::Result<()> {
     // tmux バックエンドソケット名を解決
     let tmux_socket = tako_core::tmux_backend::socket_name();
 
-    // アウトオブプロセス到達手段の有無を確認する。remote デーモンは tako-app とは
-    // 別プロセスなので、ペインを読む・操作するには backend 側の到達手段が要る
-    if !tako_core::backend::capabilities().detached_access {
-        return Err(serve_refused(ServeRefusal::NoDetachedAccess {
-            backend: tako_core::backend::capabilities().label.to_string(),
-        }));
+    if gate_legacy {
+        crate::remote_backend_gate::check_current().map_err(gate_refused)?;
     }
 
     // Tailscale setup 検証 + serve 設定（不足があればここで起動拒否）。
@@ -2331,25 +3003,27 @@ pub fn run_daemon() -> io::Result<()> {
     // ts CLI パスと fake base URL だけを用意する（本番 tailnet の serve 設定を壊さず、
     // UDS 直叩き + fake identity 注入で認証層を実測するため。#283 の実測方針）
     let test_mode = std::env::var("TAKO_REMOTE_TEST_MODE").is_ok_and(|v| v == "1");
+    // 自己検査・後始末はこの handle を通す（#1049: 話しかける相手を固定する）。
+    // #2793: serve を張る経路はガードに張った serve を持たせる（ここから先のどの出口でも外す）。
+    // test_mode は serve を張らないので持たせない
     let (serve_handle, base_url) = if test_mode {
         let cli = crate::tailscale::find_tailscale().unwrap_or_else(|| "tailscale".to_string());
         (
-            crate::tailscale::ServeHandle {
+            Arc::new(Mutex::new(crate::tailscale::ServeHandle {
                 cli,
                 socket: None,
                 variant_key: "auto",
                 node: None,
-            },
+            })),
             "http://tako-remote.test".to_string(),
         )
     } else {
-        establish_tailscale_serve(&endpoint)?
+        establish_tailscale_serve(&endpoint, &mut owned)?
     };
-    let ts_cli = serve_handle.cli.clone();
-    // 自己検査・後始末はこの handle を通す（#1049: 話しかける相手を固定する）
-    let serve_handle = Arc::new(Mutex::new(serve_handle));
+    let ts_cli = lock_handle(&serve_handle).cli.clone();
 
     // ローカル管理トークン生成（/api/admin/* 専用。リモート端末には渡らない。#283）
+    inject_after_serve("token")?;
     let token = crate::generate_token()?;
 
     // デバイスレジストリを開く（devices.json 破損時は黙って全失効させず起動を拒否する）
@@ -2369,69 +3043,28 @@ pub fn run_daemon() -> io::Result<()> {
             .unwrap_or(0),
         crate::remote_generation::self_stamp_line(&exe),
     );
-    write_secret_file(&pid_path(), &pid_info).map_err(|e| {
+    owned.write_secret(&pid_path(), &pid_info).map_err(|e| {
         serve_refused(ServeRefusal::PidFileUnwritable {
             error: e.to_string(),
         })
     })?;
-    write_secret_file(&token_path(), &token).map_err(|e| {
+    owned.write_secret(&token_path(), &token).map_err(|e| {
         serve_refused(ServeRefusal::TokenFileUnwritable {
             error: e.to_string(),
         })
     })?;
 
     let shutdown = Arc::new(AtomicBool::new(false));
-    let shutdown_for_signal = shutdown.clone();
 
-    // SIGTERM / SIGINT ハンドラ
-    #[cfg(unix)]
-    {
-        use std::sync::atomic::Ordering::Relaxed;
-        // #590: **シグナルマスクを空に戻す**。以後に spawn するスレッドは作成元の
-        // マスクを継承するので、ハンドラ設置より前・スレッド生成より前のここで戻す
-        reset_signal_mask();
-        let _ = unsafe {
-            libc::signal(
-                libc::SIGTERM,
-                signal_handler as *const () as libc::sighandler_t,
-            )
-        };
-        let _ = unsafe {
-            libc::signal(
-                libc::SIGINT,
-                signal_handler as *const () as libc::sighandler_t,
-            )
-        };
-        static SHUTDOWN_FLAG: AtomicBool = AtomicBool::new(false);
-        extern "C" fn signal_handler(_: libc::c_int) {
-            SHUTDOWN_FLAG.store(true, Relaxed);
-        }
-
-        // シグナル待ちスレッド
-        let shutdown_clone = shutdown_for_signal;
-        std::thread::Builder::new()
-            .name("signal-watcher".into())
-            .spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                if SHUTDOWN_FLAG.load(Relaxed) {
-                    shutdown_clone.store(true, Ordering::Relaxed);
-                    break;
-                }
-            })?;
-    }
+    // SIGTERM / SIGINT ハンドラ（シグナルマスクを空に戻してから据える = #590。
+    // unix 以外は何もしない。OS 差は境界 B5 の制御側 = #2860）
+    crate::platform::process::watch_shutdown_signals(&shutdown)?;
 
     // 公開 URL を state ファイルに残す（`tako remote status` が接続リンクを再構成するため）
-    if let Err(e) = write_secret_file(&url_path(), &base_url) {
+    if let Err(e) = owned.write_secret(&url_path(), &base_url) {
         // 起動情報の整合が取れないため中止する。設定した serve と state を片付ける
-        // （test_mode では serve を張っていないので触らない = 本番設定を壊さない）
-        if !test_mode {
-            let handle = serve_handle.lock().unwrap().clone();
-            let _ = crate::tailscale::serve_stop_if_ours_on(
-                &handle.cli,
-                handle.socket_arg(),
-                Some(&proxy_target_for(&endpoint)),
-            );
-        }
+        // （test_mode ではガードが serve を持っていないので触らない = 本番設定を壊さない）
+        owned.release_serve("url_write_failed");
         cleanup_state_files();
         return Err(serve_refused(ServeRefusal::UrlFileUnwritable {
             error: e.to_string(),
@@ -2489,6 +3122,8 @@ pub fn run_daemon() -> io::Result<()> {
             .ok();
     }
 
+    // `/ws` 以外の応答の送信の期限（#3056。A/B と注入は起動時に 1 回だけ読む）
+    let send_cfg = crate::remote_http_send::SendConfig::current();
     // リクエスト 1 件の処理（自己疎通チェック中と本ループで同じ経路を通す）
     let dispatch_one = |request: tiny_http::Request| {
         let path = request.url().split('?').next().unwrap_or("");
@@ -2502,7 +3137,24 @@ pub fn run_daemon() -> io::Result<()> {
                 &pane_mapping,
             );
         } else {
-            handle_request_v2(request, &ctx, &app_conn, &pane_mapping, &broadcasters);
+            // 読まない相手への書き込みで HTTP ワーカーが止まり続けないよう、受け入れた接続へ送信の期限を
+            // 当ててから捌く（#3056）。見切った接続は畳み、audit.log へ経路だけ残す（クエリ = ファイルの
+            // パスは載せない）
+            let route = path.to_string();
+            let stalled =
+                crate::remote_http_send::serve(request, &ctx.endpoint, &send_cfg, |request| {
+                    handle_request_v2(request, &ctx, &app_conn, &pane_mapping, &broadcasters)
+                });
+            if let Some(stalled) = stalled {
+                audit_serve(
+                    "http_send_stall",
+                    json!({
+                        "route": route,
+                        "close": stalled.close.code(),
+                        "stall_ms": u64::try_from(send_cfg.stall.as_millis()).unwrap_or(u64::MAX),
+                    }),
+                );
+            }
         }
     };
 
@@ -2514,11 +3166,12 @@ pub fn run_daemon() -> io::Result<()> {
         None
     } else {
         let (tx, rx) = std::sync::mpsc::channel();
-        let probe_url = base_url.clone();
+        let probe_target = SelfCheckTarget::for_daemon(&base_url, &endpoint, &ctx.expected_host);
+        inject_after_serve("self-check")?;
         std::thread::Builder::new()
             .name("remote-self-check".into())
             .spawn(move || {
-                let _ = tx.send(probe_serve(&probe_url, SELF_CHECK_TIMEOUT));
+                let _ = tx.send(probe_serve(&probe_target, SELF_CHECK_TIMEOUT));
             })?;
         let deadline = std::time::Instant::now() + SELF_CHECK_TIMEOUT + SELF_CHECK_GRACE;
         let outcome = loop {
@@ -2532,7 +3185,10 @@ pub fn run_daemon() -> io::Result<()> {
             if std::time::Instant::now() >= deadline {
                 break ServeReachability::Unknown("自己疎通チェックがタイムアウトした".into());
             }
-            if let Ok(Some(request)) = server.recv_timeout(std::time::Duration::from_millis(50)) {
+            // 本ループと同じ監督から受ける（ここで受けた accept の誤りも張り直す。#3060）
+            if let crate::remote_accept::Next::Request(request) =
+                server.next(std::time::Duration::from_millis(50))
+            {
                 dispatch_one(request);
             }
         };
@@ -2543,14 +3199,15 @@ pub fn run_daemon() -> io::Result<()> {
         // 起動を続けても全リクエストが 502 になるだけなので、理由と次の一手を出して止める
         let target = proxy_target_for(&endpoint);
         let advice = unreachable_refusal(&endpoint, &target);
-        let handle = serve_handle.lock().unwrap().clone();
-        let _ = crate::tailscale::serve_stop_if_ours_on(
-            &handle.cli,
-            handle.socket_arg(),
-            Some(&target),
-        );
+        owned.release_serve("backend_unreachable");
         cleanup_state_files();
         return Err(serve_refused(advice));
+    }
+    // 接続元検証で断られた（#2786）: serve は届いているので**止めない**。中継元を認めるかは環境の側で
+    // 直すもの（所有者ゲート #1438・名前のゲート）で、止めると status から理由を読めなくなる。
+    // 理由は status（`peer_verification.self_check_rejected`）と下の起動情報の `self_check` で言う
+    if let Some(ServeReachability::PeerRejected(reject)) = self_check {
+        ctx.record_self_check_peer_reject(reject);
     }
 
     // serve 設定の自己検査（#1049）: 起動後に消えても気づけるようにする。
@@ -2606,6 +3263,9 @@ pub fn run_daemon() -> io::Result<()> {
                 "note": unknown_self_check_note(reason),
             });
         }
+        Some(ServeReachability::PeerRejected(reject)) => {
+            info["self_check"] = crate::remote_self_check::start_field(*reject);
+        }
         Some(ServeReachability::BackendUnreachable) | None => {}
     }
     println!("{info}");
@@ -2615,7 +3275,7 @@ pub fn run_daemon() -> io::Result<()> {
     // health / 一覧 / WS のアップグレードを塞がないようにするのが目的。
     // 全ワーカーの合流までここで待つので、下の後始末はリクエストを捌く側が
     // 畳まれてから走る
-    serve_http_requests(
+    let exit = serve_http_requests(
         &server,
         &shutdown,
         http_worker_count(),
@@ -2629,39 +3289,17 @@ pub fn run_daemon() -> io::Result<()> {
             );
         },
     );
+    // #3060: 降りた理由を残す。待ち受けを諦めたときは理由の記録（`tako-remote.exit`）も書き、
+    // GUI の 2 秒の確認が「起動していた」の記録と合わせて起こし直す（`remote_autostart::recover_decision`）。
+    // 修正前の形（A/B の旧アーム）は理由を残さなかったので書かない。fd 表が満杯で諦めたときも書けるよう、
+    // 監督の予備の fd を手放して書く
+    server.with_spare_fd(|| record_serve_exit(&exit));
 
-    // クリーンアップ: 自分が公開に使った serve 設定のみ解除する
-    // （test_mode では serve を張っていないので触らない = 本番設定を壊さない）
-    if !test_mode {
-        // #1049: 後始末も**張った相手へ**話す。既定探索のまま解除すると、
-        // 相手が入れ替わっていたときに本物の設定が消し残る
-        let handle = lock_handle(&serve_handle).clone();
-        match crate::tailscale::serve_stop_if_ours_on(
-            &handle.cli,
-            handle.socket_arg(),
-            Some(&proxy_target_for(&endpoint)),
-        ) {
-            Ok(true) => audit_serve(
-                "serve_off",
-                serde_json::json!({
-                    "target": proxy_target_for(&endpoint),
-                    "handle": handle.describe(),
-                    "cause": "daemon_exit",
-                }),
-            ),
-            Ok(false) => {}
-            // ここも stdout / stderr へ書かない（上と同じ理由で panic し、
-            // 直後の `cleanup_state_files` が飛んで state ファイルが残る）
-            Err(e) => audit_serve(
-                "serve_off_failed",
-                serde_json::json!({
-                    "target": proxy_target_for(&endpoint),
-                    "handle": handle.describe(),
-                    "error": e,
-                }),
-            ),
-        }
-    }
+    // クリーンアップ: 自分が公開に使った serve 設定のみ解除する（張った相手へ話す = #1049）
+    // （test_mode ではガードが serve を持っていないので触らない = 本番設定を壊さない）。
+    // 記録は audit.log だけ（stdout / stderr へ書くと上と同じ理由で panic し、
+    // 直後の `cleanup_state_files` が飛んで state ファイルが残る）
+    owned.release_serve("daemon_exit");
     cleanup_state_files();
 
     Ok(())
@@ -2803,54 +3441,6 @@ fn scrollback_legacy(pane_id: &str, lines: u32) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// シグナルマスクを空に戻す（#590）。
-///
-/// シグナルマスクは fork + exec をまたいで継承される。GUI（tako-app = GPUI / AppKit）
-/// から起動した daemon は SIGTERM / SIGHUP がブロックされたまま生まれ、実測では
-/// ハンドラを設置しても発火せず（SIGHUP の既定動作すら起きず）、`tako remote stop` と
-/// GUI の kill switch（全遮断）が無言で失敗していた。daemon 側とプロセス起動側の
-/// 両方で戻すことで、どの経路から起動しても停止できることを保証する
-#[cfg(unix)]
-fn reset_signal_mask() {
-    unsafe {
-        let mut empty: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut empty);
-        libc::pthread_sigmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
-    }
-}
-
-/// デーモン子プロセスの起動条件を整える（#590）。
-///
-/// - `setsid`: プロセスグループから切り離し、親（tmux セッション等）の終了に
-///   巻き添えで死なないようにする
-/// - シグナルマスクを空に戻す: 親（GUI = GPUI / AppKit）がブロックしている
-///   シグナルは exec をまたいで継承される。戻さないと生まれた daemon が SIGTERM を
-///   受け取れず、`tako remote stop` と GUI の kill switch が無言で失敗する
-/// - GUI の fd を受け継がない（#1768）: GUI が CLOEXEC 無しで開いた fd（Metal の
-///   シェーダキャッシュ等）へ CLOEXEC を立て、長生きする daemon に握らせない。
-///   子の中で掃くので、掃いてから fork までに別スレッドが開いた fd の隙間も無い
-///
-/// （`pre_exec` は fork 後・exec 前の子プロセスで走るので、ここで呼ぶ
-/// `setsid` / `pthread_sigmask` / `seal_inherited_fds` はどれも async-signal-safe）
-fn configure_daemon_child(cmd: &mut Command) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                reset_signal_mask();
-                tako_core::platform::fd_inherit::seal_inherited_fds();
-                Ok(())
-            });
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = cmd;
-    }
-}
-
 /// デーモンの状態を PID ファイルから確認する。
 /// 返り値: running=true ならポート/トークンも含む。
 /// PID ファイルは 3 行形式（PID / 実行ファイル / 起動時刻。P0-4）のため
@@ -2990,12 +3580,26 @@ pub fn daemon_status() -> Value {
         status["serve_generation"] = field;
         warnings.extend(warning);
     }
+    // 接続元プロセス検証の状態（#841）。daemon が起動時と拒否のたびに書く。
+    // ファイルが無い = #841 以前の daemon が動いている（状態を名乗れない）
+    let peer_guard = read_peer_guard();
+    // 起動時の自己疎通が接続元検証で断られた（#2786）: running だけを名乗らせない（#1049 と同じ考え）。
+    // スマホからの要求も全部 403 になるので、理由と次の一手を warnings にも載せる（文は日本語。
+    // CLI は `remote_self_check::detail_of_status_in` で表示言語に組む）
+    if let Some(reject) = peer_guard
+        .as_ref()
+        .and_then(|g| g.self_check_rejected.as_deref())
+        .and_then(local_endpoint::PeerReject::from_code)
+    {
+        warnings.push(crate::remote_self_check::warning_in(
+            reject,
+            tako_core::i18n::Lang::Ja,
+        ));
+    }
     if !warnings.is_empty() {
         status["warnings"] = json!(warnings);
     }
-    // 接続元プロセス検証の状態（#841）。daemon が起動時と拒否のたびに書く。
-    // ファイルが無い = #841 以前の daemon が動いている（状態を名乗れない）
-    status["peer_verification"] = match read_peer_guard() {
+    status["peer_verification"] = match peer_guard {
         Some(guard) => serde_json::to_value(&guard).unwrap_or_else(|_| json!({ "known": false })),
         None => json!({ "known": false }),
     };
@@ -3083,7 +3687,26 @@ fn with_autostart_fields(mut status: Value) -> Value {
             status[k.clone()] = v.clone();
         }
     }
+    // #3060: daemon が自分で降りた直近の理由（待ち受けを諦めた。起こし直したかは `last_autostart`）
+    if let Some(exit) = read_daemon_exit() {
+        status["last_exit"] = serde_json::to_value(&exit).unwrap_or(Value::Null);
+    }
     status
+}
+
+/// GUI の 2 秒の確認が daemon を起こし直すかを決める材料（#3060。daemon が居ないときだけ読む）
+#[derive(Debug, Clone)]
+pub struct RecoverFacts {
+    pub desired: bool,
+    pub exit: Option<crate::remote_autostart::DaemonExit>,
+}
+
+/// [`RecoverFacts`] を集める（ファイルを 2 つ読むだけ。tailscale は起こさない = 2 秒ごとに引いてよい）
+pub fn recover_facts() -> RecoverFacts {
+    RecoverFacts {
+        desired: read_desired().is_some(),
+        exit: read_daemon_exit(),
+    }
 }
 
 /// 2 つのバイト列を定数時間で比較する（長さと内容の両方を一定時間で判定）。
@@ -3874,6 +4497,8 @@ fn pidless_listener_outlived(
 ///    .app と食い違って実機検証が旧コードを踏む事故が起きた
 /// ③ .app が無い環境（cargo install 等）は CLI 自身（current_exe）
 /// ④ それ以外（ファイル名が tako でない呼び出し元）は resolve_tako_binary に委ねる
+///
+/// CLI の実行ファイル名は `dispatch::tako_cli_file_name()`（Windows は `tako.exe`。#2772）
 fn serve_binary() -> String {
     let isolated = std::env::var("TAKO_REMOTE_TEST_MODE").is_ok_and(|v| v == "1")
         || matches!(
@@ -3881,25 +4506,40 @@ fn serve_binary() -> String {
             Some("1" | "true" | "on")
         );
     let stable_exists = std::path::Path::new(crate::dispatch::STABLE_APP_BINARY).is_file();
-    serve_binary_impl(isolated, std::env::current_exe().ok(), stable_exists)
-        .unwrap_or_else(crate::dispatch::resolve_tako_binary)
+    serve_binary_impl(
+        isolated,
+        std::env::current_exe().ok().as_deref(),
+        stable_exists,
+        &crate::dispatch::tako_cli_file_name(),
+        &|p| p.is_file(),
+    )
+    .unwrap_or_else(crate::dispatch::resolve_tako_binary)
 }
 
-/// serve_binary の判定本体（テスト可能な純関数寄りの形。None = resolve_tako_binary へ委譲）
+/// serve_binary の判定本体（純関数。None = resolve_tako_binary へ委譲）。
+///
+/// CLI の実行ファイル名を `cfg` ではなく `file_name` の引数で表すのが要点（`resolve_tako_binary_with`
+/// と同じ形。**macOS 上から Windows の形も検査できる**）。#2772 前は `"tako"` 決め打ちで、Windows の
+/// CLI は `tako.exe` なので ① の隔離の腕（自分自身・同じ世代の兄弟）と ③ が一度も当たらず、
+/// `resolve_tako_binary` の PATH の段が勝つ = 隔離の検証でもインストール済みの別の世代が daemon になりえた
 fn serve_binary_impl(
     isolated: bool,
-    current_exe: Option<std::path::PathBuf>,
+    current_exe: Option<&std::path::Path>,
     stable_exists: bool,
+    file_name: &str,
+    is_file: &dyn Fn(&std::path::Path) -> bool,
 ) -> Option<String> {
+    let is_cli =
+        |exe: &std::path::Path| exe.file_name().and_then(|n| n.to_str()) == Some(file_name);
     if isolated {
-        if let Some(ref exe) = current_exe {
-            if exe.file_name().and_then(|n| n.to_str()) == Some("tako") {
+        if let Some(exe) = current_exe {
+            if is_cli(exe) {
                 return Some(exe.display().to_string());
             }
             // GUI（tako-app）等からの起動: 同ディレクトリの CLI（同世代）を使う
             if let Some(dir) = exe.parent() {
-                let sibling = dir.join("tako");
-                if sibling.is_file() {
+                let sibling = dir.join(file_name);
+                if is_file(&sibling) {
                     return Some(sibling.display().to_string());
                 }
             }
@@ -3908,8 +4548,8 @@ fn serve_binary_impl(
     if stable_exists {
         return Some(crate::dispatch::STABLE_APP_BINARY.to_string());
     }
-    if let Some(ref exe) = current_exe {
-        if exe.file_name().and_then(|n| n.to_str()) == Some("tako") {
+    if let Some(exe) = current_exe {
+        if is_cli(exe) {
             return Some(exe.display().to_string());
         }
     }
@@ -3997,7 +4637,7 @@ pub fn spawn_daemon() -> Result<Value, crate::RemoteRefusal> {
 
     let mut cmd = Command::new(&tako_bin);
     // #586: GUI（リモートパネルの起動ボタン）から立てるので、console サブシステムの
-    // tako CLI がコンソールウィンドウを出さないようにする。`configure_daemon_child` は
+    // tako CLI がコンソールウィンドウを出さないようにする。`platform::process::configure_daemon_child` は
     // Windows では何もしない（unix の setsid 相当が無い）ので、ここで塞ぐ必要がある
     tako_core::platform::process::no_console_window(&mut cmd);
     cmd.args(SERVE_ARGS)
@@ -4007,7 +4647,7 @@ pub fn spawn_daemon() -> Result<Value, crate::RemoteRefusal> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    configure_daemon_child(&mut cmd);
+    crate::platform::process::configure_daemon_child(&mut cmd);
 
     let mut child = cmd
         .spawn()
@@ -4147,7 +4787,7 @@ fn stop_stale_generation(status: &Value) -> Result<u32, crate::RemoteRefusal> {
 
 /// 起動した daemon 子プロセスを刈り取る専用スレッドを立てる（#619）。
 ///
-/// `configure_daemon_child` の `setsid()` は**セッションを切り離すだけで親子関係は
+/// `platform::process::configure_daemon_child` の `setsid()` は**セッションを切り離すだけで親子関係は
 /// 変えない**。親（GUI = tako-app）は長命なので、`Child` を捨てて誰も `wait(2)` しないと
 /// daemon 終了時に defunct（ゾンビ）がプロセステーブルへ残り続け、起動 / 停止のたびに溜まる。
 ///
@@ -4918,11 +5558,7 @@ fn respond(request: tiny_http::Request, status: u16, body: Option<String>) {
 /// 断りを `{"error": …}` の本文で返す（#2365 の続き）。文は daemon の表示言語（起動時に設定から
 /// 決まる = #1077）。handler 群は日本語の固定文を直に書かず、ここへ [`crate::RemoteRefusal`] を渡す
 fn refuse(request: tiny_http::Request, status: u16, refusal: crate::RemoteRefusal) {
-    respond(
-        request,
-        status,
-        Some(json!({ "error": refusal.to_string() }).to_string()),
-    );
+    respond(request, status, Some(refusal.http_body().to_string()));
 }
 
 /// M-4: 機密データを含む応答。Cache-Control: no-store, private を付与する
@@ -4948,14 +5584,14 @@ fn respond_inner(request: tiny_http::Request, status: u16, body: Option<String>,
                         .expect("固定ヘッダ"),
                 );
             }
-            request.respond(resp)
+            crate::remote_http_send::respond(request, resp)
         }
         None => {
             let mut resp = tiny_http::Response::empty(status);
             for h in cors {
                 resp = resp.with_header(h);
             }
-            request.respond(resp)
+            crate::remote_http_send::respond(request, resp)
         }
     };
     if let Err(e) = result {
@@ -4998,10 +5634,10 @@ fn serve_embedded(request: tiny_http::Request, asset_path: &str) {
             let ct = tiny_http::Header::from_bytes(&b"Content-Type"[..], content_type_for(ct_path))
                 .expect("固定ヘッダ");
             let resp = tiny_http::Response::from_data(content.data.to_vec()).with_header(ct);
-            let _ = request.respond(resp);
+            let _ = crate::remote_http_send::respond(request, resp);
         }
         None => {
-            let _ = request.respond(tiny_http::Response::empty(404));
+            let _ = crate::remote_http_send::respond(request, tiny_http::Response::empty(404));
         }
     }
 }
@@ -5047,10 +5683,11 @@ fn read_json_body(request: &mut tiny_http::Request) -> Result<Value, String> {
 // このチャンネルは読み取り専用で、**ペインのサイズ・表示状態には一切影響を与えない**
 // （PC 非破壊の絶対原則。旧実装の cols/rows 自動リサイズは廃止）。
 // 操作系（input / close / resize）は既存 REST を使う設計（プッシュ専用の一方向）。
-// tiny_http の upgrade が返すソケットは read タイムアウトを設定できないため、
-// 接続後にクライアントからの受信を待つ設計にはできない（受信待ちでスレッドが
-// 永久ブロックする）。認証をハンドシェイクの HTTP ヘッダで完結させることで
-// 接続後の read を不要にしている。
+// tiny_http の upgrade が返すソケットは中身の見えない箱で、そのままでは read タイムアウトを
+// 設定できないため、接続後にクライアントからの受信を**待つ**設計にはしない。認証は
+// ハンドシェイクの HTTP ヘッダで完結させている。受信は Close / Ping を拾うためだけに、
+// 送り出しの合間に短い待ちで読む（#3047。ソケットを接続の 4 つ組から引き当てられたときだけ =
+// unix のループバック TCP。書き込みの期限・購読キューの上限とあわせて `remote_ws_feed` 参照）。
 
 /// WS サブプロトコル名。ブラウザの WebSocket API は任意ヘッダを付けられないため、
 /// クライアントは `new WebSocket(url, ["tako-remote", "token.<TOKEN>"])` の
@@ -5524,6 +6161,65 @@ fn input_reply(reply: &Value) -> (u16, Value) {
     }
 }
 
+/// A/B: #2765 前へ戻す（スマホの `{keys}` をキー名の文字のまま `Send` の本文で打つ・断りで接続を捨てる）
+pub const KEYS_LEGACY_ENV: &str = "TAKO_2765_LEGACY";
+
+/// スマホの `{keys}` を #2765 前の形で送るか。要求のたびに読む（daemon を立て直さずに切り替えられる）
+fn keys_legacy() -> bool {
+    env_on(KEYS_LEGACY_ENV)
+}
+
+/// `{keys}` の名前の列（#2765）。空白で区切った 1 語ずつがキー名（#42 の `tmux send-keys` と同じ綴り =
+/// `"C-c C-c"` は 2 回）。語彙の正本は `tako_core::backend::key_name_bytes`（dispatch の `SendKeys` が
+/// 名前をバイト列へ直し、1 つでも知らない名前・空の列なら 1 バイトも送らずに断る）
+fn key_names(keys: &str) -> Vec<String> {
+    keys.split_whitespace().map(str::to_string).collect()
+}
+
+/// スマホの入力（`POST /api/panes/<id>/input`）を dispatch の要求へ写す（#2765）。
+///
+/// `{keys}` は生のキー = [`Request::SendKeys`](crate::protocol::Request::SendKeys)（MCP
+/// `tako_send_input` の `keys` / CLI `tako send --key` と同じ 1 実装。選択肢ダイアログの表示中は
+/// Escape・矢印も断る = #2743）。PWA のクイックキー（esc / tab / ^C / ↑ / ↓）と ctrl の組み合わせ
+/// （`C-<英字>`）がここを通る。#281 で `tmux send-keys` から dispatch へ寄せたときに `Send` の本文へ
+/// 写していたので、キー名が文字のまま打たれていた（`Escape` → `E s c a p e`）。
+/// `legacy` は A/B（`TAKO_2765_LEGACY=1`）= その修正前の形
+fn input_request(
+    pane: Option<u64>,
+    tmux_session: Option<String>,
+    text: &str,
+    newline: bool,
+    keys: Option<&str>,
+    paste_guard: Option<&str>,
+    legacy: bool,
+) -> crate::protocol::Request {
+    match keys {
+        Some(keys) if !legacy => crate::protocol::Request::SendKeys {
+            pane,
+            keys: key_names(keys),
+            tmux_session,
+        },
+        Some(keys) => crate::protocol::Request::Send {
+            pane,
+            text: keys.to_string(),
+            newline: false,
+            tmux_session,
+            await_prompt: false,
+            paste_guard: None,
+            attachments: Vec::new(),
+        },
+        None => crate::protocol::Request::Send {
+            pane,
+            text: text.to_string(),
+            newline,
+            tmux_session,
+            await_prompt: false,
+            paste_guard: paste_guard.map(str::to_string),
+            attachments: Vec::new(),
+        },
+    }
+}
+
 /// IPC 経由で Send dispatch を呼ぶ。app が不在なら 503 を返す。
 /// `pane` は tako PaneId（GUI 側 resolve_pane で解決 = 送達検証フローが効く正規経路）、
 /// `tmux_session` はペイン消失時のフォールバック用**セッション名**。
@@ -5540,25 +6236,21 @@ fn dispatch_send(
     keys: Option<&str>,
     paste_guard: Option<&str>,
 ) -> Result<Value, (u16, String)> {
-    let request = if let Some(keys_str) = keys {
-        crate::protocol::Request::Send {
-            pane,
-            text: keys_str.to_string(),
-            newline: false,
-            tmux_session,
-            await_prompt: false,
-            paste_guard: None,
-        }
-    } else {
-        crate::protocol::Request::Send {
-            pane,
-            text: text.to_string(),
-            newline,
-            tmux_session,
-            await_prompt: false,
-            paste_guard: paste_guard.map(str::to_string),
-        }
-    };
+    let request = input_request(
+        pane,
+        tmux_session,
+        text,
+        newline,
+        keys,
+        paste_guard,
+        keys_legacy(),
+    );
+    // #2765: キーの断り（知らない名前・選択肢ダイアログの表示中）は app の答え = 接続は健全なので
+    // 捨てずに 400（[`app_dispatch`] の 1 実装）。捨てると次の再接続まで（5 秒）スマホの操作が全部 503 になる。
+    // テキストの送信は従来どおり（断りも 502 + 接続を捨てる）
+    if matches!(request, crate::protocol::Request::SendKeys { .. }) {
+        return app_dispatch(app_conn, request, crate::remote_refusal::AppVia::Input);
+    }
 
     let mut conn = app_conn
         .write()
@@ -5787,9 +6479,7 @@ fn handle_request_v2(
     // 静的アセット（PWA）とペアリング前 API も tailnet ノード限定
     let who = match identify_tailnet(ctx, &request) {
         Ok(who) => who,
-        Err((status, e)) => {
-            return respond(request, status, Some(json!({ "error": e }).to_string()));
-        }
+        Err((status, refusal)) => return refuse(request, status, refusal),
     };
 
     // API 以外のパスは PWA 静的ファイルとして配信（層①通過のみで可 —
@@ -5929,9 +6619,7 @@ fn handle_request_v2(
     let required = required_role(&method, &path);
     let device = match authorize_device_checked(ctx, &request, required) {
         Ok(device) => device,
-        Err((status, e)) => {
-            return respond(request, status, Some(json!({ "error": e }).to_string()));
-        }
+        Err((status, refusal)) => return refuse(request, status, refusal),
     };
 
     // --- リモート端末管理（Admin role。承認・role 変更は含まない = GUI 限定）---
@@ -6091,7 +6779,7 @@ fn authorize_device_checked(
     ctx: &DaemonCtx,
     request: &tiny_http::Request,
     required: DeviceRole,
-) -> Result<crate::remote_auth::Device, (u16, String)> {
+) -> Result<crate::remote_auth::Device, (u16, crate::RemoteRefusal)> {
     match authorize_device(ctx, request, required) {
         AuthDecision::Allowed(device) => Ok(device),
         AuthDecision::Rejected(status, e) => Err((status, e)),
@@ -6591,7 +7279,8 @@ fn handle_api_v2_routes(
                     return respond(request, 400, Some(json!({ "error": e }).to_string()));
                 }
             };
-            // IPC 経由で dispatch Send を呼ぶ（H-7: #95 送達検証が効く）
+            // IPC 経由で dispatch Send を呼ぶ（H-7: #95 送達検証が効く）。`{keys}` は生のキー =
+            // dispatch SendKeys（#2765。写し方は `input_request`）
             let keys = parsed["keys"].as_str().map(|s| s.to_string());
             let text = parsed["text"].as_str().unwrap_or("").to_string();
             let newline = parsed["newline"].as_bool().unwrap_or(true);
@@ -7039,6 +7728,7 @@ fn handle_tab_master(
             tmux_session: None,
             await_prompt: false,
             paste_guard: None,
+            attachments: Vec::new(),
         },
         crate::remote_refusal::AppVia::MasterLaunch,
     ) {
@@ -7118,15 +7808,18 @@ fn app_dispatch(
 /// POST /api/upload: リモート端末からのファイルアップロード（#285）
 ///
 /// Interact role 必須 / 20MB 上限 / 保存先は対象ペインの cwd 配下
-/// `.tako-remote-uploads/` 固定 / パス traversal 検証 / 実行権限なし
+/// `.tako-remote-uploads/` 固定 / パス traversal 検証 / 実行権限なし。
+/// 書くのは CLI / MCP の添付と同じ 1 実装（[`store_upload`] → `tako_core::uploads::stage_bytes`。
+/// #3055）なので、同じ名前は上書きせずにずらし（返す `path` が実際の名前）、置き場に `.gitignore` を置く
 fn handle_upload(
     mut request: tiny_http::Request,
     ctx: &Arc<DaemonCtx>,
     device: &crate::remote_auth::Device,
     pane_mapping: &Arc<RwLock<PaneMapping>>,
 ) {
-    const MAX_UPLOAD_SIZE: u64 = 20 * 1024 * 1024; // 20MB
-    const UPLOAD_DIR: &str = ".tako-remote-uploads";
+    // 置き場の名前と上限の正本は `tako_core::uploads`（`tako_send_input` の attachments と共有。#2743）
+    const MAX_UPLOAD_SIZE: u64 = tako_core::uploads::MAX_BYTES; // 20MB
+    const UPLOAD_DIR: &str = tako_core::uploads::DIR_NAME;
 
     // Content-Length の事前チェック
     let content_length = request
@@ -7209,63 +7902,12 @@ fn handle_upload(
         return refuse(request, 404, crate::RemoteRefusal::UploadPaneCwdUnknown);
     };
 
-    // 保存先ディレクトリの作成
-    let upload_dir = std::path::Path::new(&cwd).join(UPLOAD_DIR);
-    if let Err(e) = std::fs::create_dir_all(&upload_dir) {
-        return refuse(
-            request,
-            500,
-            crate::RemoteRefusal::UploadDirCreate(e.to_string()),
-        );
-    }
-
-    // symlink follow 拒否: upload_dir 自体がシンボリックリンクなら拒否する。
-    // リンク先への意図しない書き込み（任意パスへのファイル配置）を防ぐ（#287 P2-4）
-    if upload_dir
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
-    {
-        return refuse(request, 400, crate::RemoteRefusal::UploadDirSymlink);
-    }
-
-    // パスの最終検証（canonicalize で traversal を防止）
-    let target_path = upload_dir.join(&file_name);
-
-    // target_path が既存の symlink なら拒否（上書きによるリンク先改変を防ぐ。#287 P2-4）
-    if target_path
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
-    {
-        return refuse(request, 400, crate::RemoteRefusal::UploadTargetSymlink);
-    }
-
-    let canonical_dir = match upload_dir.canonicalize() {
-        Ok(p) => p,
-        Err(e) => {
-            return refuse(
-                request,
-                500,
-                crate::RemoteRefusal::UploadPathResolve(e.to_string()),
-            );
-        }
+    // 置き場へ写す（#3055: CLI / MCP の添付と同じ 1 実装 `tako_core::uploads::stage_bytes` を通す =
+    // 同じ名前を上書きせず `名前-2.拡張子` へずらし、置き場に `.gitignore` を置く）
+    let stored_name = match store_upload(std::path::Path::new(&cwd), &file_name, &file_data) {
+        Ok(name) => name,
+        Err((status, refusal)) => return refuse(request, status, refusal),
     };
-
-    // ファイル書き込み（所有者のみ読み書き可。#287 P2-1 / #2581）
-    if let Err(e) = save_received_file(&target_path, &file_data) {
-        return refuse(
-            request,
-            500,
-            crate::RemoteRefusal::UploadWrite(e.to_string()),
-        );
-    }
-
-    // canonicalize で traversal していないことを最終確認
-    if let Ok(canonical_target) = target_path.canonicalize() {
-        if !canonical_target.starts_with(&canonical_dir) {
-            let _ = std::fs::remove_file(&target_path);
-            return refuse(request, 400, crate::RemoteRefusal::UploadTraversal);
-        }
-    }
 
     // 監査ログ（ファイル名はペイン内容に準じ記録しない。バイト数のみ。#287 P2-2）
     ctx.registry.lock().unwrap().audit(
@@ -7278,7 +7920,8 @@ fn handle_upload(
         }),
     );
 
-    let relative_path = format!("{UPLOAD_DIR}/{file_name}");
+    // 返すのは実際に書いた名前（同じ名前が在ってずらしたときは `名前-2.拡張子`。#3055）
+    let relative_path = format!("{UPLOAD_DIR}/{stored_name}");
     respond(
         request,
         200,
@@ -7293,11 +7936,121 @@ fn handle_upload(
     )
 }
 
+/// スマホの添付を対象ペインの作業ディレクトリの置き場へ写す（#3055）。返すのは置き場の中で
+/// 実際に書いた名前（`handle_upload` はこれを相手へ返す）。
+///
+/// 書くのは CLI / MCP の添付と同じ 1 実装 `tako_core::uploads::stage_bytes`（上書きしない・
+/// `.gitignore` を無ければ置く・リンクの置き場を断る・本人だけが読める形）。修正前の受け口が
+/// 持っていた守りのうち、置き場の外へ書かないことの最後の確かめ（canonicalize の突き合わせ）と
+/// 書き先の名前が既存のリンクなら断る（#287 P2-4）はここで続ける。A/B（`TAKO_3055_LEGACY=1`）は
+/// 修正前の書き方 [`store_upload_legacy`] へ戻す
+fn store_upload(
+    cwd: &std::path::Path,
+    file_name: &str,
+    data: &[u8],
+) -> Result<String, (u16, crate::RemoteRefusal)> {
+    use crate::RemoteRefusal as R;
+    if tako_core::uploads::issue3055_legacy() {
+        return store_upload_legacy(cwd, file_name, data);
+    }
+    let upload_dir = tako_core::uploads::dir_in(cwd);
+    let is_link = |p: &std::path::Path| {
+        p.symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+    };
+    // 書き先の名前が既存のリンクなら断る（#287 P2-4）。`stage_bytes` は在る名前（リンクを含む）を
+    // 使わずにずらすので外へは書かないが、置き場に仕込まれたリンクは修正前と同じく断って知らせる。
+    // 置き場そのものがリンクのときは `stage_bytes` が断る（修正前と同じ順で置き場の断りを先に返す）
+    if !is_link(&upload_dir) && is_link(&upload_dir.join(file_name)) {
+        return Err((400, R::UploadTargetSymlink));
+    }
+    let staged = tako_core::uploads::stage_bytes(cwd, file_name, data)
+        .map_err(|refusal| upload_refusal(&upload_dir, refusal))?;
+    // 書いた先が置き場の中か最後に確かめる（traversal の二重の守り。名前は検査済みなので届かない想定）
+    // 両辺とも境界 B26（`platform::path::canonicalize`）で解く = Windows の verbatim の有無で食い違わない
+    let canonical_dir = tako_core::platform::path::canonicalize(&upload_dir)
+        .map_err(|e| (500, R::UploadPathResolve(e.to_string())))?;
+    if let Ok(canonical_target) = tako_core::platform::path::canonicalize(&staged.path) {
+        if !canonical_target.starts_with(&canonical_dir) {
+            let _ = std::fs::remove_file(&staged.path);
+            return Err((400, R::UploadTraversal));
+        }
+    }
+    staged
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or((500, R::UploadWrite(String::new())))
+}
+
+/// `tako_core::uploads` の断りをスマホの受け口の断り（状態コード + 文言）へ写す（#3055）。
+/// 修正前から在る断りは同じ状態コード・同じ文言のまま返す
+fn upload_refusal(
+    upload_dir: &std::path::Path,
+    refusal: tako_core::uploads::StageRefusal,
+) -> (u16, crate::RemoteRefusal) {
+    use crate::RemoteRefusal as R;
+    use tako_core::uploads::StageRefusal as S;
+    match refusal {
+        S::DirSymlink(_) => (400, R::UploadDirSymlink),
+        S::NameInvalid(_) | S::NoName(_) => (400, R::UploadFileNameInvalid),
+        S::TooLarge { limit_mb, .. } => (413, R::UploadTooLarge(limit_mb)),
+        // ペインの作業ディレクトリが消えている（修正前は置き場ごと作り直していた）
+        S::CwdMissing(_) => (404, R::UploadPaneCwdUnknown),
+        S::NamesExhausted(_) => (409, R::UploadNamesExhausted),
+        S::Io { path, error } if path == upload_dir => (500, R::UploadDirCreate(error)),
+        S::Io { error, .. } => (500, R::UploadWrite(error)),
+        // ファイルの添付だけの断り（バイト列の写しでは起きない）
+        other @ (S::NotAbsolute(_) | S::SourceMissing(_) | S::NotFile(_)) => {
+            (500, R::UploadWrite(other.to_string()))
+        }
+    }
+}
+
+/// 修正前（#3055 の前）のスマホの添付の書き方。A/B（`TAKO_3055_LEGACY=1`）でだけ通る:
+/// 置き場を素で作り（`.gitignore` を置かない）、同じ名前を切り詰めて上書きする
+fn store_upload_legacy(
+    cwd: &std::path::Path,
+    file_name: &str,
+    data: &[u8],
+) -> Result<String, (u16, crate::RemoteRefusal)> {
+    use crate::RemoteRefusal as R;
+    let upload_dir = tako_core::uploads::dir_in(cwd);
+    std::fs::create_dir_all(&upload_dir).map_err(|e| (500, R::UploadDirCreate(e.to_string())))?;
+    if upload_dir
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err((400, R::UploadDirSymlink));
+    }
+    let target_path = upload_dir.join(file_name);
+    if target_path
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err((400, R::UploadTargetSymlink));
+    }
+    let canonical_dir = upload_dir
+        .canonicalize()
+        .map_err(|e| (500, R::UploadPathResolve(e.to_string())))?;
+    save_received_file(&target_path, data).map_err(|e| (500, R::UploadWrite(e.to_string())))?;
+    if let Ok(canonical_target) = target_path.canonicalize() {
+        if !canonical_target.starts_with(&canonical_dir) {
+            let _ = std::fs::remove_file(&target_path);
+            return Err((400, R::UploadTraversal));
+        }
+    }
+    Ok(file_name.to_string())
+}
+
 /// リモート端末から受け取ったファイルを本人だけが読み書きできる形で書く（#287 P2-1。本人以外が
 /// 触る必要がない）。unix は 0600、Windows は中身を書く前に継承を切った本人 + SYSTEM の DACL
 /// （境界 `platform::private_file`・#2581）。同じ名前を上書きしたときも書いた後で絞り直す
 /// （作るときの mode は既に在るファイルへ効かない）。置き場（`.tako-remote-uploads/`）は
-/// ペインの作業ディレクトリの中なので、unix と同じく絞らない
+/// ペインの作業ディレクトリの中なので、unix と同じく絞らない。
+///
+/// #3055 からは修正前の書き方 [`store_upload_legacy`]（A/B の腕）だけが使う（本筋は
+/// `tako_core::uploads::stage_bytes` = 上書きしない `create_new`）
 fn save_received_file(path: &std::path::Path, data: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
     tako_core::platform::private_file::create(path)?.write_all(data)?;
@@ -7412,9 +8165,7 @@ fn handle_ws_v2(
     // 二層認証（画面データは Observe role から）
     let device = match authorize_device_checked(ctx, &request, DeviceRole::Observe) {
         Ok(device) => device,
-        Err((status, e)) => {
-            return respond(request, status, Some(json!({ "error": e }).to_string()));
-        }
+        Err((status, refusal)) => return refuse(request, status, refusal),
     };
     let Some(pane_param) = query_param(&url_full, "pane") else {
         return refuse(request, 400, crate::RemoteRefusal::WsPaneQueryRequired);
@@ -7439,12 +8190,25 @@ fn handle_ws_v2(
             tiny_http::Header::from_bytes(&b"Sec-WebSocket-Protocol"[..], WS_PROTOCOL.as_bytes())
                 .expect("固定ヘッダ"),
         );
+    // upgrade で箱に入る前に、接続の 4 つ組の相手側を控える（#3047。送り出しが同じソケットを引き当てる）
+    let peer = request.remote_addr().copied();
+    // PWA のタブごとの印（#3047。同じ端末・同じ印のつなぎ直しで前の購読を外す）
+    let client =
+        query_param(&url_full, "client").filter(|c| crate::remote_ws_feed::valid_client_key(c));
+    let feed_cfg = crate::remote_ws_feed::FeedConfig::current();
     let stream = request.upgrade("websocket", response);
 
     // broadcaster に subscribe して WS 配信スレッドを起動（subscriber はデバイス ID つき =
     // revoke 時に disconnect_device_ws で該当デバイスだけ即時切断できる）
-    let (_, rx) =
-        get_or_create_broadcaster(&broadcasters, pane, &device.id, &ctx.tmux_socket, shutdown);
+    let (_, rx) = get_or_create_broadcaster(
+        &broadcasters,
+        pane,
+        &device.id,
+        client.as_deref(),
+        &ctx.tmux_socket,
+        shutdown,
+        &feed_cfg,
+    );
 
     // 接続開始（このデバイスの 1 本目の WS）なら通知 + 監査
     if ctx.ws_connect(&device.id) {
@@ -7462,31 +8226,18 @@ fn handle_ws_v2(
     std::thread::Builder::new()
         .name("tako-remote-ws-forward".into())
         .spawn(move || {
-            use tungstenite::protocol::{Role, WebSocket};
-            let mut ws = WebSocket::from_raw_socket(stream, Role::Server, None);
-
-            // broadcaster からのメッセージを WS クライアントへ中継する
-            loop {
-                match rx.recv_timeout(std::time::Duration::from_secs(30)) {
-                    Ok(msg) => {
-                        if ws.send(tungstenite::Message::text(msg)).is_err() {
-                            break;
-                        }
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        // keepalive
-                        let keepalive = json!({ "type": "keepalive" }).to_string();
-                        if ws.send(tungstenite::Message::text(keepalive)).is_err() {
-                            break;
-                        }
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        // broadcaster の終了 or revoke による切断
-                        break;
-                    }
+            // broadcaster からのメッセージを WS クライアントへ中継する（#3047: 期限つきで書き、受信も読む）。
+            // ループバック TCP なら upgrade 後のソケットを 4 つ組から引き当てて期限と受信の待ちを当てる
+            let sock = match (&ctx_fwd.endpoint, peer) {
+                (local_endpoint::Endpoint::Loopback(port), Some(peer)) if !feed_cfg.legacy => {
+                    local_endpoint::adopt_upgraded_socket(
+                        std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, *port)),
+                        peer,
+                    )
                 }
-            }
-            let _ = ws.close(None);
+                _ => None,
+            };
+            crate::remote_ws_feed::forward(stream, sock, rx, &feed_cfg);
             // 全 WS 切断（このデバイスの最後の 1 本）なら通知 + 監査。
             // 短時間の再接続（ネットワーク揺れ等）で通知が嵐にならないよう、
             // 猶予時間後にまだ切断中の場合のみ通知する（#423）
@@ -7594,6 +8345,186 @@ mod urlencoding {
 mod tests {
     use super::*;
 
+    /// #2765: スマホの `{keys}` は生のキー（`SendKeys`）へ写り、名前は空白で区切る（#42 の綴り）。
+    /// テキストの送信は従来どおり `Send`（貼り付けの確認の印つき）。A/B は修正前の形 = 名前を本文で打つ
+    #[test]
+    fn issue2765_keysはsend_keysへ写り名前は空白で区切る() {
+        use crate::protocol::Request;
+        let keys_of = |keys: &str| match input_request(
+            Some(7),
+            Some("tako-s".into()),
+            "",
+            true,
+            Some(keys),
+            Some("human"),
+            false,
+        ) {
+            Request::SendKeys {
+                pane,
+                keys,
+                tmux_session,
+            } => {
+                assert_eq!(pane, Some(7));
+                assert_eq!(tmux_session.as_deref(), Some("tako-s"));
+                keys
+            }
+            other => {
+                panic!("#2765: {{keys}} が SendKeys へ写らない（名前を文字で打つ）: {other:?}")
+            }
+        };
+        // PWA のクイックキーの名前（esc / tab / ^C / ↑ / ↓）と ctrl の組み合わせ（`C-<英字>`）
+        for name in ["Escape", "Tab", "C-c", "Up", "Down", "C-a"] {
+            assert_eq!(keys_of(name), vec![name.to_string()]);
+        }
+        assert_eq!(keys_of("C-c C-c"), vec!["C-c", "C-c"]);
+        assert_eq!(keys_of("  Escape   Enter "), vec!["Escape", "Enter"]);
+        // 空の列は dispatch が断る（`KeyRefusal::Empty`）。ここで本文へ落とさない
+        assert_eq!(keys_of(""), Vec::<String>::new());
+
+        // テキストは Send のまま（paste_guard の印も付く）
+        match input_request(Some(7), None, "ls", true, None, Some("human"), false) {
+            Request::Send {
+                text,
+                newline,
+                paste_guard,
+                ..
+            } => {
+                assert_eq!((text.as_str(), newline), ("ls", true));
+                assert_eq!(paste_guard.as_deref(), Some("human"));
+            }
+            other => panic!("テキストは Send: {other:?}"),
+        }
+        // A/B（TAKO_2765_LEGACY=1）: 修正前は名前を改行なしの本文で打っていた
+        match input_request(Some(7), None, "", true, Some("Escape"), Some("human"), true) {
+            Request::Send {
+                text,
+                newline,
+                paste_guard,
+                ..
+            } => {
+                assert_eq!((text.as_str(), newline), ("Escape", false));
+                assert_eq!(paste_guard, None, "キーには貼り付けの印を付けない（#2050）");
+            }
+            other => panic!("A/B は修正前の Send: {other:?}"),
+        }
+    }
+
+    /// #2765 の偽の app: 1 本ずつ受けて要求の封筒（`method` / `params`）を控え、`reply` の封筒で答える
+    #[cfg(unix)]
+    fn fake_app_2765(
+        dir: &std::path::Path,
+        reply: crate::protocol::ResponseEnvelope,
+        connections: usize,
+    ) -> (String, std::thread::JoinHandle<Vec<Value>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let sock = dir.join("app.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("UDS");
+        let body = serde_json::to_string(&reply).expect("JSON");
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..connections {
+                let Ok((stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut line = String::new();
+                let _ = BufReader::new(stream.try_clone().expect("clone")).read_line(&mut line);
+                let envelope: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                seen.push(envelope);
+                let mut w = stream;
+                let _ = writeln!(w, "{body}");
+            }
+            seen
+        });
+        (sock.display().to_string(), server)
+    }
+
+    /// #2765: キーの断り（知らない名前・ダイアログ中）は app の答え = 400 で返し、IPC の接続を捨てない
+    /// （捨てると次の再接続まで 5 秒、スマホの操作が全部 503 になる）。送る要求は SendKeys。
+    /// A/B（`TAKO_2765_LEGACY=1`）は修正前 = 名前を本文の Send で打ち、断りは 502 で接続を捨てる
+    #[cfg(unix)]
+    #[test]
+    fn issue2765_keysの断りは400でipc接続を捨てない() {
+        // A/B の env を書き換えるので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(issue2765_keysの断りは400でipc接続を捨てない) {
+            return;
+        }
+        let refusal = "選択肢ダイアログ（usage_limit）が表示中のため送信を中止した";
+        let run = |legacy: bool| {
+            if legacy {
+                std::env::set_var(KEYS_LEGACY_ENV, "1");
+            } else {
+                std::env::remove_var(KEYS_LEGACY_ENV);
+            }
+            let dir = tako_core::test_residue::ScratchDir::new("i2765");
+            let (socket, server) = fake_app_2765(
+                &dir,
+                crate::protocol::ResponseEnvelope::err(
+                    1,
+                    crate::protocol::error_code::OPERATION,
+                    refusal,
+                ),
+                1,
+            );
+            let app_conn = Arc::new(RwLock::new(AppConnection {
+                client: Some(AppIpcClient {
+                    socket,
+                    token: "t".into(),
+                    read_timeout: APP_IPC_READ_TIMEOUT,
+                }),
+                last_attempt: std::time::Instant::now(),
+            }));
+            let out = dispatch_send(
+                &app_conn,
+                Some(3),
+                None,
+                "",
+                true,
+                Some("Escape"),
+                Some("human"),
+            );
+            // 接続を捨てたか。ロックは取らない（IPC のロックは `with_app_ipc` の中だけ = #1403 の番犬）。
+            // 呼び終えた後は持ち主がこの 1 つだけなので取り出して読む（#2774 のテストと同じ形）
+            let kept = Arc::try_unwrap(app_conn)
+                .ok()
+                .and_then(|lock| lock.into_inner().ok())
+                .expect("呼び終えた後は接続の持ち主が 1 つだけ残る")
+                .client
+                .is_some();
+            let seen = server.join().expect("偽 app");
+            (out, kept, seen)
+        };
+
+        let (out, kept, seen) = run(false);
+        assert_eq!(
+            out.as_ref().map_err(|e| e.0),
+            Err(400),
+            "#2765: キーの断りは 400: {out:?}"
+        );
+        assert!(
+            out.as_ref().is_err_and(|e| e.1 == refusal),
+            "断りの文は app の文のまま: {out:?}"
+        );
+        assert!(
+            kept,
+            "#2765: 断りで IPC の接続を捨てた（次の 5 秒が 503 になる）"
+        );
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0]["method"], "send_keys",
+            "#2765: {{keys}} が SendKeys で届かない: {}",
+            seen[0]
+        );
+        assert_eq!(seen[0]["params"]["keys"], json!(["Escape"]));
+
+        // A/B: 修正前の形（名前を本文で打つ・断りで接続を捨てる）
+        let (out, kept, seen) = run(true);
+        std::env::remove_var(KEYS_LEGACY_ENV);
+        assert_eq!(out.as_ref().map_err(|e| e.0), Err(502), "{out:?}");
+        assert!(!kept, "A/B は修正前どおり接続を捨てる");
+        assert_eq!(seen[0]["method"], "send", "{}", seen[0]);
+        assert_eq!(seen[0]["params"]["text"], "Escape");
+    }
+
     /// #2582: daemon の門は `tako remote serve` ちょうどだけ（`--help` や別のサブコマンドでは外さない）
     #[test]
     fn issue2582_daemonの門はserveの起動だけ() {
@@ -7610,6 +8541,310 @@ mod tests {
         ] {
             assert!(!is_serve_invocation(args(other)), "{other:?}");
         }
+    }
+
+    /// #2781 の砂場: 置き場と、そこを指すガード（PID ファイル = `pid`・PID に紐づく記録 = `serve` / `peer`）
+    fn owned_files_in(dir: &std::path::Path, legacy: bool) -> OwnedDaemonFiles {
+        OwnedDaemonFiles::new(
+            legacy,
+            dir.join("pid"),
+            vec![dir.join("serve"), dir.join("peer")],
+        )
+    }
+
+    /// #2781: 断った出口（ガードの drop）で、自分が書いたままのファイルと PID に紐づく記録を消す。
+    /// 書いていないファイル（起こしている途中の印・利用者の意図の記録）は残す
+    #[test]
+    fn issue2781_断った出口で自分が書いた起動の痕跡を消す() {
+        let scratch = tako_core::test_residue::ScratchDir::new("remote-2781-owned");
+        let dir = scratch.path();
+        let mut owned = owned_files_in(dir, false);
+        owned.write_secret(&dir.join("port"), "54330").unwrap();
+        owned
+            .write_secret(&dir.join("pid"), "4242\n/x/tako\n1\n")
+            .unwrap();
+        owned.write_secret(&dir.join("token"), "t0ken").unwrap();
+        for other in ["serve", "peer", "starting", "desired"] {
+            std::fs::write(dir.join(other), "{}").unwrap();
+        }
+        drop(owned);
+        for gone in ["port", "pid", "token", "serve", "peer"] {
+            assert!(!dir.join(gone).exists(), "{gone} が残っている");
+        }
+        for kept in ["starting", "desired"] {
+            assert!(dir.join(kept).exists(), "書いていない {kept} まで消した");
+        }
+    }
+
+    /// #2781: 書いた後に別の daemon が書き直したファイルは消さない。PID ファイルが書き直されていれば、
+    /// PID に紐づく記録（自己検査・接続元検証）もその daemon のものなので消さない
+    #[test]
+    fn issue2781_別のdaemonが書き直したファイルは消さない() {
+        let scratch = tako_core::test_residue::ScratchDir::new("remote-2781-rewritten");
+        let dir = scratch.path();
+        let mut owned = owned_files_in(dir, false);
+        owned.write_secret(&dir.join("port"), "54330").unwrap();
+        owned.write_secret(&dir.join("pid"), "4242\n").unwrap();
+        owned.write_secret(&dir.join("token"), "t0ken").unwrap();
+        std::fs::write(dir.join("port"), "54331").unwrap();
+        std::fs::write(dir.join("pid"), "4343\n").unwrap();
+        std::fs::write(dir.join("serve"), "{}").unwrap();
+        drop(owned);
+        assert_eq!(std::fs::read_to_string(dir.join("port")).unwrap(), "54331");
+        assert_eq!(std::fs::read_to_string(dir.join("pid")).unwrap(), "4343\n");
+        assert!(
+            dir.join("serve").exists(),
+            "別の daemon の自己検査の記録を消した"
+        );
+        assert!(!dir.join("token").exists(), "自分のトークンが残っている");
+    }
+
+    /// #2781: PID ファイルを書く前に断った出口（Tailscale の不足ほか）は port だけを消し、
+    /// PID に紐づく記録（前の daemon のもの）には触らない。正常な終了（`cleanup_state_files` の後）は何もしない
+    #[test]
+    fn issue2781_pidを書く前の出口と正常な終了() {
+        let scratch = tako_core::test_residue::ScratchDir::new("remote-2781-early");
+        let dir = scratch.path();
+        let mut owned = owned_files_in(dir, false);
+        owned.write_secret(&dir.join("port"), "54330").unwrap();
+        std::fs::write(dir.join("serve"), "{}").unwrap();
+        drop(owned);
+        assert!(!dir.join("port").exists(), "port ファイルが残っている");
+        assert!(
+            dir.join("serve").exists(),
+            "PID を書く前なのに PID に紐づく記録を消した"
+        );
+
+        // 正常な終了: 掃除の後に来るので消す相手が無い（後から来た daemon の port も消さない）
+        let mut owned = owned_files_in(dir, false);
+        owned.write_secret(&dir.join("port"), "54330").unwrap();
+        std::fs::remove_file(dir.join("port")).unwrap();
+        std::fs::write(dir.join("port"), "54332").unwrap();
+        drop(owned);
+        assert_eq!(std::fs::read_to_string(dir.join("port")).unwrap(), "54332");
+    }
+
+    /// #2781: A/B（`TAKO_2781_LEGACY=1`）は何も消さない = 修正前。書けなかったファイルは覚えない
+    #[test]
+    fn issue2781_abでは消さず書けなかったものは覚えない() {
+        let scratch = tako_core::test_residue::ScratchDir::new("remote-2781-legacy");
+        let dir = scratch.path();
+        let mut owned = owned_files_in(dir, true);
+        owned.write_secret(&dir.join("port"), "54330").unwrap();
+        owned.write_secret(&dir.join("pid"), "4242\n").unwrap();
+        drop(owned);
+        assert!(dir.join("port").exists() && dir.join("pid").exists());
+
+        let mut owned = owned_files_in(dir, false);
+        let missing = dir.join("no-such-dir").join("port");
+        assert!(owned.write_secret(&missing, "1").is_err());
+        assert!(owned.written.is_empty(), "書けなかったファイルを覚えた");
+    }
+
+    /// #2793 の偽 tailscale: serve の設定は隣の `serve.json` に持ち、呼び出しを `calls.log` に残す
+    #[cfg(unix)]
+    const FAKE_SERVE_TS: &str = r#"#!/bin/sh
+D="$(dirname "$0")"
+while [ $# -gt 0 ]; do case "$1" in --socket) shift 2 ;; *) break ;; esac; done
+echo "$*" >> "$D/calls.log"
+case "$1 ${2:-} ${3:-}" in
+  "serve status "*) cat "$D/serve.json" ;;
+  "serve --https=443 off") echo '{}' > "$D/serve.json" ;;
+  *) exit 1 ;;
+esac
+"#;
+
+    /// #2793 の serve の設定（HTTPS:443 の "/" → `target`）
+    #[cfg(unix)]
+    fn serve_json_to(target: &str) -> String {
+        format!(
+            "{{\"TCP\":{{\"443\":{{\"HTTPS\":true}}}},\"Web\":{{\"fake-2793.tailfake.ts.net:443\":\
+             {{\"Handlers\":{{\"/\":{{\"Proxy\":\"{target}\"}}}}}}}}}}"
+        )
+    }
+
+    /// #2793 の砂場: 偽 tailscale と、いまの serve の設定を置き、その相手を指す handle を返す
+    #[cfg(unix)]
+    fn fake_serve_handle(
+        dir: &std::path::Path,
+        serve_json: &str,
+    ) -> Arc<Mutex<crate::tailscale::ServeHandle>> {
+        std::fs::write(dir.join("serve.json"), serve_json).unwrap();
+        let cli = dir.join("tailscale");
+        tako_core::fake_exec::write_script(&cli, FAKE_SERVE_TS);
+        Arc::new(Mutex::new(crate::tailscale::ServeHandle {
+            cli: cli.display().to_string(),
+            socket: None,
+            variant_key: "auto",
+            node: None,
+        }))
+    }
+
+    /// #2793 の砂場の偽 tailscale の呼び出し（1 行 1 回。`--socket` を外した引数）
+    #[cfg(unix)]
+    fn fake_serve_calls(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("calls.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[cfg(unix)]
+    const OURS_2793: &str = "http://127.0.0.1:54883";
+
+    /// #2793: 張った後の出口で断る（ガードの drop）と、自分の到達先を向いている serve を外す
+    #[cfg(unix)]
+    #[test]
+    fn issue2793_断った出口で自分が張ったserveを外す() {
+        let scratch = tako_core::test_residue::ScratchDir::new("remote-2793-release");
+        let dir = scratch.path();
+        let handle = fake_serve_handle(dir, &serve_json_to(OURS_2793));
+        let mut owned = owned_files_in(dir, false);
+        owned.hold_serve(handle, OURS_2793.to_string());
+        drop(owned);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("serve.json")).unwrap(),
+            "{}\n",
+            "張った serve が残っている"
+        );
+        assert_eq!(
+            fake_serve_calls(dir),
+            vec!["serve status --json", "serve --https=443 off"]
+        );
+    }
+
+    /// #2793: 自分の到達先を向いていない設定（別の daemon が張り直したもの・利用者の設定・パス分け）は外さない
+    #[cfg(unix)]
+    #[test]
+    fn issue2793_自分の到達先を向いていない設定は外さない() {
+        let other_handlers = "{\"TCP\":{\"443\":{\"HTTPS\":true}},\"Web\":{\"fake-2793.tailfake.ts.net:443\":\
+             {\"Handlers\":{\"/a\":{\"Proxy\":\"http://127.0.0.1:1\"},\"/b\":{\"Proxy\":\"http://127.0.0.1:2\"}}}}}";
+        for (name, serve) in [
+            ("別の daemon", serve_json_to("http://127.0.0.1:54884")),
+            ("利用者の設定", serve_json_to("http://192.168.1.5:8080")),
+            ("パス分け", other_handlers.to_string()),
+            ("設定なし", "{}".to_string()),
+        ] {
+            let scratch = tako_core::test_residue::ScratchDir::new("remote-2793-foreign");
+            let dir = scratch.path();
+            let handle = fake_serve_handle(dir, &serve);
+            let mut owned = owned_files_in(dir, false);
+            owned.hold_serve(handle, OURS_2793.to_string());
+            drop(owned);
+            assert_eq!(
+                std::fs::read_to_string(dir.join("serve.json")).unwrap(),
+                serve,
+                "{name} の設定を外した"
+            );
+            assert_eq!(
+                fake_serve_calls(dir),
+                vec!["serve status --json"],
+                "{name}: 読むだけで外さない"
+            );
+        }
+    }
+
+    /// #2793: 明示で外した後（URL の書き出しの失敗・502・正常な終了）のガードは tailscale を呼ばない。
+    /// 持たせていない（`TAKO_REMOTE_TEST_MODE=1` = serve を張らない）ガードも呼ばない
+    #[cfg(unix)]
+    #[test]
+    fn issue2793_外した後と持たせていないガードはtailscaleを呼ばない() {
+        let scratch = tako_core::test_residue::ScratchDir::new("remote-2793-once");
+        let dir = scratch.path();
+        let handle = fake_serve_handle(dir, &serve_json_to(OURS_2793));
+        let mut owned = owned_files_in(dir, false);
+        owned.hold_serve(handle, OURS_2793.to_string());
+        owned.release_serve("daemon_exit");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("serve.json")).unwrap(),
+            "{}\n"
+        );
+        // 外した後に別の daemon が同じ到達先へ張り直しても（ありえないが）、2 度目は外さない
+        std::fs::write(dir.join("serve.json"), serve_json_to(OURS_2793)).unwrap();
+        drop(owned);
+        assert_eq!(
+            fake_serve_calls(dir),
+            vec!["serve status --json", "serve --https=443 off"],
+            "外した後のガードが tailscale を呼んだ"
+        );
+
+        let scratch = tako_core::test_residue::ScratchDir::new("remote-2793-unheld");
+        let dir = scratch.path();
+        let _handle = fake_serve_handle(dir, &serve_json_to(OURS_2793));
+        drop(owned_files_in(dir, false));
+        assert!(
+            fake_serve_calls(dir).is_empty(),
+            "持たせていないガードが tailscale を呼んだ"
+        );
+    }
+
+    /// #2793: A/B（`TAKO_2793_LEGACY=1`）は Drop で外さない = 修正前。明示で外す出口は A/B でも外す（修正前と同じ）。
+    /// ファイルの A/B（`TAKO_2781_LEGACY=1`）は serve を外すかに影響しない
+    #[cfg(unix)]
+    #[test]
+    fn issue2793_abではdropで外さず明示の出口は外す() {
+        let scratch = tako_core::test_residue::ScratchDir::new("remote-2793-legacy");
+        let dir = scratch.path();
+        let handle = fake_serve_handle(dir, &serve_json_to(OURS_2793));
+        let mut owned = owned_files_in(dir, false);
+        owned.serve_legacy = true;
+        owned.hold_serve(handle.clone(), OURS_2793.to_string());
+        drop(owned);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("serve.json")).unwrap(),
+            serve_json_to(OURS_2793),
+            "A/B なのに外した"
+        );
+        assert!(fake_serve_calls(dir).is_empty());
+
+        let mut owned = owned_files_in(dir, false);
+        owned.serve_legacy = true;
+        owned.hold_serve(handle.clone(), OURS_2793.to_string());
+        owned.release_serve("backend_unreachable");
+        drop(owned);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("serve.json")).unwrap(),
+            "{}\n",
+            "A/B でも明示の出口は外す"
+        );
+
+        std::fs::write(dir.join("serve.json"), serve_json_to(OURS_2793)).unwrap();
+        let mut owned = owned_files_in(dir, true);
+        owned.hold_serve(handle, OURS_2793.to_string());
+        drop(owned);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("serve.json")).unwrap(),
+            "{}\n",
+            "ファイルの A/B（TAKO_2781_LEGACY）で serve まで外さなくなった"
+        );
+    }
+
+    /// #2793: 外す相手は共有の handle の**いまの**相手（稼働中の自己検査が張り替えた相手 = #1049）
+    #[cfg(unix)]
+    #[test]
+    fn issue2793_外す相手は共有のhandleのいまの相手() {
+        let scratch = tako_core::test_residue::ScratchDir::new("remote-2793-follow");
+        let dir = scratch.path();
+        let old = fake_serve_handle(dir, &serve_json_to(OURS_2793));
+        let moved = dir.join("node-b");
+        std::fs::create_dir_all(&moved).unwrap();
+        let now = fake_serve_handle(&moved, &serve_json_to(OURS_2793));
+        let mut owned = owned_files_in(dir, false);
+        owned.hold_serve(old.clone(), OURS_2793.to_string());
+        let switched = lock_handle(&now).clone();
+        *lock_handle(&old) = switched;
+        drop(owned);
+        assert_eq!(
+            std::fs::read_to_string(moved.join("serve.json")).unwrap(),
+            "{}\n",
+            "いまの相手の設定が残っている"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("serve.json")).unwrap(),
+            serve_json_to(OURS_2793),
+            "張り替える前の相手へ話した"
+        );
     }
 
     /// #2582: audit.log の 1 行は名前だけ（値 = トークン・セッション ID を載せない）。外すものが無ければ書かない
@@ -7881,6 +9116,265 @@ mod tests {
         ));
     }
 
+    /// #2786: 接続元検証（#841）の 403 は「届いているが断られている」で、到達とは数えない。
+    /// 修正前は 403 を本文に依らず `Reachable` とし、全リクエストが断られていても start が成功を名乗った
+    #[test]
+    fn 自己疎通は接続元検証の403を到達と数えない() {
+        for reject in local_endpoint::PeerReject::ALL {
+            let body = crate::RemoteRefusal::PeerUnverified(reject)
+                .http_body()
+                .to_string();
+            assert_eq!(
+                classify_self_check_reply(Ok((403, body.clone()))),
+                ServeReachability::PeerRejected(reject),
+                "接続元検証の 403 を到達と数えている（#2786）: {body}"
+            );
+            // 401 / 404 / 502 の分類は本文に依らず従来どおり
+            assert_eq!(
+                classify_self_check_reply(Ok((401, body.clone()))),
+                ServeReachability::Reachable(401)
+            );
+            assert_eq!(
+                classify_self_check_reply(Ok((404, body.clone()))),
+                ServeReachability::Reachable(404)
+            );
+            assert_eq!(
+                classify_self_check_reply(Ok((502, body))),
+                ServeReachability::BackendUnreachable
+            );
+        }
+        // 理由の無い 403・JSON でない 403・別のゲートの 403（Origin・role）は従来どおり到達
+        for body in [
+            String::new(),
+            "Forbidden".to_string(),
+            r#"{"error":"x"}"#.to_string(),
+            crate::RemoteRefusal::OriginNotAllowed("https://evil".into())
+                .http_body()
+                .to_string(),
+            crate::RemoteRefusal::DeviceNotPaired
+                .http_body()
+                .to_string(),
+        ] {
+            assert_eq!(
+                classify_self_check_reply(Ok((403, body.clone()))),
+                ServeReachability::Reachable(403),
+                "{body}"
+            );
+        }
+        assert!(matches!(
+            classify_self_check_reply(Err("timeout".into())),
+            ServeReachability::Unknown(_)
+        ));
+    }
+
+    /// #2786: 断りの本文は接続元検証のときだけ `kind` と理由コードを添え、ほかは `{"error": …}` のまま
+    /// （修正前とバイト一致 = PWA の読み方を変えない）
+    #[test]
+    fn 断りの本文は接続元検証のときだけkindとcodeを添える() {
+        let reject = local_endpoint::PeerReject::NotTailscaleDaemon;
+        let refusal = crate::RemoteRefusal::PeerUnverified(reject);
+        let body = refusal.http_body();
+        assert_eq!(body["error"], json!(refusal.to_string()));
+        assert_eq!(
+            body["kind"],
+            json!(crate::remote_refusal::KIND_PEER_UNVERIFIED)
+        );
+        assert_eq!(body["code"], json!("not_tailscale_daemon"));
+        for other in [
+            crate::RemoteRefusal::ServeOnly,
+            crate::RemoteRefusal::DeviceNotPaired,
+            crate::RemoteRefusal::OriginNotAllowed("https://evil".into()),
+        ] {
+            assert_eq!(
+                other.http_body().to_string(),
+                json!({ "error": other.to_string() }).to_string(),
+                "接続元検証でない断りの本文が変わった"
+            );
+        }
+    }
+
+    /// #2786: 偽の相手（決めた状態と本文を返すローカルの HTTP）へ実際に自己疎通を打ち、本文まで読んで
+    /// 分類する。所有者ゲート（#1438）の 403 は断り・理由の無い 403 と JSON でない 403 は到達・
+    /// 401 / 404 / 502 は従来どおり。直に打つ注入の形（転送ヘッダつき）も相手へ届く
+    #[test]
+    fn 自己疎通は偽の相手が返す接続元検証の403を名指す() {
+        use std::io::{Read, Write};
+        let owner_body =
+            crate::RemoteRefusal::PeerUnverified(local_endpoint::PeerReject::OwnerUntrusted)
+                .http_body()
+                .to_string();
+        let cases: Vec<(&str, String, ServeReachability)> = vec![
+            (
+                "403 Forbidden",
+                owner_body,
+                ServeReachability::PeerRejected(local_endpoint::PeerReject::OwnerUntrusted),
+            ),
+            (
+                "403 Forbidden",
+                r#"{"error":"forbidden"}"#.to_string(),
+                ServeReachability::Reachable(403),
+            ),
+            (
+                "403 Forbidden",
+                "<html>Forbidden</html>".to_string(),
+                ServeReachability::Reachable(403),
+            ),
+            (
+                "401 Unauthorized",
+                r#"{"error":"x"}"#.to_string(),
+                ServeReachability::Reachable(401),
+            ),
+            (
+                "404 Not Found",
+                String::new(),
+                ServeReachability::Reachable(404),
+            ),
+            (
+                "502 Bad Gateway",
+                String::new(),
+                ServeReachability::BackendUnreachable,
+            ),
+        ];
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("偽の相手の bind");
+        let port = listener.local_addr().expect("偽の相手の addr").port();
+        let replies: Vec<(String, String)> = cases
+            .iter()
+            .map(|(status, body, _)| (status.to_string(), body.clone()))
+            .collect();
+        let server = std::thread::spawn(move || {
+            let mut heads = Vec::new();
+            for (status, body) in replies {
+                let (mut stream, _) = listener.accept().expect("偽の相手の accept");
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                    .ok();
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(1) => head.push(byte[0]),
+                        _ => break,
+                    }
+                }
+                heads.push(String::from_utf8_lossy(&head).to_string());
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+            heads
+        });
+        let timeout = std::time::Duration::from_secs(10);
+        for (i, (status, body, expected)) in cases.iter().enumerate() {
+            // 最初の 1 本は直に打つ注入の形（serve と同じ転送ヘッダつき）で打つ
+            let target = SelfCheckTarget {
+                url: format!("http://127.0.0.1:{port}/api/health"),
+                forwarded: (i == 0).then(|| {
+                    (
+                        "100.64.0.1".to_string(),
+                        "example.tail0000.ts.net".to_string(),
+                    )
+                }),
+            };
+            assert_eq!(
+                &probe_serve(&target, timeout),
+                expected,
+                "偽の相手が {status} / {body:?} を返した"
+            );
+        }
+        let heads = server.join().expect("偽の相手のスレッド");
+        let first = heads[0].to_ascii_lowercase();
+        assert!(
+            first.contains("x-forwarded-for: 100.64.0.1")
+                && first.contains("x-forwarded-host: example.tail0000.ts.net"),
+            "直に打つ形は serve と同じ転送ヘッダを付ける: {}",
+            heads[0]
+        );
+        assert!(
+            !heads[1].to_ascii_lowercase().contains("x-forwarded-for"),
+            "普段の形は転送ヘッダを付けない（serve が付ける）: {}",
+            heads[1]
+        );
+    }
+
+    /// #2786: 自己疎通の断りは status（`peer_verification.self_check_rejected`）と persist.log に残り、
+    /// 後で serve 経由の接続が検証を通ったら下ろす（「全部断られている」と言い続けない）
+    #[test]
+    fn issue2786_自己疎通の断りを残し検証を通った接続で下ろす() {
+        // env を書き換えるので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(issue2786_自己疎通の断りを残し検証を通った接続で下ろす)
+        {
+            return;
+        }
+        let _env = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tako_core::test_residue::ScratchDir::new("2786-self-check");
+        std::env::set_var("TAKO_REMOTE_STATE_DIR", dir.as_os_str());
+        let ctx = DaemonCtx {
+            registry: Mutex::new(DeviceRegistry::open(&dir).expect("レジストリ")),
+            ts_cli: "tailscale".to_string(),
+            admin_token: "test-admin-token".to_string(),
+            tmux_socket: "tako-test-2786".to_string(),
+            ws_connections: Mutex::new(HashMap::new()),
+            base_url: "https://example.tail0000.ts.net".to_string(),
+            expected_host: "example.tail0000.ts.net".to_string(),
+            endpoint: local_endpoint::Endpoint::Loopback(40002),
+            peer_rejects: Mutex::new(PeerRejectState::default()),
+            shutdown: Arc::new(AtomicBool::new(false)),
+        };
+        let count = |needle: &str| {
+            crate::diag::persist_log_path()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .unwrap_or_default()
+                .matches(needle)
+                .count()
+        };
+        const REJECTED: &str = "remote 自己疎通: 接続元検証で断られた code=owner_untrusted";
+        const CLEARED: &str = "remote 自己疎通: 接続元検証の断り（code=owner_untrusted）が解けた";
+        let (rejected_before, cleared_before) = (count(REJECTED), count(CLEARED));
+
+        // 断りが無い間は検証を通っても何も書かない
+        ctx.record_peer_trusted();
+        assert_eq!(
+            read_peer_guard(),
+            None,
+            "断りが無いのに状態ファイルを書いた"
+        );
+
+        ctx.record_self_check_peer_reject(local_endpoint::PeerReject::OwnerUntrusted);
+        let guard = read_peer_guard().expect("接続元検証の状態ファイル");
+        assert_eq!(
+            guard.self_check_rejected.as_deref(),
+            Some("owner_untrusted")
+        );
+        assert!(guard.self_check_rejected_at.is_some());
+        assert_eq!(
+            count(REJECTED),
+            rejected_before + 1,
+            "persist.log に 1 行残る"
+        );
+        let status = json!({ "peer_verification": serde_json::to_value(&guard).unwrap() });
+        assert_eq!(
+            crate::remote_self_check::reject_of_status(&status),
+            Some(local_endpoint::PeerReject::OwnerUntrusted),
+            "status の欄から理由を読める"
+        );
+
+        ctx.record_peer_trusted();
+        let cleared = read_peer_guard().expect("接続元検証の状態ファイル");
+        assert_eq!(
+            cleared.self_check_rejected, None,
+            "検証を通った接続で下ろす"
+        );
+        assert_eq!(cleared.self_check_rejected_at, None);
+        assert_eq!(count(CLEARED), cleared_before + 1);
+        ctx.record_peer_trusted();
+        assert_eq!(count(CLEARED), cleared_before + 1, "下ろした後は書かない");
+        std::env::remove_var("TAKO_REMOTE_STATE_DIR");
+    }
+
     #[test]
     fn 疎通を測れなかったときは起動を止めず理由を添える() {
         let dns = unknown_self_check_note(
@@ -7913,6 +9407,70 @@ mod tests {
         assert!(tcp.contains("502"), "{tcp}");
         assert!(tcp.contains("127.0.0.1:18080"), "{tcp}");
         assert!(tcp.contains("tako remote start"), "{tcp}");
+    }
+
+    /// 子が印つきの 1 行で渡した起動前の断りを、親が型へ戻す（#2365 の続き）。前に別の行があっても・
+    /// CLI の `error: ` が付いていても拾い、利用者へは表示言語・自動復帰の記録は日本語で文にする
+    #[test]
+    fn 子の起動前の断りの印つきの行は型へ戻る() {
+        use tako_core::i18n::Lang;
+        let refusal = ServeRefusal::EndpointInvalid {
+            value: "bogus".into(),
+        };
+        let line = format!(
+            "{SERVE_REFUSAL_MARK}{}",
+            json!({ "refusal": refusal, "ja": refusal.text_in(Lang::Ja) })
+        );
+        for stderr in [
+            line.clone(),
+            format!("error: {line}"),
+            format!("warning: 先に出た別の行\nerror: {line}\n"),
+        ] {
+            let Some(crate::RemoteRefusal::DaemonServeRefused(back)) = serve_refusal_in(&stderr)
+            else {
+                panic!("型へ戻らない: {stderr}");
+            };
+            assert_eq!(back, refusal);
+            let wrapped = crate::RemoteRefusal::DaemonServeRefused(back);
+            assert_eq!(
+                wrapped.text_in(Lang::En),
+                "invalid value for TAKO_REMOTE_ENDPOINT: bogus (tcp | unix)"
+            );
+            assert_eq!(
+                wrapped.into_ja(),
+                "TAKO_REMOTE_ENDPOINT の値が不正です: bogus（tcp | unix）"
+            );
+        }
+    }
+
+    /// 親の知らない種別（親より新しい子）は同じ行の日本語の文を手を加えずに載せる。印の後ろが JSON として
+    /// 読めない・印が無いときは拾わない（`spawn_daemon` が従来どおり stderr 全体を載せる = 黙って消さない）
+    #[test]
+    fn 子の起動前の断りの印が読めないときは日本語の文か従来の経路へ落ちる() {
+        let newer = format!(
+            "error: {SERVE_REFUSAL_MARK}{}",
+            json!({ "refusal": { "kind": "from_the_future", "x": 1 }, "ja": "新しい子の断り" })
+        );
+        match serve_refusal_in(&newer) {
+            Some(crate::RemoteRefusal::DaemonExitedWithMessage(ja)) => {
+                assert_eq!(ja, "新しい子の断り")
+            }
+            other => panic!("親の知らない種別が日本語の文へ落ちない: {other:?}"),
+        }
+        for broken in [
+            format!("error: {SERVE_REFUSAL_MARK}{{\"refusal\": {{\"kind\":"),
+            format!("error: {SERVE_REFUSAL_MARK}"),
+            "error: Tailscale が見つかりません".to_string(),
+            String::new(),
+        ] {
+            assert!(
+                serve_refusal_in(&broken).is_none(),
+                "読めない行を拾った: {broken:?}"
+            );
+        }
+        // 印つきでも種別も日本語の文も無い（壊れた封筒）なら拾わない
+        let empty = format!("error: {SERVE_REFUSAL_MARK}{{}}");
+        assert!(serve_refusal_in(&empty).is_none(), "{empty}");
     }
 
     /// スマホの close が「最後のタブの最後のペイン」を断られたら、GUI の表示言語に依らず 409 へ寄る
@@ -8045,6 +9603,13 @@ mod tests {
                     .contains(local_endpoint::PeerReject::NotTailscaleDaemon.describe_in(lang))),
             "拒否理由が返る: {body}"
         );
+        // #2786: 本文は理由コードを添え、起動時の自己疎通が字面に依らず「接続元検証で断られた」と読む
+        let payload = body.split("\r\n\r\n").nth(1).unwrap_or("");
+        assert_eq!(
+            crate::remote_self_check::peer_reject_of_body(payload),
+            Some(local_endpoint::PeerReject::NotTailscaleDaemon),
+            "daemon の 403 の本文を自己疎通が読めない: {body}"
+        );
         // ② 層②（role 認可）が要る経路も同じ入口で落ちる。
         //    IPC を触らない `/api/devices`（Admin role）を使う = #1403 の
         //    「IPC の往復は同時に 1 本」テストと並列に走っても互いを壊さない
@@ -8095,6 +9660,121 @@ mod tests {
         handle.join().expect("サーバースレッド");
         std::env::remove_var("TAKO_REMOTE_STATE_DIR");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2773: 接続元の名前を在籍表から引いて通したことは、daemon ごとに**最初の 1 回だけ**
+    /// persist.log の 1 行と status の `name_from_roster_at` に残る（正規の tailscaled が
+    /// 開けない環境では全リクエストが通るので、毎回は書かない）
+    #[test]
+    fn issue2773_在籍表の名前で通したことは最初の1回だけ記録する() {
+        // env を書き換えるので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(issue2773_在籍表の名前で通したことは最初の1回だけ記録する)
+        {
+            return;
+        }
+        let _env = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tako_core::test_residue::ScratchDir::new("2773-roster-name");
+        std::env::set_var("TAKO_REMOTE_STATE_DIR", dir.as_os_str());
+        std::env::remove_var("TAKO_841_LEGACY");
+        let ctx = DaemonCtx {
+            registry: Mutex::new(DeviceRegistry::open(&dir).expect("レジストリ")),
+            ts_cli: "tailscale".to_string(),
+            admin_token: "test-admin-token".to_string(),
+            tmux_socket: "tako-test-2773".to_string(),
+            ws_connections: Mutex::new(HashMap::new()),
+            base_url: "https://example.tail0000.ts.net".to_string(),
+            expected_host: "example.tail0000.ts.net".to_string(),
+            endpoint: local_endpoint::Endpoint::Loopback(40001),
+            peer_rejects: Mutex::new(PeerRejectState::default()),
+            shutdown: Arc::new(AtomicBool::new(false)),
+        };
+        const LINE: &str =
+            "remote 接続元検証: 実行ファイル名を在籍表から引いて通した name_from=roster";
+        let lines = || {
+            crate::diag::persist_log_path()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .unwrap_or_default()
+                .matches(LINE)
+                .count()
+        };
+        let before = lines();
+
+        ctx.record_roster_name();
+        let first = read_peer_guard().expect("接続元検証の状態ファイル");
+        let at = first
+            .name_from_roster_at
+            .expect("在籍表の名前で通した時刻が status に出る");
+        assert_eq!(first.rejected, 0, "通したのは拒否ではない");
+        assert_eq!(lines(), before + 1, "persist.log に 1 行残る");
+
+        ctx.record_roster_name();
+        ctx.record_roster_name();
+        let again = read_peer_guard().expect("接続元検証の状態ファイル");
+        assert_eq!(again.name_from_roster_at, Some(at), "最初の時刻のまま");
+        assert_eq!(lines(), before + 1, "2 回目以降は書かない");
+        let log = crate::diag::persist_log_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default();
+        assert!(
+            !log.contains("test-admin-token"),
+            "管理トークンは診断ログへ出さない"
+        );
+        std::env::remove_var("TAKO_REMOTE_STATE_DIR");
+    }
+
+    /// #3010: 接続元の pid をソケット表で引けず nettop で引いて通したことは、daemon ごとに
+    /// **最初の 1 回だけ** persist.log の 1 行と status の `pid_from_nettop_at` に残る（macOS 27 では
+    /// 全リクエストがここを通るので、毎回は書かない）。拒否の件数には数えない
+    #[test]
+    fn issue3010_nettopで引いて通したことは最初の1回だけ記録する() {
+        // env を書き換えるので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(issue3010_nettopで引いて通したことは最初の1回だけ記録する)
+        {
+            return;
+        }
+        let _env = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tako_core::test_residue::ScratchDir::new("3010-nettop-pid");
+        std::env::set_var("TAKO_REMOTE_STATE_DIR", dir.as_os_str());
+        std::env::remove_var("TAKO_841_LEGACY");
+        let ctx = DaemonCtx {
+            registry: Mutex::new(DeviceRegistry::open(&dir).expect("レジストリ")),
+            ts_cli: "tailscale".to_string(),
+            admin_token: "test-admin-token".to_string(),
+            tmux_socket: "tako-test-3010".to_string(),
+            ws_connections: Mutex::new(HashMap::new()),
+            base_url: "https://example.tail0000.ts.net".to_string(),
+            expected_host: "example.tail0000.ts.net".to_string(),
+            endpoint: local_endpoint::Endpoint::Loopback(40001),
+            peer_rejects: Mutex::new(PeerRejectState::default()),
+            shutdown: Arc::new(AtomicBool::new(false)),
+        };
+        const LINE: &str =
+            "remote 接続元検証: 接続元の pid をソケット表で引けず nettop で引いて通した pid_from=nettop";
+        let lines = || {
+            crate::diag::persist_log_path()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .unwrap_or_default()
+                .matches(LINE)
+                .count()
+        };
+        let before = lines();
+        assert_eq!(ctx.peer_guard_state().pid_from_nettop_at, None);
+
+        ctx.record_nettop_pid();
+        let first = read_peer_guard().expect("接続元検証の状態ファイル");
+        let at = first
+            .pid_from_nettop_at
+            .expect("nettop で引いて通した時刻が status に出る");
+        assert_eq!(first.rejected, 0, "通したのは拒否ではない");
+        assert_eq!(first.name_from_roster_at, None, "名前の引き元とは別の印");
+        assert_eq!(lines(), before + 1, "persist.log に 1 行残る");
+
+        ctx.record_nettop_pid();
+        ctx.record_nettop_pid();
+        let again = read_peer_guard().expect("接続元検証の状態ファイル");
+        assert_eq!(again.pid_from_nettop_at, Some(at), "最初の時刻のまま");
+        assert_eq!(lines(), before + 1, "2 回目以降は書かない");
+        std::env::remove_var("TAKO_REMOTE_STATE_DIR");
     }
 
     /// #1724: **権限外からのコマンドカード実行は API で拒否される**（画面で隠すだけにしない）。
@@ -8747,6 +10427,7 @@ mod tests {
         let client = AppIpcClient {
             socket: sock.display().to_string(),
             token: "t".into(),
+            read_timeout: APP_IPC_READ_TIMEOUT,
         };
         match client.request_checked(crate::protocol::Request::List) {
             Err(AppCallError::Rejected { message, .. }) => {
@@ -8771,6 +10452,7 @@ mod tests {
         let dead = AppIpcClient {
             socket: dir.join("nope.sock").display().to_string(),
             token: "t".into(),
+            read_timeout: APP_IPC_READ_TIMEOUT,
         };
         assert!(
             matches!(
@@ -8812,8 +10494,13 @@ mod tests {
 
         // 繋がらない（ソケットが無い）
         let gone = dir.join("gone.sock").display().to_string();
-        let err = AppIpcClient::roundtrip_typed(&gone, "t", crate::protocol::Request::List)
-            .expect_err("繋がらない");
+        let err = AppIpcClient::roundtrip_typed(
+            &gone,
+            "t",
+            crate::protocol::Request::List,
+            APP_IPC_READ_TIMEOUT,
+        )
+        .expect_err("繋がらない");
         let crate::Reason::AppCannotConnect { socket, error } = &err else {
             panic!("繋がらないのは AppCannotConnect: {err:?}");
         };
@@ -8824,8 +10511,13 @@ mod tests {
             "日本語は #2365 より前の文とバイト一致"
         );
         // 文にする口は GUI の外の表示言語で引く（ipc.rs の `refusal` と同じ）
-        let text = AppIpcClient::roundtrip_detailed(&gone, "t", crate::protocol::Request::List)
-            .expect_err("繋がらない");
+        let text = AppIpcClient::roundtrip_detailed(
+            &gone,
+            "t",
+            crate::protocol::Request::List,
+            APP_IPC_READ_TIMEOUT,
+        )
+        .expect_err("繋がらない");
         assert_eq!(text, err.text_in(crate::settings::client_lang()));
 
         // 答えずに閉じる・壊れた行を返す app を模す（1 回ずつ受ける）
@@ -8847,16 +10539,25 @@ mod tests {
             }
         });
         let socket = sock.display().to_string();
-        let no_reply = AppIpcClient::roundtrip_typed(&socket, "t", crate::protocol::Request::List)
-            .expect_err("答えずに閉じる");
+        let no_reply = AppIpcClient::roundtrip_typed(
+            &socket,
+            "t",
+            crate::protocol::Request::List,
+            APP_IPC_READ_TIMEOUT,
+        )
+        .expect_err("答えずに閉じる");
         assert_eq!(no_reply, crate::Reason::AppNoReply);
         assert_eq!(
             no_reply.text_in(Lang::Ja),
             "tako app から応答が返らなかった"
         );
-        let unreadable =
-            AppIpcClient::roundtrip_typed(&socket, "t", crate::protocol::Request::List)
-                .expect_err("壊れた行");
+        let unreadable = AppIpcClient::roundtrip_typed(
+            &socket,
+            "t",
+            crate::protocol::Request::List,
+            APP_IPC_READ_TIMEOUT,
+        )
+        .expect_err("壊れた行");
         let crate::Reason::ReplyUnreadable(error) = &unreadable else {
             panic!("壊れた行は ipc.rs と同じ ReplyUnreadable: {unreadable:?}");
         };
@@ -8882,6 +10583,173 @@ mod tests {
             "一時ディレクトリ配下以外は消さない"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- #2774: 答えない app への IPC は両 OS とも同じ上限の経路で通信失敗になる ---
+
+    /// 要求を 1 行受け取ったまま答えない偽 app（GUI が固まった形）。`connections` 本の接続を
+    /// 受けて握り、`release` が送られる（か落ちる）まで閉じない。`app` は受けた接続数を返す
+    struct SilentApp2774 {
+        /// daemon が繋ぐ先（unix はソケットのパス・Windows はパイプ名）
+        socket: String,
+        release: std::sync::mpsc::Sender<()>,
+        app: std::thread::JoinHandle<usize>,
+        /// unix のソケットを置く使い捨ての dir（Windows は使わない）
+        _dir: Option<tako_core::test_residue::ScratchDir>,
+    }
+
+    #[cfg(unix)]
+    fn silent_app_2774(connections: usize) -> SilentApp2774 {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tako_core::test_residue::ScratchDir::new("2774-app");
+        let sock = dir.join("app.sock");
+        let listener = UnixListener::bind(&sock).expect("UDS");
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let app = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for _ in 0..connections {
+                let Ok((stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut line = String::new();
+                let _ = BufReader::new(&stream).read_line(&mut line);
+                held.push(stream);
+            }
+            let _ = released.recv();
+            held.len()
+        });
+        SilentApp2774 {
+            socket: sock.display().to_string(),
+            release,
+            app,
+            _dir: Some(dir),
+        }
+    }
+
+    #[cfg(windows)]
+    fn silent_app_2774(connections: usize) -> SilentApp2774 {
+        use crate::platform::named_pipe;
+        use std::io::{BufRead, BufReader};
+
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let name = format!(
+            r"\\.\pipe\tako-test-2774-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        // 最初のインスタンスは返す前に作る（daemon が繋ぐ時点で待ち受けている）
+        let first = named_pipe::create_server_instance(&name, true).expect("パイプを作れる");
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let accept_name = name.clone();
+        let app = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            let mut next = Some(first);
+            for i in 0..connections {
+                let Some(instance) = next.take() else {
+                    break;
+                };
+                let Ok(stream) = instance.wait_client() else {
+                    break;
+                };
+                // 次の接続のインスタンスを先に作る（daemon の 2 本目は 1 本目を握ったまま来る）
+                if i + 1 < connections {
+                    next = named_pipe::create_server_instance(&accept_name, false).ok();
+                }
+                let mut line = String::new();
+                let _ = BufReader::new(&stream).read_line(&mut line);
+                held.push(stream);
+            }
+            let _ = released.recv();
+            held.len()
+        });
+        SilentApp2774 {
+            socket: name,
+            release,
+            app,
+            _dir: None,
+        }
+    }
+
+    /// #2774: 答えない app（GUI が固まった形）への daemon の IPC は、**両 OS とも**読み取りの上限で
+    /// 戻り、unix と同じ断り（`Reason::ReceiveFailed`。HTTP は 502 で接続を捨てる）になる。
+    ///
+    /// Windows は #2774 まで同期の `File` で読んでいて上限が無く、ここで戻らなかった（daemon の
+    /// HTTP ワーカーが固まる）。上限は短い値を注入し、テスト側の待ち（`GUARD`）を過ぎたら名指しで
+    /// 落とす（CI をハングで止めない）。判定は時間ではなく戻り方（状態コードと断りの種別）で書く
+    #[test]
+    fn issue2774_答えないappへのipcは上限で戻り両osとも502と受信失敗の断りになる() {
+        const GUARD: std::time::Duration = std::time::Duration::from_secs(20);
+        let limit = std::time::Duration::from_millis(200);
+        let silent = silent_app_2774(2);
+        let socket = silent.socket.clone();
+
+        let app_conn = Arc::new(RwLock::new(AppConnection {
+            client: Some(AppIpcClient {
+                socket: socket.clone(),
+                token: "t".into(),
+                read_timeout: limit,
+            }),
+            last_attempt: std::time::Instant::now(),
+        }));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let conn = Arc::clone(&app_conn);
+        let caller = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            // HTTP の段（通信失敗 = 502 + 接続を捨てる）
+            let dispatched = app_dispatch(
+                &conn,
+                crate::protocol::Request::List,
+                crate::remote_refusal::AppVia::Plain,
+            );
+            let took = started.elapsed();
+            // 型の段: 同じ相手へもう 1 本（断りのバリアントを直接見る）
+            let typed =
+                AppIpcClient::roundtrip_typed(&socket, "t", crate::protocol::Request::List, limit);
+            println!(
+                "TAKO2774_APP_DISPATCH status={:?} took={took:?}",
+                dispatched.as_ref().map(|_| 200u16).map_err(|e| e.0)
+            );
+            let _ = tx.send((dispatched, typed));
+        });
+        let Ok((dispatched, typed)) = rx.recv_timeout(GUARD) else {
+            panic!(
+                "#2774: 答えない app への daemon の IPC が {GUARD:?} 待っても戻らない\
+                 （読み取りに上限が無い = HTTP ワーカーが固まる）"
+            );
+        };
+        let (status, message) = dispatched.expect_err("答えない app は通信失敗");
+        assert_eq!(status, 502, "通信失敗は unix と同じ 502: {message}");
+        let receive_failed =
+            crate::Reason::ReceiveFailed(String::new()).text_in(crate::settings::client_lang());
+        assert!(
+            message.starts_with(&receive_failed),
+            "断りは unix と同じ受信失敗（{receive_failed}…）: {message}"
+        );
+        // 接続を捨てたか（unix と同じ）。ロックは取らない: `with_app_ipc` を通すとプロセス全体の
+        // 同時実行数（`IPC_INFLIGHT`）を数えてしまい、並走する #1403 のテストの測定窓を汚す
+        // （実測: CI の macOS で peak 2）。呼び手のスレッドが抜けた後の 1 つを取り出して読む
+        caller.join().expect("呼び手");
+        let left = Arc::try_unwrap(app_conn)
+            .ok()
+            .and_then(|lock| lock.into_inner().ok())
+            .expect("呼び手が抜けた後は接続の持ち主が 1 つだけ残る");
+        assert!(
+            left.client.is_none(),
+            "通信失敗なので接続を捨てる（次の get() で張り直す）"
+        );
+        assert!(
+            matches!(typed, Err(crate::Reason::ReceiveFailed(_))),
+            "型の段も受信失敗: {typed:?}"
+        );
+
+        let _ = silent.release.send(());
+        assert_eq!(
+            silent.app.join().expect("偽 app"),
+            2,
+            "偽 app は 2 本とも受けていた（繋がらなかったのではなく読み取りを打ち切った）"
+        );
     }
 
     #[test]
@@ -9783,9 +11651,11 @@ mod tests {
         let remote_dir = loose_dir("remote");
         let shortcuts = remote_dir.join("remote_shortcuts.json");
         loose_file(&shortcuts, "{}");
-        tako_core::remote_shortcuts::ShortcutsFile::default()
-            .save_to(&shortcuts)
-            .expect("shortcuts を書ける");
+        crate::data_files::save_remote_shortcuts_to(
+            &shortcuts,
+            &tako_core::remote_shortcuts::ShortcutsFile::default(),
+        )
+        .expect("shortcuts を書ける");
 
         // スマホから受け取ったファイル（新しく作る・同じ名前を上書きする）
         let uploads = loose_dir("cwd").join(".tako-remote-uploads");
@@ -10325,20 +12195,29 @@ mod tests {
     /// 「pid の再利用」と判定して止められなかった。記録より**後**に起動した相手（再利用）は
     /// 従来どおり弾く。unix の ps 経路を実プロセスで動かす（境界の腕の規則は
     /// procinfo の単体テストが持つ）
+    ///
+    /// 使い捨ての子は **spawn が返った時点で args が読めるもの**にする（#2874）。macOS の
+    /// `/bin/sh` は選んだシェル（`/private/var/select/sh` = bash）へ exec し直す shim で、
+    /// その execve の最中（spawn から約 1 ms 後の約 0.2 ms）は args を読めず、`ps -o args=` が
+    /// `(sh)` だけを返す。判定はそれを「確かめられない」= false と正しく答えるので、判定の `ps` が
+    /// その窓に重なった回だけこのテストが落ちていた（混んだ CI で 1 回・静かな機械でも 3000 回に 3 回）。
+    /// `/bin/sleep` は exec し直さないので、`arg0` で `tako remote serve` に見せて使う
+    /// （`daemon_stop_implはゾンビpidを終了済みとして扱う` と同じ形）
     #[cfg(unix)]
     #[test]
     fn verify_pid_identityは記録より前に起動した本物を通す() {
-        // コマンドラインが `tako remote serve` に見える使い捨てのプロセス。
-        // `read` は組み込みなので子を作らず、kill すれば後に何も残らない
-        let mut cmd = std::process::Command::new("/bin/sh");
-        cmd.args(["-c", "read line", "tako", "remote", "serve"])
-            .stdin(Stdio::piped())
+        use std::os::unix::process::CommandExt as _;
+        // コマンドラインが `tako remote serve` に見える使い捨てのプロセス（kill すれば後に何も残らない）
+        let mut cmd = std::process::Command::new("/bin/sleep");
+        cmd.arg0("tako remote serve")
+            .arg("60")
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         // 起動の形は spawn_disposable_sleep と揃える（#628 の番犬が数える）
         let mut child = tako_core::platform::process::no_console_window(&mut cmd)
             .spawn()
-            .expect("使い捨ての sh");
+            .expect("使い捨ての sleep");
         let pid = child.id();
         let now = now_epoch_secs();
         let late = verify_pid_identity(&PidInfo {
@@ -10353,16 +12232,44 @@ mod tests {
             start_time: Some(now.saturating_sub(3600)),
             stamp: None,
         });
+        // 落ちたときは判定が読んだ材料を読み直して添える（#2874。CI の 1 回は材料が残らなかった）
+        let seen = if late && !reused {
+            String::new()
+        } else {
+            ps_identity_materials(pid)
+        };
         let _ = child.kill();
         let _ = child.wait();
         assert!(
             late,
-            "記録の 30 秒前に起動した本物（起動 → 記録が遅い daemon）を通す"
+            "記録の 30 秒前に起動した本物（起動 → 記録が遅い daemon）を通す。{seen}"
         );
         assert!(
             !reused,
-            "記録の 1 時間後に起動した相手 = pid の再利用は弾く"
+            "記録の 1 時間後に起動した相手 = pid の再利用は弾く。{seen}"
         );
+    }
+
+    /// `verify_pid_identity` の unix の腕が読む材料（`ps` の args と etime）を同じ口で読み直す。
+    /// 失敗の説明に添えるだけで判定には使わない（#2874）。args が `(名前)` だけなら読み直した
+    /// 時点でも args を読めていない（exec の途中など）、`<defunct>` なら子はもう終わっている
+    #[cfg(unix)]
+    fn ps_identity_materials(pid: u32) -> String {
+        let read = |field: &str| {
+            let mut cmd = Command::new("/bin/ps");
+            cmd.args(["-p", &pid.to_string(), "-o", field])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            tako_core::platform::process::no_console_window(&mut cmd)
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_else(|e| format!("ps を起動できない: {e}"))
+        };
+        format!(
+            "判定の直後に読み直した材料: args=[{}] etime=[{}]",
+            read("args="),
+            read("etime=")
+        )
     }
 
     /// 偽の待ち受けの答え方（#2455）
@@ -11691,176 +13598,108 @@ mod tests {
         );
     }
 
+    /// [`serve_binary_impl`] をこの OS の実行ファイル名と実ファイルで引く（#432 の検査の形）
+    fn serve_binary_here(
+        isolated: bool,
+        current_exe: &std::path::Path,
+        stable_exists: bool,
+    ) -> Option<String> {
+        serve_binary_impl(
+            isolated,
+            Some(current_exe),
+            stable_exists,
+            &crate::dispatch::tako_cli_file_name(),
+            &|p| p.is_file(),
+        )
+    }
+
     #[test]
     fn serve_binary_implは通常モードで安定バイナリを優先する() {
         // #432: PATH 上の dev CLI から start しても .app 世代の serve を立てる
-        let dev_cli = std::path::PathBuf::from("/tmp/dev/target/release/tako");
+        let dev_cli = std::path::Path::new("/tmp/dev/target/release")
+            .join(crate::dispatch::tako_cli_file_name());
         assert_eq!(
-            serve_binary_impl(false, Some(dev_cli.clone()), true).as_deref(),
+            serve_binary_here(false, &dev_cli, true).as_deref(),
             Some(crate::dispatch::STABLE_APP_BINARY)
         );
         // .app が無い環境では CLI 自身
         assert_eq!(
-            serve_binary_impl(false, Some(dev_cli), false).as_deref(),
-            Some("/tmp/dev/target/release/tako")
+            serve_binary_here(false, &dev_cli, false),
+            Some(dev_cli.display().to_string())
         );
     }
 
     #[test]
     fn serve_binary_implは検証モードで自世代バイナリを返す() {
         // #432: 隔離・検証時は /Applications に飛ばず検証対象の世代で serve を立てる
-        let dev_cli = std::path::PathBuf::from("/tmp/dev/target/release/tako");
+        let dev_cli = std::path::Path::new("/tmp/dev/target/release")
+            .join(crate::dispatch::tako_cli_file_name());
         assert_eq!(
-            serve_binary_impl(true, Some(dev_cli), true).as_deref(),
-            Some("/tmp/dev/target/release/tako")
+            serve_binary_here(true, &dev_cli, true),
+            Some(dev_cli.display().to_string())
         );
         // GUI（tako-app）から: 同ディレクトリに実在する CLI（同世代）へ
-        let dir = std::env::temp_dir().join(format!("tako-432-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let sibling = dir.join("tako");
+        let dir = tako_core::test_residue::ScratchDir::new("tako-432-test");
+        let sibling = dir.path().join(crate::dispatch::tako_cli_file_name());
         std::fs::write(&sibling, b"stub").unwrap();
-        let gui = dir.join("tako-app");
+        let gui = dir.path().join("tako-app");
         assert_eq!(
-            serve_binary_impl(true, Some(gui.clone()), true).as_deref(),
-            Some(sibling.display().to_string().as_str())
+            serve_binary_here(true, &gui, true),
+            Some(sibling.display().to_string())
         );
         // sibling が無ければ通常フロー（安定バイナリ）へ落ちる
         std::fs::remove_file(&sibling).unwrap();
         assert_eq!(
-            serve_binary_impl(true, Some(gui), true).as_deref(),
+            serve_binary_here(true, &gui, true).as_deref(),
             Some(crate::dispatch::STABLE_APP_BINARY)
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #590: シグナルマスクのリセットが効くこと。
-    /// GUI（GPUI / AppKit）から起動した daemon は SIGTERM がブロックされたまま
-    /// 生まれ、`tako remote stop` と kill switch が無言で失敗していた
-    #[cfg(unix)]
+    /// #2772: Windows の CLI（`tako.exe`）でも隔離の腕が当たる。#2772 前は `"tako"` 決め打ちで
+    /// 自分自身も同じ世代の兄弟も見つけられず、`resolve_tako_binary`（PATH が先）へ落ちて
+    /// インストール済みの別の世代が daemon になりえた。OS を問わず両方の名前の形を検査する
     #[test]
-    fn reset_signal_maskはブロック中のsigtermを解除する() {
-        // 現在のスレッドのマスクに SIGTERM が入っているか
-        fn sigterm_blocked() -> bool {
-            unsafe {
-                let mut cur: libc::sigset_t = std::mem::zeroed();
-                libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut cur);
-                libc::sigismember(&cur, libc::SIGTERM) == 1
-            }
-        }
-        unsafe {
-            let mut block: libc::sigset_t = std::mem::zeroed();
-            libc::sigemptyset(&mut block);
-            libc::sigaddset(&mut block, libc::SIGTERM);
-            let mut old: libc::sigset_t = std::mem::zeroed();
-            libc::pthread_sigmask(libc::SIG_BLOCK, &block, &mut old);
-            assert!(sigterm_blocked(), "前提: SIGTERM をブロックできている");
-            reset_signal_mask();
-            assert!(
-                !sigterm_blocked(),
-                "reset_signal_mask 後は SIGTERM のブロックが解除される"
-            );
-            // テストスレッドのマスクを元に戻す（他テストへ影響させない）
-            libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
-        }
-    }
-
-    /// #590: `configure_daemon_child` を通した子プロセスは、親が SIGTERM を
-    /// ブロックしていても**ブロックを継承しない**。
-    ///
-    /// 判定は子（sh）に自分自身へ SIGTERM を送らせる方式:
-    /// ブロックが継承されていれば死なず "SURVIVED" を出力し、
-    /// 解除されていれば既定動作で死んで何も出力しない。
-    /// `reset_signal_mask()` の呼び出しを消すとこのテストは失敗する
-    #[cfg(unix)]
-    #[test]
-    fn configure_daemon_childは親のブロックを子へ継承しない() {
-        let run = |configure: bool| -> String {
-            let mut cmd = Command::new("/bin/sh");
-            cmd.args(["-c", "kill -s TERM $$; echo SURVIVED"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            if configure {
-                configure_daemon_child(&mut cmd);
-            }
-            let out = cmd.output().expect("sh を起動できる");
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
-        unsafe {
-            let mut block: libc::sigset_t = std::mem::zeroed();
-            libc::sigemptyset(&mut block);
-            libc::sigaddset(&mut block, libc::SIGTERM);
-            let mut old: libc::sigset_t = std::mem::zeroed();
-            // このスレッドで SIGTERM をブロックする（GUI = 親の状態を再現）
-            libc::pthread_sigmask(libc::SIG_BLOCK, &block, &mut old);
-            // 素の spawn: ブロックが継承されるので SIGTERM で死なない（前提の確認）
-            let inherited = run(false);
-            // configure 済み: マスクが空に戻るので SIGTERM で死ぬ
-            let configured = run(true);
-            libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+    fn serve_binary_implはwindowsのtako_exeでも自世代を返す() {
+        let dir = std::path::Path::new("/opt/tako-2772");
+        for file_name in ["tako.exe", "tako"] {
+            let cli = dir.join(file_name);
+            let gui = dir.join(if file_name.ends_with(".exe") {
+                "tako-app.exe"
+            } else {
+                "tako-app"
+            });
+            let only_cli = |p: &std::path::Path| p == cli;
+            // CLI 自身から（隔離）: 自分自身
             assert_eq!(
-                inherited, "SURVIVED",
-                "前提: 素の spawn では親のブロックが子へ継承される"
+                serve_binary_impl(true, Some(&cli), true, file_name, &only_cli),
+                Some(cli.display().to_string()),
+                "{file_name}: 隔離の CLI 自身を serve に使わない"
             );
+            // GUI から（隔離）: 同じディレクトリの CLI（同じ世代）
             assert_eq!(
-                configured, "",
-                "configure_daemon_child 後は SIGTERM が届いて子が終了する"
+                serve_binary_impl(true, Some(&gui), true, file_name, &only_cli),
+                Some(cli.display().to_string()),
+                "{file_name}: 隔離の GUI の隣の CLI を serve に使わない"
+            );
+            // .app の無い環境（Windows の通常）: CLI 自身
+            assert_eq!(
+                serve_binary_impl(false, Some(&cli), false, file_name, &only_cli),
+                Some(cli.display().to_string()),
+                "{file_name}: .app の無い環境で CLI 自身を serve に使わない"
+            );
+            // GUI から（通常・.app 無し）は resolve_tako_binary へ委ねる（#432 のまま）
+            assert_eq!(
+                serve_binary_impl(false, Some(&gui), false, file_name, &only_cli),
+                None
             );
         }
-    }
-
-    /// #1768: `configure_daemon_child` を通した daemon の子は、GUI が CLOEXEC 無しで
-    /// 開いた fd（Metal のシェーダキャッシュ等）を受け継がない。
-    ///
-    /// 掃除は子の中（`pre_exec`）で走るので、**親の fd は CLOEXEC 無しのまま残る**。
-    /// 測っているあいだに親の fd へ CLOEXEC が立った回（親で掃除を直接呼ぶ誰かが
-    /// 並走した）は、子で見えないのがどちらの手柄か分からないので、開き直して測り直す
-    #[cfg(unix)]
-    #[test]
-    fn configure_daemon_childの子はguiがcloexec無しで開いたfdを受け継がない() {
-        use tako_core::platform::fd_inherit::{inherited_probe_script, observed_inherited};
-        let site = include_str!("remote.rs")
-            .lines()
-            .position(|l| l.starts_with("fn configure_daemon_child("))
-            .map_or_else(|| "?".to_string(), |i| (i + 1).to_string());
-        let cloexec = |fd: i32| unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC != 0;
-        let run = |fd: i32, configure: bool| -> Option<Vec<i32>> {
-            let mut cmd = Command::new("/bin/sh");
-            cmd.args(["-c", &inherited_probe_script(&[fd])])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            if configure {
-                configure_daemon_child(&mut cmd);
-            }
-            let out = cmd.output().expect("sh を起動できる");
-            observed_inherited(&String::from_utf8_lossy(&out.stdout))
-        };
-        for _ in 0..5 {
-            let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
-            assert!(fd >= 3, "/dev/null を開ける: {fd}");
-            let raw = run(fd, false);
-            let configured = run(fd, true);
-            let parent_untouched = !cloexec(fd);
-            unsafe { libc::close(fd) };
-            if !parent_untouched {
-                continue;
-            }
-            assert_eq!(
-                raw,
-                Some(vec![fd]),
-                "前提: 素の spawn では CLOEXEC 無しの fd が子へ見える"
-            );
-            assert_eq!(
-                configured,
-                Some(vec![]),
-                "crates/tako-control/src/remote.rs:{site}: daemon の子が CLOEXEC 無しの fd {fd} を\
-                 受け継いだ。configure_daemon_child の pre_exec で \
-                 platform::fd_inherit::seal_inherited_fds() を通していない（#1768）"
-            );
-            return;
-        }
-        panic!("5 回とも別のテストが親で fd を掃いたので、子の中の掃除を測れなかった");
+        // 名前の違う隣（Windows の CLI の名前で探して `tako` しか無い等）は拾わない
+        let gui = dir.join("tako-app.exe");
+        let only_bare = |p: &std::path::Path| p == dir.join("tako");
+        assert_eq!(
+            serve_binary_impl(true, Some(&gui), false, "tako.exe", &only_bare),
+            None
+        );
     }
 
     /// 使い捨ての子プロセスを起動する（#619 のテスト用）。
@@ -12296,6 +14135,18 @@ mod tests {
         }
     }
 
+    /// 127.0.0.1 のエフェメラルポートで待ち受け、本番と同じ待ち受けの監督（#3060）に預ける
+    fn supervised_loopback_1403() -> (Arc<crate::remote_accept::AcceptSupervisor>, u16) {
+        let server = tiny_http::Server::http("127.0.0.1:0").expect("bind");
+        let port = server.server_addr().to_ip().expect("ip").port();
+        let server = crate::remote_accept::AcceptSupervisor::new(
+            server,
+            &local_endpoint::Endpoint::Loopback(port),
+            crate::remote_accept::AcceptConfig::for_arm(false),
+        );
+        (Arc::new(server), port)
+    }
+
     /// 1 本の HTTP GET を投げて応答本文を読む（Connection: close）
     fn get_1403(port: u16, path: &str) -> String {
         use std::io::Write as _;
@@ -12321,8 +14172,7 @@ mod tests {
     fn slow_then_fast_order(workers: usize) -> (usize, usize) {
         use std::sync::atomic::AtomicUsize;
 
-        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("bind"));
-        let port = server.server_addr().to_ip().expect("ip").port();
+        let (server, port) = supervised_loopback_1403();
         let shutdown = AtomicBool::new(false);
 
         // 事象が起きた順に 1, 2, ... を振る（負荷に依らない量）
@@ -12406,8 +14256,7 @@ mod tests {
     /// これは並列化に伴う後退ではなく改善。握り潰さず `on_panic` へ渡る
     #[test]
     fn ワーカーのpanicで受信が止まらない() {
-        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("bind"));
-        let port = server.server_addr().to_ip().expect("ip").port();
+        let (server, port) = supervised_loopback_1403();
         let shutdown = AtomicBool::new(false);
         let panics: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -12459,7 +14308,7 @@ mod tests {
     fn shutdownで全ワーカーが合流してから返る() {
         use std::sync::atomic::AtomicUsize;
 
-        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("bind"));
+        let (server, _port) = supervised_loopback_1403();
         let shutdown = Arc::new(AtomicBool::new(false));
         // ワーカーの在籍数（Drop まで数える）
         let alive = Arc::new(AtomicUsize::new(0));
@@ -12628,6 +14477,7 @@ mod tests {
             client: Some(AppIpcClient {
                 socket: sock.display().to_string(),
                 token: "t".into(),
+                read_timeout: APP_IPC_READ_TIMEOUT,
             }),
             last_attempt: std::time::Instant::now(),
         }));
@@ -12685,3 +14535,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// #3047 の配信の購読と送り出しのテスト（実の待ち受けと WebSocket で確かめる）
+#[cfg(test)]
+mod ws_feed_tests;
+
+/// #3056 の `/ws` 以外の HTTP 応答の送信の期限のテスト（ワーカー 1 本の daemon と本物のファイル API で確かめる）
+#[cfg(test)]
+mod http_send_tests;
+
+/// #3055 のスマホの添付の受け取りのテスト（上書きしない・`.gitignore`・既存の守り）
+#[cfg(test)]
+mod upload_tests;
+
+/// #3060 の accept の誤りで daemon が降りないことのテスト（実の待ち受け + fd 表の注入）。
+/// fd の soft 上限と `/dev/null` で fd 表を埋める注入が unix の形なので、モジュールごと unix だけで組む
+#[cfg(all(test, unix))]
+mod accept_tests;

@@ -26,7 +26,15 @@
 //!    **Windows はソケットの所有者を引く手段が無い**ので、この段は強制できない
 //!    （[`owner_check_kind`] が `unavailable` を返す。残存リスクは脅威モデル参照）
 //! 2. **実行ファイルゲート**: 接続元の実行ファイル名が tailscale デーモンのものであること
-//!    （[`looks_like_tailscale_daemon`]）
+//!    （[`looks_like_tailscale_daemon`]）。名前は `procinfo::image_name` で引く。
+//!    Windows の `OpenProcess` で開けない接続元（LocalSystem の tailscaled）は在籍表の
+//!    名前へ落とす（#2773）。名前しか見ない段なので、引き元が変わってもゲートの強さは同じ
+//!
+//! 接続元の pid は `procinfo::loopback_tcp_peer` が 4 つ組から引く。**macOS 27 ではソケット表
+//! （`pcblist_n`）が呼び手自身のソケットしか返さず**、root の tailscaled も App Store 版の拡張も
+//! 引けずに serve 経由が全部 `peer_unresolved` になった（#3010）。表で引けなければ Apple 署名の
+//! `/usr/bin/nettop` で同じ 4 つ組の持ち主を引き、所有者ゲートの uid はその pid の実効 uid にする。
+//! 引き元が変わっても 2 つのゲートは同じで、どちらでも引けなければ拒否のまま
 //!
 //! **分岐はプラットフォームではなくエンドポイントの形**で行う。`TAKO_REMOTE_ENDPOINT=unix`
 //! を明示した UDS 経路は、同一ユーザー限定をカーネルが強制しているので検証を通さない。
@@ -40,6 +48,8 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+pub use tako_core::platform::procinfo::{ImageName, ImageNameSource, LoopbackPeer, PeerLookup};
 
 /// ループバック TCP の接続先は常に 127.0.0.1（LAN へは出さない）
 const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -108,12 +118,28 @@ pub fn probe_alive(endpoint: &Endpoint) -> bool {
 }
 
 /// デーモン側の待ち受けを開始する。UDS は同一ユーザーのみ到達できるよう保護する。
-/// 返り値の `Endpoint` が確定した実体（ループバックはここでポートが決まる）
+/// 返り値の `Endpoint` が確定した実体（ループバックはここでポートが決まる）。
+///
+/// Windows のループバック TCP は待ち受けのソケットに**送信の期限**（`remote_ws_feed::listener_send_stall`。
+/// #3047）を当てる。受け入れた接続はこの値を受け継ぐ（単体テスト
+/// `issue3047_windowsは待ち受けの送信の期限を受け入れた接続が受け継ぐ`）ので、upgrade 後のソケットを
+/// 引き当てられない Windows でも、相手が読まなくなった `/ws` とほかの HTTP 応答への書き込みは期限で戻る。
+/// **unix は当てない**: macOS は受け入れた接続が受け継がない（実測。単体テスト
+/// `issue3047_macosは待ち受けの送信の期限を受け継がない`）ので、[`adopt_upgraded_socket`] で引き当てた
+/// ソケットへ当て直す（`/ws` は upgrade 後・ほかの要求は要求の頭 = `remote_http_send::serve`。#3056）
 pub fn bind(spec: &EndpointSpec) -> io::Result<(tiny_http::Server, Endpoint)> {
+    bind_with_send_stall(spec, crate::remote_ws_feed::listener_send_stall())
+}
+
+/// [`bind`] の本体（期限を引数で受ける = テストが腕を選べる）
+pub fn bind_with_send_stall(
+    spec: &EndpointSpec,
+    send_stall: Option<Duration>,
+) -> io::Result<(tiny_http::Server, Endpoint)> {
     match spec {
         EndpointSpec::Loopback => {
             // ポート 0 = OS にエフェメラルポートを選ばせる。バインドは 127.0.0.1 限定
-            let server = tiny_http::Server::http(SocketAddr::from((LOOPBACK, 0)))
+            let server = bind_loopback(0, send_stall)
                 .map_err(|e| io::Error::other(format!("remote API サーバーを起動できない: {e}")))?;
             let port = server
                 .server_addr()
@@ -127,6 +153,123 @@ pub fn bind(spec: &EndpointSpec) -> io::Result<(tiny_http::Server, Endpoint)> {
             Ok((server, Endpoint::Unix(path.clone())))
         }
     }
+}
+
+/// 127.0.0.1 の `port`（0 = エフェメラル）で待ち受ける。tiny_http::Server::http と同じ bind をここで行い、
+/// 期限を当ててから渡す（[`bind`] と [`rebind_same`] の 1 実装）。bind の誤りは OS の番号のまま返す
+/// （張り直しの記録が `EADDRINUSE` 等の名前で残せるように。起動の文言は呼び手 [`bind`] が付ける）
+fn bind_loopback(port: u16, send_stall: Option<Duration>) -> io::Result<tiny_http::Server> {
+    let listener = std::net::TcpListener::bind(SocketAddr::from((LOOPBACK, port)))?;
+    if let Some(stall) = send_stall {
+        imp::prepare_listener_send_stall(&listener, stall)
+            .map_err(|e| io::Error::new(e.kind(), format!("送信の期限を当てられない: {e}")))?;
+    }
+    tiny_http::Server::from_listener(listener, None).map_err(|e| io::Error::other(e.to_string()))
+}
+
+// --- 待ち受けの持ち手と張り直し（#3060）------------------------------------------
+// tiny_http の受け入れのスレッドは accept(2) の誤りを 1 回受けると止まり、待ち受けのソケットを閉じる
+// （`tiny_http-0.12.0/src/lib.rs` の accept のループ）。panic で居なくなったときも、巻き戻しで同じソケットを閉じる。
+// tiny_http は受け入れた接続を外から渡す口を持たないので、daemon は**待ち受けのソケットの複製（持ち手）**を
+// 持っておき、受け入れのスレッドが居なくなったら持ち手から同じソケットの新しい Server を立て直す
+// （`remote_accept`）。持ち手が開いている間ソケットは閉じないので、ポートもパスも変わらず
+// （port ファイル・tailscale serve の向き先はそのまま）、その間に来た接続は待ち行列で待つ
+
+/// 待ち受けのソケットの複製（#3060）。これが開いている間、待ち受けは閉じない
+pub struct ListenerKeeper {
+    inner: imp::Keeper,
+}
+
+/// tiny_http の Server が持つ待ち受けの fd の見張り（#3060）。
+/// 受け入れのスレッドが居なくなると、その fd は閉じる（誤りで抜けても panic で巻き戻っても）
+pub struct ListenerWatch {
+    inner: imp::Watch,
+}
+
+/// tiny_http の Server が持っている待ち受けのソケットを引き当て、持ち手（複製）と見張りを返す（#3060）。
+///
+/// - unix: 開いている fd を列挙し、待ち受けのソケット（`SO_ACCEPTCONN`）で自分側の名前が `endpoint` と同じものを
+///   `F_DUPFD_CLOEXEC` で複製する（[`adopt_upgraded_socket`] と同じ引き当て方。待ち受けの名前を持つ待ち受けの
+///   ソケットは 1 つしかない）
+/// - Windows: **引き当てない（None）**。ハンドルを列挙する口が無い（[`adopt_upgraded_socket`] と同じ理由）。
+///   呼び手は誤りを受けたら同じポートへ張り直す（[`rebind_same`]）
+pub fn adopt_listener(endpoint: &Endpoint) -> Option<(ListenerKeeper, ListenerWatch)> {
+    imp::adopt_listener(endpoint).map(|(keeper, watch)| {
+        (
+            ListenerKeeper { inner: keeper },
+            ListenerWatch { inner: watch },
+        )
+    })
+}
+
+impl ListenerKeeper {
+    /// 持ち手をもう 1 本複製し、同じソケットで新しい tiny_http の Server を立てる（受け入れのスレッドも新しくなる）。
+    /// 複製の fd が要るので、fd 表が満杯なら EMFILE で失敗する（呼び手は間を置いてやり直す）
+    pub fn spawn_server(&self) -> io::Result<(tiny_http::Server, ListenerWatch)> {
+        let (listener, watch) = imp::clone_for_server(&self.inner)?;
+        let server = tiny_http::Server::from_listener(listener, None)
+            .map_err(|e| io::Error::other(format!("待ち受けを立て直せない: {e}")))?;
+        Ok((server, ListenerWatch { inner: watch }))
+    }
+}
+
+/// 見張っている待ち受けがまだ開いているか（`Some(false)` = 受け入れのスレッドが居なくなった）。
+/// この OS では見られないなら None（Windows）
+pub fn listener_alive(watch: &ListenerWatch) -> Option<bool> {
+    imp::listener_alive(&watch.inner)
+}
+
+/// 持ち手が無いときに、同じ場所へ待ち受けを張り直す（#3060）。ループバックだけ（同じポート）。
+/// UDS は `Unsupported`（tiny_http の Server を捨てるとパスごと消えるので、張り直さずに降りる）
+pub fn rebind_same(endpoint: &Endpoint) -> io::Result<tiny_http::Server> {
+    match endpoint {
+        Endpoint::Loopback(port) => {
+            bind_loopback(*port, crate::remote_ws_feed::listener_send_stall())
+        }
+        Endpoint::Unix(_) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "UDS の待ち受けは持ち手なしには張り直せない",
+        )),
+    }
+}
+
+/// 待ち受けを立て直した後、捨てる前の tiny_http の Server を手放す（#3060）。
+/// UDS の Server は drop でソケットのパスを消す（`tiny_http` の `impl Drop for Server`）ので、同じソケットで
+/// 待ち受けている新しい Server まで繋がらなくなる。UDS は drop せずに手放す（待ち行列 1 つぶんのメモリが残る。
+/// 共有の参照を 1 つ漏らすので、ほかの持ち主が手放しても drop されない）
+pub fn release_retired(server: std::sync::Arc<tiny_http::Server>, endpoint: &Endpoint) {
+    match endpoint {
+        Endpoint::Loopback(_) => drop(server),
+        Endpoint::Unix(_) => std::mem::forget(server),
+    }
+}
+
+/// OS の誤りの短い名前（`EMFILE` / `ECONNABORTED` / `WSAEMFILE` 等。audit.log 用）。
+/// 知らない番号は `os_error_<番号>`、OS の番号が無い誤りは `ErrorKind` の名前
+pub fn os_error_name(e: &io::Error) -> String {
+    match e.raw_os_error() {
+        Some(n) => imp::errno_name(n).map_or_else(|| format!("os_error_{n}"), str::to_string),
+        None => format!("{:?}", e.kind()),
+    }
+}
+
+/// upgrade した接続・受け入れた接続のソケットを、接続の 4 つ組（自分 = `local`・相手 = `peer`）から引き当てて
+/// **複製**する（#3047 / #3056）。
+///
+/// tiny_http の `Request::upgrade` はソケットを中身の見えない箱で返し、`Request` は受け入れたソケットを見せない
+/// ので、そのままでは期限も受信の待ちも当てられない。同じ 4 つ組を持つ生きたソケットは 1 つしかない（複製は
+/// 同じソケット）ので、開いているソケットから 4 つ組が一致するものを探して複製する。期限・受信の待ちは
+/// ソケットに付くので、複製に当てれば箱の側・tiny_http の側の読み書きにも効く。
+/// 呼び手は 2 つ: `/ws` の送り出し（`remote_ws_feed::forward`）と、`/ws` 以外の要求の頭
+/// （`remote_http_send::serve`。macOS は待ち受けの期限を受け入れた接続が受け継がないので要求ごとに当てる）。
+///
+/// - unix: 開いている fd を列挙して `getsockname` / `getpeername` で突き合わせ、`F_DUPFD_CLOEXEC` で複製する
+/// - Windows: **引き当てない（None）**。ソケットのハンドルを列挙する口が無く、総当たりで Winsock を呼ぶと
+///   ソケットでない同期ハンドル（読み待ちのパイプ等）で I/O の錠を待って固まりうる。送り出しは書き手を
+///   別スレッドへ出して進みを見張り（`remote_ws_feed::forward`）、相手の Close は次の書き込みの失敗で知る
+/// - UDS: 相手の名前が無く 4 つ組で引き当てられないので、呼び手が呼ばない
+pub fn adopt_upgraded_socket(local: SocketAddr, peer: SocketAddr) -> Option<TcpStream> {
+    imp::adopt_upgraded_socket(local, peer)
 }
 
 /// 組み立て済みの生 HTTP リクエストを送り、応答全体を文字列で返す（クライアント側）。
@@ -184,8 +327,13 @@ pub enum PeerTrust {
     /// 検証の対象外。UDS はカーネルが 0600 で同一ユーザーに限定するので、
     /// 「serve 経由の identity を信じてよい」根拠がエンドポイントの形そのものにある
     NotRequired,
-    /// 信頼できる（tailscale デーモンが張った接続）
-    Trusted,
+    /// 信頼できる（tailscale デーモンが張った接続）。`name_from` は名前ゲートが見た名前の
+    /// 引き元（在籍表へ落ちたかを診断へ残すため。#2773）。`pid_from` は接続元の pid の
+    /// 引き元（ソケット表か nettop か。nettop へ落ちたかを診断へ残すため。#3010）
+    Trusted {
+        name_from: ImageNameSource,
+        pid_from: PeerLookup,
+    },
     /// 信頼できない
     Rejected(PeerReject),
 }
@@ -236,6 +384,22 @@ impl PeerReject {
         }
     }
 
+    /// 全バリアント（[`Self::from_code`] の引き当てとテストの網羅に使う）
+    pub const ALL: [Self; 6] = [
+        Self::NoPeerAddr,
+        Self::NotLoopback,
+        Self::Unresolved,
+        Self::OwnerUntrusted,
+        Self::ImageUnknown,
+        Self::NotTailscaleDaemon,
+    ];
+
+    /// [`Self::code`] の逆引き（知らないコードは `None`）。403 の本文と status の状態ファイルから
+    /// 理由を型へ戻す（#2786）
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.code() == code)
+    }
+
     /// 人間向けの 1 行説明（応答本文に使う。接続元の詳細は明かさない）。daemon の表示言語で引く
     /// （#2365 の続き。日本語は以前の固定文とバイト一致）
     pub fn describe_in(&self, lang: tako_core::i18n::Lang) -> &'static str {
@@ -266,6 +430,24 @@ impl PeerReject {
 /// 「接続が既に閉じていて所有者を引けない」も拒否側 = 攻撃者が接続を即閉じることで
 /// 検証を素通りさせられない
 pub fn verify_peer(endpoint: &Endpoint, peer: Option<SocketAddr>) -> PeerTrust {
+    verify_peer_naming(
+        endpoint,
+        peer,
+        tako_core::platform::procinfo::loopback_tcp_peer,
+        tako_core::platform::procinfo::image_name,
+    )
+}
+
+/// [`verify_peer`] の本体。`resolve` は 4 つ組から接続元プロセスを引く口で、本番は
+/// `procinfo::loopback_tcp_peer`（ソケット表 → nettop の順。#3010）。`name_of` は接続元 pid の
+/// 実行ファイル名を引く口で、本番は `procinfo::image_name`（パス → 在籍表の順。#2773）。
+/// テストが「root / 別ユーザー / 別の権限境界の接続元」と `OpenProcess` の失敗を注入するために分けてある
+fn verify_peer_naming(
+    endpoint: &Endpoint,
+    peer: Option<SocketAddr>,
+    resolve: impl FnOnce(u16, u16) -> Option<LoopbackPeer>,
+    name_of: impl FnOnce(u32) -> Option<ImageName>,
+) -> PeerTrust {
     let Endpoint::Loopback(local_port) = endpoint else {
         // UDS: 0600 の socket + 0700 の親ディレクトリで別ユーザーは接続自体が不能
         return PeerTrust::NotRequired;
@@ -279,8 +461,7 @@ pub fn verify_peer(endpoint: &Endpoint, peer: Option<SocketAddr>) -> PeerTrust {
     if !peer.ip().is_loopback() || !matches!(peer.ip(), IpAddr::V4(_)) {
         return PeerTrust::Rejected(PeerReject::NotLoopback);
     }
-    let Some(found) = tako_core::platform::procinfo::loopback_tcp_peer(peer.port(), *local_port)
-    else {
+    let Some(found) = resolve(peer.port(), *local_port) else {
         return PeerTrust::Rejected(PeerReject::Unresolved);
     };
     // ① 所有者ゲート: 別 OS ユーザーのプロセスを排除する（UDS 0600 と同じ境界）。
@@ -290,18 +471,18 @@ pub fn verify_peer(endpoint: &Endpoint, peer: Option<SocketAddr>) -> PeerTrust {
             return PeerTrust::Rejected(PeerReject::OwnerUntrusted);
         }
     }
-    // ② 実行ファイルゲート: 名前で見る（設置場所は環境ごとに違う = 受け入れ条件 4）
-    let Some(path) = tako_core::platform::procinfo::image_path(found.pid) else {
+    // ② 実行ファイルゲート: 名前で見る（設置場所は環境ごとに違う = 受け入れ条件 4）。
+    //    パスでも在籍表でも引けなければ拒否（#2773 の落とし先も fail-closed のまま）
+    let Some(image) = name_of(found.pid) else {
         return PeerTrust::Rejected(PeerReject::ImageUnknown);
     };
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if !looks_like_tailscale_daemon(&name) {
+    if !looks_like_tailscale_daemon(&image.name) {
         return PeerTrust::Rejected(PeerReject::NotTailscaleDaemon);
     }
-    PeerTrust::Trusted
+    PeerTrust::Trusted {
+        name_from: image.source,
+        pid_from: found.via,
+    }
 }
 
 /// 実行ファイル名が tailscale デーモンのものか（純関数）。
@@ -315,6 +496,7 @@ pub fn verify_peer(endpoint: &Endpoint, peer: Option<SocketAddr>) -> PeerTrust {
 /// 版番号・UUID・インストール先がすべて環境依存なので、**不変なのは名前に
 /// `tailscale` が入ること**だけ。拡張子と大文字小文字は落として比べる
 /// （`procinfo::details_by_name` と同じ畳み方）。
+/// 名前に `tailscale` を含まない導入形態は [`KNOWN_DAEMON_NAMES`] に完全一致で持つ（#3010）。
 /// 想定外の導入形態は [`TRUSTED_PEER_NAMES_ENV`] で名前を足せる
 pub fn looks_like_tailscale_daemon(file_name: &str) -> bool {
     let stem = peer_name_stem(file_name);
@@ -324,7 +506,26 @@ pub fn looks_like_tailscale_daemon(file_name: &str) -> bool {
     if stem.contains("tailscale") {
         return true;
     }
+    if known_daemon_name(&stem, tako_core::platform::procinfo::issue3010_legacy()) {
+        return true;
+    }
     extra_trusted_names().contains(&stem)
+}
+
+/// 名前に `tailscale` を含まない tailscale デーモンの実行ファイル名（[`peer_name_stem`] で畳んだ語の
+/// **完全一致**。#3010）。
+///
+/// - `ipnextension`: Mac App Store 版 Tailscale のネットワーク拡張（`IPNExtension.appex`）。
+///   App Store 版では tailscaled の本体がこの拡張の中で動き、サンドボックスの中でログインユーザーとして
+///   serve の中継の接続を張る（報告 #3010 の 2 つ目の形）。
+///
+/// 名前のゲートは名前しか見ないので、ここへ足しても強さは `tailscale` を含む名前と同じ
+/// （別 OS ユーザーを排除するのは所有者ゲート）。部分一致にはしない
+const KNOWN_DAEMON_NAMES: &[&str] = &["ipnextension"];
+
+/// [`KNOWN_DAEMON_NAMES`] に載っているか。`legacy`（`TAKO_3010_LEGACY=1`）は修正前の形 = 数えない
+fn known_daemon_name(stem: &str, legacy: bool) -> bool {
+    !legacy && KNOWN_DAEMON_NAMES.contains(&stem)
 }
 
 /// 所有者ゲートをこの OS で強制できるか（status の `owner_check` に出す）
@@ -369,6 +570,7 @@ fn extra_trusted_names() -> Vec<String> {
 #[cfg(unix)]
 mod imp {
     use super::*;
+    use std::os::unix::io::FromRawFd;
     use std::os::unix::net::UnixStream;
 
     /// macOS の `sun_path` は 104 バイト。余裕を見て 100 で弾く
@@ -386,6 +588,281 @@ mod imp {
         std::fs::set_permissions(endpoint, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| io::Error::other(format!("socket パーミッションの設定に失敗: {e}")))?;
         Ok(server)
+    }
+
+    /// unix は待ち受けに送信の期限を当てない（#3047）。macOS は受け入れた接続が受け継がない
+    /// （実測・単体テスト `issue3047_macosは待ち受けの送信の期限を受け継がない`）ので、
+    /// [`adopt_upgraded_socket`] で引き当てたソケットへ当てる（`/ws` は upgrade 後・ほかの要求は要求の頭。#3056）
+    pub fn prepare_listener_send_stall(
+        _listener: &std::net::TcpListener,
+        _stall: Duration,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// 開いている fd から 4 つ組が一致するソケットを探して複製する（#3047。説明は呼び手）
+    pub fn adopt_upgraded_socket(local: SocketAddr, peer: SocketAddr) -> Option<TcpStream> {
+        for fd in open_fds() {
+            if sock_addr(fd, libc::getsockname) != Some(local)
+                || sock_addr(fd, libc::getpeername) != Some(peer)
+            {
+                continue;
+            }
+            // 4 つ組が一致した = 呼び手の接続のソケット（呼び手が要求・箱を持っている間は閉じない）
+            // SAFETY: fcntl(F_DUPFD_CLOEXEC) は新しい fd を返すだけで元の fd に触れない
+            let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+            if dup < 0 {
+                return None;
+            }
+            // SAFETY: dup は今作った自分の fd（所有を TcpStream へ渡す）
+            let sock = unsafe { TcpStream::from_raw_fd(dup) };
+            // 突き合わせてから複製するまでの間に、別のスレッドがその fd 番号を閉じて別のものを開き直しうる
+            // （HTTP ワーカーは要求ごとに引くので #3056 で回数が増えた）。複製で確かめ直し、違えば次の fd を見る
+            if sock.local_addr().ok() == Some(local) && sock.peer_addr().ok() == Some(peer) {
+                return Some(sock);
+            }
+        }
+        None
+    }
+
+    /// 待ち受けの持ち手（#3060。説明は呼び手 `ListenerKeeper`）
+    pub enum Keeper {
+        Tcp {
+            listener: std::net::TcpListener,
+            name: Vec<u8>,
+        },
+        Unix {
+            listener: std::os::unix::net::UnixListener,
+            name: Vec<u8>,
+        },
+    }
+
+    /// 見張る fd と、そのときの自分側の名前（`getsockname` の生のバイト列）
+    pub struct Watch {
+        fd: libc::c_int,
+        name: Vec<u8>,
+    }
+
+    /// 待ち受けのソケットを引き当てて複製する（#3060。説明は呼び手 `adopt_listener`）
+    pub fn adopt_listener(endpoint: &Endpoint) -> Option<(Keeper, Watch)> {
+        for fd in open_fds() {
+            if !is_listening(fd) || !names_endpoint(fd, endpoint) {
+                continue;
+            }
+            let Some(name) = raw_sock_name(fd) else {
+                continue;
+            };
+            // SAFETY: fcntl(F_DUPFD_CLOEXEC) は新しい fd を返すだけで元の fd に触れない
+            let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+            if dup < 0 {
+                return None;
+            }
+            // 突き合わせてから複製するまでに fd 番号が閉じて開き直されうる（adopt_upgraded_socket と同じ）。
+            // 複製で確かめ直し、違えば閉じて次の fd を見る
+            if !is_listening(dup) || raw_sock_name(dup).as_deref() != Some(name.as_slice()) {
+                // SAFETY: dup は今作った自分の fd
+                unsafe { libc::close(dup) };
+                continue;
+            }
+            // SAFETY: dup は今作った自分の fd（所有を待ち受けの型へ渡す）
+            let keeper = match endpoint {
+                Endpoint::Loopback(_) => Keeper::Tcp {
+                    listener: unsafe { std::net::TcpListener::from_raw_fd(dup) },
+                    name: name.clone(),
+                },
+                Endpoint::Unix(_) => Keeper::Unix {
+                    listener: unsafe { std::os::unix::net::UnixListener::from_raw_fd(dup) },
+                    name: name.clone(),
+                },
+            };
+            return Some((keeper, Watch { fd, name }));
+        }
+        None
+    }
+
+    /// 持ち手をもう 1 本複製して tiny_http へ渡す形にする（見張りは渡す fd を指す）
+    pub fn clone_for_server(keeper: &Keeper) -> io::Result<(tiny_http::Listener, Watch)> {
+        use std::os::unix::io::AsRawFd;
+        match keeper {
+            Keeper::Tcp { listener, name } => {
+                let dup = listener.try_clone()?;
+                let fd = dup.as_raw_fd();
+                Ok((
+                    dup.into(),
+                    Watch {
+                        fd,
+                        name: name.clone(),
+                    },
+                ))
+            }
+            Keeper::Unix { listener, name } => {
+                let dup = listener.try_clone()?;
+                let fd = dup.as_raw_fd();
+                Ok((
+                    dup.into(),
+                    Watch {
+                        fd,
+                        name: name.clone(),
+                    },
+                ))
+            }
+        }
+    }
+
+    /// 見張っている fd がまだ同じ待ち受けか（閉じていれば EBADF で false。
+    /// 番号が別のものに使い回されていても、待ち受けでない・名前が違うので false）
+    pub fn listener_alive(watch: &Watch) -> Option<bool> {
+        Some(
+            raw_sock_name(watch.fd).as_deref() == Some(watch.name.as_slice())
+                && is_listening(watch.fd),
+        )
+    }
+
+    /// 待ち受けのソケットか（fd が閉じている・ソケットでないなら false）。
+    ///
+    /// macOS は `getsockopt(SO_ACCEPTCONN)` を読めない（ENOPROTOOPT = 実測）ので、**自分側の名前を持ち、
+    /// 相手を持たない**（`getpeername` が ENOTCONN）ことで見分ける。受け入れた接続・繋いだ接続は相手を持ち、
+    /// ファイル・パイプは `getsockname` が ENOTSOCK で落ちる。待ち受けの名前（ポート・パス）を持つ
+    /// 繋いでいないソケットは、待ち受けが開いている間は他に作れない（bind が EADDRINUSE）
+    fn is_listening(fd: libc::c_int) -> bool {
+        if raw_sock_name(fd).is_none() {
+            return false;
+        }
+        // SAFETY: sockaddr_storage は全ゼロが有効な値。長さを渡して書いてもらうだけ
+        let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        // SAFETY: ss と len は呼び出しの間生きている。fd が閉じていれば EBADF が返るだけ
+        let rc = unsafe {
+            libc::getpeername(
+                fd,
+                (&mut ss as *mut libc::sockaddr_storage).cast(),
+                &mut len,
+            )
+        };
+        rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOTCONN)
+    }
+
+    /// 自分側の名前が `endpoint` か（ループバックはポート・UDS はパス）
+    fn names_endpoint(fd: libc::c_int, endpoint: &Endpoint) -> bool {
+        match endpoint {
+            Endpoint::Loopback(port) => {
+                sock_addr(fd, libc::getsockname) == Some(SocketAddr::from((LOOPBACK, *port)))
+            }
+            Endpoint::Unix(path) => {
+                // 借りて名前を読むだけ（ManuallyDrop で閉じない）。UDS でなければ local_addr が誤りを返す
+                // SAFETY: fd は開いている（is_listening が確かめた）。所有は移さない
+                let borrowed = std::mem::ManuallyDrop::new(unsafe {
+                    std::os::unix::net::UnixListener::from_raw_fd(fd)
+                });
+                borrowed
+                    .local_addr()
+                    .ok()
+                    .and_then(|a| a.as_pathname().map(Path::to_path_buf))
+                    .is_some_and(|p| p == *path)
+            }
+        }
+    }
+
+    /// `getsockname` の生のバイト列（同じソケットかを見分ける。ソケットでなければ None）
+    fn raw_sock_name(fd: libc::c_int) -> Option<Vec<u8>> {
+        // SAFETY: sockaddr_storage は全ゼロが有効な値。長さを渡して書いてもらうだけ
+        let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        // SAFETY: ss と len は呼び出しの間生きている。fd が閉じていれば EBADF が返るだけ
+        if unsafe {
+            libc::getsockname(
+                fd,
+                (&mut ss as *mut libc::sockaddr_storage).cast(),
+                &mut len,
+            )
+        } != 0
+        {
+            return None;
+        }
+        let len = (len as usize).min(std::mem::size_of::<libc::sockaddr_storage>());
+        // SAFETY: ss は len バイトまで書かれている（上で上限へ丸めた）
+        let bytes = unsafe {
+            std::slice::from_raw_parts((&ss as *const libc::sockaddr_storage).cast::<u8>(), len)
+        };
+        Some(bytes.to_vec())
+    }
+
+    /// errno の名前（#3060。accept(2) と待ち受けの立て直しが返しうるもの）
+    pub fn errno_name(n: i32) -> Option<&'static str> {
+        Some(match n {
+            libc::EMFILE => "EMFILE",
+            libc::ENFILE => "ENFILE",
+            libc::ENOMEM => "ENOMEM",
+            libc::ENOBUFS => "ENOBUFS",
+            libc::ECONNABORTED => "ECONNABORTED",
+            libc::EAGAIN => "EAGAIN",
+            libc::EINTR => "EINTR",
+            libc::EINVAL => "EINVAL",
+            libc::EBADF => "EBADF",
+            libc::ENOTSOCK => "ENOTSOCK",
+            libc::EOPNOTSUPP => "EOPNOTSUPP",
+            libc::EPERM => "EPERM",
+            libc::EPROTO => "EPROTO",
+            libc::EADDRINUSE => "EADDRINUSE",
+            libc::EACCES => "EACCES",
+            _ => return None,
+        })
+    }
+
+    /// 開いている fd の一覧（`/dev/fd` = macOS / Linux。読めなければ 0..1024 を総当たりする）
+    fn open_fds() -> Vec<libc::c_int> {
+        match std::fs::read_dir("/dev/fd") {
+            Ok(rd) => rd
+                .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+                .collect(),
+            Err(_) => (0..1024).collect(),
+        }
+    }
+
+    type SockNameFn =
+        unsafe extern "C" fn(libc::c_int, *mut libc::sockaddr, *mut libc::socklen_t) -> libc::c_int;
+
+    /// fd の自分側 / 相手側の IP アドレス（ソケットでない・IP でない fd は None）
+    fn sock_addr(fd: libc::c_int, name: SockNameFn) -> Option<SocketAddr> {
+        use std::net::{Ipv6Addr, SocketAddrV6};
+        // SAFETY: sockaddr_storage は全ゼロが有効な値。長さを渡して書いてもらうだけ
+        let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        // SAFETY: ss と len は呼び出しの間生きている。fd が閉じていれば EBADF が返るだけ
+        if unsafe {
+            name(
+                fd,
+                (&mut ss as *mut libc::sockaddr_storage).cast(),
+                &mut len,
+            )
+        } != 0
+        {
+            return None;
+        }
+        match libc::c_int::from(ss.ss_family) {
+            libc::AF_INET => {
+                // SAFETY: ss_family が AF_INET なら sockaddr_in として読める
+                let a =
+                    unsafe { &*(&ss as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>() };
+                Some(SocketAddr::from((
+                    Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr)),
+                    u16::from_be(a.sin_port),
+                )))
+            }
+            libc::AF_INET6 => {
+                // SAFETY: ss_family が AF_INET6 なら sockaddr_in6 として読める
+                let a = unsafe {
+                    &*(&ss as *const libc::sockaddr_storage).cast::<libc::sockaddr_in6>()
+                };
+                Some(SocketAddr::V6(SocketAddrV6::new(
+                    Ipv6Addr::from(a.sin6_addr.s6_addr),
+                    u16::from_be(a.sin6_port),
+                    a.sin6_flowinfo,
+                    a.sin6_scope_id,
+                )))
+            }
+            _ => None,
+        }
     }
 
     pub fn request_raw_unix(
@@ -418,6 +895,65 @@ mod imp {
         Err(io::Error::other(UNSUPPORTED))
     }
 
+    /// 待ち受けのソケットへ送信の期限（SO_SNDTIMEO）を当てる（#3047。受け入れた接続が受け継ぐ =
+    /// 単体テスト `issue3047_windowsは待ち受けの送信の期限を受け入れた接続が受け継ぐ`）
+    pub fn prepare_listener_send_stall(
+        listener: &std::net::TcpListener,
+        stall: Duration,
+    ) -> io::Result<()> {
+        use std::os::windows::io::{AsRawSocket, FromRawSocket};
+        // SAFETY: 待ち受けのソケットを借りて SO_SNDTIMEO を当てるだけ（ManuallyDrop で閉じない）。
+        // setsockopt は待ち受けのソケットにもそのまま効く
+        let borrowed = std::mem::ManuallyDrop::new(unsafe {
+            TcpStream::from_raw_socket(listener.as_raw_socket())
+        });
+        borrowed.set_write_timeout(Some(stall))
+    }
+
+    /// Windows は引き当てない（理由は呼び手 `adopt_upgraded_socket` の説明）
+    pub fn adopt_upgraded_socket(_local: SocketAddr, _peer: SocketAddr) -> Option<TcpStream> {
+        None
+    }
+
+    /// Windows は待ち受けの持ち手を作らない（#3060。呼び手は `rebind_same` で同じポートへ張り直す）
+    pub enum Keeper {}
+
+    /// Windows は見張らない（#3060。受け入れのスレッドが誤りを積まずに居なくなる形は拾えない = 既知の制約）
+    pub enum Watch {}
+
+    pub fn adopt_listener(_endpoint: &Endpoint) -> Option<(Keeper, Watch)> {
+        None
+    }
+
+    pub fn clone_for_server(keeper: &Keeper) -> io::Result<(tiny_http::Listener, Watch)> {
+        match *keeper {}
+    }
+
+    pub fn listener_alive(watch: &Watch) -> Option<bool> {
+        match *watch {}
+    }
+
+    /// Winsock の誤りの名前（#3060。accept と待ち受けの立て直しが返しうるもの）
+    pub fn errno_name(n: i32) -> Option<&'static str> {
+        Some(match n {
+            10004 => "WSAEINTR",
+            10009 => "WSAEBADF",
+            10013 => "WSAEACCES",
+            10022 => "WSAEINVAL",
+            10024 => "WSAEMFILE",
+            10035 => "WSAEWOULDBLOCK",
+            10038 => "WSAENOTSOCK",
+            10045 => "WSAEOPNOTSUPP",
+            10048 => "WSAEADDRINUSE",
+            10050 => "WSAENETDOWN",
+            10053 => "WSAECONNABORTED",
+            10054 => "WSAECONNRESET",
+            10055 => "WSAENOBUFS",
+            10093 => "WSANOTINITIALISED",
+            _ => return None,
+        })
+    }
+
     pub fn request_raw_unix(
         _endpoint: &Path,
         _request: &str,
@@ -433,6 +969,71 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3047: Windows は待ち受けに当てた送信の期限を、受け入れた接続が受け継ぐ（upgrade 後のソケットを
+    /// 引き当てない Windows で、詰まった `/ws` の書き手のスレッドを OS の期限で戻すのはこの受け継ぎ）
+    #[cfg(windows)]
+    #[test]
+    fn issue3047_windowsは待ち受けの送信の期限を受け入れた接続が受け継ぐ() {
+        let stall = Duration::from_millis(1500);
+        let listener = std::net::TcpListener::bind(SocketAddr::from((LOOPBACK, 0))).expect("bind");
+        imp::prepare_listener_send_stall(&listener, stall).expect("待ち受けへ当てられる");
+        let addr = listener.local_addr().expect("addr");
+        let _client = TcpStream::connect(addr).expect("connect");
+        let (accepted, _) = listener.accept().expect("accept");
+        let got = accepted
+            .write_timeout()
+            .expect("読める")
+            .expect("受け入れた接続が送信の期限を受け継いでいない");
+        assert!(
+            got.abs_diff(stall) < Duration::from_millis(20),
+            "受け継いだ期限が違う: {got:?}（当てたのは {stall:?}）"
+        );
+    }
+
+    /// #3047: macOS は待ち受けに当てた送信の期限を受け入れた接続が**受け継がない**（実測）。
+    /// だから unix は待ち受けに当てず、upgrade 後に引き当てたソケットへ当てる。
+    /// これが受け継ぐように変わったら、unix の引き当て（`adopt_upgraded_socket`）は期限のためには要らなくなる
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn issue3047_macosは待ち受けの送信の期限を受け継がない() {
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        let listener = std::net::TcpListener::bind(SocketAddr::from((LOOPBACK, 0))).expect("bind");
+        // SAFETY: 待ち受けの fd を借りて SO_SNDTIMEO を当てるだけ（ManuallyDrop で閉じない）
+        let borrowed =
+            std::mem::ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(listener.as_raw_fd()) });
+        borrowed
+            .set_write_timeout(Some(Duration::from_millis(1500)))
+            .expect("待ち受けへ当てられる");
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+        let (accepted, _) = listener.accept().expect("accept");
+        assert_eq!(accepted.write_timeout().expect("読める"), None);
+    }
+
+    /// #3047: upgrade 後のソケットを接続の 4 つ組から引き当てて複製できる（unix）。
+    /// 複製に当てた期限は同じソケット = 元の側にも効く
+    #[cfg(unix)]
+    #[test]
+    fn issue3047_接続の4つ組から同じソケットを引き当てる() {
+        let listener = std::net::TcpListener::bind(SocketAddr::from((LOOPBACK, 0))).expect("bind");
+        let local = listener.local_addr().expect("addr");
+        let client = TcpStream::connect(local).expect("connect");
+        let (accepted, peer) = listener.accept().expect("accept");
+        assert_eq!(peer, client.local_addr().unwrap());
+        let dup = adopt_upgraded_socket(local, peer).expect("4 つ組が一致するソケットを引き当てる");
+        assert_eq!(dup.local_addr().unwrap(), local);
+        assert_eq!(dup.peer_addr().unwrap(), peer);
+        // 複製に当てた期限が元のソケットにも見える（同じソケット）
+        dup.set_write_timeout(Some(Duration::from_millis(700)))
+            .unwrap();
+        assert_eq!(
+            accepted.write_timeout().unwrap(),
+            Some(Duration::from_millis(700))
+        );
+        // 無い 4 つ組は None
+        let nowhere = SocketAddr::from((LOOPBACK, 1));
+        assert!(adopt_upgraded_socket(local, nowhere).is_none());
+    }
 
     #[test]
     fn ループバックはバインドでポートが確定し表示できる() {
@@ -473,6 +1074,138 @@ mod tests {
         let (server, ep) = bind(&EndpointSpec::Loopback).expect("bind できる");
         assert!(probe_alive(&ep));
         drop(server);
+    }
+
+    // --- 待ち受けの持ち手と張り直し（#3060）---
+
+    /// tiny_http が持つ待ち受けを引き当てて持ち手を作り、見張りは tiny_http の受け入れのスレッドが居なくなる
+    /// （Server を捨てる）と false になる。持ち手が開いている間は同じポートで新しい Server を立てて答える
+    #[cfg(unix)]
+    #[test]
+    fn issue3060_待ち受けを引き当てて同じポートで立て直せる() {
+        use std::io::{Read, Write};
+        let (server, ep) = bind(&EndpointSpec::Loopback).expect("bind できる");
+        let (keeper, watch) = adopt_listener(&ep).expect("待ち受けを引き当てる");
+        assert_eq!(listener_alive(&watch), Some(true));
+        // tiny_http の Server を捨てる = 受け入れのスレッドが抜けて待ち受けの fd を閉じる
+        drop(server);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while listener_alive(&watch) != Some(false) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(listener_alive(&watch), Some(false), "閉じたのを見つけない");
+        // 持ち手が開いているのでポートは生きている（待ち行列に入る）
+        assert!(probe_alive(&ep));
+        let (again, watch2) = keeper.spawn_server().expect("同じソケットで立て直す");
+        assert_eq!(listener_alive(&watch2), Some(true));
+        let port = ep.port().expect("ポート");
+        let client = std::thread::spawn(move || {
+            let mut s = TcpStream::connect((LOOPBACK, port)).expect("繋がる");
+            s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                .expect("送れる");
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            out
+        });
+        let request = again
+            .recv_timeout(Duration::from_secs(20))
+            .expect("受ける")
+            .expect("要求が来る");
+        request
+            .respond(tiny_http::Response::from_string("again"))
+            .expect("答える");
+        assert!(client.join().expect("相手").ends_with("again"));
+    }
+
+    /// UDS の待ち受けも引き当てる（自分側の名前 = パスで突き合わせる）
+    #[cfg(unix)]
+    #[test]
+    fn issue3060_udsの待ち受けも引き当てる() {
+        let dir = tako_core::test_residue::ScratchDir::new("le3060");
+        let sock = dir.path().join("s");
+        let (server, ep) = bind(&EndpointSpec::Unix(sock.clone())).expect("UDS で待ち受ける");
+        let (_keeper, watch) = adopt_listener(&ep).expect("UDS の待ち受けを引き当てる");
+        assert_eq!(listener_alive(&watch), Some(true));
+        // 別のパスは引き当てない
+        assert!(adopt_listener(&Endpoint::Unix(dir.path().join("other"))).is_none());
+        drop(server);
+    }
+
+    /// 張り直す前の UDS の Server を手放してもパスは消えない（tiny_http の Server は drop でパスを消す）。
+    /// ループバックは drop する（受け入れのスレッドを止める）
+    #[cfg(unix)]
+    #[test]
+    fn issue3060_張り直す前のudsのserverを手放してもパスは残る() {
+        let dir = tako_core::test_residue::ScratchDir::new("le3060r");
+        let sock = dir.path().join("s");
+        let (server, ep) = bind(&EndpointSpec::Unix(sock.clone())).expect("UDS で待ち受ける");
+        release_retired(std::sync::Arc::new(server), &ep);
+        assert!(sock.exists(), "手放したらパスが消えた");
+        // 比較: drop するとパスは消える（tiny_http の振る舞い。これが変わったら手放し方を見直す）
+        let sock2 = dir.path().join("t");
+        let (server2, _) = bind(&EndpointSpec::Unix(sock2.clone())).expect("UDS で待ち受ける");
+        drop(server2);
+        assert!(
+            !sock2.exists(),
+            "tiny_http の Server の drop がパスを消さなくなった"
+        );
+    }
+
+    /// 持ち手が無いときの張り直し（Windows の経路）: 空いた同じポートへ張り直す。UDS は張り直さない
+    #[test]
+    fn issue3060_持ち手なしは空いた同じポートへ張り直す() {
+        let (server, ep) = bind(&EndpointSpec::Loopback).expect("bind できる");
+        // 受け入れのスレッドが抜けて待ち受けを閉じるのは drop の後（非同期）。空くまでやり直す（本番も間を置いてやり直す）
+        drop(server);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let again = loop {
+            match rebind_same(&ep) {
+                Ok(s) => break s,
+                Err(e) if std::time::Instant::now() < deadline => {
+                    assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{e}");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("同じポートへ張り直せない: {e}"),
+            }
+        };
+        let port = again.server_addr().to_ip().expect("ip").port();
+        assert_eq!(Some(port), ep.port());
+        let Err(err) = rebind_same(&Endpoint::Unix(PathBuf::from("/nonexistent/s"))) else {
+            panic!("UDS を張り直した");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    }
+
+    /// 張り直しの記録は OS の誤りを短い名前で残す（知らない番号・番号の無い誤りも 1 語）
+    #[test]
+    fn issue3060_誤りの名前は短い識別子() {
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                os_error_name(&io::Error::from_raw_os_error(libc::EMFILE)),
+                "EMFILE"
+            );
+            assert_eq!(
+                os_error_name(&io::Error::from_raw_os_error(libc::ECONNABORTED)),
+                "ECONNABORTED"
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                os_error_name(&io::Error::from_raw_os_error(10024)),
+                "WSAEMFILE"
+            );
+            assert_eq!(
+                os_error_name(&io::Error::from_raw_os_error(10053)),
+                "WSAECONNABORTED"
+            );
+        }
+        assert_eq!(
+            os_error_name(&io::Error::from_raw_os_error(99_999)),
+            "os_error_99999"
+        );
+        assert_eq!(os_error_name(&io::Error::other("x")), "Other");
     }
 
     // --- 接続元プロセスの検証（#841）---
@@ -603,9 +1336,170 @@ mod tests {
         let _env = EnvGuard::set(TRUSTED_PEER_NAMES_ENV, &SelfConnection::own_image_name());
         assert_eq!(
             verify_peer(&conn.endpoint, conn.peer()),
-            PeerTrust::Trusted,
-            "所有者ゲート + 実行ファイルゲートの両方を通れば信頼する"
+            PeerTrust::Trusted {
+                name_from: ImageNameSource::Image,
+                pid_from: PeerLookup::SocketList,
+            },
+            "所有者ゲート + 実行ファイルゲートの両方を通れば信頼する。\
+             自分のプロセスは開けるので、名前は従来どおりパスから引く（#2773 の落とし先を通らない）"
         );
+    }
+
+    // --- OpenProcess で開けない接続元の名前（#2773）---
+
+    /// `OpenProcess` の失敗を注入した名前の引き方（在籍表は `roster` を渡す）。
+    /// 落とし先の判定は本番と同じ `procinfo::resolve_image_name` の 1 実装
+    fn open_fails(
+        roster: impl FnOnce() -> Option<Vec<tako_core::platform::procinfo::ProcEntry>>,
+    ) -> impl FnOnce(u32) -> Option<ImageName> {
+        move |pid| tako_core::platform::procinfo::resolve_image_name(pid, None, roster)
+    }
+
+    /// 在籍表に 1 行だけ載せる（`pid` の実行ファイル名が `name`）
+    fn roster_of(
+        pid: u32,
+        name: &str,
+    ) -> impl FnOnce() -> Option<Vec<tako_core::platform::procinfo::ProcEntry>> {
+        let name = name.to_string();
+        move || {
+            Some(vec![tako_core::platform::procinfo::ProcEntry {
+                pid,
+                ppid: 4,
+                name,
+            }])
+        }
+    }
+
+    #[test]
+    fn 開けない接続元は在籍表の名前でtailscaledと分かれば通る() {
+        // env を読む（LEGACY / 信頼名）ので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(開けない接続元は在籍表の名前でtailscaledと分かれば通る)
+        {
+            return;
+        }
+        std::env::remove_var(LEGACY_ENV);
+        std::env::remove_var(TRUSTED_PEER_NAMES_ENV);
+        let conn = SelfConnection::new();
+        // 接続元の pid は本物（自分）を表から引く。名前だけを「OpenProcess で開けず、
+        // 在籍表には tailscaled.exe と載っている」= 非昇格から見た LocalSystem の tailscaled にする
+        let me = std::process::id();
+        assert_eq!(
+            verify_peer_naming(
+                &conn.endpoint,
+                conn.peer(),
+                tako_core::platform::procinfo::loopback_tcp_peer,
+                open_fails(roster_of(me, "tailscaled.exe"))
+            ),
+            PeerTrust::Trusted {
+                name_from: ImageNameSource::Roster,
+                pid_from: PeerLookup::SocketList,
+            },
+            "OpenProcess で開けなくても、在籍表の名前が tailscaled なら通す（#2773）"
+        );
+    }
+
+    #[test]
+    fn 開けない接続元は在籍表の名前が別名なら断る() {
+        // env を読む（LEGACY / 信頼名）ので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(開けない接続元は在籍表の名前が別名なら断る) {
+            return;
+        }
+        std::env::remove_var(LEGACY_ENV);
+        std::env::remove_var(TRUSTED_PEER_NAMES_ENV);
+        let conn = SelfConnection::new();
+        let me = std::process::id();
+        assert_eq!(
+            verify_peer_naming(
+                &conn.endpoint,
+                conn.peer(),
+                tako_core::platform::procinfo::loopback_tcp_peer,
+                open_fails(roster_of(me, "evil.exe"))
+            ),
+            PeerTrust::Rejected(PeerReject::NotTailscaleDaemon),
+            "落とし先の名前も同じ名前ゲートにかける"
+        );
+    }
+
+    #[test]
+    fn 開けない接続元は在籍表でも引けなければ断る() {
+        // env を読む（LEGACY / 信頼名）ので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(開けない接続元は在籍表でも引けなければ断る) {
+            return;
+        }
+        std::env::remove_var(LEGACY_ENV);
+        std::env::remove_var(TRUSTED_PEER_NAMES_ENV);
+        let conn = SelfConnection::new();
+        let me = std::process::id();
+        // 在籍表そのものが取れない（Toolhelp の失敗 / 在籍表を持たない OS）
+        assert_eq!(
+            verify_peer_naming(
+                &conn.endpoint,
+                conn.peer(),
+                tako_core::platform::procinfo::loopback_tcp_peer,
+                open_fails(|| None)
+            ),
+            PeerTrust::Rejected(PeerReject::ImageUnknown),
+            "パスでも在籍表でも引けなければ今までどおり断る（fail-closed）"
+        );
+        // 在籍表は取れたが、その pid が載っていない（引いた直後に居なくなった）
+        assert_eq!(
+            verify_peer_naming(
+                &conn.endpoint,
+                conn.peer(),
+                tako_core::platform::procinfo::loopback_tcp_peer,
+                open_fails(roster_of(me.wrapping_add(1), "tailscaled.exe"))
+            ),
+            PeerTrust::Rejected(PeerReject::ImageUnknown),
+            "別の pid の tailscaled を接続元と取り違えない"
+        );
+        // 載っているが名前が空
+        assert_eq!(
+            verify_peer_naming(
+                &conn.endpoint,
+                conn.peer(),
+                tako_core::platform::procinfo::loopback_tcp_peer,
+                open_fails(roster_of(me, "  "))
+            ),
+            PeerTrust::Rejected(PeerReject::ImageUnknown),
+            "名前の無い行を名前として使わない"
+        );
+    }
+
+    /// 本物の在籍表で落とし先が当たるか（#2773）。Windows は Toolhelp の `szExeFile` から
+    /// 自分の名前を引けて信頼名の宣言で通る。在籍表を持たない OS は今までどおり
+    /// `ImageUnknown`（Windows 以外の挙動は変えない）
+    #[test]
+    fn 開けない接続元の落とし先は本物の在籍表を引く() {
+        // env を書き換えるので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(開けない接続元の落とし先は本物の在籍表を引く)
+        {
+            return;
+        }
+        std::env::remove_var(LEGACY_ENV);
+        let conn = SelfConnection::new();
+        let _env = EnvGuard::set(TRUSTED_PEER_NAMES_ENV, &SelfConnection::own_image_name());
+        let trust = verify_peer_naming(
+            &conn.endpoint,
+            conn.peer(),
+            tako_core::platform::procinfo::loopback_tcp_peer,
+            open_fails(tako_core::platform::procinfo::snapshot_checked),
+        );
+        if tako_core::platform::procinfo::snapshot_supported() {
+            assert_eq!(
+                trust,
+                PeerTrust::Trusted {
+                    name_from: ImageNameSource::Roster,
+                    pid_from: PeerLookup::SocketList,
+                },
+                "在籍表から自分の実行ファイル名を引けるはず"
+            );
+        } else {
+            assert_eq!(
+                trust,
+                PeerTrust::Rejected(PeerReject::ImageUnknown),
+                "在籍表を持たない OS は落とし先が無い = 従来どおり断る"
+            );
+        }
     }
 
     #[test]
@@ -681,7 +1575,10 @@ mod tests {
         let _env = EnvGuard::set(TRUSTED_PEER_NAMES_ENV, &SelfConnection::own_image_name());
         assert_eq!(
             verify_peer(&conn.endpoint, conn.peer()),
-            PeerTrust::Trusted,
+            PeerTrust::Trusted {
+                name_from: ImageNameSource::Image,
+                pid_from: PeerLookup::SocketList,
+            },
             "同じ接続でも材料が変われば判定も変わる（= 前回の答えを使い回していない）"
         );
     }
@@ -705,6 +1602,113 @@ mod tests {
             PeerTrust::NotRequired,
             "A/B の逃げ道: 検証前の挙動（XFF を無条件に信じる）を再現する"
         );
+    }
+
+    // --- ソケット表で引けず nettop で引いた接続元（#3010）---
+
+    /// 4 つ組から引いた接続元（nettop の口の形）を返す解決器
+    #[cfg(unix)]
+    fn resolved(pid: u32, uid: u32) -> impl FnOnce(u16, u16) -> Option<LoopbackPeer> {
+        move |_, _| {
+            Some(LoopbackPeer {
+                pid,
+                uid: Some(uid),
+                via: PeerLookup::Nettop,
+            })
+        }
+    }
+
+    /// 実行ファイル名をパスから引けた形
+    #[cfg(unix)]
+    fn named(name: &str) -> impl FnOnce(u32) -> Option<ImageName> {
+        let name = name.to_string();
+        move |_| {
+            Some(ImageName {
+                name,
+                source: ImageNameSource::Image,
+            })
+        }
+    }
+
+    /// 報告（#3010）の 2 つの形と、従来どおり断る形を、同じ 2 つのゲートに通す。
+    /// 接続元の引き方（ソケット表 → nettop）は tako-core の `procinfo` の単体テストが実物で押さえる
+    #[cfg(unix)]
+    #[test]
+    fn nettopで引いた接続元も所有者と名前のゲートを通る() {
+        // env を読む（LEGACY / 信頼名）ので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(nettopで引いた接続元も所有者と名前のゲートを通る)
+        {
+            return;
+        }
+        std::env::remove_var(LEGACY_ENV);
+        std::env::remove_var(TRUSTED_PEER_NAMES_ENV);
+        std::env::remove_var(tako_core::platform::procinfo::ISSUE3010_LEGACY_ENV);
+        let ep = Endpoint::Loopback(61064);
+        let peer = Some("127.0.0.1:61464".parse().expect("addr"));
+        let me = tako_core::platform::procinfo::current_uid().expect("unix は uid を引ける");
+        let trusted = PeerTrust::Trusted {
+            name_from: ImageNameSource::Image,
+            pid_from: PeerLookup::Nettop,
+        };
+        // 1) Homebrew 版: root の tailscaled
+        assert_eq!(
+            verify_peer_naming(&ep, peer, resolved(412, 0), named("tailscaled")),
+            trusted,
+            "root の tailscaled は通る"
+        );
+        // 2) App Store 版: ログインユーザーで動くサンドボックスの中の拡張
+        assert_eq!(
+            verify_peer_naming(&ep, peer, resolved(977, me), named("IPNExtension")),
+            trusted,
+            "App Store 版の拡張（IPNExtension）は通る"
+        );
+        // 3) 別 OS ユーザーのプロセスは名前が tailscaled でも断る（所有者ゲート）
+        let other = if me == 501 { 502 } else { 501 };
+        assert_eq!(
+            verify_peer_naming(&ep, peer, resolved(66, other), named("tailscaled")),
+            PeerTrust::Rejected(PeerReject::OwnerUntrusted),
+            "別 uid の偽 tailscaled は通さない"
+        );
+        assert_eq!(
+            verify_peer_naming(&ep, peer, resolved(66, other), named("IPNExtension")),
+            PeerTrust::Rejected(PeerReject::OwnerUntrusted),
+            "別 uid の偽 IPNExtension も通さない"
+        );
+        // 4) 同じユーザーでも tailscale でないプロセスは断る（名前ゲート）
+        for name in ["python3", "curl", "IPNExtension-evil", "ipnext"] {
+            assert_eq!(
+                verify_peer_naming(&ep, peer, resolved(77, me), named(name)),
+                PeerTrust::Rejected(PeerReject::NotTailscaleDaemon),
+                "`{name}` は tailscale デーモンではない（完全一致でしか足さない）"
+            );
+        }
+        // 5) どの口でも引けなければ従来どおり断る（fail-closed）
+        assert_eq!(
+            verify_peer_naming(&ep, peer, |_, _| None, named("tailscaled")),
+            PeerTrust::Rejected(PeerReject::Unresolved)
+        );
+        // 6) 引けたが名前を読めない（引いた直後に居なくなった）
+        assert_eq!(
+            verify_peer_naming(&ep, peer, resolved(412, 0), |_| None),
+            PeerTrust::Rejected(PeerReject::ImageUnknown)
+        );
+    }
+
+    /// App Store 版の名前は完全一致で、A/B（`TAKO_3010_LEGACY=1`）は修正前の形 = 数えない
+    #[test]
+    fn app_store版の拡張の名前は完全一致で数える() {
+        assert!(known_daemon_name(&peer_name_stem("IPNExtension"), false));
+        assert!(known_daemon_name(
+            &peer_name_stem("ipnextension.exe"),
+            false
+        ));
+        assert!(!known_daemon_name(&peer_name_stem("IPNExtension"), true));
+        assert!(!known_daemon_name(&peer_name_stem("IPNExtension2"), false));
+        assert!(!known_daemon_name(
+            &peer_name_stem("my-ipnextension"),
+            false
+        ));
+        assert!(!known_daemon_name("", false));
     }
 
     #[test]

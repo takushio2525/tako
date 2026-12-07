@@ -60,6 +60,10 @@ pub mod diag;
 pub mod diagnostics;
 pub mod discovery;
 pub mod dispatch;
+/// 大きな取得物のダウンロードの上限（接続 + 無通信。#3023 / #3033）
+pub mod download_limits;
+/// 変化の出来事の購読（#2731。長ポーリング）
+pub mod events;
 pub mod fda;
 pub mod handoff_guard;
 pub mod health_text;
@@ -89,11 +93,17 @@ pub mod queue_history;
 pub mod queue_wrapper;
 pub mod reach;
 pub mod remote;
+/// remote daemon の待ち受けの見張りと張り直し（accept の誤りで降りない。#3060）
+pub mod remote_accept;
 pub mod remote_auth;
 pub mod remote_autostart;
+/// remote daemon が器に求める能力の門（画面の読み取り = `detached_capture`。#2771）
+pub mod remote_backend_gate;
 pub mod remote_cards;
 pub mod remote_files;
 pub mod remote_generation;
+/// remote daemon の `/ws` 以外の HTTP 応答の送信の期限と応答の送り口（#3056）
+pub mod remote_http_send;
 /// 隔離中（`TAKO_ISOLATED`）は本物の tailscale の serve を張らない門（#2619）
 pub mod remote_isolated_serve;
 pub mod remote_launch;
@@ -102,11 +112,15 @@ pub mod remote_refusal;
 /// スマホから PC の負荷と順番待ちを見る・変える経路の宣言表と受け口（#1999）
 pub mod remote_resources;
 pub mod remote_role;
+/// 起動時の自己疎通が接続元検証で断られたことの見分けと理由・次の一手（#2786）
+pub mod remote_self_check;
 pub mod remote_serve;
 pub mod remote_setup;
 pub mod remote_ssh;
 pub mod remote_starting;
 pub mod remote_tasks;
+/// remote daemon のターミナル配信（`/ws`）の上限つき購読キューと期限つきの送り出し（#3047）
+pub mod remote_ws_feed;
 /// 応答の値に載せる注記と CLI の手元の行の文（#2365。断りではない文の日英）
 pub mod reply_note;
 pub mod resources;
@@ -125,6 +139,7 @@ pub mod setup_bootstrap;
 pub mod setup_deps;
 pub mod setup_refusal;
 pub mod setup_remaining;
+pub mod setup_undo;
 pub mod shell_integration;
 pub mod shelved_restore;
 pub mod sketch_board;
@@ -142,9 +157,15 @@ mod test_home;
 #[cfg(test)]
 mod test_write_isolation;
 pub mod transcript;
+/// 会話ログの行の読み方の 1 実装（UTF-8 でない行も打ち切らない。#3050）
+pub mod transcript_lines;
+/// 会話ログの末尾だけを読む 1 実装（応答は全行の読みとバイト一致。#3042）
+pub mod transcript_tail;
 /// usage 分析（エピック #2192。S1 #2200 = 利用制限の観測とログインの鍵）
 pub mod usage;
 pub mod user_tasks;
+/// Web ビューへ渡す URL の正規化と検査の 1 実装（#334 / #2937。入口はすべてここを通る）
+pub mod web_url;
 /// Web ビューの生成中に tako が落ちた印（#724 の W4。次の起動で保留にする）
 pub mod webview_guard;
 pub mod welcome;
@@ -163,10 +184,13 @@ pub use dispatch::{
 };
 pub use health_text::{ContainerLimitNote, HealthText};
 pub use host::{
-    cleanup_tmux_servers_default, ChangelogDiffTarget, OrphanCleanupPlan, PreviewConflict,
-    PreviewFormatSource, PreviewGotoSource, PreviewHost, PreviewLineTarget, RemoteHost,
-    RemoteStartJob, RemoteStatusJob, RemoteStopJob, SessionHost, SystemHost, TmuxCleanupJob,
-    TmuxHost, UiStateHost, VideoStatus, WebViewHost, WorkspaceHost,
+    cleanup_tmux_servers_default, ChangelogDiffTarget, MirrorScrollLanded, MirrorScrollPrepared,
+    MirrorScrollProbe, MirrorScrollQueryJob, OrphanCleanupPlan, PreviewConflict,
+    PreviewFormatSource, PreviewGotoSource, PreviewHost, PreviewLineTarget, PreviewPushLanding,
+    RemoteHost, RemotePreviewPush, RemotePreviewPushed, RemoteStartJob, RemoteStatusJob,
+    RemoteStopJob, SessionHost, SystemHost, TmuxCleanupJob, TmuxHost, UiStateHost, UpdateApplied,
+    UpdateApplyJob, UpdateApplyKind, UpdateHandOver, UpdateQueryJob, VideoStatus, WebViewHost,
+    WorkspaceHost,
 };
 pub use host_refusal::{HostRefusal, VideoRefusal};
 pub use ipc::{IncomingRequest, IpcServer};

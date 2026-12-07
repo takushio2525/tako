@@ -715,9 +715,7 @@ impl TakoApp {
             self.stop_net_probe_period("disabled");
         }
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.network_resume = enabled;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.network_resume = enabled) {
                 // 次の起動で設定が戻るので黙らない（GUI の stderr は誰も読めない = #1399）
                 tako_control::diag::persist_log(&format!(
                     "[net-resume] settings.json へ書けない: {e}"

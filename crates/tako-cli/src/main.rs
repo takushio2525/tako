@@ -54,6 +54,124 @@ fn link_click() -> String {
     tako_core::platform::keys::link_click(tako_core::platform::support::Platform::current())
 }
 
+/// ヘルプへ埋める「ペインを閉じる」打鍵（実行プラットフォーム。Issue #2844）。
+///
+/// macOS は `⌘W` / Windows は `Ctrl+Shift+W`。**直書きしない**: `cmd+W` と書くと Windows では
+/// Win+W（OS のウィジェット）を案内することになる。表記の正本は
+/// `tako_core::platform::keys::close_pane`（tako-app のテストがバインド表と突き合わせる）
+fn close_pane_key() -> &'static str {
+    tako_core::platform::keys::close_pane(tako_core::platform::support::Platform::current())
+}
+
+/// ヘルプへ埋める打鍵を組む（実行プラットフォームの表から引く。Issue #2854）。
+///
+/// 移動・削除は編集の打鍵表（`editor_keys::TABLE` = GUI の入口が引く正本）を
+/// `keys::editor_key` で、検索欄の開閉は `keys::find_preview`、shift は `keys::shift`、
+/// 修飾クリックは `keys::platform_modifier`、ツリーの移動の貼り付けは `keys::tree_clip_hint` で引く。
+/// **直書きしない**: clap の doc comment に `⌥←` / `⌘⌫` / `⌘F` と書くと、Windows では存在しない
+/// 打鍵（Win キーは OS が持つ）を案内することになる。doc comment への直書きは番犬
+/// `ui_key_notation` の規則 C が名指す。`Platform` を引数で受けるので、macOS の単体から
+/// Windows のヘルプも確かめられる
+mod help_keys {
+    use tako_core::platform::editor_keys::Action;
+    use tako_core::platform::keys;
+    use tako_core::platform::support::Platform;
+    use tako_core::text_edit::{CursorMovement, DeleteMotion};
+
+    /// 実行中の OS（clap の属性から呼ぶ短い名前）
+    pub(crate) fn here() -> Platform {
+        Platform::current()
+    }
+
+    /// 編集の打鍵を ` / ` で繋ぐ（その OS に打鍵が無い操作は落とす）
+    fn editor_keys_joined(platform: Platform, actions: &[Action]) -> String {
+        actions
+            .iter()
+            .filter_map(|action| keys::editor_key(platform, *action))
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
+
+    /// `tako edit move` の見出し（macOS = `⌥← / Home / Page Down` / Windows = `Ctrl+← / Home / Page Down`）
+    pub(crate) fn edit_move_about(platform: Platform) -> String {
+        let keys = editor_keys_joined(
+            platform,
+            &[
+                Action::Move(CursorMovement::WordLeft),
+                Action::Move(CursorMovement::SmartLineStart),
+                Action::Move(CursorMovement::PageDown),
+            ],
+        );
+        format!("カーソルを単語・行・ページ・文書端の単位で動かす（{keys} と同じ）")
+    }
+
+    /// `tako edit move --help` の本文（clap が doc comment から組む形 = 段落は空行・段落内の行は空白で繋ぐ）
+    pub(crate) fn edit_move_long_about(platform: Platform) -> String {
+        format!(
+            "{}\n\n単位: left / right / up / down / word-left / word-right / line-start / \
+             smart-home / line-end / doc-start / doc-end / page-up / page-down。 \
+             選択中の left / right は選択の端へ畳む（←→ の打鍵と同じ）。 \
+             例: `tako edit move word-left --select`",
+            edit_move_about(platform)
+        )
+    }
+
+    /// `tako edit move --select` の説明（macOS = `⇧` / Windows = `Shift`）
+    pub(crate) fn edit_select_help(platform: Platform) -> String {
+        format!("選択を伸ばす（{} 付きの打鍵と同じ）", keys::shift(platform))
+    }
+
+    /// `tako edit delete` の見出し（macOS = `⌥⌫ / ⌘⌫` / Windows = `Ctrl+Backspace`。
+    /// Windows は行頭までの削除に打鍵が無いので 1 つだけ）
+    pub(crate) fn edit_delete_about(platform: Platform) -> String {
+        let keys = editor_keys_joined(
+            platform,
+            &[
+                Action::Delete(DeleteMotion::WordBackward),
+                Action::Delete(DeleteMotion::ToLineStart),
+            ],
+        );
+        format!("単語・行単位で消す（{keys} と同じ。選択があれば選択を消す）")
+    }
+
+    /// `tako edit delete --help` の本文
+    pub(crate) fn edit_delete_long_about(platform: Platform) -> String {
+        format!(
+            "{}\n\n単位: char-backward / char-forward / word-backward / word-forward / \
+             to-line-start / to-line-end。例: `tako edit delete word-backward`",
+            edit_delete_about(platform)
+        )
+    }
+
+    /// `tako edit search` の見出し（macOS = `⌘F` / Windows = `Ctrl+Shift+F`）
+    pub(crate) fn edit_search_about(platform: Platform) -> String {
+        format!(
+            "テキスト検索（query 省略時は現在の検索状態を返す）。 \
+             既定は大文字小文字を区別する。query を省略したときは今の検索の条件を引き継ぐ。 \
+             `--open` / `--close` は画面の検索欄を開く / 閉じる（GUI の {}・Escape と同じ）",
+            keys::find_preview(platform)
+        )
+    }
+
+    /// `tako lsp definition` の見出し（修飾クリックの修飾 = macOS は `⌘` / Windows は `Ctrl`）
+    pub(crate) fn lsp_definition_about(platform: Platform) -> String {
+        format!(
+            "識別子の定義へ飛ぶ（GUI の修飾クリック = {} と同じ。#1680）。 \
+             同じファイルは同じペイン、同じタブで開いているファイルはそのペイン、\
+             それ以外は新しいペイン。 MCP は `tako_lsp` の action=definition",
+            keys::platform_modifier(platform).symbol
+        )
+    }
+
+    /// `tako file paste --move` の説明（macOS = `⌥⌘V` / Windows = `Ctrl+Alt+V`）
+    pub(crate) fn file_paste_move_help(platform: Platform) -> String {
+        format!(
+            "移動として貼る（コピーしたものも移す = ファイルツリーの {}）",
+            keys::tree_clip_hint(platform, keys::TreeClipKey::PasteMove)
+        )
+    }
+}
+
 /// ジャンプ履歴の戻る / 進むの打鍵（#1677。実行中の OS の表記）
 fn jump_keys() -> (&'static str, &'static str) {
     let platform = tako_core::platform::support::Platform::current();
@@ -89,6 +207,10 @@ enum Command {
     Focus(FocusArgs),
     /// タブ / ペインのツリー構造・ジオメトリ・状態を JSON で出力する
     List,
+    /// 変化の出来事（ペインの増減・role・タブ名・ターン状態）を --since より後から JSON で出す
+    /// （MCP `tako_events` と 1:1。Issue #2731）。--wait-ms で該当が出るまで待ち（上限 30000）、
+    /// --follow は待ちを繰り返して届いた分を 1 行 1 JSON で流し続ける
+    Events(EventsArgs),
     /// 環境の健全性を診断する（MCP `tako_check_health` と 1:1）。
     /// アプリへ届かないときは IPC の受け口だけをローカルで診断する（Issue #1441）
     #[command(name = "check-health")]
@@ -187,9 +309,16 @@ enum Command {
     /// 有効時、tako を再起動してもタブ構成と実行中プロセスが復元される。
     /// `reattach --pane N` は tmux のセッションへ再接続できなくなったペインを attach し直す
     Persist(PersistArgs),
-    /// close 確認ダイアログの ON/OFF・状態確認（× ボタン / cmd+W。
+    /// close 確認ダイアログの ON/OFF・状態確認（× ボタン / ペインを閉じるキー。
     /// 確認が入るのはエージェント・実行中プロセスがあるペインのみ）
-    #[command(name = "confirm-close")]
+    #[command(
+        name = "confirm-close",
+        about = format!(
+            "close 確認ダイアログの ON/OFF・状態確認（× ボタン / {}。 \
+             確認が入るのはエージェント・実行中プロセスがあるペインのみ）",
+            close_pane_key()
+        )
+    )]
     ConfirmClose(ToggleArgs),
     /// UI テーマの確認・切替・色設定・プリセット・フォント（Issue #217/#459）
     Theme(ThemeArgs),
@@ -282,13 +411,19 @@ enum Command {
     /// MCP 連携（serve = stdio ブリッジ。エージェントの MCP クライアントが起動する）
     #[command(subcommand)]
     Mcp(McpCommand),
-    /// 質問ゼロの自動セットアップ。claude / codex / agy を検出して環境を最適化する。
-    /// アプリ未起動でも実行できる
+    /// AI 連携の自動セットアップ。claude / codex / agy を検出して設定を書き、端末でログイン済みなら最後に対話のアシスタントを開く（揃っていれば質問なし。アプリ未起動でも実行できる）
+    ///
+    /// 通常の実行で聞くのは足りないものを入れてよいかだけ（使えるエージェント CLI が 1 つも無いときの導入の確認と、見つからない依存の [y/N]）。
+    /// 対話のアシスタントは、端末で実行し、選んだエージェント CLI がログイン済みのときだけ開く。
+    /// --yes / --answers を付けたとき・端末が無いとき・まだログインしていないときは開かず、次の一歩の案内で終わる
+    // 1 段落目は `tako --help` の一覧と `-h` に出るので 1 行で書く（clap は段落の中の改行を空白でつなぐ）。
+    // 文面は docs の「3. `tako setup`」節と揃える（#2897）
     Setup(SetupArgs),
     /// エージェント CLI に tako MCP サーバーの接続設定を追加する（アプリ未起動でも実行できる）
     ///
     /// 引数なしで claude + この環境に導入済みの codex / agy へまとめて登録する。
-    /// claude の書き先は ~/.claude.json（--project のときは <cwd>/.mcp.json）、
+    /// claude の書き先は ~/.claude.json（CLAUDE_CONFIG_DIR があれば $CLAUDE_CONFIG_DIR/.claude.json。
+    /// --project のときは <cwd>/.mcp.json）、
     /// codex / agy はそれぞれの CLI の mcp add に書かせる。
     SetupMcp(SetupMcpArgs),
     /// 動画操作（play / pause / seek。プレビューペインが動画モードの場合のみ有効）
@@ -332,8 +467,11 @@ enum Command {
     Web(WebCommand),
     /// アプリ内更新の診断・チェック・実行（Issue #36）。
     /// 引数なしで配布系統・現在バージョン・重複 CLI を表示する
-    #[command(subcommand)]
-    Update(UpdateCommand),
+    Update {
+        /// 省略時は `status`（#3025。MCP `tako_update` の action の省略と同じ）
+        #[command(subcommand)]
+        command: Option<UpdateCommand>,
+    },
     /// エージェントペインを会話ごと引き継いで再起動する（Issue #1067）。
     ///
     /// 引数なしで**下見**（このペインで何ができるか + できない理由）だけを返す。
@@ -836,7 +974,7 @@ enum WebCommand {
 
 #[derive(Subcommand)]
 enum UpdateCommand {
-    /// 配布系統・現在バージョン・チャンネル・重複 CLI の診断情報を表示する
+    /// 配布系統・現在バージョン・チャンネル・重複 CLI の診断情報を表示する（引数なしと同じ）
     Status,
     /// GitHub Releases から最新版の有無を確認する（更新は行わない）
     Check {
@@ -1086,9 +1224,9 @@ enum LspCommand {
         #[arg(long)]
         json: bool,
     },
-    /// 識別子の定義へ飛ぶ（GUI の修飾クリック = macOS は ⌘・Windows は Ctrl と同じ。#1680）。
-    /// 同じファイルは同じペイン、同じタブで開いているファイルはそのペイン、それ以外は新しいペイン。
-    /// MCP は `tako_lsp` の action=definition
+    /// 識別子の定義へ飛ぶ（GUI の修飾クリックと同じ。#1680）。
+    /// ヘルプの本文は修飾キーを実行 OS の表から引く `help_keys::lsp_definition_about`（#2854）
+    #[command(about = help_keys::lsp_definition_about(help_keys::here()))]
     Definition(LspGotoArgs),
     /// 宣言へ飛ぶ（引数は definition と同じ）
     Declaration(LspGotoArgs),
@@ -2389,8 +2527,9 @@ enum FileCommand {
     Paste {
         /// 貼り付け先（フォルダならその中・ファイルならそのフォルダ。省略時はカレントディレクトリ）
         dest: Option<String>,
-        /// 移動として貼る（コピーしたものも移す = ファイルツリーの ⌥⌘V / Windows は Ctrl+Alt+V）
-        #[arg(long = "move")]
+        /// 移動として貼る（ファイルツリーの移動の貼り付けと同じ。打鍵は実行 OS の表から
+        /// `help_keys::file_paste_move_help` が引く = #2854）
+        #[arg(long = "move", help = help_keys::file_paste_move_help(help_keys::here()))]
         as_move: bool,
     },
     /// 走っているコピーの進み具合（件数・バイト）を表示する
@@ -2478,17 +2617,18 @@ enum EditCommand {
         #[arg(long)]
         pane: Option<u64>,
     },
-    /// カーソルを単語・行・ページ・文書端の単位で動かす（⌥← / Home / Page Down と同じ）
-    ///
-    /// 単位: left / right / up / down / word-left / word-right / line-start /
-    /// smart-home / line-end / doc-start / doc-end / page-up / page-down。
-    /// 選択中の left / right は選択の端へ畳む（←→ の打鍵と同じ）。
-    /// 例: `tako edit move word-left --select`
+    /// カーソルを単語・行・ページ・文書端の単位で動かす（GUI の打鍵と同じ）。
+    /// ヘルプの本文（単位の一覧と例を含む）は打鍵を実行 OS の表から引く
+    /// `help_keys::edit_move_about` / `edit_move_long_about`（#2854）
+    #[command(
+        about = help_keys::edit_move_about(help_keys::here()),
+        long_about = help_keys::edit_move_long_about(help_keys::here())
+    )]
     Move {
         /// 動かす単位
         movement: String,
-        /// 選択を伸ばす（⇧ 付きの打鍵と同じ）
-        #[arg(long)]
+        /// 選択を伸ばす（shift 付きの打鍵と同じ。表記は `help_keys::edit_select_help`）
+        #[arg(long, help = help_keys::edit_select_help(help_keys::here()))]
         select: bool,
         /// 文書の版。指定すると版が違うときは何もせず失敗する
         #[arg(long)]
@@ -2496,10 +2636,13 @@ enum EditCommand {
         #[arg(long)]
         pane: Option<u64>,
     },
-    /// 単語・行単位で消す（⌥⌫ / ⌘⌫ と同じ。選択があれば選択を消す）
-    ///
-    /// 単位: char-backward / char-forward / word-backward / word-forward /
-    /// to-line-start / to-line-end。例: `tako edit delete word-backward`
+    /// 単語・行単位で消す（GUI の打鍵と同じ。選択があれば選択を消す）。
+    /// ヘルプの本文（単位の一覧と例を含む）は打鍵を実行 OS の表から引く
+    /// `help_keys::edit_delete_about` / `edit_delete_long_about`（#2854）
+    #[command(
+        about = help_keys::edit_delete_about(help_keys::here()),
+        long_about = help_keys::edit_delete_long_about(help_keys::here())
+    )]
     Delete {
         /// 消す単位
         motion: String,
@@ -2600,9 +2743,10 @@ enum EditCommand {
         #[arg(long)]
         pane: Option<u64>,
     },
-    /// テキスト検索（query 省略時は現在の検索状態を返す）。
-    /// 既定は大文字小文字を区別する。query を省略したときは今の検索の条件を引き継ぐ。
-    /// `--open` / `--close` は画面の検索欄を開く / 閉じる（GUI の ⌘F・Escape と同じ）
+    /// テキスト検索（query 省略時は現在の検索状態を返す）。`--open` / `--close` は画面の
+    /// 検索欄を開く / 閉じる（GUI の検索の打鍵と同じ）。ヘルプの本文は打鍵を実行 OS の表から引く
+    /// `help_keys::edit_search_about`（#2854）
+    #[command(about = help_keys::edit_search_about(help_keys::here()))]
     Search {
         /// 検索文字列
         query: Option<String>,
@@ -3221,7 +3365,8 @@ enum ProfilesCommand {
         /// master の thinking effort
         #[arg(long)]
         effort: Option<String>,
-        /// 子 worker の thinking effort
+        /// worker_model_policy=fixed 時の子 worker の thinking effort（worker_agents の effort が先に効く。
+        /// worker の effort を変えるなら --agent <系統> --agent-effort。実効値は応答の resolved_workers）
         #[arg(long)]
         worker_effort: Option<String>,
         /// worker の既定エージェント種別（claude / codex / agy。--clear-worker-agent と排他）
@@ -3378,8 +3523,16 @@ struct SendArgs {
     /// claude TUI の起動（❯ プロンプト表示）を待ってから送信する（信頼ダイアログは自動承諾）
     #[arg(long)]
     await_prompt: bool,
-    /// 送信するテキスト（複数引数はスペース連結）
-    #[arg(required = true)]
+    /// 生のキーを名前で送る（繰り返し可。`--key Escape` で生成中の claude を止める。text と排他。
+    /// MCP は `tako_send_input` の `keys`。#2743）
+    #[arg(long = "key", value_name = "NAME")]
+    key: Vec<String>,
+    /// 添付するファイル（繰り返し可。ペインの作業ディレクトリの `.tako-remote-uploads/` へ写し、
+    /// そのパスを本文の後ろへ足して送る。MCP は `tako_send_input` の `attachments`。#2743）
+    #[arg(long = "attach", value_name = "PATH")]
+    attach: Vec<std::path::PathBuf>,
+    /// 送信するテキスト（複数引数はスペース連結。`--key` / `--attach` だけなら省ける）
+    #[arg(required_unless_present_any = ["key", "attach"])]
     text: Vec<String>,
 }
 
@@ -3923,10 +4076,10 @@ struct MigrateArgs {
     schema: Option<String>,
 }
 
-/// ウェルカムバナーと初回起動の導線の引数（Issue #549 / #1510）
+/// ウェルカムバナーと初回起動の導線の引数（Issue #549 / #1510 / #2879）
 #[derive(Args)]
 struct WelcomeArgs {
-    /// next（次にやることを進める）/ auto（自動の初期設定をもう一度）/ show（再表示）/
+    /// next（次にやることを進める）/ auto（対話なしの setup を走らせる）/ show（再表示）/
     /// hide（いまだけ閉じる）/ dismiss（閉じて以後出さない）。省略時は状態表示
     action: Option<String>,
 }
@@ -4217,6 +4370,27 @@ struct ModArgs {
     json: bool,
 }
 
+/// 変化の出来事の購読の引数（Issue #2731）。最簡形（#322）: `tako events` で今ある出来事を全部
+#[derive(Args)]
+struct EventsArgs {
+    /// この番号より後の出来事を出す（前の応答の cursor を渡す。省略は 0 = 残っている全部）
+    #[arg(long)]
+    since: Option<u64>,
+    /// 種類で絞る（繰り返し可。pane_added / pane_closed / role_changed / tab_renamed / turn_changed）
+    #[arg(long = "kind")]
+    kinds: Vec<String>,
+    /// ペインで絞る（繰り返し可。指定するとタブの出来事は出ない）
+    #[arg(long = "pane")]
+    panes: Vec<u64>,
+    /// 該当が無いときに待つ長さ（ms。上限 30000 へ丸める。省略は 0 = 待たない。
+    /// --follow の既定は上限で、1000 未満は 1000）
+    #[arg(long)]
+    wait_ms: Option<u64>,
+    /// 待ちを繰り返し、出来事が届いた応答を 1 行 1 JSON で流し続ける（Ctrl+C で止める）
+    #[arg(long)]
+    follow: bool,
+}
+
 /// UI 表示言語コマンドの引数（Issue #435）
 #[derive(Args)]
 struct LangArgs {
@@ -4311,10 +4485,10 @@ struct SetupArgs {
     /// --changes の出力を JSON にする（MCP tako_setup_changes と同一ペイロード）
     #[arg(long, requires = "changes")]
     json: bool,
-    /// 検出値・前回値・既定値を使い、標準入力を読まずにセットアップする
+    /// 検出値・前回値・既定値を使い、標準入力を読まずにセットアップする（足りないものは確認なしで入れ、最後の対話のアシスタントも開かない）
     #[arg(long, conflicts_with_all = ["check", "changes", "review"])]
     yes: bool,
-    /// 全回答を JSON、@ファイル、または -（標準入力）で与える（指定時は非対話）
+    /// 全回答を JSON、@ファイル、または -（標準入力）で与える（指定時は --yes と同じく非対話で、最後の対話のアシスタントも開かない）
     #[arg(long, value_name = "JSON|@FILE|-", conflicts_with_all = ["check", "changes", "review"])]
     answers: Option<String>,
     /// 前回設定を setup agent と個別に見直す
@@ -4322,6 +4496,14 @@ struct SetupArgs {
     review: bool,
     #[command(subcommand)]
     command: Option<SetupCommand>,
+}
+
+impl SetupArgs {
+    /// 標準入力を読まない実行か。`--answers` は `--yes` と同じ扱い
+    /// （`--help` の説明が突き合わせる口 = `help_text_parity`。#2897）
+    fn assume_yes(&self) -> bool {
+        self.yes || self.answers.is_some()
+    }
 }
 
 /// `tako setup` のサブコマンド。**素の `tako setup` の意味は変えない**（#322）。
@@ -4351,6 +4533,16 @@ enum SetupCommand {
         #[arg(long)]
         json: bool,
     },
+    /// tako が外へ書いた連携（agent への MCP 登録・指示ファイルの同期ブロック・mod の skills・PATH）を
+    /// 外す。設定・レイアウト・ログなどのデータは残す。tako を消す前に 1 回（#2788）
+    Undo {
+        /// 外さずに「何を外すか」だけ出す
+        #[arg(long)]
+        dry_run: bool,
+        /// 出力を JSON にする（MCP tako_setup の undo と同一ペイロード）
+        #[arg(long)]
+        json: bool,
+    },
     /// 任意依存ツール（tmux / git / tailscale）の状態確認とその場導入（#88 / #1057）
     Deps {
         /// status（既定・読み取り専用）/ install
@@ -4361,6 +4553,9 @@ enum SetupCommand {
         /// install で実行せず何を入れるかだけ出す
         #[arg(long)]
         dry_run: bool,
+        /// install で Windows の管理者の確認（UAC）が出る導入にも同意する（端末なら省略時に 1 回だけ聞く。#2433）
+        #[arg(long, short = 'y')]
+        yes: bool,
         /// 出力を JSON にする（MCP tako_setup_deps と同一ペイロード）
         #[arg(long)]
         json: bool,
@@ -4672,6 +4867,9 @@ fn cli_main() -> ExitCode {
             tako_core::i18n::set_lang(tako_control::settings::peek_lang_setting().resolve());
             if let Some(SetupCommand::Models { ref agent, json }) = args.command {
                 setup::run_models(agent.as_deref(), json)
+            } else if let Some(SetupCommand::Undo { dry_run, json }) = args.command {
+                // #2788: data dir に触れない手元の処理（移行の段も通さない）。アンインストーラーも呼ぶ
+                setup::run_undo(dry_run, json)
             } else if let Some(SetupCommand::Bootstrap {
                 ref action,
                 ref agent,
@@ -4684,24 +4882,23 @@ fn cli_main() -> ExitCode {
                 ref action,
                 ref dep,
                 dry_run,
+                yes,
                 json,
             }) = args.command
             {
-                setup::run_deps(action.as_deref(), dep.as_deref(), dry_run, json)
+                setup::run_deps(action.as_deref(), dep.as_deref(), dry_run, yes, json)
             } else if args.check {
                 setup::run_check()
             } else if args.changes {
                 setup::run_changes(args.json)
             } else if args.reset {
                 setup::load_answers(args.answers.as_deref()).and_then(|answers| {
-                    setup::run_reset().and_then(|()| {
-                        setup::run_setup(args.yes || args.answers.is_some(), args.review, &answers)
-                    })
+                    setup::run_reset()
+                        .and_then(|()| setup::run_setup(args.assume_yes(), args.review, &answers))
                 })
             } else {
-                setup::load_answers(args.answers.as_deref()).and_then(|answers| {
-                    setup::run_setup(args.yes || args.answers.is_some(), args.review, &answers)
-                })
+                setup::load_answers(args.answers.as_deref())
+                    .and_then(|answers| setup::run_setup(args.assume_yes(), args.review, &answers))
             }
         }
         Command::SetupMcp(ref args) => setup_mcp_local(args),
@@ -4998,6 +5195,8 @@ fn cli_main() -> ExitCode {
             mod_install_local(args)
         }
         Command::Config(ref args) => config_share_local(args),
+        // #2731: --follow は長ポーリングの繰り返し（中身は 1 回ごとに `Request::Events` = MCP と同じ応答）
+        Command::Events(ref args) if args.follow => events_follow(args),
         // run-interactive --wait は起動 + ポーリングの合成。終了コードは結末から決まる
         // （上限で打ち切ったら 124 = `timeout(1)` と同じ。#1778）
         Command::RunInteractive(ref args) if args.wait => {
@@ -5023,8 +5222,49 @@ fn cli_main() -> ExitCode {
     }
 }
 
+/// `tako events --follow`（#2731）。長ポーリングを繰り返し、出来事・溢れ・待たなかった理由のどれかが
+/// 載った応答を 1 行 1 JSON（MCP `tako_events` と同じ形）で出し続ける。該当の無い時間切れは出さない。
+/// GUI が再起動して epoch が変わったら、新しい起動の頭（`since` 0）から読み直す
+fn events_follow(args: &EventsArgs) -> Result<(), String> {
+    // 待たない指定で繰り返すと打ち続けるので、1 回の待ちは 1 秒を下回らせない
+    let wait_ms = Some(
+        args.wait_ms
+            .unwrap_or(tako_core::events::MAX_WAIT_MS)
+            .max(1_000),
+    );
+    let mut since = args.since;
+    let mut epoch: Option<String> = None;
+    loop {
+        let page = send_request(Request::Events {
+            since,
+            kinds: args.kinds.clone(),
+            panes: args.panes.clone(),
+            wait_ms,
+        })?;
+        let now = page["epoch"].as_str().map(str::to_string);
+        if epoch.is_some() && now != epoch {
+            // 前の起動の cursor は新しい起動の番号と関係が無い
+            epoch = now;
+            since = Some(0);
+            continue;
+        }
+        epoch = now;
+        since = page["cursor"].as_u64().or(since);
+        let has_events = page["events"].as_array().is_some_and(|e| !e.is_empty());
+        let skipped = page.get("wait_skipped").is_some();
+        if has_events || page["dropped"] == true || skipped {
+            println!("{page}");
+        }
+        if skipped {
+            // 同時の待ちがふさがっている: すぐ打ち直すと待たずに回り続けるので間を置く
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+}
+
 /// MCP セットアップ（アプリ未起動でも動作）。書き先の正本は `dispatch::mcp_target_path`
-/// （claude = `~/.claude.json` / `--project` = `<cwd>/.mcp.json`。codex / agy は各 CLI の `mcp add`）
+/// （claude = `$CLAUDE_CONFIG_DIR/.claude.json`・未設定なら `~/.claude.json` / `--project` =
+/// `<cwd>/.mcp.json`。codex / agy は各 CLI の `mcp add`）
 fn setup_mcp_local(args: &SetupMcpArgs) -> Result<(), String> {
     // dispatch の `setup_mcp_agents` は理由の文を組んだ時点の表示言語で文字列にする（#2365）。
     // 呼ぶ前に決めておかないと、日本語表示の人へ理由の文だけ英語（静的既定）で出る
@@ -5047,69 +5287,86 @@ fn setup_mcp_local(args: &SetupMcpArgs) -> Result<(), String> {
 
 /// `setup-mcp` の人間向けサマリを stderr へ出す（機械可読な JSON は stdout）
 fn print_setup_mcp_report(resp: &serde_json::Value) {
+    let home = tako_core::paths::home_dir();
+    for line in setup_mcp_report_lines(resp, home.as_deref()) {
+        eprintln!("{line}");
+    }
+}
+
+/// [`print_setup_mcp_report`] の行。パスは `tako setup` のほかの行と同じくホームを `~` に
+/// 縮める（#2892。書き先・登録したコマンドの絶対パスで実ユーザー名が画面に出ていた）。
+/// 縮めるのは表示だけで、stdout の JSON の `target_path` / `command` は絶対パスのまま。
+/// ホームを引数で受けるのは、env を書き換えずにテストで行の字面を確かめるため
+fn setup_mcp_report_lines(resp: &serde_json::Value, home: Option<&std::path::Path>) -> Vec<String> {
     let Some(agents) = resp.get("agents").and_then(|a| a.as_array()) else {
-        return;
+        return Vec::new();
     };
+    let short = |path: &str| tako_core::paths::shorten_home_with(path, home);
+    let mut lines = Vec::new();
     for entry in agents {
         let name = entry.get("agent").and_then(|a| a.as_str()).unwrap_or("?");
         if entry.get("skipped").and_then(|s| s.as_bool()) == Some(true) {
             let msg = entry.get("message").and_then(|m| m.as_str()).unwrap_or("");
-            eprintln!("  [skip] {name}: {msg}");
+            lines.push(format!("  [skip] {name}: {msg}"));
             continue;
         }
         let target = entry
             .get("target_path")
             .and_then(|t| t.as_str())
-            .unwrap_or("(不明)");
+            .map_or("(不明)".to_string(), short);
         if entry.get("repaired").and_then(|r| r.as_bool()) == Some(true) {
             let old = entry
                 .get("old_command")
                 .and_then(|o| o.as_str())
-                .unwrap_or("(不明)");
-            let new = entry.get("command").and_then(|c| c.as_str()).unwrap_or("");
-            eprintln!("  [修復] {name}: 登録パスが消失していたため付け替えました（{target}）");
-            eprintln!("         旧: {old}");
-            eprintln!("         新: {new}");
+                .map_or("(不明)".to_string(), short);
+            let new = short(entry.get("command").and_then(|c| c.as_str()).unwrap_or(""));
+            lines.push(format!(
+                "  [修復] {name}: 登録パスが消失していたため付け替えました（{target}）"
+            ));
+            lines.push(format!("         旧: {old}"));
+            lines.push(format!("         新: {new}"));
         } else if entry.get("configured").and_then(|c| c.as_bool()) == Some(true) {
-            eprintln!("  [設定] {name}: 追加しました（{target}）");
+            lines.push(format!("  [設定] {name}: 追加しました（{target}）"));
         } else {
-            eprintln!("  [OK] {name}: 既に設定されています（{target}）");
+            lines.push(format!("  [OK] {name}: 既に設定されています（{target}）"));
         }
         if entry.get("legacy_cleaned").and_then(|l| l.as_bool()) == Some(true) {
-            eprintln!("         旧 ~/.claude/settings.json の無効な MCP 設定を除去しました");
+            lines.push(
+                "         旧 ~/.claude/settings.json の無効な MCP 設定を除去しました".to_string(),
+            );
+        }
+        // #3061: 掃除できなかった理由を捨てない（登録は済んでいる）。理由の文の中のパスもほかの行と
+        // 同じくホームを `~` に縮める（#2892。JSON の値は絶対パスのまま）
+        if let Some(msg) = entry.get("legacy_clean_error").and_then(|m| m.as_str()) {
+            lines.push(format!(
+                "         [警告] 旧 ~/.claude/settings.json の無効な MCP 設定を除去できませんでした: {}",
+                shorten_home_in_text(msg, home)
+            ));
         }
     }
+    lines
 }
 
-/// MCP 登録パスの存在を確認し、不在なら警告を出す（master/solo 起動前のガード）
+/// 文の中に現れるホームの下のパスを `~` に縮める（表示用。#2892 / #3061）。
+/// 空白で区切った語ごとに短縮の 1 実装 `tako_core::paths::shorten_home_with` を通す（`~` を自分で
+/// 組み立てない = #893。`/Users/alice2/…` をホーム `/Users/alice` として縮めない・ホームが無い・空・
+/// ルートなら縮めない、もそちらが持つ）
+fn shorten_home_in_text(text: &str, home: Option<&std::path::Path>) -> String {
+    text.split(' ')
+        .map(|word| tako_core::paths::shorten_home_with(word, home))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// MCP 登録パスの存在を確認し、不在なら警告を出す（master/solo 起動前のガード）。
+/// 読む場所は `tako setup-mcp` の書き先と同じ 1 実装（`$CLAUDE_CONFIG_DIR/.claude.json`・
+/// 未設定なら `~/.claude.json`。#2906 の前は `~/.claude.json` 決め打ちだった）
 fn check_mcp_health_warning(lang: tako_core::i18n::Lang) {
-    let home = match tako_core::paths::home_dir() {
-        Some(h) => h,
-        None => return,
+    let Some(cmd) = tako_control::agent_mcp::claude_registered_command() else {
+        return;
     };
-    let claude_json = home.join(".claude.json");
-    let content = match std::fs::read_to_string(&claude_json) {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    let settings: serde_json::Value = match serde_json::from_str(&content) {
-        Ok(v) => v,
-        Err(_) => return,
-    };
-    let cmd = match settings
-        .get("mcpServers")
-        .and_then(|s| s.get("tako"))
-        .and_then(|t| t.get("command"))
-        .and_then(|c| c.as_str())
-    {
-        Some(c) => c,
-        None => return,
-    };
-    if !std::path::Path::new(cmd).is_file() {
-        eprintln!(
-            "{}",
-            ReplyNote::McpPathMissing(cmd.to_string()).text_in(lang)
-        );
+    if !std::path::Path::new(&cmd).is_file() {
+        eprintln!("{}", ReplyNote::McpPathMissing(cmd).text_in(lang));
         eprintln!();
     }
 }
@@ -5395,21 +5652,20 @@ fn orchestrator_master(arg: Option<&str>, use_tab: bool) -> Result<(), String> {
     // （組み立てたコマンドをそのまま流すと、新しいタブに command not found が出るだけ）
     orchestrator::agent_cli::preflight(master_agent).map_err(|e| e.message_in(lang))?;
 
-    if profile.master_agent_is_claude() {
-        if let Some(warning) = profile
-            .model
-            .as_deref()
-            .and_then(|m| orchestrator::one_m_model_warning_in(m, "master", lang))
-        {
-            eprintln!("{warning}");
-        }
+    // 見出しの語・解除の案内（#2918。プロファイル名を入れて、そのまま打てる形）は
+    // `profiles show` の warnings と同じ 1 実装（#2925）
+    if let Some(warning) = orchestrator::profile_one_m_model_note(
+        &profile,
+        profile_name,
+        orchestrator::ProfileKind::Master,
+    ) {
+        eprintln!("{}", warning.text_in(lang));
     }
-    if let Some(warning) = profile
-        .resolve_worker_model()
-        .filter(|m| Some(*m) != profile.model.as_deref())
-        .and_then(|m| orchestrator::one_m_model_warning_in(m, "worker", lang))
-    {
-        eprintln!("{warning}");
+    // #2915: worker は spawn の実際の model（`profiles show` の warnings と同じ 1 実装）。
+    // アカウントの解決が失敗する状態でも起動は止めない（言わないだけ。理由は起動の行が言う = #2907）。
+    // 解除の案内は model を決めた段から組む（#2918）
+    if let Some(warning) = orchestrator::worker_one_m_model_note(&profile, profile_name) {
+        eprintln!("{}", warning.text_in(lang));
     }
 
     // #1139: 起動時ロードが予算を超えていたら 1 行だけ出す（超過が無ければ黙る）。
@@ -5434,6 +5690,17 @@ fn orchestrator_master(arg: Option<&str>, use_tab: bool) -> Result<(), String> {
     // 役割名（`master` / `master-<名前>`）を手動名で付けると、master 自身の
     // `tako_rename_tab(source: "auto")` が全部弾かれてタブ名が固定される
     let tab_naming = orchestrator::master_launch::tab_naming(suffix.unwrap_or("default"), &profile);
+    // #2989: 新しいタブで立てるときはプロファイルの cwd で開く（solo と同じ 1 実装。起動の行に
+    // `cd` は入らないので、開かないとアプリの既定のフォルダで立ち、cwd = プロジェクトという
+    // system prompt の前提とずれる）。cwd の無いプロファイルはアプリの既定のまま。
+    // A/B の旧挙動（`TAKO_2989_LEGACY=1`）では cwd があってもアプリの既定
+    let master_dir = std::env::current_dir().ok();
+    let new_tab_cwd = orchestrator::master_launch::new_tab_cwd(
+        orchestrator::ProfileKind::Master,
+        resolved_cwd.as_deref(),
+        master_dir.as_deref(),
+    )
+    .filter(|_| !orchestrator::master_launch::legacy_master_new_tab_cwd());
 
     let role = match suffix {
         Some(s) => format!("orchestrator-master:{s}"),
@@ -5445,15 +5712,22 @@ fn orchestrator_master(arg: Option<&str>, use_tab: bool) -> Result<(), String> {
     };
 
     let tako_bin = tako_control::dispatch::resolve_tako_binary();
-    let master_cmd =
-        orchestrator::build_master_cmd_typed(&role_env, &profile, &prompt_path, &tako_bin)
-            .map_err(|e| e.text_in(lang))?;
+    // tako の MCP を起動の行で渡す（#2912。書けなければ付けず、設定 dir の登録に頼る）
+    let mcp_config = tako_control::worker_mcp::ready_tako_launch_config(&tako_bin, "master");
+    let master_cmd = orchestrator::build_master_cmd_typed(
+        &role_env,
+        &profile,
+        &prompt_path,
+        &tako_bin,
+        mcp_config.as_deref(),
+    )
+    .map_err(|e| e.text_in(lang))?;
 
     // インライン起動（既定）: 現在のペインでコマンドを実行（新タブを作らない。#264）
     // --tab 指定時 / 呼び出し元ペインが解決できないとき（#567）: 新タブ起動
     let target = resolve_launch_target(
         tab_naming.as_ref(),
-        None,
+        new_tab_cwd.as_deref(),
         use_tab,
         &master_cmd_hint(profile_name),
         lang,
@@ -5473,6 +5747,7 @@ fn orchestrator_master(arg: Option<&str>, use_tab: bool) -> Result<(), String> {
         tmux_session: None,
         await_prompt: false,
         paste_guard: None,
+        attachments: Vec::new(),
     })?;
 
     let launched = ReplyNote::MasterLaunched(launch_location(&target, lang));
@@ -5486,24 +5761,9 @@ fn orchestrator_master(arg: Option<&str>, use_tab: bool) -> Result<(), String> {
     if orchestrator::resolve_master_limit_resume(&profile) {
         eprintln!("{}", ReplyNote::LimitResumeOn.text_in(lang));
     }
-    let policy_line = match profile.worker_model_policy {
-        orchestrator::WorkerModelPolicy::Inherit if profile.master_agent_is_claude() => {
-            ReplyNote::WorkerPolicyInherit {
-                model: profile.model_label().to_string(),
-                effort: profile.effort.clone(),
-            }
-        }
-        orchestrator::WorkerModelPolicy::Inherit => ReplyNote::WorkerPolicyInheritNonClaude {
-            agent: master_agent.as_str().to_string(),
-            model: profile.worker_model_label().to_string(),
-            effort: profile.resolve_worker_effort().to_string(),
-        },
-        orchestrator::WorkerModelPolicy::Fixed => ReplyNote::WorkerPolicyFixed {
-            model: profile.worker_model_label().to_string(),
-            effort: profile.resolve_worker_effort().to_string(),
-        },
-        orchestrator::WorkerModelPolicy::Delegate => ReplyNote::WorkerPolicyDelegate,
-    };
+    // #2907: 値は spawn と同じ 1 実装の答え（ポリシーの段だけの値を出すと、worker_agents / アカウントの
+    // 既定が先に効いていても古い値を名乗る）。system prompt の Session Identity の行も同じ本文
+    let policy_line = ReplyNote::worker_policy(&profile);
     eprintln!("{}", policy_line.text_in(lang));
     // Part 4: env の可視化（キー名のみ。Issue #500 / #547）
     print_master_env(&profile, profile_name, lang);
@@ -5643,14 +5903,14 @@ fn orchestrator_solo(arg: Option<&str>, use_tab: bool) -> Result<(), String> {
     // #983: master と同じ理由で、起動前に CLI の実在を確かめる
     orchestrator::agent_cli::preflight(solo_agent).map_err(|e| e.message_in(lang))?;
 
-    if profile.master_agent_is_claude() {
-        if let Some(warning) = profile
-            .model
-            .as_deref()
-            .and_then(|m| orchestrator::one_m_model_warning_in(m, "solo", lang))
-        {
-            eprintln!("{warning}");
-        }
+    // 解除は solo のプロファイルの model（`--solo` が無いと同名の master のプロファイルを触る。#2918）。
+    // 見出しの語（solo）は `profiles show --solo` の warnings と同じ 1 実装から取る（#2925）
+    if let Some(warning) = orchestrator::profile_one_m_model_note(
+        &profile,
+        profile_name,
+        orchestrator::ProfileKind::Solo,
+    ) {
+        eprintln!("{}", warning.text_in(lang));
     }
 
     // #2233: 上の `警告:` 行は claude の全画面 TUI に隠れうるので、solo 本人にも渡す
@@ -5669,10 +5929,14 @@ fn orchestrator_solo(arg: Option<&str>, use_tab: bool) -> Result<(), String> {
     let solo_dir = std::env::current_dir().ok();
     let tab_naming = orchestrator::master_launch::solo_tab_naming(suffix, solo_dir.as_deref());
     // 新しいタブで立てるときはそのフォルダで開く（開かないとアプリの起動フォルダで立ち、
-    // タブ名と solo の作業場所が食い違う）。A/B の旧挙動では従来どおりアプリの既定
-    let new_tab_cwd = solo_dir
-        .as_deref()
-        .filter(|_| !tako_core::master_tab::legacy());
+    // タブ名と solo の作業場所が食い違う）。決め方は master と同じ 1 実装（#2989）。
+    // A/B の旧挙動（`TAKO_2120_LEGACY=1`）では従来どおりアプリの既定
+    let new_tab_cwd = orchestrator::master_launch::new_tab_cwd(
+        orchestrator::ProfileKind::Solo,
+        resolved_cwd.as_deref(),
+        solo_dir.as_deref(),
+    )
+    .filter(|_| !tako_core::master_tab::legacy());
 
     let role = match suffix {
         Some(s) => format!("solo:{s}"),
@@ -5680,13 +5944,21 @@ fn orchestrator_solo(arg: Option<&str>, use_tab: bool) -> Result<(), String> {
     };
 
     let tako_bin = tako_control::dispatch::resolve_tako_binary();
-    let solo_cmd = orchestrator::build_master_cmd_typed(&role, &profile, &prompt_path, &tako_bin)
-        .map_err(|e| e.text_in(lang))?;
+    // tako の MCP を起動の行で渡す（#2912。書けなければ付けず、設定 dir の登録に頼る）
+    let mcp_config = tako_control::worker_mcp::ready_tako_launch_config(&tako_bin, "solo");
+    let solo_cmd = orchestrator::build_master_cmd_typed(
+        &role,
+        &profile,
+        &prompt_path,
+        &tako_bin,
+        mcp_config.as_deref(),
+    )
+    .map_err(|e| e.text_in(lang))?;
 
     // --tab 指定時 / 呼び出し元ペインが解決できないとき（#567）は新タブ起動
     let target = resolve_launch_target(
         tab_naming.as_ref(),
-        new_tab_cwd,
+        new_tab_cwd.as_deref(),
         use_tab,
         &solo_cmd_hint(profile_name),
         lang,
@@ -5706,6 +5978,7 @@ fn orchestrator_solo(arg: Option<&str>, use_tab: bool) -> Result<(), String> {
         tmux_session: None,
         await_prompt: false,
         paste_guard: None,
+        attachments: Vec::new(),
     })?;
 
     let launched = ReplyNote::SoloLaunched(launch_location(&target, lang));
@@ -5914,22 +6187,43 @@ fn orchestrator_watch(
                     } else {
                         String::new()
                     };
-                    println!("  {number}. {label}{cut}{mark}");
+                    // #2841: キーの案内で答えるダイアログはその選択肢を確定するキー（キー名は印なので訳さない）
+                    let key = match opt.get("key") {
+                        Some(Value::String(k)) => format!(" [{k}]"),
+                        Some(Value::Null) => " [?]".to_string(),
+                        _ => String::new(),
+                    };
+                    println!("  {number}. {label}{key}{cut}{mark}");
                 }
             }
-            if choice_dialog.get("numbered").and_then(|v| v.as_bool()) == Some(false) {
+            // #2841: 選択肢がキーを持つ = 番号もカーソルも無くキーの案内で答えるダイアログ
+            let key_dialog = choice_dialog
+                .get("options")
+                .and_then(|v| v.as_array())
+                .is_some_and(|opts| opts.iter().any(|o| o.get("key").is_some()));
+            if key_dialog {
+                println!("  note: {}", ReplyNote::WatchNoteKeyDialog.text_in(lang));
+            } else if choice_dialog.get("numbered").and_then(|v| v.as_bool()) == Some(false) {
                 println!("  note: {}", ReplyNote::WatchNoteUnnumbered.text_in(lang));
             }
             // #1143: 狭いペインではカーソルもラベルの全文も画面に残らない
+            // （#2841: キーの案内で答えるダイアログでは案内の行が画面外 = 選択肢は実測の並び）
             if choice_dialog
                 .get("cursor_visible")
                 .and_then(|v| v.as_bool())
                 == Some(false)
             {
-                println!(
-                    "  note: {}",
-                    ReplyNote::WatchNoteCursorOffscreen.text_in(lang)
-                );
+                let note = match key_dialog {
+                    true => ReplyNote::WatchNoteKeyHintOffscreen,
+                    false => ReplyNote::WatchNoteCursorOffscreen,
+                };
+                println!("  note: {}", note.text_in(lang));
+            }
+            // #2841: 種別ごとの案内（原因と答え方）。応答の `note` と同じ文を CLI の表示言語で引き直す
+            if let Some(note) = tako_control::claude_tui::DialogKind::from_slug(kind)
+                .and_then(tako_control::claude_tui::DialogKind::note)
+            {
+                println!("  note: {}", note.text_in(lang));
             }
             if choice_dialog
                 .get("labels_truncated")
@@ -6369,6 +6663,11 @@ fn remote_start() -> Result<(), String> {
     if let Some(pid) = result["renewed"]["previous_pid"].as_u64() {
         eprintln!("{}", ReplyNote::RemoteRenewed(pid).text_in(lang));
     }
+    // #2786: 自己疎通が接続元検証で断られた（daemon は動いているが、スマホからの要求も全部 403）なら、
+    // 成功だけを名乗らず理由と次の一手を言う（応答の `self_check.peer_rejected` から表示言語で組む）
+    if let Some(warning) = tako_control::remote_self_check::detail_of_start_in(&result, lang) {
+        eprintln!("{warning}");
+    }
     if let Some(url) = result["url"].as_str() {
         match tako_control::remote::generate_qr_png(url) {
             Ok(path) => {
@@ -6466,6 +6765,10 @@ fn remote_status() -> Result<(), String> {
         tako_control::remote_starting::detail_of_status_in(&status["starting"], lang)
     {
         eprintln!("{detail}");
+    }
+    // 起動時の自己疎通が接続元検証で断られている（#2786。`peer_verification.self_check_rejected` を読むだけ）
+    if let Some(warning) = tako_control::remote_self_check::detail_of_status_in(&status, lang) {
+        eprintln!("{warning}");
     }
     println!("{}", pretty_json(&status));
     Ok(())
@@ -6594,11 +6897,11 @@ fn remote_scrollback(pane_id: &str, lines: u32) -> Result<(), String> {
 
 fn telemetry_local(sub: &TelemetryCommand) -> Result<(), String> {
     local_data_gate()?;
-    let mut settings = tako_control::settings::load();
     // 状態の行と保存の断りは表示言語（#2365）
     let lang = cli_lang();
     match sub {
         TelemetryCommand::Status => {
+            let settings = tako_control::settings::load();
             let recent = tako_control::telemetry::recent_count();
             let queued = tako_control::telemetry::queue_count();
             let log_path = tako_control::telemetry::log_file_path()
@@ -6627,16 +6930,15 @@ fn telemetry_local(sub: &TelemetryCommand) -> Result<(), String> {
             Ok(())
         }
         TelemetryCommand::On => {
-            settings.telemetry = true;
-            tako_control::settings::save(&settings)
+            // GUI と同じファイルを別プロセスから書くので、錠の内側で読み・変え・書く（#3046）
+            tako_control::settings::mutate(|s| s.telemetry = true)
                 .map_err(|e| Reason::settings_save_failed(&e).text_in(lang))?;
             tako_control::telemetry::set_enabled(true);
             eprintln!("telemetry: ON");
             Ok(())
         }
         TelemetryCommand::Off => {
-            settings.telemetry = false;
-            tako_control::settings::save(&settings)
+            tako_control::settings::mutate(|s| s.telemetry = false)
                 .map_err(|e| Reason::settings_save_failed(&e).text_in(lang))?;
             tako_control::telemetry::set_enabled(false);
             eprintln!("telemetry: OFF");
@@ -8282,6 +8584,15 @@ fn print_queue_limits(v: &Value, lang: tako_core::i18n::Lang) {
         max_jobs: v["max_jobs"].to_string(),
         reserve_gb: v["reserve_gb"].to_string(),
         swap_guard_gb: v["swap_guard_gb"].to_string(),
+        // #3015: 増加の警戒（旧い GUI・A/B は欄が無い / null = 何も言わない）
+        swap_growth: v["swap_growth_mb"].as_u64().map(|mb| {
+            (
+                mb.to_string(),
+                v["swap_growth_window_s"]
+                    .as_u64()
+                    .map_or_else(|| "?".into(), |s| s.to_string()),
+            )
+        }),
         max_wait_min: v["max_wait_min"].to_string(),
         // 旧い GUI は欄を返さない（そのときは何も言わない）
         jobserver: match v["jobserver"].as_bool() {
@@ -8539,6 +8850,16 @@ fn print_queue_status(v: &Value, note: Option<&ReplyNote>, lang: tako_core::i18n
                         human_mb(swap["total"].as_u64().unwrap_or(0)),
                     )
                 }),
+                // #3015: 直近の増え方（比べる前の値が無い = 見た長さ 0 秒なら出さない）
+                swap_growth: m["swap_growth"]
+                    .as_object()
+                    .filter(|g| g["observed_s"].as_u64().is_some_and(|s| s > 0))
+                    .map(|g| {
+                        (
+                            g["grew_mb"].as_u64().unwrap_or(0).to_string(),
+                            g["observed_s"].as_u64().unwrap_or(0).to_string(),
+                        )
+                    }),
                 pressure: m["pressure"].as_str().map(str::to_string),
             }));
         println!("{}", memory.text_in(lang));
@@ -8772,11 +9093,8 @@ fn local_ipc_report(lang: tako_core::i18n::Lang) -> Value {
 /// 接続情報ファイルが無ければ `None`（GUI を起動したことが無い・片付けられた）
 fn local_gui_report(lang: tako_core::i18n::Lang) -> Option<Value> {
     let info = tako_control::discovery::read()?;
-    let alive = if cfg!(target_os = "macos") {
-        tako_core::ports::is_live_tako_app(info.pid)
-    } else {
-        tako_core::platform::process::pid_alive(info.pid)
-    };
+    // macOS はプロセス名まで・他 OS は生死だけ（出し分けは境界 B5 の内側。#2856）
+    let alive = tako_core::platform::procinfo::tako_app_alive(info.pid);
     let (connect, error) = probe_socket(&info.socket);
     let state = match (alive, connect) {
         (false, _) => "not_running",
@@ -9458,6 +9776,10 @@ fn sleep_guard_local(sub: &SleepGuardCommand) -> Result<(), String> {
                 line(ReplyNote::SleepGuardLidUnsupported);
             }
             line(ReplyNote::SleepGuardLidApplied(state.lid_sleep_disabled));
+            // #2904: 効いているなら誰の上書きか（GUI から見た立場。旧い GUI の応答には無い = 出さない）
+            if let Some(holder) = state.lid_override_holder {
+                line(ReplyNote::SleepGuardLidHolder(holder));
+            }
             // #1473: 蓋閉じ継続の電源条件と、効いていないなら**その理由**
             if sg::lid_control_supported() {
                 line(ReplyNote::SleepGuardLidPower(
@@ -9505,30 +9827,36 @@ fn sleep_guard_local(sub: &SleepGuardCommand) -> Result<(), String> {
                     allowed,
                 })
             };
-            let mut settings = tako_control::settings::load();
-            if let Some(m) = mode {
-                settings.sleep_guard_mode = sg::SleepGuardMode::from_str_opt(m)
-                    .ok_or_else(|| unknown("mode", m, "off / on / while-agents-running"))?;
-            }
-            if let Some(pc) = power_condition {
-                settings.sleep_guard_power = sg::PowerCondition::from_str_opt(pc)
-                    .ok_or_else(|| unknown("power", pc, "ac-only / always"))?;
-            }
-            if let Some(lsm) = lid_sleep_mode {
-                settings.lid_sleep_mode = sg::LidSleepMode::from_str_opt(lsm)
-                    .ok_or_else(|| unknown("lid-sleep-mode", lsm, "off / while-agents-running"))?;
-            }
-            // #1473: 蓋閉じ継続の電源条件と残量下限（アイドルスリープ側とは別の軸）
-            if let Some(pc) = lid_power_condition {
-                settings.lid_sleep_power = sg::PowerCondition::from_str_opt(pc)
-                    .ok_or_else(|| front_err(Reason::SleepGuardUnknownLidPower(pc.to_string())))?;
-            }
-            if let Some(floor) = lid_battery_floor {
-                settings.lid_battery_floor =
-                    sg::parse_battery_floor_typed(*floor).map_err(|e| e.text_in(lang))?;
-            }
-            tako_control::settings::save(&settings)
-                .map_err(|e| front_err(Reason::settings_save_failed(&e)))?;
+            // GUI と同じファイルを別プロセスから書くので、錠の内側で読み・検証し・書く（#3046）
+            let settings = tako_control::settings::try_mutate(|settings| -> Result<_, String> {
+                if let Some(m) = mode {
+                    settings.sleep_guard_mode = sg::SleepGuardMode::from_str_opt(m)
+                        .ok_or_else(|| unknown("mode", m, "off / on / while-agents-running"))?;
+                }
+                if let Some(pc) = power_condition {
+                    settings.sleep_guard_power = sg::PowerCondition::from_str_opt(pc)
+                        .ok_or_else(|| unknown("power", pc, "ac-only / always"))?;
+                }
+                if let Some(lsm) = lid_sleep_mode {
+                    settings.lid_sleep_mode =
+                        sg::LidSleepMode::from_str_opt(lsm).ok_or_else(|| {
+                            unknown("lid-sleep-mode", lsm, "off / while-agents-running")
+                        })?;
+                }
+                // #1473: 蓋閉じ継続の電源条件と残量下限（アイドルスリープ側とは別の軸）
+                if let Some(pc) = lid_power_condition {
+                    settings.lid_sleep_power =
+                        sg::PowerCondition::from_str_opt(pc).ok_or_else(|| {
+                            front_err(Reason::SleepGuardUnknownLidPower(pc.to_string()))
+                        })?;
+                }
+                if let Some(floor) = lid_battery_floor {
+                    settings.lid_battery_floor =
+                        sg::parse_battery_floor_typed(*floor).map_err(|e| e.text_in(lang))?;
+                }
+                Ok(settings.clone())
+            })
+            .map_err(|e| front_err(Reason::settings_save_failed(&e)))??;
             line(ReplyNote::SleepGuardSettingsChanged {
                 mode: settings.sleep_guard_mode.as_str().to_string(),
                 power: settings.sleep_guard_power.as_str().to_string(),
@@ -9555,26 +9883,20 @@ fn sleep_guard_local(sub: &SleepGuardCommand) -> Result<(), String> {
             }
             let done = sg::prepare_lid_control_done().map_err(|e| e.text_in(lang))?;
             eprintln!("  {}", done.text_in(lang));
-            let mut settings = tako_control::settings::load();
-            settings.lid_sleep_mode = sg::LidSleepMode::WhileAgentsRunning;
-            tako_control::settings::save(&settings)
+            let mode = sg::LidSleepMode::WhileAgentsRunning;
+            tako_control::settings::mutate(|s| s.lid_sleep_mode = mode)
                 .map_err(|e| front_err(Reason::settings_save_failed(&e)))?;
-            line(ReplyNote::LidSleepModeSet(
-                settings.lid_sleep_mode.as_str().to_string(),
-            ));
+            line(ReplyNote::LidSleepModeSet(mode.as_str().to_string()));
             line(ReplyNote::LidRemoveHint);
             Ok(())
         }
         SleepGuardCommand::RemoveLidSleep => {
             let done = sg::teardown_lid_control_done().map_err(|e| e.text_in(lang))?;
             eprintln!("  {}", done.text_in(lang));
-            let mut settings = tako_control::settings::load();
-            settings.lid_sleep_mode = sg::LidSleepMode::Off;
-            tako_control::settings::save(&settings)
+            let mode = sg::LidSleepMode::Off;
+            tako_control::settings::mutate(|s| s.lid_sleep_mode = mode)
                 .map_err(|e| front_err(Reason::settings_save_failed(&e)))?;
-            line(ReplyNote::LidSleepModeSet(
-                settings.lid_sleep_mode.as_str().to_string(),
-            ));
+            line(ReplyNote::LidSleepModeSet(mode.as_str().to_string()));
             Ok(())
         }
     }
@@ -9924,8 +10246,9 @@ fn profile_cmd_hint(base: &str, profile_name: &str) -> String {
 ///
 /// タブ名は `naming` のとおりに付ける（`None` = 触らない）。master は管轄プロジェクトの
 /// 自動名（#2120）、solo は作業フォルダのリポジトリの自動名（#2127）。
-/// 新しいタブを作るときは `new_tab_cwd` で開く（`None` = アプリの既定。solo はタブ名を
-/// 付けたフォルダで開かないと、名前と作業場所が食い違う）
+/// 新しいタブを作るときは `new_tab_cwd` で開く（`None` = アプリの既定）。値は master / solo とも
+/// `master_launch::new_tab_cwd` の 1 実装で決める（#2989。プロファイルの cwd があればそこ。
+/// 渡し方のずれは番犬 `tests/issue2989_master_tab_cwd.rs` が名指す）
 fn resolve_launch_target(
     naming: Option<&tako_control::orchestrator::master_launch::TabNaming>,
     new_tab_cwd: Option<&std::path::Path>,
@@ -10285,6 +10608,24 @@ fn build_request(command: &Command) -> Result<Request, String> {
                 focus: Some(args.focus),
             }
         }
+        // #2743: `--key` は MCP `tako_send_input` の `keys`（text・添付・--await-prompt と排他。
+        // 断りは表示言語 = clap の英語の文にしない）
+        Command::Send(args) if !args.key.is_empty() => {
+            for (given, other) in [
+                (!args.text.is_empty(), "text"),
+                (!args.attach.is_empty(), "--attach"),
+                (args.await_prompt, "--await-prompt"),
+            ] {
+                if given {
+                    return Err(front_err(tako_control::Reason::NotTogether("--key", other)));
+                }
+            }
+            Request::SendKeys {
+                pane: target_pane(args.pane)?,
+                keys: args.key.clone(),
+                tmux_session: args.tmux_session.clone(),
+            }
+        }
         Command::Send(args) => Request::Send {
             pane: target_pane(args.pane)?,
             text: args.text.join(" "),
@@ -10292,6 +10633,16 @@ fn build_request(command: &Command) -> Result<Request, String> {
             tmux_session: args.tmux_session.clone(),
             await_prompt: args.await_prompt,
             paste_guard: None,
+            // #2743: GUI の作業ディレクトリは呼び手と違うので、相対パスはここ（呼び手の cwd）で絶対にする
+            attachments: args
+                .attach
+                .iter()
+                .map(|p| {
+                    std::path::absolute(p)
+                        .map(|abs| abs.display().to_string())
+                        .map_err(|_| front_err(tako_control::Reason::CwdUnavailable))
+                })
+                .collect::<Result<_, _>>()?,
         },
         Command::Focus(args) => {
             let direction = match (args.left, args.right, args.up, args.down) {
@@ -11181,6 +11532,12 @@ fn build_request(command: &Command) -> Result<Request, String> {
             index: args.index,
             focus: Some(args.focus).filter(|f| *f),
         },
+        Command::Events(args) => Request::Events {
+            since: args.since,
+            kinds: args.kinds.clone(),
+            panes: args.panes.clone(),
+            wait_ms: args.wait_ms,
+        },
         Command::Lang(args) => Request::Lang {
             action: args.value.as_deref().map(|_| "set".to_string()),
             value: args.value.clone(),
@@ -11837,16 +12194,17 @@ fn build_request(command: &Command) -> Result<Request, String> {
                 pane,
             }
         }
-        Command::Update(sub) => {
-            let (action, channel) = match sub {
-                UpdateCommand::Status => ("status", None),
-                UpdateCommand::Check { channel } => ("check", channel.clone()),
-                UpdateCommand::Apply { channel } => ("apply", channel.clone()),
-                UpdateCommand::ApplyZip { channel } => ("apply-zip", channel.clone()),
-                UpdateCommand::Repair => ("repair", None),
+        Command::Update { command } => {
+            let (action, channel) = match command {
+                // #3025: 引数なしは status と同じ要求（--help の説明・MCP の action の省略と揃える）
+                None | Some(UpdateCommand::Status) => ("status", None),
+                Some(UpdateCommand::Check { channel }) => ("check", channel.clone()),
+                Some(UpdateCommand::Apply { channel }) => ("apply", channel.clone()),
+                Some(UpdateCommand::ApplyZip { channel }) => ("apply-zip", channel.clone()),
+                Some(UpdateCommand::Repair) => ("repair", None),
                 // #616: 専用画面 + 通知カード
-                UpdateCommand::Open => ("open", None),
-                UpdateCommand::Card { action } => (
+                Some(UpdateCommand::Open) => ("open", None),
+                Some(UpdateCommand::Card { action }) => (
                     match action.as_deref() {
                         Some("dismiss") => "card-dismiss",
                         Some("show") => "card-show",
@@ -13454,9 +13812,34 @@ fn print_delivery(result: &Value) {
     if let Some(line) = delivery_line(result) {
         eprintln!("{line}");
     }
+    if let Some(line) = shell_wait_line(result) {
+        eprintln!("{line}");
+    }
     if let Some(line) = paste_guard_line(result) {
         eprintln!("{line}");
     }
+    for line in attachment_lines(result) {
+        eprintln!("{line}");
+    }
+}
+
+/// `tako send --attach` の写した先（#2743）を 1 件 1 行で（応答の `attachments` と同じもの）
+fn attachment_lines(result: &Value) -> Vec<String> {
+    result
+        .get("attachments")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .map(|a| {
+                    format!(
+                        "[attach] path={} bytes={}",
+                        a["path"].as_str().unwrap_or("?"),
+                        a["bytes"].as_u64().unwrap_or(0)
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// `tako send` の鍵らしき文字の警告（#2050）の 1 行。載せるのは規則名と伏せ字だけ（応答と同じ）
@@ -13481,6 +13864,14 @@ fn paste_guard_line(result: &Value) -> Option<String> {
         g["verdict"].as_str().unwrap_or("?"),
         found.join(", ")
     ))
+}
+
+/// `tako send` が作りたてのシェルへの送信を送達フローへ寄せたときの 1 行（#2826。応答の
+/// `shell_wait` と同じ語彙 = `first_prompt` / `previous_flow`）。本文はシェルの準備を待ってから
+/// 送られるので、呼び手は待ちを重ねなくてよい
+fn shell_wait_line(result: &Value) -> Option<String> {
+    let reason = result.get("shell_wait")?.as_str()?;
+    Some(format!("[shell-wait] reason={reason}"))
 }
 
 /// `[delivery] …` の 1 行を組む（機械検証できるよう印字と分けてある）
@@ -14503,6 +14894,7 @@ fn print_result(command: &Command, result: &Value) {
         Command::List => {
             println!("{}", pretty_json(result));
         }
+        Command::Events(_) => println!("{}", pretty_json(result)),
         Command::Tab(TabCommand::New { .. }) | Command::Tab(TabCommand::Pin { .. }) => {
             println!("{result}")
         }
@@ -14624,7 +15016,7 @@ fn print_result(command: &Command, result: &Value) {
         Command::Web(_) => println!("{}", pretty_json(result)),
         Command::SessionRestart(_) => println!("{}", pretty_json(result)),
         Command::StaleBinary(_) => println!("{}", pretty_json(result)),
-        Command::Update(_) => println!("{}", pretty_json(result)),
+        Command::Update { .. } => println!("{}", pretty_json(result)),
         Command::Chat(_) => println!("{}", pretty_json(result)),
         Command::Tree(_) => println!("{}", pretty_json(result)),
         Command::Sessions(SessionsCommand::List { json, .. }) => {
@@ -14785,6 +15177,254 @@ mod tests {
         assert!(super::queue_priority_request(&v(&["high"]), None).is_err());
         assert!(super::queue_priority_request(&v(&["1", "high"]), Some(5)).is_err());
     }
+
+    /// #2844: `confirm-close` のヘルプは「ペインを閉じる」打鍵を `keys::close_pane` の表から
+    /// 実行 OS で引く（macOS = ⌘W / Windows = Ctrl+Shift+W）。修正前は doc comment に `cmd+W` を
+    /// 直書きしていて、Windows では Win+W（OS のウィジェット）を案内していた。Windows の CI では
+    /// この検査が Windows の表記（`Ctrl+Shift+W`）を見る
+    #[test]
+    fn issue2844_confirm_closeのヘルプは表の閉じるキーを出す() {
+        use clap::CommandFactory as _;
+        let cmd = super::Cli::command();
+        let sub = cmd
+            .find_subcommand("confirm-close")
+            .expect("confirm-close がある");
+        let want = tako_core::platform::keys::close_pane(
+            tako_core::platform::support::Platform::current(),
+        );
+        let mut seen = 0usize;
+        for (place, text) in [
+            ("見出し", sub.get_about()),
+            ("見出し（長）", sub.get_long_about()),
+        ] {
+            let Some(text) = text.map(|t| t.to_string()) else {
+                continue;
+            };
+            seen += 1;
+            assert!(
+                text.contains(want),
+                "confirm-close の{place}に実行 OS の閉じるキー {want:?} が無い: {text}"
+            );
+            assert!(
+                !text.to_lowercase().contains("cmd+"),
+                "confirm-close の{place}に cmd+ の直書きが残っている: {text}"
+            );
+        }
+        assert!(seen >= 1, "confirm-close にヘルプの見出しが無い");
+    }
+
+    /// #2854: ヘルプに出す打鍵（`help_keys`）の両 OS の文言。
+    ///
+    /// **Windows は字面で固定**する（表の Windows の列 = 語は Ctrl・行頭までの削除は打鍵が無い・
+    /// 検索は Ctrl+Shift+F。macOS の記号が混ざらないことを字面で見る）。**macOS は表の記号から組む**:
+    /// 記号の字面がこのファイルに現れると番犬 `ui_key_notation` の規則 A が名指すので、記号は
+    /// `keys` から引く。macOS の打鍵の字面が修正前のヘルプと同じこと（`⌥← / Home / Page Down`・
+    /// `⌥⌫ / ⌘⌫`）は tako-core の `編集の打鍵の案内は打鍵表の先頭の打鍵を出す` が固定する。
+    /// `lsp definition` と `file paste --move` は両 OS を並べていた文から実行 OS の側だけを残した
+    fn issue2854_expected(
+        platform: tako_core::platform::support::Platform,
+    ) -> [(&'static str, String); 8] {
+        use tako_core::platform::editor_keys::Action;
+        use tako_core::platform::keys;
+        use tako_core::platform::support::Platform;
+        use tako_core::text_edit::{CursorMovement as M, DeleteMotion as D};
+        // 打鍵の部分（移動・削除・shift・検索・修飾クリック・移動の貼り付け）
+        let [move_keys, delete_keys, shift, find, modifier, paste_move]: [String; 6] =
+            match platform {
+                Platform::Windows => [
+                    "Ctrl+\u{2190} / Home / Page Down",
+                    "Ctrl+Backspace",
+                    "Shift",
+                    "Ctrl+Shift+F",
+                    "Ctrl",
+                    "Ctrl+Alt+V",
+                ]
+                .map(String::from),
+                Platform::MacOs => {
+                    let mac = Platform::MacOs;
+                    let ek = |action| keys::editor_key(mac, action).expect("macOS の打鍵");
+                    [
+                        format!("{} / Home / Page Down", ek(Action::Move(M::WordLeft))),
+                        format!(
+                            "{} / {}",
+                            ek(Action::Delete(D::WordBackward)),
+                            ek(Action::Delete(D::ToLineStart))
+                        ),
+                        keys::shift(mac).to_string(),
+                        keys::find_preview(mac).to_string(),
+                        keys::platform_modifier(mac).symbol.to_string(),
+                        keys::tree_clip_hint(mac, keys::TreeClipKey::PasteMove),
+                    ]
+                }
+            };
+        let move_about =
+            format!("カーソルを単語・行・ページ・文書端の単位で動かす（{move_keys} と同じ）");
+        let delete_about =
+            format!("単語・行単位で消す（{delete_keys} と同じ。選択があれば選択を消す）");
+        [
+            ("edit move の見出し", move_about.clone()),
+            (
+                "edit move の本文",
+                format!(
+                    "{move_about}\n\n単位: left / right / up / down / word-left / word-right / \
+                     line-start / smart-home / line-end / doc-start / doc-end / page-up / page-down。 \
+                     選択中の left / right は選択の端へ畳む（←→ の打鍵と同じ）。 \
+                     例: `tako edit move word-left --select`"
+                ),
+            ),
+            (
+                "edit move --select",
+                format!("選択を伸ばす（{shift} 付きの打鍵と同じ）"),
+            ),
+            ("edit delete の見出し", delete_about.clone()),
+            (
+                "edit delete の本文",
+                format!(
+                    "{delete_about}\n\n単位: char-backward / char-forward / word-backward / \
+                     word-forward / to-line-start / to-line-end。例: `tako edit delete word-backward`"
+                ),
+            ),
+            (
+                "edit search の見出し",
+                format!(
+                    "テキスト検索（query 省略時は現在の検索状態を返す）。 既定は大文字小文字を区別する。\
+                     query を省略したときは今の検索の条件を引き継ぐ。 `--open` / `--close` は画面の\
+                     検索欄を開く / 閉じる（GUI の {find}・Escape と同じ）"
+                ),
+            ),
+            (
+                "lsp definition の見出し",
+                format!(
+                    "識別子の定義へ飛ぶ（GUI の修飾クリック = {modifier} と同じ。#1680）。 同じファイルは\
+                     同じペイン、同じタブで開いているファイルはそのペイン、それ以外は新しいペイン。 \
+                     MCP は `tako_lsp` の action=definition"
+                ),
+            ),
+            (
+                "file paste --move",
+                format!("移動として貼る（コピーしたものも移す = ファイルツリーの {paste_move}）"),
+            ),
+        ]
+    }
+
+    /// `help_keys` が組む 8 つの文言（[`issue2854_expected`] と同じ並び）
+    fn issue2854_built(platform: tako_core::platform::support::Platform) -> [String; 8] {
+        use super::help_keys as h;
+        [
+            h::edit_move_about(platform),
+            h::edit_move_long_about(platform),
+            h::edit_select_help(platform),
+            h::edit_delete_about(platform),
+            h::edit_delete_long_about(platform),
+            h::edit_search_about(platform),
+            h::lsp_definition_about(platform),
+            h::file_paste_move_help(platform),
+        ]
+    }
+
+    /// macOS の打鍵記号（Windows の文言に 1 つも出てはいけない。正本は `keys` の一覧）
+    const ISSUE2854_MAC_MARKS: [char; 6] = tako_core::platform::keys::MACOS_KEY_SYMBOLS;
+
+    /// #2854: 両 OS の文言を OS を問わず組んで確かめる（macOS の単体から Windows のヘルプも見る）
+    #[test]
+    fn issue2854_ヘルプの打鍵は両osの表の文言になる() {
+        use tako_core::platform::support::Platform;
+        for platform in [Platform::MacOs, Platform::Windows] {
+            for ((place, want), got) in issue2854_expected(platform)
+                .into_iter()
+                .zip(issue2854_built(platform))
+            {
+                assert_eq!(got, want, "{platform:?}: {place}");
+                if platform == Platform::Windows {
+                    for mark in ISSUE2854_MAC_MARKS {
+                        assert!(
+                            !got.contains(mark),
+                            "Windows の {place} に macOS の記号 {mark} が残っている: {got}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// #2854: 実際の clap のヘルプ（実行 OS で組まれたもの）が表の文言になっている。Windows の CI では
+    /// Windows の文言（`Ctrl+← / Home / Page Down` ほか）を、macOS では修正前とバイト一致の文言を見る。
+    /// 加えて、**実行 OS が Windows なら CLI のヘルプ全体**（全サブコマンドの見出し・本文・引数の説明）に
+    /// macOS の打鍵記号が 1 つも無いことを確かめる（doc comment の直書きを実際の出力の側から押さえる）
+    #[test]
+    fn issue2854_editのヘルプは実行osの表の打鍵を出す() {
+        use clap::CommandFactory as _;
+        use tako_core::platform::support::Platform;
+        let cli = super::Cli::command();
+        let sub = |path: &[&str]| -> clap::Command {
+            let mut c = cli.clone();
+            for name in path {
+                c = c
+                    .find_subcommand(name)
+                    .unwrap_or_else(|| panic!("サブコマンド {name} が無い"))
+                    .clone();
+            }
+            c
+        };
+        let arg_help = |c: &clap::Command, id: &str| -> String {
+            c.get_arguments()
+                .find(|a| a.get_id() == id)
+                .unwrap_or_else(|| panic!("引数 {id} が無い"))
+                .get_help()
+                .map(|h| h.to_string())
+                .unwrap_or_default()
+        };
+        let text =
+            |s: Option<&clap::builder::StyledStr>| s.map(|t| t.to_string()).unwrap_or_default();
+        let edit_move = sub(&["edit", "move"]);
+        let edit_delete = sub(&["edit", "delete"]);
+        let actual = [
+            text(edit_move.get_about()),
+            text(edit_move.get_long_about()),
+            arg_help(&edit_move, "select"),
+            text(edit_delete.get_about()),
+            text(edit_delete.get_long_about()),
+            text(sub(&["edit", "search"]).get_about()),
+            text(sub(&["lsp", "definition"]).get_about()),
+            arg_help(&sub(&["file", "paste"]), "as_move"),
+        ];
+        let platform = Platform::current();
+        for ((place, want), got) in issue2854_expected(platform).into_iter().zip(actual) {
+            assert_eq!(got, want, "{platform:?}: 実際の clap の {place}");
+        }
+
+        // CLI のヘルプ全体を辿る（件数の下限 = 辿れていない形を偽の緑にしない）
+        fn walk(c: &clap::Command, path: &str, out: &mut Vec<(String, String)>) {
+            for (what, s) in [("見出し", c.get_about()), ("本文", c.get_long_about())] {
+                if let Some(s) = s {
+                    out.push((format!("{path} の{what}"), s.to_string()));
+                }
+            }
+            for a in c.get_arguments() {
+                for s in [a.get_help(), a.get_long_help()].into_iter().flatten() {
+                    out.push((format!("{path} --{}", a.get_id()), s.to_string()));
+                }
+            }
+            for s in c.get_subcommands() {
+                walk(s, &format!("{path} {}", s.get_name()), out);
+            }
+        }
+        let mut all = Vec::new();
+        walk(&cli, "tako", &mut all);
+        assert!(all.len() > 1000, "ヘルプを辿れていない: {} 件", all.len());
+        if platform == Platform::Windows {
+            let leaked: Vec<String> = all
+                .iter()
+                .filter(|(_, s)| ISSUE2854_MAC_MARKS.iter().any(|m| s.contains(*m)))
+                .map(|(place, s)| format!("{place}: {s}"))
+                .collect();
+            assert!(
+                leaked.is_empty(),
+                "Windows の CLI のヘルプに macOS の打鍵記号が残っている:\n  {}",
+                leaked.join("\n  ")
+            );
+        }
+    }
     use super::*;
 
     /// CLI 引数 → Request の対応（接続せずに検証できる範囲）
@@ -14798,6 +15438,103 @@ mod tests {
     fn 引数定義が壊れていない() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    /// #3025: 引数なしの `tako update` は `tako update status` と同じ要求になる（`--help` の説明
+    /// 「引数なしで配布系統・現在バージョン・重複 CLI を表示する」と MCP `tako_update` の action の省略に揃える）。
+    /// 既存のサブコマンドの解釈は変わらず、知らない語・持たないオプションは引数なしでも断る
+    #[test]
+    fn issue3025_引数なしのupdateはstatusと同じ要求() {
+        let bare = Cli::try_parse_from(["tako", "update"])
+            .unwrap_or_else(|e| panic!("`tako update` を CLI が受け付けない（#3025）:\n{e}"))
+            .command;
+        let update = |action: &str, channel: Option<&str>| {
+            Ok(Request::Update {
+                action: Some(action.to_string()),
+                channel: channel.map(str::to_string),
+            })
+        };
+        assert_eq!(
+            build_request(&bare),
+            build_request(&parse(&["tako", "update", "status"]))
+        );
+        assert_eq!(build_request(&bare), update("status", None));
+        for (args, action, channel) in [
+            (&["check"][..], "check", None),
+            (&["check", "--channel", "test"][..], "check", Some("test")),
+            (&["apply"][..], "apply", None),
+            (&["apply", "--channel", "test"][..], "apply", Some("test")),
+            (
+                &["apply-zip", "--channel", "stable"][..],
+                "apply-zip",
+                Some("stable"),
+            ),
+            (&["repair"][..], "repair", None),
+            (&["open"][..], "open", None),
+            (&["card"][..], "card", None),
+            (&["card", "dismiss"][..], "card-dismiss", None),
+            (&["card", "show"][..], "card-show", None),
+        ] {
+            let argv: Vec<&str> = ["tako", "update"]
+                .into_iter()
+                .chain(args.iter().copied())
+                .collect();
+            assert_eq!(
+                build_request(&parse(&argv)),
+                update(action, channel),
+                "{argv:?}"
+            );
+        }
+        for bad in [
+            &["tako", "update", "foo"][..],
+            &["tako", "update", "--json"][..],
+            &["tako", "update", "status", "--json"][..],
+            &["tako", "update", "--channel", "test"][..],
+            &["tako", "update", "card", "bogus"][..],
+        ] {
+            assert!(Cli::try_parse_from(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// #2731: `tako events` の引数は MCP `tako_events` と同じ `Request::Events` へ写る
+    /// （`--kind` / `--pane` は繰り返し可・省略は空 = すべて・`--pane` は呼び出し元で補わない）
+    #[test]
+    fn issue2731_eventsの引数は購読の要求へ写る() {
+        let request = |args: &[&str]| build_request(&parse(args)).unwrap();
+        assert_eq!(
+            request(&[
+                "tako",
+                "events",
+                "--since",
+                "42",
+                "--kind",
+                "role_changed",
+                "--kind",
+                "turn_changed",
+                "--pane",
+                "3",
+                "--pane",
+                "4",
+                "--wait-ms",
+                "20000",
+            ]),
+            Request::Events {
+                since: Some(42),
+                kinds: vec!["role_changed".into(), "turn_changed".into()],
+                panes: vec![3, 4],
+                wait_ms: Some(20000),
+            }
+        );
+        assert_eq!(
+            request(&["tako", "events"]),
+            Request::Events {
+                since: None,
+                kinds: Vec::new(),
+                panes: Vec::new(),
+                wait_ms: None,
+            }
+        );
+        assert!(Cli::try_parse_from(["tako", "events", "--wait-ms", "-1"]).is_err());
     }
 
     /// #2045: `--replace` は action=replace（検索語つき = 探してから / 省くと右パネルの結果へ）、
@@ -15346,6 +16083,35 @@ mod tests {
         );
     }
 
+    /// #2826: 作りたてのシェルへの送信を送達フローへ寄せた応答は `[delivery]` に続けて
+    /// `[shell-wait]` の 1 行を出す。即時に書いた応答（`null`）・TUI 向けの送達フローの応答には出さない
+    #[test]
+    fn issue2826_送達フローへ寄せた送信は_shell_waitの1行を出す() {
+        // dispatch の応答の形（積んだ応答は `queued_json` の 1 箇所で組む = delivery は queued）
+        let result = serde_json::json!({
+            "queued": true,
+            "pane": 7,
+            "delivery": tako_core::prompt_delivery::Status::queued().to_json(),
+            "shell_wait": "first_prompt",
+        });
+        assert_eq!(
+            shell_wait_line(&result).as_deref(),
+            Some("[shell-wait] reason=first_prompt")
+        );
+        assert_eq!(
+            delivery_line(&result).as_deref(),
+            Some("[delivery] state=queued elapsed=0s"),
+            "積んだ時点の delivery の行も出る"
+        );
+        assert!(shell_wait_line(&serde_json::Value::Null).is_none());
+        let tui = serde_json::json!({
+            "queued": true,
+            "pane": 7,
+            "delivery": tako_core::prompt_delivery::Status::queued().to_json(),
+        });
+        assert!(shell_wait_line(&tui).is_none());
+    }
+
     #[test]
     fn sendはテキストを連結し改行は既定で付く() {
         let command = parse(&["tako", "send", "--pane", "2", "echo", "hello"]);
@@ -15359,6 +16125,7 @@ mod tests {
                 tmux_session: None,
                 await_prompt: false,
                 paste_guard: None,
+                attachments: Vec::new(),
             }
         );
     }
@@ -18180,6 +18947,205 @@ mod help_text_parity {
                 .clone();
         }
         cmd
+    }
+
+    /// #2788: アンインストーラー（installer/windows/tako.iss）が打つ `tako setup undo` がそのまま通る
+    #[test]
+    fn setup_undoはアンインストーラーの打ち方で通る() {
+        for argv in [
+            vec!["tako", "setup", "undo"],
+            vec!["tako", "setup", "undo", "--dry-run", "--json"],
+        ] {
+            let cli = Cli::try_parse_from(&argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            let Command::Setup(args) = cli.command else {
+                panic!("{argv:?} が setup にならない");
+            };
+            assert!(
+                matches!(args.command, Some(SetupCommand::Undo { .. })),
+                "{argv:?} が setup undo にならない"
+            );
+        }
+    }
+
+    /// #2897: `tako setup --help` が今の契約を述べる。端末の標準実行は足りないものを聞き
+    /// （依存の [y/N] = #1499）、ログイン済みなら最後に対話のアシスタントを開く。
+    /// `--yes` / `--answers` はどちらも聞かずに入れ、対話も開かない。
+    ///
+    /// 説明文どうしは比べず、挙動を決めている側（`setup_deps::offer_for` /
+    /// `setup::opens_dialogue` / `SetupArgs::assume_yes`）の答えを前提として確かめてから見る
+    #[test]
+    fn setupのhelpが質問と対話のアシスタントの契約と一致する() {
+        use tako_control::setup_deps::{offer_for, DepOffer, DepOfferContext};
+
+        let cmd = subcommand(&["setup"]);
+        // `tako --help` の一覧と `-h` に出る 1 段落目
+        let about = cmd.get_about().map(|t| t.to_string()).unwrap_or_default();
+        let long = cmd.clone().render_long_help().to_string();
+        let arg_help = |id: &str| {
+            cmd.get_arguments()
+                .find(|a| a.get_id() == id)
+                .and_then(|a| a.get_help())
+                .map(|h| h.to_string())
+                .unwrap_or_else(|| panic!("setup に --{id} の説明が無い"))
+        };
+        let (yes, answers) = (arg_help("yes"), arg_help("answers"));
+
+        // 端末の標準実行は未検出の依存を聞く → 「質問ゼロ」と言い切らない
+        let tty = DepOfferContext {
+            stage_installs: true,
+            review: false,
+            assume_yes: false,
+            stdin_is_terminal: true,
+            legacy: false,
+        };
+        assert_eq!(
+            offer_for(true, tty),
+            DepOffer::Ask,
+            "この検査は「端末の標準実行は依存を聞く」を前提にしている（#1499）"
+        );
+        for (place, text) in [("1 段落目", &about), ("--help", &long)] {
+            assert!(
+                !text.contains("質問ゼロ"),
+                "setup の{place}が「質問ゼロ」と言い切っている（端末なら依存を [y/N] で聞く）:\n{text}"
+            );
+        }
+        assert!(
+            long.contains("[y/N]"),
+            "setup --help が依存の [y/N] に触れていない:\n{long}"
+        );
+
+        // --yes は聞かずに入れる
+        assert_eq!(
+            offer_for(
+                true,
+                DepOfferContext {
+                    assume_yes: true,
+                    ..tty
+                }
+            ),
+            DepOffer::AutoInstall
+        );
+        assert!(
+            yes.contains("確認なしで入れ"),
+            "--yes の説明が「確認なしで入れる」に触れていない: {yes}"
+        );
+
+        // --answers は --yes と同じ扱い
+        let cli = Cli::try_parse_from(["tako", "setup", "--answers", "{}"])
+            .unwrap_or_else(|e| panic!("setup --answers が通らない: {e}"));
+        let Command::Setup(args) = cli.command else {
+            panic!("setup --answers が setup にならない");
+        };
+        assert!(
+            args.assume_yes(),
+            "--answers が --yes と同じ扱いになっていない"
+        );
+        assert!(
+            answers.contains("--yes と同じ"),
+            "--answers の説明が --yes と同じ扱いに触れていない: {answers}"
+        );
+
+        // 端末でログイン済みなら開き、--yes / --answers・端末なし・未ログインでは開かない
+        let open = setup::DialogueContext {
+            usable_agent: true,
+            assume_yes: false,
+            stdin_is_terminal: true,
+            launch_none: false,
+        };
+        assert!(setup::opens_dialogue(open));
+        for closed in [
+            setup::DialogueContext {
+                assume_yes: true,
+                ..open
+            },
+            setup::DialogueContext {
+                stdin_is_terminal: false,
+                ..open
+            },
+            setup::DialogueContext {
+                usable_agent: false,
+                ..open
+            },
+        ] {
+            assert!(!setup::opens_dialogue(closed), "{closed:?} で開いている");
+        }
+        assert!(
+            about.contains("対話のアシスタント") && about.contains("ログイン済み"),
+            "setup の 1 段落目が最後の対話のアシスタントとその条件に触れていない: {about}"
+        );
+        for (place, text) in [("--yes", &yes), ("--answers", &answers)] {
+            assert!(
+                text.contains("対話のアシスタントも開かない"),
+                "{place} の説明が対話のアシスタントを開かないことに触れていない: {text}"
+            );
+        }
+    }
+
+    /// #2902: `--answers` の `launch_agent` の説明（`SetupAnswers::launch_agent` の doc）が今の挙動を述べる。
+    /// `--answers` は `--yes` と同じ非対話なので、値によらず対話のアシスタントは開かない。
+    /// #2897 の検査と同じく、挙動を決めている側（`SetupArgs::assume_yes` / `setup::opens_dialogue`）を
+    /// 前提として確かめてから説明を見る
+    #[test]
+    fn answersのlaunch_agentの説明が対話を開かない挙動と一致する() {
+        for value in ["claude", "codex", "agy", "none"] {
+            let json = format!(r#"{{"launch_agent":"{value}"}}"#);
+            let cli = Cli::try_parse_from(["tako", "setup", "--answers", json.as_str()])
+                .unwrap_or_else(|e| panic!("setup --answers {json} が通らない: {e}"));
+            let Command::Setup(args) = cli.command else {
+                panic!("setup --answers {json} が setup にならない");
+            };
+            let loaded = setup::load_answers(args.answers.as_deref()).unwrap_or_else(|e| {
+                panic!("launch_agent={value} を受け付けない（互換で受理する）: {e}")
+            });
+            // 端末でログイン済みでも、--answers の実行では開かない
+            let ctx = setup::DialogueContext {
+                usable_agent: true,
+                assume_yes: args.assume_yes(),
+                stdin_is_terminal: true,
+                launch_none: loaded.launch_agent.as_deref() == Some("none"),
+            };
+            assert!(
+                !setup::opens_dialogue(ctx),
+                "--answers の launch_agent={value} で対話のアシスタントが開く判定になった: {ctx:?}"
+            );
+        }
+
+        let rel = "crates/tako-control/src/setup.rs";
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(rel);
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} を読めない: {e}", path.display()));
+        let lines: Vec<&str> = src.lines().collect();
+        let decl: Vec<usize> = (0..lines.len())
+            .filter(|&i| lines[i].trim_start().starts_with("pub launch_agent:"))
+            .collect();
+        assert_eq!(
+            decl.len(),
+            1,
+            "{rel} の `pub launch_agent:` が 1 つではない（行 {:?}）",
+            decl.iter().map(|i| i + 1).collect::<Vec<_>>()
+        );
+        let at = decl[0];
+        let start = (0..at)
+            .rev()
+            .take_while(|&i| lines[i].trim_start().starts_with("///"))
+            .last()
+            .unwrap_or(at);
+        let doc = lines[start..at].join("\n");
+        let place = format!("{rel}:{}", start + 1);
+        for stale in ["その場で対話起動", "対話で選択"] {
+            assert!(
+                !doc.contains(stale),
+                "{place} の launch_agent の説明が「{stale}」と言っている（--answers の実行は対話を開かない）:\n{doc}"
+            );
+        }
+        for needed in ["`--yes` と同じ", "開かない", "selected_agent"] {
+            assert!(
+                doc.contains(needed),
+                "{place} の launch_agent の説明が「{needed}」に触れていない:\n{doc}"
+            );
+        }
     }
 
     /// `tako setup-mcp --help` が**実際に書く場所**を述べている（#1248 の①）

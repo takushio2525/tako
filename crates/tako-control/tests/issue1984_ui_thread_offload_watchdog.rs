@@ -14,7 +14,7 @@
 //! - セッション再起動の計画（`SessionRestart` / `StaleBinary restart`）: `claude agents --json` +
 //!   器の pid 祖先辿り + 親子表
 //! - tmux 一覧（IPC の `TmuxList` と右パネルの切替時の取り直し）: `tmux list-sessions` ほか数本
-//! - `sleep_guard::check_qos` の `ps`（上限なしの `Command::output()`）
+//! - `platform::power::check_qos` の `ps`（上限なしの `Command::output()`。#2857 で `sleep_guard` から境界 B9 へ移した）
 //!
 //! # 何を縛るか
 //!
@@ -108,6 +108,8 @@ mod call_graph;
 const DISPATCH: &str = "crates/tako-control/src/dispatch.rs";
 const MAIN: &str = "crates/tako-app/src/main.rs";
 const SLEEP_GUARD: &str = "crates/tako-control/src/sleep_guard.rs";
+/// `check_qos` の本体の置き場（#2857 で `sleep_guard.rs` から境界 B9 の `platform::power` へ移した）
+const POWER: &str = "crates/tako-control/src/platform/power.rs";
 const AGENT_CLI: &str = "crates/tako-control/src/orchestrator/agent_cli.rs";
 const RIGHT_PANEL: &str = "crates/tako-app/src/right_panel.rs";
 const TASKS_PANEL: &str = "crates/tako-app/src/tasks_panel.rs";
@@ -227,7 +229,8 @@ const RAW: &[(&str, &str)] = &[
 /// UI スレッドで走る dispatch の経路（先取りの判断を含む）。窓の頭の綴り
 const UI_PATHS: &[&str] = &[
     "fn resolve_caller_pane(",
-    "fn dispatch_orchestrator_self(",
+    // #3017: self は写す段（UI）と組む段（background）に分かれた。UI スレッドに残るのは写す段
+    "fn self_seed(",
     "fn dispatch_orchestrator_adopt(",
     "fn resolve_handoff_target(",
     "fn dispatch_orchestrator_handoff(",
@@ -263,6 +266,17 @@ const UI_PATHS: &[&str] = &[
     "pub fn user_task_respond_deliver(",
     "pub fn user_task_launch_land(",
     "fn launch_master_for_response(",
+    // #2961: リモートフォルダの段のうち UI スレッドで回るもの（準備・着地・外部プロセスを待たない action）
+    "fn remote_folder_plan(",
+    "fn remote_folder_prepare(",
+    "fn remote_folder_list_snapshot(",
+    "fn remote_folder_open_land(",
+    "fn remote_file_fetched_land(",
+    "fn remote_folder_close_place(",
+    "fn remote_folder_inline(",
+    // #2961: スリープ防止の段のうち UI スレッドで回るもの（準備と、設定の書き込みの着地）
+    "fn sleep_guard_prepare(",
+    "fn sleep_guard_os_land(",
 ];
 
 /// 読む側の関数（子プロセスの口は `Probed::Outside` の腕でだけ呼ぶ）
@@ -275,6 +289,8 @@ const READERS: &[&str] = &[
     "fn tmux_open_lookup(",
     // #2017
     "fn self_agent_scan(",
+    // #2961: SSH ペインの argv の ssh の実体（ログインシェルの `command -v ssh`）
+    "fn remote_ssh_argv_probed(",
 ];
 
 /// `probe_needs` が挙げるべき要求（先取りが要る要求）
@@ -288,6 +304,8 @@ const PROBED_REQUESTS: &[&str] = &[
     "Request::StaleBinary",
     "Request::GitResolveAgent",
     "Request::TmuxOpen",
+    // #2961
+    "Request::OpenRemote",
 ];
 
 fn workspace_root() -> PathBuf {
@@ -542,6 +560,8 @@ fn scan_background(dispatch: &str) -> Vec<Offender> {
                 "ProcessSnapshot::capture()",
                 "git::repo_root(",
                 "compute_tmux_open_lookup(",
+                // #2961
+                "remote_fs::ssh_bin()",
             ] {
                 if code_lines_with(&window, needle).is_empty() {
                     out.push(Offender {
@@ -729,11 +749,11 @@ fn scan_main(main: &str) -> Vec<Offender> {
 }
 
 /// 6. `check_qos` の `ps` が上限つき
-fn scan_sleep_guard(src: &str) -> Vec<Offender> {
+fn scan_check_qos(src: &str) -> Vec<Offender> {
     let mut out = Vec::new();
     match fn_window(src, "pub fn check_qos(") {
         None => out.push(Offender {
-            file: SLEEP_GUARD,
+            file: POWER,
             line: 0,
             why: "`check_qos` が見つからない（走査が空振り）".into(),
         }),
@@ -741,7 +761,7 @@ fn scan_sleep_guard(src: &str) -> Vec<Offender> {
             for needle in [".output()", "Command::new("] {
                 for i in code_lines_with(&window, needle) {
                     out.push(Offender {
-                        file: SLEEP_GUARD,
+                        file: POWER,
                         line: at + i,
                         why: format!(
                             "`check_qos` が `{needle}` を使っている（`ps` を上限なしで待つ = #1979 の本番ハングと \
@@ -752,7 +772,7 @@ fn scan_sleep_guard(src: &str) -> Vec<Offender> {
             }
             if code_lines_with(&window, "output_with_timeout(").is_empty() {
                 out.push(Offender {
-                    file: SLEEP_GUARD,
+                    file: POWER,
                     line: at,
                     why:
                         "`check_qos` の `ps` が上限つきの待ち（`probe::output_with_timeout`）でない"
@@ -2547,7 +2567,9 @@ const GRAPH_SYNC_ARMS: &[(&str, &str)] = &[(
      （`TAKO_1989_LEGACY=1`）用",
 )];
 
-/// 辿らない集約点（右は理由）
+/// 辿らない集約点（右は理由）。`prepare_offload` が出さない要求の同期の腕から届く待ちは
+/// `issue2956_setup_dispatch_offload_watchdog.rs` が腕ごとに辿って見る（この番犬の葉 `RAW` / `GRAPH_LEAVES` を
+/// 本文から読むので、ここの配列の頭の形を変えたら向こうも追うこと）
 const GRAPH_STOPS: &[(&str, &str)] = &[
     (
         "dispatch",
@@ -2809,6 +2831,7 @@ struct Sources {
     dispatch: String,
     main: String,
     sleep_guard: String,
+    power: String,
     agent_cli: String,
     right_panel: String,
     tmux_backend: String,
@@ -2825,6 +2848,7 @@ impl Sources {
             dispatch: read(&root, DISPATCH),
             main: read(&root, MAIN),
             sleep_guard: read(&root, SLEEP_GUARD),
+            power: read(&root, POWER),
             agent_cli: read(&root, AGENT_CLI),
             right_panel: read(&root, RIGHT_PANEL),
             tmux_backend: read(&root, TMUX_BACKEND),
@@ -2862,7 +2886,7 @@ impl Sources {
         v.extend(scan_prepare(&self.dispatch));
         v.extend(scan_background(&self.dispatch));
         v.extend(scan_main(&self.main));
-        v.extend(scan_sleep_guard(&self.sleep_guard));
+        v.extend(scan_check_qos(&self.power));
         v.extend(scan_tmux_open_arm(&self.dispatch));
         v.extend(scan_locate(&self.agent_cli));
         v.extend(scan_gui_1989(&self.main, &self.right_panel));
@@ -2951,7 +2975,7 @@ fn 走査が空振りしていない() {
         (&s.dispatch, "pub fn land_offload(", "probe_needs("),
         (&s.main, "fn spawn_tmux_refresh(", "fetch_tmux_sessions("),
         (&s.main, "fn dispatch_off_ui(", "prepare_offload("),
-        (&s.sleep_guard, "pub fn check_qos(", "output_with_timeout("),
+        (&s.power, "pub fn check_qos(", "output_with_timeout("),
         (
             &s.dispatch,
             "fn dispatch_git_resolve_agent(",
@@ -3509,18 +3533,18 @@ fn 逆戻りを名指しできる() {
         "pub fn session_env(",
     );
 
-    // ㉔ #2017: self の会話 ID と状態を修正前の UI スレッドの走査へ戻す
+    // ㉔ #2017: self の会話 ID と状態を修正前の UI スレッドの走査へ戻す（#3017 から走査は写す段 `self_seed`）
     let d = inject(
         &s.dispatch,
-        "        _ => self_agent_scan(host, pane_id),",
-        "        _ => {\n            let sid = resolve_session_id_for_pane_via_host(host, pane_id);\n            let status = sid\n                .as_deref()\n                .map(|s| orchestrator::query_agent_status(s).status)\n                .unwrap_or_default();\n            (sid, status)\n        }",
+        "        _ => Some(self_agent_scan(host, pane_id)),",
+        "        _ => Some({\n            let sid = resolve_session_id_for_pane_via_host(host, pane_id);\n            let status = sid\n                .as_deref()\n                .map(|s| crate::orchestrator::query_agent_status(s).status)\n                .unwrap_or_default();\n            (sid, status)\n        }),",
         "㉔",
     );
     expect_named(
         "self の走査を UI スレッドへ",
         scan_ui_paths(&d),
         DISPATCH,
-        "fn dispatch_orchestrator_self(",
+        "fn self_seed(",
     );
 
     // ㉕ #2017: self の読み口が先取りを読む前に走査する
@@ -4194,15 +4218,15 @@ fn 逆戻りを名指しできる() {
 
     // ⑩ check_qos を修正前の上限なしの ps へ戻す
     let g = inject(
-        &s.sleep_guard,
+        &s.power,
         "        match tako_core::probe::output_with_timeout(",
         "        let _ = std::process::Command::new(\"ps\").output();\n        match tako_core::probe::output_with_timeout(",
         "⑩",
     );
     expect_named(
         "check_qos の ps を上限なしへ",
-        scan_sleep_guard(&g),
-        SLEEP_GUARD,
+        scan_check_qos(&g),
+        POWER,
         "check_qos",
     );
 }
@@ -4268,8 +4292,10 @@ fn 呼び出しグラフが空振りしていない() {
     let reach = graph.reach(&entries, &|_, to| stops.contains(&to));
     assert!(reach.len() >= 300, "届いた関数が {} しかない", reach.len());
 
-    // 各解決の形（実コードの 1 例ずつ）
-    let me = f("dispatch_orchestrator_self");
+    // 各解決の形（実コードの 1 例ずつ）。#3017 で self の本体は写す段と組む段（`SelfSeed::finish`）へ分かれたので、
+    // 標本は同じ形を 1 つの関数に持つ self の先取りの判断（`self_scan_need`）と handoff にする
+    let me = f("self_scan_need");
+    let handoff = f("dispatch_orchestrator_handoff");
     for (caller, rel, callee, form) in [
         (
             me,
@@ -4290,7 +4316,7 @@ fn 呼び出しグラフが空振りしていない() {
             "`tako_core::` のパス（別クレート）",
         ),
         (
-            me,
+            handoff,
             "crates/tako-control/src/orchestrator/handoff_store.rs",
             "ensure_migrated",
             "`use crate::orchestrator;` で取り込んだモジュール名のパス",
@@ -4312,7 +4338,7 @@ fn 呼び出しグラフが空振りしていない() {
     assert!(
         !calls_into(
             &graph,
-            me,
+            handoff,
             "crates/tako-control/src/migrations.rs",
             "ensure_migrated"
         ),
@@ -4860,15 +4886,15 @@ fn 包んだ口を名指しできる() {
     // (G1) 同じファイルの 2 段の包んだ口（名前はどれも RAW に無い）
     let d = inject(
         &s.dispatch,
-        "        _ => self_agent_scan(host, pane_id),",
-        "        _ => (pane_session_hint(host, pane_id), \"unknown\".to_string()),",
+        "        _ => Some(self_agent_scan(host, pane_id)),",
+        "        _ => Some((pane_session_hint(host, pane_id), \"unknown\".to_string())),",
         "(G1)",
     ) + "\nfn pane_session_hint(host: &dyn ControlHost, pane_id: PaneId) -> Option<String> {\n    host.backend_session(pane_id).and_then(|b| backend_owner_pid(&b))\n}\n\nfn backend_owner_pid(backend: &str) -> Option<String> {\n    let out = std::process::Command::new(\"tmux\").arg(backend).output().ok()?;\n    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())\n}\n";
     a_b(
         "同じファイルの 2 段の包んだ口",
         &d,
-        "fn dispatch_orchestrator_self(",
-        "_ => (pane_session_hint(host, pane_id)",
+        "fn self_seed(",
+        "_ => Some((pane_session_hint(host, pane_id)",
         "`backend_owner_pid`",
     );
 
@@ -4922,8 +4948,8 @@ fn 包んだ口を名指しできる() {
     );
     let d = inject(
         &s.dispatch,
-        "        _ => self_agent_scan(host, pane_id),",
-        "        _ => {\n            let sid = resolve_session_id_for_pane_via_host(host, pane_id);\n            let status = sid\n                .as_deref()\n                .map(|s| orchestrator::query_agent_status(s).status)\n                .unwrap_or_default();\n            (sid, status)\n        }",
+        "        _ => Some(self_agent_scan(host, pane_id)),",
+        "        _ => Some({\n            let sid = resolve_session_id_for_pane_via_host(host, pane_id);\n            let status = sid\n                .as_deref()\n                .map(|s| crate::orchestrator::query_agent_status(s).status)\n                .unwrap_or_default();\n            (sid, status)\n        }),",
         "(G4)",
     );
     let old = scan_ui_paths_with(&d, &raw_before_2017);
@@ -4946,11 +4972,11 @@ fn 包んだ口を名指しできる() {
             "`resolve_session_id_for_backend`",
         ),
         (
-            ".map(|s| orchestrator::query_agent_status(s).status)",
+            ".map(|s| crate::orchestrator::query_agent_status(s).status)",
             "`query_agent_status`",
         ),
     ] {
-        let line = line_in(&d, "fn dispatch_orchestrator_self(", line_text);
+        let line = line_in(&d, "fn self_seed(", line_text);
         let hit = new.iter().find(|o| o.line == line && o.why.contains(why));
         assert!(
             hit.is_some(),

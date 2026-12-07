@@ -40,8 +40,12 @@
 //!   プラットフォームごとに変える（[`ScriptSignature`]）
 //! - `param()` を持つので `-File` で走らせても既定 `$Target = "latest"` が効く
 //! - 実機の ExecutionPolicy は `CurrentUser = RemoteSigned`（実測）。落としたファイルを
-//!   `-File` で走らせるには **`-ExecutionPolicy Bypass`**（プロセス限定）が要る。
-//!   公式の `irm | iex` は文字列を食わせるので ExecutionPolicy の対象外
+//!   `-File` で走らせると弾かれる。公式の `irm | iex` は文字列を食わせるので ExecutionPolicy の対象外。
+//!   #1057 は `-ExecutionPolicy Bypass`（Process スコープ）で避けたが、グループポリシーで
+//!   AllSigned / Restricted を強制した PC では負けるので、#2790 から**本文をテキストで読んで
+//!   `-EncodedCommand` の起動片から走らせる**（[`ScriptPassing::PowerShellText`]。`irm | iex` と同じく
+//!   実行ポリシーの対象外）。失敗したときに案内する手で打つ 1 行は公式の `irm … | iex` のまま
+//!   （同じ理由で実行ポリシーの対象外で、最も簡単な形 = #322）
 //! - 設置先は `~\.local\bin\claude.exe`。ここは
 //!   [`crate::platform::exe`] の走査対象なので、PATH が再ログインまで
 //!   伝播しない Windows でも導入直後に検出できる
@@ -89,13 +93,58 @@
 //!   （`agy install` = 「Configure environment paths and shell settings」。実測の `agy help install`）
 //! - Windows の設置先は `%LOCALAPPDATA%\agy\bin`（公式 docs の Windows 節）
 //!
-//! ## Windows で codex / agy の実行を代行しない理由（#989）
+//! ## Windows の codex / agy の調査の根拠（2026-11-08 実測。#2791）
 //!
-//! `install.ps1` は 3 系統とも実在するが、実機で通したのは claude だけ（#1057）。
-//! 未実測の経路を `tako_can_run: true` にすると「代行できるはず」で失敗して詰まるので、
-//! codex / agy の Windows は **状態照会と公式手順の案内まで**にしてある
-//! （実行代行は #525 の範囲。宣言は [`crate::platform::support`] の
-//! `tako_setup_bootstrap` 行と [`crate::agent_support`] のマトリクス）
+//! #989 では `install.ps1` が実在するのを確かめただけで、実機で通したのは claude だけ（#1057）だったので
+//! codex / agy の Windows は案内止まり（`tako_can_run: false`）にしていた。#2791 で中身を読み、
+//! どちらも**ユーザー権限だけで入る**ことを確かめて代行へ倒した（UAC の要る手段は無い）。
+//!
+//! - codex: 公式 README（`openai/codex`）の Windows の手順は
+//!   `powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"`
+//!   （案内の 1 行は PowerShell のプロンプトで打つ形の `irm … | iex` のまま = #2790 / #322）。代わりの手段は
+//!   npm（`npm install -g @openai/codex`。Node が要る）だけで winget は無い。`install.ps1` は 302 で
+//!   `https://releases.openai.com/codex/install.ps1` へ飛ぶ 71,052 バイト（Authenticode の署名つき）。
+//!   管理者権限の参照は 0 件で、実体は `$env:CODEX_HOME`（空なら `%USERPROFILE%\.codex`）の
+//!   `packages\standalone` へ置き、`%LOCALAPPDATA%\Programs\OpenAI\Codex\bin` をそこへの junction にする。
+//!   ユーザー環境変数 Path も**インストーラ自身**が書く。`SHA256SUMS` で検証する（署名検証はインストーラ自身）。
+//!   問いは `Start Codex now?` と npm 版の削除の 2 つで、どちらも `CODEX_NON_INTERACTIVE=1`
+//!   （[`InstallRecipe::installer_env`]）か入出力のリダイレクトで聞かずに「いいえ」になる
+//! - agy: 公式 Quickstart（`https://antigravity.google/docs/getting-started`）の
+//!   「Windows (PowerShell)」が `irm https://antigravity.google/cli/install.ps1 | iex`（7,165 バイト）。
+//!   `%LOCALAPPDATA%\agy\bin\agy.exe` へマニフェストの sha512 と突き合わせてから置き、
+//!   最後に `agy.exe install` が PATH を整える。既に在れば `Notice: 'agy.exe' is already installed` で 0 を返す
+//!   （= 冪等）。**取得物の片付けが `$script:` のスコープに依る**（関数の中で `$script:stagingPayload` へ書き、
+//!   `finally` で素の `$stagingPayload` を読む）ので、起動片は `-File` / `irm | iex` と同じスコープで走らせる
+//!   （`platform::shell::powershell_script_text_command` のドットソース。子スコープだと片付けが飛び、
+//!   `%LOCALAPPDATA%\antigravity\staging\agy.exe` が残る）。agy は `Set-StrictMode -Version Latest` の下で最上位の
+//!   `$MyInvocation.MyCommand` を読むので、起動片は `$MyInvocation` を `$null` にしない（#2822 は本文を関数
+//!   `install.ps1` として定義してその名前をドットソースする = 失敗の文にインストーラの全文が出ない）
+//! - 起こし方は claude と同じ 1 実装（[`WINDOWS_POWERSHELL_RUNNER`] = 本文をテキストで読む `-EncodedCommand`。
+//!   #2790）。実行ポリシーを強制した PC でも止まらない
+//! - 実走は Windows の CI のランナーで行う（`scripts/windows/test-agent-install-2791.ps1`）。
+//!   Windows の実機（クライアント版）では未実測なので、宣言（[`crate::platform::support`] の
+//!   `tako_setup_bootstrap` 行）はその旨を書いたうえで縮退のままにしてある
+//!
+//! A/B は `TAKO_2791_LEGACY=1`（Windows の codex / agy は状態照会と案内までに戻る。[`current_recipe`]）
+//!
+//! ## Windows の claude は Git Bash を要らない（2026-11-09 実測。#2433）
+//!
+//! #2433 の調査時点で、Claude Code の Windows ネイティブ版が Git Bash（Git for Windows）を要るかを
+//! setup が確かめていなかった（要るのに無い PC では「導入済み」と言った後で claude が止まるおそれ）。
+//! Windows の CI のランナーで本物の claude（2.1.319）を、Git を隠した砂場で起こして測った
+//! （`scripts/windows/test-claude-git-bash-2433.ps1`。認証は使わず、偽の Messages API へ向けて 1 ターン走らせる）:
+//!
+//! - **Git を隠しても入り、起動し、1 ターン走る**。シェルのツールは PowerShell だけが出て、
+//!   コマンドは PowerShell で走る（`--debug` の行は `Git Bash not found; BashTool will be unavailable`）。
+//!   認証なしの起動は Git の有無に依らず `Not logged in · Please run /login`（終了コード 1）
+//! - Git が既定の置き場（`C:\Program Files\Git`）に在れば **PATH に無くても** Bash を使う。標準でない
+//!   置き場の Git は PATH の `git` か `CLAUDE_CODE_GIT_BASH_PATH` で見つける
+//! - `CLAUDE_CODE_GIT_BASH_PATH` が存在しないファイルを指しても止まらず、自動検出へ戻る
+//!   （`[WARN] … not found; falling back to auto-detection`）
+//!
+//! だから setup は Git Bash の有無を段の判定に入れない（無くても `ready` へ進める）。違いは
+//! claude がコマンドを走らせるシェルだけなので、それを導入計画の 1 行（[`InstallRecipe::shell_note`]）で知らせる。
+//! 上流が Git Bash を必須へ戻したら、CI の同じ検査（導入代行の実走の段と同じ条件で走る）が組み合わせを名指しで落ちる
 
 use super::support::Platform;
 use std::path::PathBuf;
@@ -194,6 +243,35 @@ pub fn looks_like_installer(signature: ScriptSignature, head: &[u8]) -> bool {
     }
 }
 
+/// 取得したスクリプトをインタプリタへどう渡すか（#2790）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptPassing {
+    /// パスを argv の最後に置く（`bash <path>` / `sh <path>`）
+    Path,
+    /// 本文をテキストで読み、`-EncodedCommand` の起動片から scriptblock として走らせる（PowerShell）。
+    /// **実行ポリシーの対象外**なので、グループポリシーで AllSigned / Restricted を強制した PC でも
+    /// 止まらない（組み立ての正本は `platform::shell::powershell_script_text_args`）
+    PowerShellText,
+}
+
+/// #2790 より前の Windows の起こし方（`TAKO_2790_LEGACY=1` の A/B と、CI で「これは弾かれる」を
+/// 示す比較のためだけに残す）。`-ExecutionPolicy Bypass` は Process スコープなので、グループポリシーの
+/// MachinePolicy / UserPolicy に負ける
+pub const LEGACY_POWERSHELL_FILE_ARGS: &[&str] = &[
+    "-NoLogo",
+    "-NoProfile",
+    // tako:ps-file-ok A/B の旧アームと CI の「これは弾かれる」の比較だけ（#2790）
+    "-ExecutionPolicy",
+    "Bypass",
+    // tako:ps-file-ok 同上
+    "-File",
+];
+
+/// `TAKO_2790_LEGACY=1` で #2790 より前（`-ExecutionPolicy Bypass -File`）の起こし方へ戻す
+pub fn issue2790_legacy() -> bool {
+    std::env::var_os("TAKO_2790_LEGACY").is_some()
+}
+
 /// 取得したインストーラを走らせるインタプリタ（**データだけ**。解決は呼び出し側）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterpreterSpec {
@@ -202,25 +280,46 @@ pub struct InterpreterSpec {
     /// どれも見つからなかったときに名前で起こす最後の手段
     /// （Windows の `CreateProcess` と unix の絶対パスはどちらもこれで起動できる）
     pub fallback: &'static str,
-    /// スクリプトのパスの**直前**に置く引数
-    pub leading_args: &'static [&'static str],
-    /// 取得先ファイルの拡張子。PowerShell は `.ps1` 以外を実行しない
+    /// スクリプトの渡し方（#2790。それまでは「パスの直前に置く引数」の並びだった）
+    pub passing: ScriptPassing,
+    /// 取得先ファイルの拡張子（`.ps1` は #2790 より前の `-File` が要求した名残だが、
+    /// 取得物が何かを一時ファイルの名前で見分けられるので残す）
     pub script_ext: &'static str,
     /// 取得したものの見分け方
     pub signature: ScriptSignature,
 }
 
 impl InterpreterSpec {
-    /// スクリプトのパスを与えて argv を組む（`leading_args` + パス）
+    /// スクリプトのパスを与えて argv を組む（**起こし方の正本**。A/B は `TAKO_2790_LEGACY=1`）
     pub fn args_for(&self, script: &std::path::Path) -> Vec<std::ffi::OsString> {
-        let mut args: Vec<std::ffi::OsString> = self
-            .leading_args
-            .iter()
-            .map(|a| std::ffi::OsString::from(*a))
-            .collect();
-        args.push(script.as_os_str().to_os_string());
-        args
+        self.args_for_in(script, issue2790_legacy())
     }
+
+    /// [`Self::args_for`] の純粋関数版（`legacy` = #2790 より前の `-ExecutionPolicy Bypass -File`）
+    pub fn args_for_in(&self, script: &std::path::Path, legacy: bool) -> Vec<std::ffi::OsString> {
+        match self.passing {
+            ScriptPassing::Path => vec![script.as_os_str().to_os_string()],
+            ScriptPassing::PowerShellText if legacy => LEGACY_POWERSHELL_FILE_ARGS
+                .iter()
+                .map(std::ffi::OsString::from)
+                .chain([script.as_os_str().to_os_string()])
+                .collect(),
+            ScriptPassing::PowerShellText => super::shell::powershell_script_text_args(script)
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .collect(),
+        }
+    }
+}
+
+/// 実体の置き場（[`InstallRecipe::payload_rel`]）の根（#2810）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayloadRoot {
+    /// ホーム（`$HOME` / `%USERPROFILE%`）
+    Home,
+    /// codex の置き場（`CODEX_HOME`。空・未設定なら `~/.codex`）。インストーラ自身が
+    /// `${CODEX_HOME:-$HOME/.codex}/packages/standalone`（Windows も `$env:CODEX_HOME` → `%USERPROFILE%\.codex`）へ置く
+    CodexHome,
 }
 
 /// 1 エージェントぶんのインストール手順
@@ -231,17 +330,26 @@ pub struct InstallRecipe {
     pub source: InstallerSource,
     /// インストール後にランチャーが置かれるパス（`$HOME` からの相対）
     pub launcher_rel: &'static str,
-    /// 実体（バージョンごとのディレクトリ）が置かれるパス（`$HOME` からの相対）。
+    /// 実体（バージョンごとのディレクトリ）が置かれるパス（[`Self::payload_root`] からの相対）。
     ///
     /// **単一バイナリの系統は `None`**（agy はランチャー自身が本体なので、
     /// 「本体の置き場所」を別に見せると同じパスを 2 回言うことになる）
     pub payload_rel: Option<&'static str>,
+    /// [`Self::payload_rel`] の根（#2810）。codex のインストーラは実体を `CODEX_HOME` の下へ置くので、
+    /// ホームからの相対で書くと空でない `CODEX_HOME` のときに計画の置き場がずれる
+    pub payload_root: PayloadRoot,
     /// バックグラウンド自動更新が効くか（機械が読む側）
     pub auto_updates: bool,
     /// 以後どう更新されるかの 1 行（人が読む側）。**`auto_updates` の真偽から
     /// 文面を組まない**のは、codex が「自動ではないが自分で知らせる」の第 3 の形だから
     /// （`codex doctor` の `↑ updates … available`。実測）
     pub update_note: &'static str,
+    /// この系統がコマンドを走らせるシェルについて、導入の前に知らせる 1 行（人が読む側）。
+    ///
+    /// **段の判定には使わない**（要る物ではなく、有無で振る舞いが変わる物の説明）。いまは Windows の claude
+    /// だけが持つ: Git for Windows が無くても動き、そのときコマンドは PowerShell で走る（#2433 の実測）。
+    /// 確かめていない系統には書かない（codex / agy の Windows のシェルは推測で埋めない）
+    pub shell_note: Option<&'static str>,
     /// tako が実行を代行してよいか。false = 手順を案内するだけ
     pub tako_can_run: bool,
     /// インストールが失敗したときに案内する公式ページ（2026-09-09 に 200 を実測）。
@@ -282,9 +390,47 @@ impl InstallRecipe {
         rel_join(home, self.launcher_dir_rel())
     }
 
-    /// 実体ディレクトリの絶対パス（単一バイナリの系統は `None`）
-    pub fn payload_dir_in(&self, home: &std::path::Path) -> Option<PathBuf> {
-        self.payload_rel.map(|rel| rel_join(home, rel))
+    /// 実体ディレクトリの絶対パス（単一バイナリの系統は `None`）。
+    ///
+    /// `codex_home` は**解決済みの** codex の置き場（`CODEX_HOME`。空・未設定なら `<home>/.codex`）。
+    /// 解決の正本は tako-control の `codex_session::codex_home` で、tako-core はそれに依存できないので
+    /// 値で受ける（ここで `.codex` を組むと正本とずれる。#2798 / #2810）
+    pub fn payload_dir_in(
+        &self,
+        home: &std::path::Path,
+        codex_home: &std::path::Path,
+    ) -> Option<PathBuf> {
+        let root = match self.payload_root {
+            PayloadRoot::Home => home,
+            PayloadRoot::CodexHome => codex_home,
+        };
+        self.payload_rel.map(|rel| rel_join(root, rel))
+    }
+
+    /// 取得したインストーラを走らせる `Command`（**起こし方の 1 実装**。#2790）。
+    ///
+    /// インタプリタの解決（候補を前から探し、無ければ [`InterpreterSpec::fallback`]）・引数
+    /// （[`InterpreterSpec::args_for`]）・インストーラへ渡す env（[`Self::installer_env`]）・
+    /// コンソールを出さない設定（#586）までを組む。stdio と待ち方は呼び手が決める
+    /// （`setup_bootstrap::run_installer`）。Windows の CI のポリシー検査
+    /// （`tests/issue2790_install_execution_policy_windows.rs`）も同じここを通して偽のインストーラを起こす。
+    /// 起こしたインタプリタの名前は `Command::get_program` で読める
+    pub fn installer_command(&self, script: &std::path::Path) -> std::process::Command {
+        let program = self
+            .runner
+            .candidates
+            .iter()
+            .find_map(|name| super::exe::find(name))
+            .unwrap_or_else(|| self.runner.fallback.to_string());
+        let mut command = std::process::Command::new(program);
+        super::process::no_console_window(&mut command);
+        command.args(self.runner.args_for(script));
+        // インストーラの対話プロンプトを黙らせる env（codex の `Start Codex now?` 対策）。
+        // **手順の側が持つデータ**なので、ここに系統名を書かない
+        for (key, value) in self.installer_env {
+            command.env(key, value);
+        }
+        command
     }
 }
 
@@ -313,15 +459,17 @@ pub fn recipe(platform: Platform, agent: AgentKind) -> InstallRecipe {
             },
             launcher_rel: ".local/bin/claude",
             payload_rel: Some(".local/share/claude/versions"),
+            payload_root: PayloadRoot::Home,
             auto_updates: true,
             update_note: "Claude Code が自分でバックグラウンド更新します",
+            shell_note: None,
             troubleshoot_url: "https://code.claude.com/docs/en/troubleshoot-install",
             tako_can_run: true,
             installer_env: &[],
             runner: InterpreterSpec {
                 candidates: &["bash"],
                 fallback: "/bin/bash",
-                leading_args: &[],
+                passing: ScriptPassing::Path,
                 script_ext: "sh",
                 signature: ScriptSignature::Shebang,
             },
@@ -336,8 +484,14 @@ pub fn recipe(platform: Platform, agent: AgentKind) -> InstallRecipe {
             },
             launcher_rel: ".local/bin/claude.exe",
             payload_rel: Some(".local/share/claude/versions"),
+            payload_root: PayloadRoot::Home,
             auto_updates: true,
             update_note: "Claude Code が自分でバックグラウンド更新します",
+            // #2433: Git を隠したランナーで claude 2.1.319 が起動して 1 ターン走った（PowerShell ツール）
+            shell_note: Some(
+                "Git for Windows は要りません。無ければ claude は PowerShell でコマンドを実行し、\
+                 入っていれば Git Bash を使います",
+            ),
             troubleshoot_url: "https://code.claude.com/docs/en/troubleshoot-install",
             // #1057 で Windows 11 実機の通し実測を経て true へ倒した
             // （記録は `.agent/plans/2026-08-windows-main-merge-wip.md` の #1057 節）
@@ -356,10 +510,13 @@ pub fn recipe(platform: Platform, agent: AgentKind) -> InstallRecipe {
                 official_command: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
             },
             launcher_rel: ".local/bin/codex",
-            payload_rel: Some(".codex/packages/standalone"),
+            // インストーラが `CODEX_HOME` の下へ置く（ホームの `.codex` の決め打ちにしない。#2810）
+            payload_rel: Some("packages/standalone"),
+            payload_root: PayloadRoot::CodexHome,
             // 背景更新は無い。`codex doctor` が知らせるだけ（実測）
             auto_updates: false,
             update_note: "codex が新しい版を知らせます（`codex update` で更新します）",
+            shell_note: None,
             troubleshoot_url: "https://learn.chatgpt.com/docs/codex/cli",
             tako_can_run: true,
             // これが無いと最後の `Start Codex now? [y/N]` で返ってこない（実測）
@@ -367,7 +524,7 @@ pub fn recipe(platform: Platform, agent: AgentKind) -> InstallRecipe {
             runner: InterpreterSpec {
                 candidates: &["sh"],
                 fallback: "/bin/sh",
-                leading_args: &[],
+                passing: ScriptPassing::Path,
                 script_ext: "sh",
                 signature: ScriptSignature::Shebang,
             },
@@ -382,12 +539,16 @@ pub fn recipe(platform: Platform, agent: AgentKind) -> InstallRecipe {
             },
             // `install.ps1` の `$defaultVisibleBinDir`（claude と違い `~\.local\bin` ではない）
             launcher_rel: "AppData/Local/Programs/OpenAI/Codex/bin/codex.exe",
-            payload_rel: Some(".codex/packages/standalone"),
+            // インストーラが `CODEX_HOME` の下へ置く（ホームの `.codex` の決め打ちにしない。#2810）
+            payload_rel: Some("packages/standalone"),
+            payload_root: PayloadRoot::CodexHome,
             auto_updates: false,
             update_note: "codex が新しい版を知らせます（`codex update` で更新します）",
+            shell_note: None,
             troubleshoot_url: "https://learn.chatgpt.com/docs/codex/cli",
-            // Windows は状態照会と案内まで（実行代行は #525 の範囲。#989）
-            tako_can_run: false,
+            // ユーザー権限だけで入るので代行する（#2791。モジュールドキュメントの「Windows の codex / agy」）
+            tako_can_run: true,
+            // これが無いと端末つきの実行で最後の `Start Codex now? [y/N]` を聞く（install.ps1 の Prompt-YesNo）
             installer_env: &[("CODEX_NON_INTERACTIVE", "1")],
             runner: WINDOWS_POWERSHELL_RUNNER,
         },
@@ -404,15 +565,17 @@ pub fn recipe(platform: Platform, agent: AgentKind) -> InstallRecipe {
             launcher_rel: ".local/bin/agy",
             // 単一バイナリなので実体ディレクトリが無い
             payload_rel: None,
+            payload_root: PayloadRoot::Home,
             auto_updates: true,
             update_note: "Antigravity CLI が実行のたびに自分で背景更新します",
+            shell_note: None,
             troubleshoot_url: "https://antigravity.google/docs/cli/troubleshooting",
             tako_can_run: true,
             installer_env: &[],
             runner: InterpreterSpec {
                 candidates: &["bash"],
                 fallback: "/bin/bash",
-                leading_args: &[],
+                passing: ScriptPassing::Path,
                 script_ext: "sh",
                 signature: ScriptSignature::Shebang,
             },
@@ -428,36 +591,52 @@ pub fn recipe(platform: Platform, agent: AgentKind) -> InstallRecipe {
             // 公式 docs の Windows 節（`C:\Users\<username>\AppData\Local\agy\bin`）
             launcher_rel: "AppData/Local/agy/bin/agy.exe",
             payload_rel: None,
+            payload_root: PayloadRoot::Home,
             auto_updates: true,
             update_note: "Antigravity CLI が実行のたびに自分で背景更新します",
+            shell_note: None,
             troubleshoot_url: "https://antigravity.google/docs/cli/troubleshooting",
-            // Windows は状態照会と案内まで（実行代行は #525 の範囲。#989）
-            tako_can_run: false,
+            // ユーザー権限だけで入るので代行する（#2791。モジュールドキュメントの「Windows の codex / agy」）
+            tako_can_run: true,
             installer_env: &[],
             runner: WINDOWS_POWERSHELL_RUNNER,
         },
     }
 }
 
+/// [`recipe`] に #2791 の A/B を重ねる（**純粋関数**。`legacy_2791` = #2791 より前）。
+///
+/// #2791 より前は Windows の codex / agy を代行せず、状態照会と公式手順の案内までだった
+/// （`tako_can_run: false`）。それ以外の欄は前後で同じ
+pub fn recipe_in(platform: Platform, agent: AgentKind, legacy_2791: bool) -> InstallRecipe {
+    let mut r = recipe(platform, agent);
+    if legacy_2791 && platform == Platform::Windows && agent != AgentKind::Claude {
+        r.tako_can_run = false;
+    }
+    r
+}
+
+/// `TAKO_2791_LEGACY=1` で #2791 より前（Windows の codex / agy は状態照会と案内まで）へ戻す。
+/// **同一バイナリで A/B が取れる**（Windows の CI の `scripts/windows/test-agent-install-2791.ps1` が使う）
+pub fn issue2791_legacy() -> bool {
+    std::env::var_os("TAKO_2791_LEGACY").is_some()
+}
+
 /// Windows の `install.ps1` を走らせる形（3 系統で同じなので 1 箇所に置く）。
 ///
 /// - **5.1（`powershell.exe`）を先に置く**。Windows へ必ず同梱されている側を既定に
 ///   するとマシンごとの差が出ない（pwsh 7 は任意導入）。3 系統の `install.ps1` は
-///   どれも `Set-StrictMode` / `Invoke-RestMethod` 止まりなので 5.1 で動く
-/// - `-ExecutionPolicy Bypass` は**このプロセスだけ**に効く（マシンの設定は変えない）。
-///   公式の `irm | iex` は文字列を食わせるので ExecutionPolicy の対象外だが、
-///   ファイルへ落として `-File` で走らせるこちらは既定の `RemoteSigned` に弾かれる
-///   （claude で実機実測。#1057）
+///   どれも 5.1 で動く形で書かれている（`Set-StrictMode` / `Invoke-RestMethod` / `Invoke-WebRequest`、
+///   codex は junction の付け替えに `Add-Type` の C#。Windows の CI で 5.1 から実走して確かめる = #2791）
+/// - **本文をテキストで読んで走らせる**（[`ScriptPassing::PowerShellText`]。#2790）。落としたファイルを
+///   `-File` で走らせると既定の `RemoteSigned` に弾かれる（claude で実機実測。#1057）。#1057 は
+///   `-ExecutionPolicy Bypass` で避けたが、これは Process スコープの指定なので、グループポリシーで
+///   AllSigned / Restricted を強制した管理端末（学校・会社の PC）では負ける。実行ポリシーが止めるのは
+///   スクリプトファイルだけで、公式の `irm | iex` が通るのも文字列を食わせるから。同じ理由で通る形へ寄せた
 /// - `-NoProfile` はユーザーの profile を挟まないため
 const WINDOWS_POWERSHELL_RUNNER: InterpreterSpec = InterpreterSpec {
     candidates: &["powershell", "pwsh"],
-    leading_args: &[
-        "-NoLogo",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-    ],
+    passing: ScriptPassing::PowerShellText,
     fallback: "powershell.exe",
     script_ext: "ps1",
     signature: ScriptSignature::PowerShell,
@@ -472,9 +651,9 @@ pub fn current_platform() -> Platform {
     }
 }
 
-/// この実行環境向けの手順
+/// この実行環境向けの手順（A/B は `TAKO_2791_LEGACY=1` = [`issue2791_legacy`]）
 pub fn current_recipe(agent: AgentKind) -> InstallRecipe {
-    recipe(current_platform(), agent)
+    recipe_in(current_platform(), agent, issue2791_legacy())
 }
 
 #[cfg(test)]
@@ -516,32 +695,241 @@ mod tests {
     fn 走らせ方はプラットフォームごとに決まる() {
         let mac = recipe(Platform::MacOs, AgentKind::Claude).runner;
         assert_eq!(mac.candidates, &["bash"]);
-        assert!(mac.leading_args.is_empty(), "bash はパスを直接受ける");
+        assert_eq!(mac.passing, ScriptPassing::Path, "bash はパスを直接受ける");
         assert_eq!(mac.script_ext, "sh");
         assert_eq!(mac.signature, ScriptSignature::Shebang);
 
         let win = recipe(Platform::Windows, AgentKind::Claude).runner;
         assert_eq!(win.candidates, &["powershell", "pwsh"]);
-        // `-File` はスクリプトパスの直前でなければならない
-        assert_eq!(win.leading_args.last(), Some(&"-File"));
-        // 既定の ExecutionPolicy（RemoteSigned）で弾かれないようにする（実機実測）
-        assert!(win.leading_args.contains(&"Bypass"));
+        // 本文をテキストで読んで走らせる（実行ポリシーの対象外。#2790）
+        assert_eq!(win.passing, ScriptPassing::PowerShellText);
         assert_eq!(win.signature, ScriptSignature::PowerShell);
     }
 
     #[test]
-    fn argvはleading引数のあとにスクリプトパスを置く() {
-        let script = std::path::Path::new("/tmp/tako-install.ps1");
-        let win = recipe(Platform::Windows, AgentKind::Claude).runner;
-        let args = win.args_for(script);
-        assert_eq!(
-            args.last().map(|a| a.to_string_lossy().to_string()),
-            Some(script.display().to_string())
-        );
-        assert_eq!(args.len(), win.leading_args.len() + 1);
+    fn unixのargvはスクリプトのパス1個() {
+        let script = std::path::Path::new("/tmp/tako-install.sh");
+        for agent in AgentKind::ALL {
+            let mac = recipe(Platform::MacOs, agent).runner;
+            assert_eq!(
+                mac.args_for(script),
+                vec![std::ffi::OsString::from("/tmp/tako-install.sh")],
+                "{} は引数 1 個",
+                agent.as_str()
+            );
+        }
+    }
 
+    // --- #2790: Windows の起こし方（実行ポリシーに頼らない） ---
+
+    /// 一時 dir の置き場の例（日本語のユーザー名・空白・単引用符を含む = 層ごとに崩れやすい形）
+    const WIN_SCRIPT_2790: &str =
+        r"C:\Users\山田 太郎\AppData\Local\Temp\tako-claude-install-'1'.ps1";
+
+    /// `-EncodedCommand` の値を復号して、`container_safe_script`（#906）が足した末尾の空白を落とす
+    fn decoded_2790(encoded: &std::ffi::OsString) -> String {
+        let text = crate::platform::shell::decode_powershell_command(&encoded.to_string_lossy());
+        text.trim_end_matches(' ').to_string()
+    }
+
+    /// **製品の既定の口（`args_for` = env を読む側）で**組み立てを縛る。`TAKO_2790_LEGACY=1` の注入や
+    /// `-ExecutionPolicy Bypass -File` へ戻す変更は、このテストが名指しで落とす（受け入れ条件 3）
+    #[test]
+    fn issue2790_windowsの導入代行は実行ポリシーに頼らずencodedcommandで起こす() {
+        let script = std::path::Path::new(WIN_SCRIPT_2790);
+        for agent in AgentKind::ALL {
+            let who = agent.as_str();
+            let args = recipe(Platform::Windows, agent).runner.args_for(script);
+            let words: Vec<String> = args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            // `-OutputFormat Text` = 捕捉したエラーを CLIXML にさせない（`-File` のときと同じ平文）
+            assert_eq!(
+                words[..5],
+                [
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-OutputFormat",
+                    "Text",
+                    "-EncodedCommand"
+                ],
+                "{who}: {words:?}"
+            );
+            assert_eq!(words.len(), 6, "{who}: 符号化した 1 個で終わる: {words:?}");
+            // 実行ポリシーに頼る形・スクリプトファイルを実行する形が混ざっていない
+            for flag in ["-ExecutionPolicy", "Bypass", "-File", "-Command"] {
+                assert!(
+                    !words.iter().any(|w| w.eq_ignore_ascii_case(flag)),
+                    "{who}: {flag} が残っている: {words:?}"
+                );
+            }
+            assert!(
+                !words.iter().any(|w| w.contains("tako-claude-install")),
+                "{who}: スクリプトのパスを素の argv で渡している: {words:?}"
+            );
+            // 復号すると本文の正本に戻る（UTF-16LE の base64）
+            let decoded = decoded_2790(&args[5]);
+            assert_eq!(
+                decoded,
+                crate::platform::shell::powershell_script_text_command(script),
+                "{who}"
+            );
+            assert!(
+                decoded.contains("[scriptblock]::Create([System.IO.File]::ReadAllText("),
+                "{who}: 本文をテキストで読んでいない: {decoded}"
+            );
+            assert!(decoded.is_ascii(), "{who}: 起動片は ASCII だけ: {decoded}");
+        }
+    }
+
+    /// パスの日本語・空白・単引用符は ASCII だけの式で埋まり、復号すると元のパスの式へ戻る
+    /// （シェル統合 #2432 と同じ `powershell_ascii_literal` を共有する）
+    #[test]
+    fn issue2790_起動片はパスの非asciiと空白と引用符を崩さない() {
+        let script = std::path::Path::new(WIN_SCRIPT_2790);
+        let args = recipe(Platform::Windows, AgentKind::Claude)
+            .runner
+            .args_for_in(script, false);
+        let decoded = decoded_2790(&args[5]);
+        let literal = crate::shell_integration::powershell_ascii_literal(WIN_SCRIPT_2790);
+        assert_eq!(
+            literal,
+            r"'C:\Users\' + [char]0x5C71 + [char]0x7530 + ' ' + [char]0x592A + [char]0x90CE + '\AppData\Local\Temp\tako-claude-install-''1''.ps1'"
+        );
+        // #2822 から本文は関数 `install.ps1` として定義し、名前でドットソースする（1 行目は色の止め）
+        assert_eq!(
+            decoded,
+            format!(
+                "{}\n\
+                 try {{\n\
+                 ${{function:install.ps1}} = [scriptblock]::Create([System.IO.File]::ReadAllText({literal}))\n\
+                 . install.ps1\n\
+                 }} catch {{ [Console]::Error.WriteLine(($_ | Out-String).TrimEnd()); exit 1 }}\n\
+                 exit 0\n",
+                crate::platform::shell::POWERSHELL_PLAIN_WHEN_CAPTURED
+            )
+        );
+    }
+
+    /// 起動片は本文を**ドットソース**で走らせる（#2791）。子スコープ（`&`）だと、最上位の変数と
+    /// `$script:` の変数が別になり、agy の `install.ps1` の取得物の片付け（`$script:stagingPayload` を書いて
+    /// `finally` で `$stagingPayload` を読む）が飛ぶ。#2822 からは本文を関数 `install.ps1` として定義し、
+    /// その名前をドットソースする（スコープは同じ。5.1 の最上位の `Write-Error` にインストーラの全文が
+    /// 出ない）。製品の既定の口（`args_for` = 3 系統の Windows のレシピ）で縛るので、`&` へ戻す変更は
+    /// ここが名指しで落とす
+    #[test]
+    fn issue2791_起動片はscriptblockをドットソースで走らせる() {
+        let script = std::path::Path::new(WIN_SCRIPT_2790);
+        for agent in AgentKind::ALL {
+            let who = agent.as_str();
+            let args = recipe(Platform::Windows, agent).runner.args_for(script);
+            let decoded = decoded_2790(&args[5]);
+            assert!(
+                decoded.contains("\n${function:install.ps1} = [scriptblock]::Create(")
+                    && decoded.contains("\n. install.ps1\n"),
+                "{who}: 起動片が本文の関数をドットソースしていない（子スコープでは $script: の変数が最上位と別になる。#2791 / #2822）: {decoded}"
+            );
+            assert!(
+                !decoded.contains("& ([scriptblock]") && !decoded.contains("& install.ps1"),
+                "{who}: 子スコープの呼び出しが残っている: {decoded}"
+            );
+        }
+        // 旧形（比較のためだけに組める）は子スコープの `&`。違いは呼び出しの 1 文字だけ
+        let new = crate::platform::shell::powershell_script_text_command_in(script, false);
+        let old = crate::platform::shell::powershell_script_text_command_in(script, true);
+        assert_eq!(
+            old,
+            new.replacen("try { . (", "try { & (", 1),
+            "旧形との差は呼び出しの 1 文字だけ"
+        );
+        assert_ne!(old, new);
+    }
+
+    /// 符号化そのものの往復（非 ASCII・改行・引用符・`$`・バッククォートを含む本文）。
+    /// 起動片は ASCII だけだが、同じ符号化を #2791 ほかが本文に使っても化けないことを縛る
+    #[test]
+    fn issue2790_符号化はutf16leのbase64で元の本文に戻る() {
+        let body = "param([string]$Target = \"latest\")\n\
+                    Write-Output '日本語の印 ''単'' \"二重\" `$dollar ✅'\r\n\
+                    exit 7\n";
+        let encoded = crate::platform::shell::encode_powershell_command(body);
+        assert!(
+            encoded
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)),
+            "base64 の文字だけ: {encoded}"
+        );
+        let decoded = crate::platform::shell::decode_powershell_command(&encoded);
+        assert_eq!(decoded.trim_end_matches(' '), body);
+    }
+
+    /// argv に載るのは起動片だけなので、長さはインストーラの大きさに依らない。
+    /// 置き場が長い非 ASCII のパスでもコマンドラインの上限（32,767 文字）に十分収まる
+    /// （本文を載せる案は codex の `install.ps1` = 71,052 バイトで約 19 万字になり載らない）
+    #[test]
+    fn issue2790_起こし方の長さはインストーラの大きさに依らず上限に収まる() {
+        const WINDOWS_COMMAND_LINE_MAX: usize = 32_767;
+        let program = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+        let line_len = |script: &str| {
+            let args = recipe(Platform::Windows, AgentKind::Claude)
+                .runner
+                .args_for_in(std::path::Path::new(script), false);
+            program.len() + args.iter().map(|a| a.len() + 1).sum::<usize>()
+        };
+        let typical = line_len(r"C:\Users\winuser\AppData\Local\Temp\tako-claude-install-4242.ps1");
+        assert!(typical < 2_000, "ふだんの置き場: {typical} 文字");
+        // 260 文字ぶんの非 ASCII（1 文字が `[char]0xNNNN` の 12 文字 + 区切りへ膨らむ最悪の形）
+        let long = format!(r"C:\{}\tako-claude-install-4242.ps1", "山".repeat(260));
+        let worst = line_len(&long);
+        assert!(
+            worst < WINDOWS_COMMAND_LINE_MAX / 2,
+            "長い非 ASCII の置き場: {worst} 文字"
+        );
+    }
+
+    /// 修正前の形は A/B（`TAKO_2790_LEGACY=1`）と CI の「これは弾かれる」の比較でだけ組む
+    #[test]
+    fn issue2790_修正前の起こし方はabの旧アームで再現できる() {
+        let script = std::path::Path::new(WIN_SCRIPT_2790);
+        let args = recipe(Platform::Windows, AgentKind::Claude)
+            .runner
+            .args_for_in(script, true);
+        let mut expected: Vec<std::ffi::OsString> = LEGACY_POWERSHELL_FILE_ARGS
+            .iter()
+            .map(std::ffi::OsString::from)
+            .collect();
+        expected.push(script.as_os_str().to_os_string());
+        assert_eq!(args, expected);
+        // unix の渡し方は A/B で変わらない
         let mac = recipe(Platform::MacOs, AgentKind::Claude).runner;
-        assert_eq!(mac.args_for(script).len(), 1, "bash は引数 1 個");
+        assert_eq!(
+            mac.args_for_in(script, true),
+            mac.args_for_in(script, false)
+        );
+    }
+
+    /// 失敗したときに案内する手で打つ 1 行も実行ポリシーの対象外の形（#2790）。
+    /// 公式の `irm <url> | iex` は文字列を `iex` で走らせる = スクリプトファイルを実行しないので
+    /// 管理端末でも通り、最も簡単な形（#322）。`-File` や `-ExecutionPolicy` を足した形にしない
+    #[test]
+    fn issue2790_windowsで手で打つ案内も実行ポリシーの対象外の公式の1行() {
+        for agent in AgentKind::ALL {
+            let r = recipe(Platform::Windows, agent);
+            assert_eq!(
+                r.source.official_command,
+                format!("irm {} | iex", r.source.url),
+                "{}",
+                agent.as_str()
+            );
+            for flag in ["-File", "-ExecutionPolicy", "Bypass", "powershell"] {
+                assert!(
+                    !r.source.official_command.contains(flag),
+                    "{}: {flag}",
+                    agent.as_str()
+                );
+            }
+        }
     }
 
     /// 取得したものの見分け方（**実物の先頭で確認した形**を固定する）。
@@ -585,9 +973,39 @@ mod tests {
         assert_eq!(r.launcher_path_in(home), home.join(".local/bin/claude"));
         assert_eq!(r.launcher_dir_in(home), home.join(".local/bin"));
         assert_eq!(
-            r.payload_dir_in(home),
+            r.payload_dir_in(home, &home.join("codex-home")),
             Some(home.join(".local/share/claude/versions"))
         );
+    }
+
+    /// codex の実体は**渡された codex の置き場**の下（ホームの `.codex` を決め打ちしない。#2810）。
+    /// 両 OS の手順とも同じ根を持ち、claude / agy は codex の置き場に引きずられない
+    #[test]
+    fn issue2810_codexの本体はcodexの置き場の下() {
+        let home = std::path::Path::new("/tmp/h");
+        for platform in [Platform::MacOs, Platform::Windows] {
+            for codex_home in [
+                std::path::PathBuf::from("/tmp/custom-codex"),
+                std::path::PathBuf::from(r"D:\codex"),
+            ] {
+                let codex = recipe(platform, AgentKind::Codex);
+                assert_eq!(codex.payload_root, PayloadRoot::CodexHome, "{platform:?}");
+                assert_eq!(
+                    codex.payload_dir_in(home, &codex_home),
+                    Some(codex_home.join("packages").join("standalone")),
+                    "{platform:?} {codex_home:?}"
+                );
+                let claude = recipe(platform, AgentKind::Claude);
+                assert_eq!(claude.payload_root, PayloadRoot::Home, "{platform:?}");
+                assert!(claude
+                    .payload_dir_in(home, &codex_home)
+                    .is_some_and(|p| p.starts_with(home)));
+                assert_eq!(
+                    recipe(platform, AgentKind::Agy).payload_dir_in(home, &codex_home),
+                    None
+                );
+            }
+        }
     }
 
     /// macOS は 3 系統とも `~/.local/bin`（= tako の PATH ブロック 1 個で足りる。#989 の
@@ -656,8 +1074,16 @@ mod tests {
                     "{who} の置き場所がホームの外"
                 );
                 assert!(r.launcher_dir_in(home).starts_with(home), "{who}");
-                if let Some(payload) = r.payload_dir_in(home) {
+                // codex の置き場が既定（ホームの中）のとき、本体もホームの中
+                if let Some(payload) = r.payload_dir_in(home, &home.join(".codex")) {
                     assert!(payload.starts_with(home), "{who} の本体がホームの外");
+                }
+                // 根からの相対も外へ出ない（`CODEX_HOME` を外へ向けたときに外へ出るのは根だけ）
+                if let Some(rel) = r.payload_rel {
+                    assert!(
+                        !rel.starts_with('/') && !rel.contains(':') && !rel.contains(".."),
+                        "{who} の payload_rel={rel}"
+                    );
                 }
                 assert!(!agent.product().is_empty(), "{who} の製品名が空");
             }
@@ -697,25 +1123,64 @@ mod tests {
         }
     }
 
-    /// 代行してよいのは**実機で通した組み合わせだけ**（過大申告しない。#989 / #1057）
+    /// 3 系統 × 2 プラットフォームのすべてで導入を代行する（#2791。Windows の codex / agy の
+    /// `install.ps1` はユーザー権限だけで入る = モジュールドキュメントの「Windows の codex / agy」）。
+    /// Windows の codex / agy を案内止まりへ戻す変更はここが名指しで落とす
     #[test]
-    fn windowsで代行するのはclaudeだけ() {
+    fn issue2791_windowsも3系統とも導入を代行する() {
+        for platform in [Platform::MacOs, Platform::Windows] {
+            for agent in AgentKind::ALL {
+                let r = recipe(platform, agent);
+                assert!(
+                    r.tako_can_run,
+                    "{}/{} は代行する（#2791）",
+                    platform.as_str(),
+                    agent.as_str()
+                );
+                // A/B の旧アームが無いときは recipe と同じ
+                assert_eq!(recipe_in(platform, agent, false), r);
+            }
+        }
+        // Windows で代行する 3 系統は同じ 1 実装（#2790 の本文をテキストで読む -EncodedCommand）で起こす
         for agent in AgentKind::ALL {
-            assert!(
-                recipe(Platform::MacOs, agent).tako_can_run,
-                "macOS は 3 系統とも代行する（{}）",
+            assert_eq!(
+                recipe(Platform::Windows, agent).runner,
+                WINDOWS_POWERSHELL_RUNNER,
+                "{}",
                 agent.as_str()
             );
         }
-        assert!(recipe(Platform::Windows, AgentKind::Claude).tako_can_run);
-        assert!(
-            !recipe(Platform::Windows, AgentKind::Codex).tako_can_run,
-            "Windows の codex は案内まで（#525）"
-        );
-        assert!(
-            !recipe(Platform::Windows, AgentKind::Agy).tako_can_run,
-            "Windows の agy は案内まで（#525）"
-        );
+    }
+
+    /// `TAKO_2791_LEGACY=1` の旧アーム: Windows の codex / agy だけが案内止まり（`tako_can_run: false`）へ戻り、
+    /// macOS と Windows の claude と、代行の可否以外の欄は変わらない
+    #[test]
+    fn issue2791_旧アームはwindowsのcodexとagyだけ案内止まりへ戻す() {
+        for platform in [Platform::MacOs, Platform::Windows] {
+            for agent in AgentKind::ALL {
+                let new = recipe(platform, agent);
+                let old = recipe_in(platform, agent, true);
+                let delegated_since_2791 =
+                    platform == Platform::Windows && agent != AgentKind::Claude;
+                assert_eq!(
+                    old.tako_can_run,
+                    !delegated_since_2791,
+                    "{}/{}",
+                    platform.as_str(),
+                    agent.as_str()
+                );
+                assert_eq!(
+                    InstallRecipe {
+                        tako_can_run: new.tako_can_run,
+                        ..old
+                    },
+                    new,
+                    "{}/{}: 代行の可否以外が変わった",
+                    platform.as_str(),
+                    agent.as_str()
+                );
+            }
+        }
     }
 
     /// codex のインストーラは最後に `Start Codex now? [y/N]` を聞く（実測）。
@@ -753,5 +1218,26 @@ mod tests {
         }
         assert_eq!(AgentKind::parse("ollama"), None);
         assert_eq!(AgentKind::parse(""), None);
+    }
+
+    /// Windows の claude は Git for Windows が無くても動く（#2433 の実測）ので、手順は「要らない」と
+    /// PowerShell で走ることを知らせる。確かめていない系統・macOS には書かない（推測で埋めない）
+    #[test]
+    fn issue2433_windowsのclaudeだけがシェルの1行を持ちgitを要ると言わない() {
+        let mut with_note = Vec::new();
+        for platform in [Platform::MacOs, Platform::Windows] {
+            for agent in AgentKind::ALL {
+                if let Some(note) = recipe(platform, agent).shell_note {
+                    with_note.push((platform, agent, note));
+                }
+            }
+        }
+        let [(platform, agent, note)] = with_note[..] else {
+            panic!("シェルの 1 行を持つ手順が Windows の claude の 1 つでない: {with_note:?}");
+        };
+        assert_eq!((platform, agent), (Platform::Windows, AgentKind::Claude));
+        for needle in ["Git for Windows は要りません", "PowerShell", "Git Bash"] {
+            assert!(note.contains(needle), "「{needle}」が無い: {note}");
+        }
     }
 }

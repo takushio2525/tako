@@ -11,12 +11,14 @@ pub mod stdio;
 pub mod acceptance_gate;
 pub mod agent_resume;
 pub mod agent_support;
+pub mod agy_quota;
 pub mod app_bundle;
 pub mod backend;
 pub mod backend_reattach;
 pub mod background_groups;
 pub mod bin_resolve;
 pub mod byte_lru;
+pub mod claude_config;
 pub mod claude_mod;
 pub mod claude_mod_install;
 pub mod claude_mod_ui;
@@ -28,6 +30,8 @@ pub mod dialog;
 pub mod editor_scroll;
 pub mod emoji;
 pub mod encoding_pin;
+/// 外の購読者へ流す変化の出来事（#2731）
+pub mod events;
 pub mod fake_exec;
 pub mod file_clipboard;
 pub mod file_copy;
@@ -134,6 +138,7 @@ pub mod tmux_test_gate;
 pub mod tree_select;
 pub mod ui_mode;
 pub mod unused_id;
+pub mod uploads;
 pub mod url_guard;
 pub mod usage;
 pub mod user_task;
@@ -171,7 +176,7 @@ pub use preview_cache::{
 pub use preview_outline::{
     OutlineRefusal, PreviewOutline, PreviewOutlineItem, PreviewOutlineTarget,
 };
-pub use preview_reload::PreviewReloadState;
+pub use preview_reload::{PreviewReloadState, PreviewWatchFailure, PreviewWatchStatus};
 pub use preview_view::{
     PreviewViewState, PreviewViewUpdate, PreviewZoomCommand, ViewRefusal, PREVIEW_ZOOM_MAX,
     PREVIEW_ZOOM_MIN, PREVIEW_ZOOM_STEP,

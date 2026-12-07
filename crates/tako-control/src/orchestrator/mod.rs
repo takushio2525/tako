@@ -500,8 +500,8 @@ pub fn is_claude_default_config_dir(path: &str) -> bool {
     normalize(Path::new(&expanded)) == normalize(&default)
 }
 
-/// claude の config ディレクトリを指す環境変数名
-pub const CLAUDE_CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
+/// claude の config ディレクトリを指す環境変数名（正本は `tako_core::claude_config`。#2906）
+pub const CLAUDE_CONFIG_DIR_ENV: &str = tako_core::claude_config::CONFIG_DIR_ENV;
 
 /// 起動コマンドへ注入する環境変数の計画（Issue #512）。
 ///
@@ -1152,6 +1152,210 @@ pub struct ResolvedWorkerLaunch {
     pub extra_args: Vec<String>,
 }
 
+/// spawn が worker を起こす値を決めた結果（[`Profile::plan_worker_launch_typed`]。#2891）
+#[derive(Debug, Clone)]
+pub struct WorkerLaunchPlan {
+    /// 使うアカウント名（spawn 指定 > worker_account > master_account。無ければ `None`）
+    pub account_name: Option<String>,
+    /// 解決したアカウント（env 計画の `CLAUDE_CONFIG_DIR` に使う）
+    pub account: Option<ResolvedAccount>,
+    /// 系統と model / effort（どの段から来たかつき）
+    pub launch: ResolvedWorkerLaunch,
+}
+
+/// [`Profile::plan_worker_launch_typed`] がどの段で断ったか（spawn は段ごとに断りの種類が違う）
+#[derive(Debug, Clone, PartialEq)]
+pub enum WorkerLaunchPlanError {
+    /// アカウントを解決できない（accounts.yaml が読めない・未登録の名前）
+    Account(ConfigError),
+    /// worker の系統名が不正
+    Agent(ConfigError),
+}
+
+impl WorkerLaunchPlanError {
+    /// 中の断り
+    pub fn config_error(&self) -> &ConfigError {
+        match self {
+            Self::Account(e) | Self::Agent(e) => e,
+        }
+    }
+}
+
+/// worker の起動値のどちらの欄か（#2891 の注記）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerLaunchField {
+    Model,
+    Effort,
+}
+
+impl WorkerLaunchField {
+    /// `model` / `effort`（`worker_agents.<agent>.<欄>` と `--agent-<欄>` の綴り）
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Effort => "effort",
+        }
+    }
+
+    /// プロファイルのキー（`worker_model` / `worker_effort`）
+    pub fn profile_key(self) -> &'static str {
+        match self {
+            Self::Model => "worker_model",
+            Self::Effort => "worker_effort",
+        }
+    }
+}
+
+/// プロファイルの `worker_model` / `worker_effort` が既定の worker の起動に使われない理由（#2891）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnusedWorkerReason {
+    /// worker_model_policy が inherit / delegate（使うのは fixed のときだけ）
+    Policy,
+    /// 既定の worker の系統が claude の語彙の既定を受け取らない（codex / agy。#1013 のマトリクス）
+    NotInherited,
+    /// 上の段（アカウントの既定 / `worker_agents.<agent>`）が先に決めた
+    Shadowed,
+}
+
+/// 使われない `worker_model` / `worker_effort` と、代わりに spawn が使う値（#2891）
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnusedWorkerSetting {
+    pub field: WorkerLaunchField,
+    /// プロファイルに書いてある値
+    pub value: String,
+    pub reason: UnusedWorkerReason,
+    /// プロファイルの `worker_model_policy`
+    pub policy: WorkerModelPolicy,
+    /// 既定の worker の系統
+    pub agent: WorkerAgent,
+    /// spawn が実際に使う値（`None` = CLI の既定に委ねる）
+    pub effective: Option<String>,
+    /// `effective` がどの段から来たか
+    pub source: LaunchValueSource,
+    /// `source` がアカウントのときの名前
+    pub account: Option<String>,
+}
+
+impl UnusedWorkerSetting {
+    /// `worker_agents.<agent>.<欄>` を書けば効くか（上にアカウントの既定・spawn の指定が無い）
+    pub fn agent_config_fixes(&self) -> bool {
+        !matches!(
+            self.source,
+            LaunchValueSource::Account | LaunchValueSource::Explicit
+        )
+    }
+
+    /// 直し方の `--agent-<欄>` に写してよい値。`worker_model` / `worker_effort` は claude の語彙なので、
+    /// それを受け取らない系統（codex / agy）へは写さない（`None` = 呼び手がプレースホルダを置く。#1013）
+    pub fn fix_value(&self) -> Option<&str> {
+        inherits_claude_vocabulary_defaults(self.agent).then_some(self.value.as_str())
+    }
+}
+
+/// ポリシーの段より上で worker の起動値を決めた段（#2907。prompt と `tako master` の起動の行の出どころ）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerValueOrigin {
+    /// アカウントの `default_model` / `default_effort`（名前）
+    Account(String),
+    /// `worker_agents.<agent>.<欄>`
+    AgentConfig(WorkerAgent),
+}
+
+/// 既定の worker（spawn が agent / model / effort / account を省いて立てたとき）の起動値（#2907）。
+///
+/// master の system prompt の「Worker Model Policy」節・Session Identity の行と、`tako master` の
+/// 起動の行（`ReplyNote::WorkerPolicy*`）がこれ 1 つから組む。値は spawn と同じ 1 実装
+/// [`Profile::plan_worker_launch_typed`] の答え。ポリシーの段だけの `resolve_worker_*` を直に出すと、
+/// `worker_agents.<agent>` / アカウントの既定が先に効いていても古い値を名乗る（#2907 の実発生:
+/// inherit + `worker_agents.claude.effort: medium` で prompt が「Effort: high」と書いた）
+#[derive(Debug, Clone, PartialEq)]
+pub struct DefaultWorkerLaunch {
+    pub agent: WorkerAgent,
+    /// 表示ラベル（値が無い = その系統の CLI の既定 = `(<agent> CLI default)`）
+    pub model: String,
+    /// spawn が起動コマンドへ渡す model の値そのもの（`None` = その系統の CLI の既定に委ねる）。
+    /// 表示ラベルから値を逆算しないための欄（`[1m]` の警告が読む。#2915）
+    pub model_value: Option<String>,
+    pub effort: String,
+    /// model をポリシーの段より上が決めたとき、その段
+    pub model_origin: Option<WorkerValueOrigin>,
+    /// effort をポリシーの段より上が決めたとき、その段
+    pub effort_origin: Option<WorkerValueOrigin>,
+}
+
+impl DefaultWorkerLaunch {
+    fn from_plan(plan: &WorkerLaunchPlan) -> Self {
+        let launch = &plan.launch;
+        let origin = |source: LaunchValueSource| match source {
+            LaunchValueSource::Account => Some(WorkerValueOrigin::Account(
+                plan.account_name.clone().unwrap_or_default(),
+            )),
+            LaunchValueSource::AgentConfig => Some(WorkerValueOrigin::AgentConfig(launch.agent)),
+            // spawn の指定は既定の worker（引数なし）には来ない。残りはポリシーの段と CLI の既定
+            LaunchValueSource::Explicit
+            | LaunchValueSource::ProfilePolicy
+            | LaunchValueSource::CliDefault => None,
+        };
+        let label = |value: Option<&str>| match value {
+            Some(v) => v.to_string(),
+            None => format!("({} CLI default)", launch.agent.as_str()),
+        };
+        Self {
+            agent: launch.agent,
+            model: label(launch.model.as_deref()),
+            model_value: launch.model.clone(),
+            effort: label(launch.effort.as_deref()),
+            model_origin: origin(launch.model_source),
+            effort_origin: origin(launch.effort_source),
+        }
+    }
+
+    /// 値がポリシーの段（と claude CLI の既定）から来ている = ポリシーの文（「master と同じ」「fixed」）が
+    /// そのまま spawn の値を言える。上の段が決めた・既定の worker が claude の語彙を継がない系統なら false
+    pub fn follows_policy(&self) -> bool {
+        inherits_claude_vocabulary_defaults(self.agent)
+            && self.model_origin.is_none()
+            && self.effort_origin.is_none()
+    }
+}
+
+/// system prompt の「Worker Model Policy」節の値の 2 行（`- **{prefix}Model**: …` / `- **{prefix}Effort**: …`。#2907）。
+/// 上の段が決めた欄は同じ行の括弧で出どころを言う。spawn が断る状態は値の代わりに断りの理由を 1 行で
+/// （prompt は英語なので理由も英語。組み立ては止めない）
+fn worker_value_lines(worker: &Result<DefaultWorkerLaunch, ConfigError>, prefix: &str) -> String {
+    let from = |origin: &Option<WorkerValueOrigin>| match origin {
+        None => String::new(),
+        Some(WorkerValueOrigin::Account(name)) => format!(" (from account `{name}`)"),
+        Some(WorkerValueOrigin::AgentConfig(agent)) => {
+            format!(" (from `worker_agents.{}`)", agent.as_str())
+        }
+    };
+    match worker {
+        Ok(w) => format!(
+            "- **{prefix}Model**: {}{}\n- **{prefix}Effort**: {}{}",
+            w.model,
+            from(&w.model_origin),
+            w.effort,
+            from(&w.effort_origin)
+        ),
+        Err(why) => format!(
+            "- **{prefix}Model / Effort**: unresolved — spawn refuses: {}",
+            why.text_in(tako_core::i18n::Lang::En)
+        ),
+    }
+}
+
+impl WorkerModelPolicy {
+    /// YAML / 応答の表記（`inherit` / `fixed` / `delegate`）
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::Fixed => "fixed",
+            Self::Delegate => "delegate",
+        }
+    }
+}
+
 /// プロファイル設定。
 /// `model` が `None` の場合は claude CLI の既定モデルに委ねる（`--model` を付けない）。
 /// 1M コンテキスト版（`[1m]` サフィックス）は Max / API プラン限定のため、
@@ -1278,8 +1482,8 @@ pub struct Profile {
     /// （tako の機器ペアリングと role 4 段はその会話には効かない）。
     /// tako の現行モデルは「会話はローカルに閉じている」なので、明示 opt-in にする。
     ///
-    /// claude 以外の系統（codex / agy）には相当する仕組みが無いため何も付かない
-    /// （`agent_support::keys::REMOTE_CONTROL` の宣言が正）。
+    /// claude 以外の系統（codex / agy）には何も付かない（codex は上流の形が別物・agy の公式の
+    /// `--remote-control` へ広げるかは #2835。`agent_support::keys::REMOTE_CONTROL` の宣言が正）。
     ///
     /// `skip_serializing_if` を付けている（= 未設定なら書き出さない）ので、
     /// **既存の profiles/*.yaml はバイト単位で不変**。旧ファイルは serde の default で
@@ -1762,6 +1966,112 @@ impl Profile {
         }
     }
 
+    /// spawn が worker を起こす値（アカウント・系統・model / effort）を決める **1 実装**（#2891）。
+    ///
+    /// spawn（`dispatch` の `spawn_place`）と `profiles show` / `set` の `resolved_worker_*` /
+    /// `resolved_workers` がこれを呼ぶ。同じ順を別に書き写すと「resolved」と名乗る欄が spawn の
+    /// 起動値とずれる（#2891 の実発生: 欄はポリシーの段だけを見て `worker_agents` を見ていなかった）。
+    /// 番犬は `tests/issue2891_resolved_worker_launch.rs`。
+    ///
+    /// 順: アカウント（spawn 指定 > worker_account > master_account）→ 系統（spawn 指定 >
+    /// worker_agent > claude）→ model / effort（[`Self::resolve_agent_launch_with_account`]）。
+    /// アカウントの既定は claude の語彙なので、明示指定と同じ段に混ぜず `AccountDefaults` で渡す（#1013）
+    pub fn plan_worker_launch_typed(
+        &self,
+        agent: Option<&str>,
+        account: Option<&str>,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<WorkerLaunchPlan, WorkerLaunchPlanError> {
+        let account_name = self.resolve_worker_account_name(account);
+        let resolved_account = match account_name {
+            Some(name) => Some(
+                AccountsConfig::load_typed()
+                    .and_then(|accounts| accounts.resolve_typed(name))
+                    .map_err(WorkerLaunchPlanError::Account)?,
+            ),
+            None => None,
+        };
+        let worker_agent = self
+            .resolve_worker_agent_typed(agent)
+            .map_err(WorkerLaunchPlanError::Agent)?;
+        let account_defaults = AccountDefaults {
+            model: resolved_account
+                .as_ref()
+                .and_then(|a| a.default_model.as_deref()),
+            effort: resolved_account
+                .as_ref()
+                .and_then(|a| a.default_effort.as_deref()),
+        };
+        let launch =
+            self.resolve_agent_launch_with_account(worker_agent, model, effort, account_defaults);
+        Ok(WorkerLaunchPlan {
+            account_name: account_name.map(str::to_string),
+            account: resolved_account,
+            launch,
+        })
+    }
+
+    /// 既定の worker（spawn が agent / model / effort / account を省いたとき）の起動値（#2907）。
+    /// [`Self::plan_worker_launch_typed`] の答えをそのまま見せる形にしたもの。spawn が断る状態
+    /// （未登録のアカウント・不正な系統名）は Err = spawn と同じ断り（prompt と起動の行は止めずに理由を出す）
+    pub fn default_worker_launch(&self) -> Result<DefaultWorkerLaunch, ConfigError> {
+        self.plan_worker_launch_typed(None, None, None, None)
+            .map(|plan| DefaultWorkerLaunch::from_plan(&plan))
+            .map_err(|e| e.config_error().clone())
+    }
+
+    /// `worker_model` / `worker_effort` のうち、`plan`（既定の worker の spawn の値）に使われていないもの（#2891）。
+    ///
+    /// 使われるのは「ポリシーが fixed・系統が claude の語彙を受け取る・上の段（spawn の指定 /
+    /// アカウントの既定 / `worker_agents.<agent>`）が決めていない」ときだけ。setup が作る既定の
+    /// プロファイル（inherit + `worker_agents.claude.effort`）では `--worker-effort` はどちらの理由でも
+    /// 効かないので、黙って受け付けずに応答の warnings で言う
+    pub fn unused_worker_settings(&self, plan: &WorkerLaunchPlan) -> Vec<UnusedWorkerSetting> {
+        let launch = &plan.launch;
+        [
+            (
+                WorkerLaunchField::Model,
+                self.worker_model.as_deref(),
+                launch.model.as_deref(),
+                launch.model_source,
+            ),
+            (
+                WorkerLaunchField::Effort,
+                self.worker_effort.as_deref(),
+                launch.effort.as_deref(),
+                launch.effort_source,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(field, value, effective, source)| {
+            let value = value?;
+            let reason = if self.worker_model_policy != WorkerModelPolicy::Fixed {
+                UnusedWorkerReason::Policy
+            } else if !inherits_claude_vocabulary_defaults(launch.agent) {
+                UnusedWorkerReason::NotInherited
+            } else if source != LaunchValueSource::ProfilePolicy {
+                UnusedWorkerReason::Shadowed
+            } else {
+                return None;
+            };
+            Some(UnusedWorkerSetting {
+                field,
+                value: value.to_string(),
+                reason,
+                policy: self.worker_model_policy,
+                agent: launch.agent,
+                effective: effective.map(str::to_string),
+                source,
+                account: plan
+                    .account_name
+                    .clone()
+                    .filter(|_| source == LaunchValueSource::Account),
+            })
+        })
+        .collect()
+    }
+
     /// プロファイルを YAML ファイルから読み込む
     pub fn load(name: &str) -> Result<Self, String> {
         Self::load_typed(name).map_err(ConfigError::into_ja)
@@ -2086,18 +2396,26 @@ impl Profile {
         for agent in WorkerAgent::ALL {
             let name = agent.as_str();
             let cfg = self.worker_agents.get(name);
-            let model = cfg
-                .and_then(|c| c.model.as_deref())
-                .map(|m| format!("model `{m}`"))
-                .unwrap_or_else(|| {
-                    if agent == WorkerAgent::Claude {
-                        format!("model {}", self.worker_model_label())
-                    } else {
-                        "model (CLI default)".to_string()
-                    }
-                });
+            // #2907: 値は `spawn --agent <系統>` と同じ 1 実装の答え（アカウントの既定は worker_agents より
+            // 先に効く）。spawn が断る状態（未登録のアカウント）はアカウントを混ぜない解決で並べる
+            // （断りの理由は上の Worker Model Policy の値の行が言う）
+            let launch = self
+                .plan_worker_launch_typed(Some(name), None, None, None)
+                .map(|plan| plan.launch)
+                .unwrap_or_else(|_| self.resolve_agent_launch(agent, None, None));
+            let model = match (launch.model.as_deref(), launch.model_source) {
+                (Some(m), LaunchValueSource::ProfilePolicy) => format!("model {m}"),
+                (Some(m), _) => format!("model `{m}`"),
+                (None, _) if agent == WorkerAgent::Claude => {
+                    format!("model {CLAUDE_DEFAULT_LABEL}")
+                }
+                (None, _) => "model (CLI default)".to_string(),
+            };
             let mut extras = Vec::new();
-            if let Some(e) = cfg.and_then(|c| c.effort.as_deref()) {
+            // ポリシーの段の effort は上の節が言うので、ここは上の段（worker_agents / アカウント）が決めたときだけ
+            if let (Some(e), LaunchValueSource::AgentConfig | LaunchValueSource::Account) =
+                (launch.effort.as_deref(), launch.effort_source)
+            {
                 extras.push(format!("effort {e}"));
             }
             let effective_skip = cfg
@@ -2176,31 +2494,45 @@ impl Profile {
             .map(|t| resolve_text_or_file(t))
     }
 
+    /// #2907: 値は spawn と同じ 1 実装（[`Self::default_worker_launch`]）の答え。ポリシーの文
+    /// （「master と同じ」「fixed」）が値を言えないとき（上の段が決める・master が claude 以外・既定の
+    /// worker が claude 以外）は頭の 1 行を「省いた spawn が使う値」へ替え、上の段が決めた欄は同じ行の
+    /// 括弧で出どころを言う（行は増やさない）。言えるときは #2907 より前の文とバイト一致
     fn generate_model_policy_base(&self) -> String {
+        const SPAWN_DEFAULTS_LEAD: &str =
+            "Workers spawned without `model` / `effort` use these values:";
+        let worker = self.default_worker_launch();
+        let follows = matches!(&worker, Ok(w) if w.follows_policy());
         match self.worker_model_policy {
             WorkerModelPolicy::Inherit => {
+                let lead = if follows && self.master_agent_is_claude() {
+                    "All workers use the same model and effort as this master session:"
+                } else {
+                    SPAWN_DEFAULTS_LEAD
+                };
                 format!(
                     "## Worker Model Policy\n\n\
-                     All workers use the same model and effort as this master session:\n\
-                     - **Model**: {}\n\
-                     - **Effort**: {}\n\n\
+                     {lead}\n\
+                     {}\n\n\
                      When calling `tako_orchestrator_spawn` or `tako_orchestrator_run`, do NOT specify\n\
                      `model` or `effort` — the defaults already match this session's configuration.",
-                    self.model_label(),
-                    self.effort
+                    worker_value_lines(&worker, "")
                 )
             }
             WorkerModelPolicy::Fixed => {
+                let lead = if follows {
+                    "All workers use a fixed model/effort configuration:"
+                } else {
+                    SPAWN_DEFAULTS_LEAD
+                };
                 format!(
                     "## Worker Model Policy\n\n\
-                     All workers use a fixed model/effort configuration:\n\
-                     - **Model**: {}\n\
-                     - **Effort**: {}\n\n\
+                     {lead}\n\
+                     {}\n\n\
                      When calling `tako_orchestrator_spawn` or `tako_orchestrator_run`, do NOT specify\n\
                      `model` or `effort` unless the user explicitly requests a different model for a\n\
                      specific task.",
-                    self.worker_model_label(),
-                    self.resolve_worker_effort()
+                    worker_value_lines(&worker, "")
                 )
             }
             // #1477: プロファイルの `delegate_guidance`（実測で 1.8〜2.0 KB）は
@@ -2217,10 +2549,8 @@ impl Profile {
                      **Always** specify `model` and `effort` explicitly in `tako_orchestrator_spawn`\n\
                      and `tako_orchestrator_run` calls.\n\n\
                      If you cannot determine the appropriate model, use the default:\n\
-                     - **Default Model**: {}\n\
-                     - **Default Effort**: {}{legacy}",
-                    self.model_label(),
-                    self.effort
+                     {}{legacy}",
+                    worker_value_lines(&worker, "Default ")
                 )
             }
         }
@@ -2233,28 +2563,16 @@ impl Profile {
         blocks: &[(String, String)],
         pb: Option<&PromptBlocks>,
     ) -> String {
-        let policy_str = match self.worker_model_policy {
-            WorkerModelPolicy::Inherit if self.master_agent_is_claude() => {
-                format!(
-                    "inherit（master と同じ {} / {}）",
-                    self.model_label(),
-                    self.effort
-                )
+        // #2907: `tako master` の起動の行と同じ 1 実装（spawn の起動値）の本文。master が claude 以外の
+        // ときの非継承（#127）・上の段が決めた欄の出どころ・解決できない理由もそこが言う
+        let policy_str = match crate::ReplyNote::worker_policy(self) {
+            // delegate は値を持たない。言い方は prompt のほうが長い（#2907 より前のまま）
+            crate::ReplyNote::WorkerPolicyDelegate => {
+                "delegate（master がタスクごとに判断）".into()
             }
-            // master が claude 以外のとき master の model / effort は claude worker へ
-            // 継承されない（Issue #127）。実際に解決される値を明示する
-            WorkerModelPolicy::Inherit => format!(
-                "inherit（master は {} のため claude worker へは非継承: {} / {}）",
-                self.master_agent.as_deref().unwrap_or("claude"),
-                self.worker_model_label(),
-                self.resolve_worker_effort()
-            ),
-            WorkerModelPolicy::Fixed => format!(
-                "fixed（{} / {}）",
-                self.worker_model_label(),
-                self.resolve_worker_effort()
-            ),
-            WorkerModelPolicy::Delegate => "delegate（master がタスクごとに判断）".into(),
+            note => note
+                .worker_policy_body_in(tako_core::i18n::Lang::Ja)
+                .unwrap_or_default(),
         };
 
         let profile_path = profile_path(profile_name)
@@ -2518,28 +2836,36 @@ pub fn validate_master_agent_typed(name: &str) -> Result<WorkerAgent, ConfigErro
 /// master 起動用のコマンドを組み立てる（master_agent 対応。Issue #127）。
 /// claude の出力は従来の claude 固定実装と同一文字列（完全後方互換）。
 /// profile.model が None の場合は `--model` を付けずその CLI の既定に委ねる。
-/// `tako_bin` は codex の MCP stdio ブリッジ（`<tako_bin> mcp serve`）の起動パス
+/// `tako_bin` は codex の MCP stdio ブリッジ（`<tako_bin> mcp serve`）の起動パス。
+/// この口は起動の行で claude へ tako の MCP を渡さない（#2912 の前の形 = テストの比べる相手）。
+/// 本番の起動は [`build_master_cmd_typed`] へ `worker_mcp::ready_tako_launch_config` の答えを渡す
 pub fn build_master_cmd(
     role_env: &str,
     profile: &Profile,
     prompt_path: &Path,
     tako_bin: &str,
 ) -> Result<String, String> {
-    build_master_cmd_typed(role_env, profile, prompt_path, tako_bin).map_err(ConfigError::into_ja)
+    build_master_cmd_typed(role_env, profile, prompt_path, tako_bin, None)
+        .map_err(ConfigError::into_ja)
 }
 
-/// [`build_master_cmd`] の型の口（引き継ぎの後任を立てる dispatch が使う。#2365）
+/// [`build_master_cmd`] の型の口（引き継ぎの後任を立てる dispatch が使う。#2365）。
+///
+/// `claude_mcp_config` は起動の行で claude へ渡す tako の MCP の設定ファイル（#2912。
+/// `worker_mcp::ready_tako_launch_config` が書けたものだけ。`None` は付けない = 設定 dir の登録に頼る）
 pub fn build_master_cmd_typed(
     role_env: &str,
     profile: &Profile,
     prompt_path: &Path,
     tako_bin: &str,
+    claude_mcp_config: Option<&str>,
 ) -> Result<String, ConfigError> {
     build_master_cmd_in_typed(
         role_env,
         profile,
         prompt_path,
         tako_bin,
+        claude_mcp_config,
         crate::launch_cmd::launch_dialect(),
     )
 }
@@ -2552,7 +2878,7 @@ pub fn build_master_cmd_in(
     tako_bin: &str,
     dialect: crate::launch_cmd::ShellDialect,
 ) -> Result<String, String> {
-    build_master_cmd_in_typed(role_env, profile, prompt_path, tako_bin, dialect)
+    build_master_cmd_in_typed(role_env, profile, prompt_path, tako_bin, None, dialect)
         .map_err(ConfigError::into_ja)
 }
 
@@ -2562,6 +2888,7 @@ pub fn build_master_cmd_in_typed(
     profile: &Profile,
     prompt_path: &Path,
     tako_bin: &str,
+    claude_mcp_config: Option<&str>,
     dialect: crate::launch_cmd::ShellDialect,
 ) -> Result<String, ConfigError> {
     // env 検証（内部変数の上書きを拒否。Issue #500）
@@ -2570,7 +2897,15 @@ pub fn build_master_cmd_in_typed(
     // master_account があれば worker と同じ規則でアカウントの config dir を反映する
     // （未登録アカウントはここで Err = 起動前に落ちる。Issue #547）
     let plan = profile.resolved_env_plan_for_master_typed()?;
-    build_master_cmd_with_plan_in_typed(role_env, profile, &plan, prompt_path, tako_bin, dialect)
+    build_master_cmd_with_plan_in_typed(
+        role_env,
+        profile,
+        &plan,
+        prompt_path,
+        tako_bin,
+        claude_mcp_config,
+        dialect,
+    )
 }
 
 /// env 計画を呼び出し側が決めて組み立てる（#1967）。
@@ -2586,8 +2921,16 @@ pub fn build_master_cmd_with_plan_in(
     tako_bin: &str,
     dialect: crate::launch_cmd::ShellDialect,
 ) -> Result<String, String> {
-    build_master_cmd_with_plan_in_typed(role_env, profile, plan, prompt_path, tako_bin, dialect)
-        .map_err(ConfigError::into_ja)
+    build_master_cmd_with_plan_in_typed(
+        role_env,
+        profile,
+        plan,
+        prompt_path,
+        tako_bin,
+        None,
+        dialect,
+    )
+    .map_err(ConfigError::into_ja)
 }
 
 /// [`build_master_cmd_with_plan_in`] の型の口（会話の再開の断りを表示言語で返す dispatch が使う。#2365）
@@ -2597,6 +2940,7 @@ pub fn build_master_cmd_with_plan_in_typed(
     plan: &EnvPlan,
     prompt_path: &Path,
     tako_bin: &str,
+    claude_mcp_config: Option<&str>,
     dialect: crate::launch_cmd::ShellDialect,
 ) -> Result<String, ConfigError> {
     use crate::launch_cmd as lc;
@@ -2630,6 +2974,12 @@ pub fn build_master_cmd_with_plan_in_typed(
                 " --append-system-prompt-file {}",
                 lc::quote_always(dialect, &prompt_path.display().to_string())
             ));
+            // tako の MCP を起動の行で渡す（#2912。worker と同じ `--mcp-config=<path>` の 1 語）。
+            // master_account の設定 dir（#504 / #547）に登録が無くても tako のツールを持つ
+            if let Some(path) = claude_mcp_config {
+                cmd.push(' ');
+                cmd.push_str(&lc::quote_always(dialect, &format!("--mcp-config={path}")));
+            }
             // Remote Control（#1068）。opt-in が無ければ 1 バイトも変わらない
             if let Some(flag) = remote_control.flag {
                 cmd.push(' ');
@@ -2769,25 +3119,184 @@ pub fn sandbox_bypass_hint_command(profile_name: &str) -> String {
     format!("tako orchestrator profiles set {profile_name} --bypass-sandbox true")
 }
 
+/// `[1m]` 警告の解除の手段 = 警告が名指すモデルを決めた段（#2918）。
+///
+/// 段ごとに効く解除が違う。#2918 より前は出どころに関係なく master の `--clear-model` を案内して
+/// いたので、worker の `[1m]`（ポリシーの段・`worker_agents.claude.model`・アカウントの既定）は
+/// 案内どおりに打っても消えなかった（master の model だけが外れた）。コマンドは
+/// [`Self::command`] の 1 か所で組む（最簡形。#322）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OneMClear {
+    /// プロファイル本人の `model`（master / solo）: `profiles set <名前> [--solo] --clear-model`
+    Model { profile: String, kind: ProfileKind },
+    /// worker のポリシーの段（fixed の `worker_model`）: `profiles set <名前> --clear-worker-model`
+    WorkerModel { profile: String },
+    /// `worker_agents.<agent>.model`: `profiles set <名前> --agent <agent> --clear-agent-model`
+    AgentModel { profile: String, agent: WorkerAgent },
+    /// アカウントの `default_model`。プロファイルの欄では外せない（spawn はアカウントの既定を先に見る）
+    /// ので、アカウントを `default_model` 抜きで登録し直す（`accounts add` は丸ごと置き換える）。
+    /// `keep` は残す欄（読めなかったら `None` = コマンドを組まずに確かめ方を案内する）
+    AccountModel {
+        account: String,
+        keep: Option<AccountKeep>,
+    },
+}
+
+/// [`OneMClear::AccountModel`] で登録し直すときに残すアカウントの欄（`default_model` 以外の全部）。
+/// accounts.yaml に書いてあるままの値（`~` を展開しない = 登録し直しても書いてある形が変わらない）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountKeep {
+    pub config_dir: Option<String>,
+    pub inherit: bool,
+    pub description: Option<String>,
+    pub default_effort: Option<String>,
+}
+
+impl OneMClear {
+    /// アカウント `name` の `default_model` を外す手段（accounts.yaml から残す欄を読む）
+    pub fn account(name: &str) -> Self {
+        let keep = AccountsConfig::load_typed()
+            .ok()
+            .and_then(|config| config.accounts.get(name).cloned())
+            .map(|entry| AccountKeep {
+                config_dir: entry.config_dir,
+                inherit: entry.inherit,
+                description: entry.description,
+                default_effort: entry.default_effort,
+            });
+        Self::AccountModel {
+            account: name.to_string(),
+            keep,
+        }
+    }
+
+    /// 解除のコマンド（そのまま打てる形。既定値で済む引数を付けない = #322）。
+    /// `None` = 組めない（アカウントの欄が読めない）。値は `dialect` の規則で必要なときだけ引用する
+    /// （プロファイル名・系統名は検証済みの文字だけなので引用しない）
+    pub fn command(
+        &self,
+        dialect: tako_core::platform::shell_dialect::ShellDialect,
+    ) -> Option<String> {
+        let q = |s: &str| dialect.quote_fragment(s);
+        match self {
+            Self::Model { profile, kind } => {
+                let solo = if *kind == ProfileKind::Solo {
+                    " --solo"
+                } else {
+                    ""
+                };
+                Some(format!(
+                    "tako orchestrator profiles set {profile}{solo} --clear-model"
+                ))
+            }
+            Self::WorkerModel { profile } => Some(format!(
+                "tako orchestrator profiles set {profile} --clear-worker-model"
+            )),
+            Self::AgentModel { profile, agent } => Some(format!(
+                "tako orchestrator profiles set {profile} --agent {} --clear-agent-model",
+                agent.as_str()
+            )),
+            Self::AccountModel { account, keep } => {
+                let keep = keep.as_ref()?;
+                let mut cmd = format!("tako orchestrator accounts add {}", q(account));
+                // `accounts add` は config_dir か inherit のどちらかが要る（#512）
+                match (&keep.config_dir, keep.inherit) {
+                    (Some(dir), false) => cmd.push_str(&format!(" --config-dir {}", q(dir))),
+                    _ => cmd.push_str(" --inherit"),
+                }
+                if let Some(d) = &keep.description {
+                    cmd.push_str(&format!(" --description {}", q(d)));
+                }
+                if let Some(e) = &keep.default_effort {
+                    cmd.push_str(&format!(" --default-effort {}", q(e)));
+                }
+                Some(cmd)
+            }
+        }
+    }
+}
+
 /// 1M コンテキスト版モデル（`[1m]` サフィックス）への警告（型）。
 /// プロファイルへの明示 opt-in は尊重して起動は継続するため、警告のみ（Issue #27）。
-/// `profile_warnings`（応答の `warnings`）が使い、呼び手が表示言語で組む（#2365）
-pub fn one_m_model_note(model: &str, source: &str) -> Option<crate::ReplyNote> {
+/// `profile_warnings`（応答の `warnings`）が使い、呼び手が表示言語で組む（#2365）。
+/// `clear` は解除の手段 = モデルを決めた段（#2918）
+pub fn one_m_model_note(model: &str, source: &str, clear: OneMClear) -> Option<crate::ReplyNote> {
     model
         .contains("[1m]")
         .then(|| crate::ReplyNote::OneMModelWarning {
             source: source.to_string(),
             model: model.to_string(),
+            clear: Box::new(clear),
         })
 }
 
-/// [`one_m_model_note`] を表示言語を明示して組む口（`tako master` / `tako solo` の起動の流れ。#2365）
-pub fn one_m_model_warning_in(
-    model: &str,
-    source: &str,
-    lang: tako_core::i18n::Lang,
-) -> Option<String> {
-    one_m_model_note(model, source).map(|n| n.text_in(lang))
+/// プロファイル本人の `model` の `[1m]` 警告（#2925）。
+///
+/// [`profile_warnings`]（`profiles list` / `show` / `set` の `warnings`）と `tako master` / `tako solo` の
+/// 起動の警告がこれ 1 つを呼ぶ。見出しの語は `kind` の [`ProfileKind::as_str`]（master / solo）から取り、
+/// 呼び手ごとに語を書かない。#2925 より前は `profile_warnings` が `kind` にかかわらず "master" を渡し、
+/// solo のプロファイルの `profiles show --solo` だけ「master のモデル」と言っていた（`tako solo` の起動は solo）。
+///
+/// claude 以外の master / solo の model は claude 表記でないため見ない（#127）。
+/// 解除はプロファイル本人の model（solo のプロファイルは `--solo` で指す。#2918）
+pub fn profile_one_m_model_note(
+    profile: &Profile,
+    name: &str,
+    kind: ProfileKind,
+) -> Option<crate::ReplyNote> {
+    if !profile.master_agent_is_claude() {
+        return None;
+    }
+    let model = profile.model.as_deref()?;
+    one_m_model_note(
+        model,
+        kind.as_str(),
+        OneMClear::Model {
+            profile: name.to_string(),
+            kind,
+        },
+    )
+}
+
+/// 既定の worker（spawn が agent / model / effort / account を省いて立てたとき）の `[1m]` 警告（#2915）。
+///
+/// `tako master` の起動の警告と [`profile_warnings`]（`profiles list` / `show` / `set` の `warnings`）が
+/// これ 1 つを呼ぶ。model は spawn と同じ 1 実装 [`Profile::default_worker_launch`] の答え。ポリシーの段
+/// だけの [`Profile::resolve_worker_model`] を見ていたので、上の段（アカウントの `default_model`・
+/// `worker_agents.claude.model`）が `[1m]` を決めても黙り、ポリシーの段だけ `[1m]` で spawn は別の
+/// モデルを使うときに鳴っていた（#2915）。
+///
+/// - `[1m]` は claude の語彙なので、既定の worker が claude の語彙を受け取る系統のときだけ見る
+///   （#1013 のマトリクス。codex / agy の model 名には当てない）
+/// - spawn が断る状態（未登録のアカウント）は `[1m]` で起動しないので言わない（断りは
+///   `ProfileAccountUnregistered` と起動の行の `WorkerPolicyUnresolved` が言う。#2907）
+/// - master の警告と同じモデルなら master の分だけ（inherit で同一のとき二重に言わない。#27）
+///
+/// 解除の案内は model を決めた段から組む（#2918。`name` はプロファイル名 = 案内のコマンドに入る）:
+/// アカウントの既定 → そのアカウントを登録し直す・`worker_agents.<agent>.model` →
+/// `--agent <agent> --clear-agent-model`・それ以外（ポリシーの段 = fixed の `worker_model`。inherit /
+/// delegate の model は master と同じなので上で master の分に寄る）→ `--clear-worker-model`
+pub fn worker_one_m_model_note(profile: &Profile, name: &str) -> Option<crate::ReplyNote> {
+    let worker = profile.default_worker_launch().ok()?;
+    if !inherits_claude_vocabulary_defaults(worker.agent) {
+        return None;
+    }
+    let model = worker.model_value.as_deref()?;
+    let master_warned = profile.master_agent_is_claude() && profile.model.as_deref() == Some(model);
+    if master_warned {
+        return None;
+    }
+    let clear = match &worker.model_origin {
+        Some(WorkerValueOrigin::Account(account)) => OneMClear::account(account),
+        Some(WorkerValueOrigin::AgentConfig(agent)) => OneMClear::AgentModel {
+            profile: name.to_string(),
+            agent: *agent,
+        },
+        None => OneMClear::WorkerModel {
+            profile: name.to_string(),
+        },
+    };
+    one_m_model_note(model, "worker", clear)
 }
 
 // --- system prompt の組み立て（Issue #1154）---
@@ -3684,26 +4193,21 @@ pub fn decide_adopt(
 ///
 /// projects.yaml / accounts.yaml は**参照があるときだけ**読む（list は全プロファイル
 /// 分呼ばれるので、無条件に読むとプロファイル数ぶんのファイル読み込みが増える）。
-/// 警告は型（[`crate::ReplyNote`]）で返す = 呼び手が表示言語で組む（#2365）
-pub fn profile_warnings(profile: &Profile) -> Vec<crate::ReplyNote> {
+/// 警告は型（[`crate::ReplyNote`]）で返す = 呼び手が表示言語で組む（#2365）。
+/// `kind` は worker の `[1m]` を言うかを決める（solo は worker を spawn しない。#2915）。
+/// `name` はプロファイル名（`[1m]` の解除の案内のコマンドに入る。#2918）
+pub fn profile_warnings(profile: &Profile, name: &str, kind: ProfileKind) -> Vec<crate::ReplyNote> {
     let mut warnings = Vec::new();
 
     // [1m] モデル（Max / API プラン限定）。inherit で master と同一なら master 分のみ。
-    // claude 以外の master の model は claude 表記でないため対象外（#127）
-    if let Some(w) = profile
-        .model
-        .as_deref()
-        .filter(|_| profile.master_agent_is_claude())
-        .and_then(|m| one_m_model_note(m, "master"))
-    {
-        warnings.push(w);
-    }
-    if let Some(w) = profile
-        .resolve_worker_model()
-        .filter(|m| Some(*m) != profile.model.as_deref())
-        .and_then(|m| one_m_model_note(m, "worker"))
-    {
-        warnings.push(w);
+    // 見出しの語（master / solo）・claude 以外の除外（#127）・解除の案内（#2918）は
+    // `tako master` / `tako solo` の起動の警告と同じ 1 実装（#2925）
+    warnings.extend(profile_one_m_model_note(profile, name, kind));
+    // worker は spawn の実際の model（上の段 = アカウントの既定・worker_agents.claude.model を含む。#2915）。
+    // solo は worker を spawn しないので言わない（spawn の解決は master_account の既定まで引くので、
+    // solo に出すと worker の居ない [1m] を名乗る。#2891 の注記と同じ扱い）
+    if kind == ProfileKind::Master {
+        warnings.extend(worker_one_m_model_note(profile, name));
     }
 
     // 未登録の project キー（master 起動時に明示エラーになる。#500 Part 7）
@@ -6059,6 +6563,66 @@ prompt_blocks:
         assert!(!cmd.contains("--model"));
     }
 
+    /// #2912: claude の master / solo は書けた設定ファイルを起動の行で 1 語で受け取る
+    /// （master_account の設定 dir に登録が無くても tako のツールを持つ）。codex は `-c` の一時注入のまま
+    #[test]
+    fn i2912_masterとsoloは起動の行でtakoのmcpを受け取る() {
+        let cfg = "/data/tako/worker-mcp/tako-0022.json";
+        let p = Profile::default();
+        for (role, head) in [("master", "max"), ("solo", "max")] {
+            let cmd = build_master_cmd_in_typed(
+                role,
+                &p,
+                Path::new("/tmp/p.md"),
+                "tako",
+                Some(cfg),
+                POSIX,
+            )
+            .unwrap();
+            assert_eq!(
+                cmd,
+                format!(
+                    "TAKO_ORCHESTRATOR_ROLE='{role}' claude --effort {head} \
+                     --append-system-prompt-file '/tmp/p.md' '--mcp-config={cfg}'"
+                )
+            );
+        }
+        // None は #2912 前と 1 バイトも変わらない（上の master_cmd_without_model と同じ）
+        assert_eq!(
+            build_master_cmd_in_typed("master", &p, Path::new("/tmp/p.md"), "tako", None, POSIX)
+                .unwrap(),
+            "TAKO_ORCHESTRATOR_ROLE='master' claude --effort max --append-system-prompt-file '/tmp/p.md'"
+        );
+        // PowerShell も 1 語（空白を含む置き場を引用する）
+        let spaced = "C:\\Users\\x\\AppData\\Roaming\\tako data\\worker-mcp\\tako-1.json";
+        let ps = build_master_cmd_in_typed(
+            "master",
+            &p,
+            Path::new("C:\\t\\p.md"),
+            "tako.exe",
+            Some(spaced),
+            crate::launch_cmd::ShellDialect::PowerShell,
+        )
+        .unwrap();
+        assert!(ps.ends_with(&format!(" '--mcp-config={spaced}'")), "{ps}");
+        // codex の master は `-c mcp_servers.tako.*`（#986）のまま。claude の引数は付けない
+        let codex = Profile {
+            master_agent: Some("codex".into()),
+            ..Default::default()
+        };
+        let cmd = build_master_cmd_in_typed(
+            "master",
+            &codex,
+            Path::new("/tmp/p.md"),
+            "/usr/local/bin/tako",
+            Some(cfg),
+            POSIX,
+        )
+        .unwrap();
+        assert!(!cmd.contains("--mcp-config"), "{cmd}");
+        assert!(cmd.contains("mcp_servers.tako.command="), "{cmd}");
+    }
+
     #[test]
     fn master_cmd_with_model() {
         let p = Profile {
@@ -6652,6 +7216,100 @@ prompt_blocks:
         assert_eq!(launch.extra_args, vec!["--verbose".to_string()]);
     }
 
+    /// setup が作る既定のプロファイル（inherit + worker_agents.claude.effort: high。#2891 の再現の土台）
+    fn setup_default_2891() -> Profile {
+        let mut agents = std::collections::BTreeMap::new();
+        agents.insert(
+            "claude".to_string(),
+            AgentWorkerConfig {
+                effort: Some("high".into()),
+                ..Default::default()
+            },
+        );
+        Profile {
+            master_agent: Some("claude".into()),
+            effort: "high".into(),
+            worker_agent: Some("claude".into()),
+            worker_agents: agents,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn plan_worker_launch_はアカウントなしで解決と同じ値を返す_2891() {
+        // アカウントを参照しないプロファイルは accounts.yaml を読まない（純粋に解決だけ）
+        let mut p = setup_default_2891();
+        p.worker_agents.get_mut("claude").expect("claude").effort = Some("medium".into());
+        let plan = p
+            .plan_worker_launch_typed(None, None, None, None)
+            .expect("解決できる");
+        assert_eq!(plan.account_name, None);
+        assert_eq!(
+            plan.launch,
+            p.resolve_agent_launch(WorkerAgent::Claude, None, None)
+        );
+        assert_eq!(plan.launch.effort.as_deref(), Some("medium"));
+        assert_eq!(plan.launch.effort_source, LaunchValueSource::AgentConfig);
+        // ポリシーの段だけの値は high のまま（#2891 の食い違いの元）
+        assert_eq!(p.resolve_worker_effort(), "high");
+        // 系統の指定は spawn --agent と同じ
+        let codex = p
+            .plan_worker_launch_typed(Some("codex"), None, None, None)
+            .expect("codex");
+        assert_eq!(codex.launch.agent, WorkerAgent::Codex);
+        assert_eq!(codex.launch.effort_source, LaunchValueSource::CliDefault);
+        // 不正な系統名は系統の段の断り
+        assert!(matches!(
+            p.plan_worker_launch_typed(Some("nope"), None, None, None),
+            Err(WorkerLaunchPlanError::Agent(_))
+        ));
+    }
+
+    #[test]
+    fn unused_worker_settings_はポリシーと上の段と系統で拾い使われるときは拾わない_2891() {
+        let unused = |p: &Profile| {
+            let plan = p
+                .plan_worker_launch_typed(None, None, None, None)
+                .expect("解決できる");
+            p.unused_worker_settings(&plan)
+        };
+        // 再現 1: inherit に worker_effort → ポリシーで使われない（spawn は worker_agents の high）
+        let mut p = setup_default_2891();
+        p.worker_effort = Some("medium".into());
+        let got = unused(&p);
+        assert_eq!(got.len(), 1, "{got:#?}");
+        assert_eq!(got[0].field, WorkerLaunchField::Effort);
+        assert_eq!(got[0].reason, UnusedWorkerReason::Policy);
+        assert_eq!(got[0].effective.as_deref(), Some("high"));
+        assert_eq!(got[0].source, LaunchValueSource::AgentConfig);
+        assert!(got[0].agent_config_fixes());
+        assert_eq!(got[0].fix_value(), Some("medium"));
+        // delegate も同じ理由
+        p.worker_model_policy = WorkerModelPolicy::Delegate;
+        p.worker_model = Some("claude-sonnet-x".into());
+        let got = unused(&p);
+        assert_eq!(got.len(), 2, "{got:#?}");
+        assert!(got.iter().all(|u| u.reason == UnusedWorkerReason::Policy));
+        // fixed でも worker_agents.claude.effort が先 → effort だけ上の段で使われない（model は使われる）
+        p.worker_model_policy = WorkerModelPolicy::Fixed;
+        let got = unused(&p);
+        assert_eq!(got.len(), 1, "{got:#?}");
+        assert_eq!(got[0].field, WorkerLaunchField::Effort);
+        assert_eq!(got[0].reason, UnusedWorkerReason::Shadowed);
+        // 上の段を外すと fixed の値がそのまま使われる = 何も拾わない
+        p.worker_agents.clear();
+        assert_eq!(unused(&p), Vec::new());
+        // 既定の worker が codex: claude の語彙は渡さない（直し方に値を写さない）
+        p.worker_agent = Some("codex".into());
+        let got = unused(&p);
+        assert_eq!(got.len(), 2, "{got:#?}");
+        assert!(got
+            .iter()
+            .all(|u| u.reason == UnusedWorkerReason::NotInherited && u.fix_value().is_none()));
+        // 何も書いていなければ何も拾わない
+        assert_eq!(unused(&setup_default_2891()), Vec::new());
+    }
+
     #[test]
     fn resolve_agent_launch_codex_uses_agent_config() {
         let mut agents = std::collections::BTreeMap::new();
@@ -6748,6 +7406,7 @@ prompt_blocks:
                 // （注入そのものは #986 のテストが見る）
                 tako_bin: None,
                 mcp_settings: None,
+                mcp_config: None,
                 mcp_codex_off: &[],
                 env: &EMPTY_ENV_PLAN,
                 resume: None,
@@ -7024,9 +7683,105 @@ worker_agents:
 
     #[test]
     fn one_m_warning_only_for_1m_models() {
-        assert!(one_m_model_note("claude-opus-4-6[1m]", "master").is_some());
-        assert!(one_m_model_note("claude-opus-4-6", "master").is_none());
-        assert!(one_m_model_note("claude-sonnet-5", "worker").is_none());
+        let clear = || OneMClear::WorkerModel {
+            profile: "default".into(),
+        };
+        assert!(one_m_model_note("claude-opus-4-6[1m]", "master", clear()).is_some());
+        assert!(one_m_model_note("claude-opus-4-6", "master", clear()).is_none());
+        assert!(one_m_model_note("claude-sonnet-5", "worker", clear()).is_none());
+    }
+
+    /// `[1m]` の解除のコマンドは段ごとに違い、そのまま打てる形（#2918）
+    #[test]
+    fn one_mの解除のコマンドは段ごとに組む() {
+        use tako_core::platform::shell_dialect::ShellDialect;
+        let sh = ShellDialect::Posix;
+        let cmd = |c: OneMClear| c.command(sh);
+        assert_eq!(
+            cmd(OneMClear::Model {
+                profile: "p1".into(),
+                kind: ProfileKind::Master
+            })
+            .as_deref(),
+            Some("tako orchestrator profiles set p1 --clear-model")
+        );
+        // solo のプロファイルは `--solo` で指す（無いと同名の master のプロファイルを触る）
+        assert_eq!(
+            cmd(OneMClear::Model {
+                profile: "p1".into(),
+                kind: ProfileKind::Solo
+            })
+            .as_deref(),
+            Some("tako orchestrator profiles set p1 --solo --clear-model")
+        );
+        assert_eq!(
+            cmd(OneMClear::WorkerModel {
+                profile: "p1".into()
+            })
+            .as_deref(),
+            Some("tako orchestrator profiles set p1 --clear-worker-model")
+        );
+        assert_eq!(
+            cmd(OneMClear::AgentModel {
+                profile: "p1".into(),
+                agent: WorkerAgent::Claude
+            })
+            .as_deref(),
+            Some("tako orchestrator profiles set p1 --agent claude --clear-agent-model")
+        );
+        // アカウント: default_model だけを落とし、残りの欄は書いてあるまま付け直す
+        let keep = AccountKeep {
+            config_dir: Some("~/.claude x".into()),
+            inherit: false,
+            description: Some("大学 用".into()),
+            default_effort: Some("low".into()),
+        };
+        assert_eq!(
+            cmd(OneMClear::AccountModel {
+                account: "univ".into(),
+                keep: Some(keep.clone())
+            })
+            .as_deref(),
+            Some(
+                "tako orchestrator accounts add univ --config-dir '~/.claude x' \
+                 --description '大学 用' --default-effort low"
+            )
+        );
+        // 最簡形: 書いていない欄は付けない（inherit は config_dir の代わりに必ず要る）
+        assert_eq!(
+            cmd(OneMClear::AccountModel {
+                account: "a1".into(),
+                keep: Some(AccountKeep {
+                    config_dir: None,
+                    inherit: true,
+                    description: None,
+                    default_effort: None,
+                })
+            })
+            .as_deref(),
+            Some("tako orchestrator accounts add a1 --inherit")
+        );
+        // PowerShell は必要な文字だけを逃がす（素の語は囲まない）
+        assert_eq!(
+            OneMClear::AccountModel {
+                account: "univ".into(),
+                keep: Some(keep)
+            }
+            .command(ShellDialect::PowerShell)
+            .as_deref(),
+            Some(
+                "tako orchestrator accounts add univ --config-dir `~/.claude` x \
+                 --description 大学` 用 --default-effort low"
+            )
+        );
+        // 残す欄が読めない = 欄を落とすコマンドは組まない
+        assert_eq!(
+            cmd(OneMClear::AccountModel {
+                account: "a1".into(),
+                keep: None
+            }),
+            None
+        );
     }
 
     // #27 の移行の振る舞い（コメント保持 / 明示モデル尊重 / #67 の再設定尊重 /
@@ -8461,15 +9216,36 @@ worker_agents:
     fn 参照整合性の警告が1mモデルを検出する() {
         // projects / accounts を参照しないプロファイルなので設定ファイルを読まない
         let plain = Profile::default();
-        assert!(profile_warnings(&plain).is_empty(), "既定は警告なし");
+        assert!(
+            profile_warnings(&plain, "p1", ProfileKind::Master).is_empty(),
+            "既定は警告なし"
+        );
 
         let one_m = Profile {
             model: Some("claude-opus-4-6[1m]".into()),
             ..Default::default()
         };
-        let w = profile_warnings(&one_m);
+        let w = profile_warnings(&one_m, "p1", ProfileKind::Master);
         assert_eq!(w.len(), 1, "inherit で同一モデルなら master 分のみ: {w:?}");
         assert!(w[0].text_in(tako_core::i18n::Lang::Ja).contains("master"));
+        // 解除はこのプロファイルの model（#2918）
+        assert!(
+            w[0].text_in(tako_core::i18n::Lang::Ja)
+                .contains("`tako orchestrator profiles set p1 --clear-model`"),
+            "{w:?}"
+        );
+        let w = profile_warnings(&one_m, "p1", ProfileKind::Solo);
+        assert!(
+            w[0].text_in(tako_core::i18n::Lang::En)
+                .contains("`tako orchestrator profiles set p1 --solo --clear-model`"),
+            "solo のプロファイルは --solo で指す: {w:?}"
+        );
+        // solo のプロファイルの見出しは solo（master は居ない。#2925）
+        assert!(
+            w[0].text_in(tako_core::i18n::Lang::Ja)
+                .starts_with("[警告] solo のモデル "),
+            "{w:?}"
+        );
 
         let both = Profile {
             model: Some("claude-opus-4-6".into()),
@@ -8477,8 +9253,88 @@ worker_agents:
             worker_model: Some("claude-sonnet-5[1m]".into()),
             ..Default::default()
         };
-        let w = profile_warnings(&both);
+        let w = profile_warnings(&both, "p1", ProfileKind::Master);
         assert_eq!(w.len(), 1, "worker 側だけ [1m]: {w:?}");
         assert!(w[0].text_in(tako_core::i18n::Lang::Ja).contains("worker"));
+        // ポリシーの段（fixed の worker_model）の [1m] は --clear-worker-model で外れる（#2918）
+        assert!(
+            w[0].text_in(tako_core::i18n::Lang::Ja)
+                .contains("`tako orchestrator profiles set p1 --clear-worker-model`"),
+            "{w:?}"
+        );
+        // solo は worker を spawn しないので worker の [1m] は言わない（#2915）
+        let w = profile_warnings(&both, "p1", ProfileKind::Solo);
+        assert!(w.is_empty(), "solo は worker の [1m] を言わない: {w:?}");
+    }
+
+    /// プロファイル本人の `[1m]` 警告の見出しは kind の語（master / solo）で、`profiles show` の warnings と
+    /// `tako master` / `tako solo` の起動の警告（`profile_one_m_model_note`）が同じ文を出す（#2925）
+    #[test]
+    fn プロファイル本人の1m警告の見出しはkindの語で起動とshowがそろう() {
+        use tako_core::i18n::Lang;
+        let one_m = Profile {
+            model: Some("claude-opus-4-6[1m]".into()),
+            ..Default::default()
+        };
+        for (kind, ja, en) in [
+            (
+                ProfileKind::Master,
+                "[警告] master のモデル 'claude-opus-4-6[1m]' は 1M コンテキスト版のため",
+                "[warning] the master model 'claude-opus-4-6[1m]' is a 1M-context model",
+            ),
+            (
+                ProfileKind::Solo,
+                "[警告] solo のモデル 'claude-opus-4-6[1m]' は 1M コンテキスト版のため",
+                "[warning] the solo model 'claude-opus-4-6[1m]' is a 1M-context model",
+            ),
+        ] {
+            let launch = profile_one_m_model_note(&one_m, "p1", kind)
+                .unwrap_or_else(|| panic!("{kind:?}: [1m] の model に警告が出ない"));
+            let show = profile_warnings(&one_m, "p1", kind);
+            assert_eq!(show.len(), 1, "{kind:?}: {show:?}");
+            for (lang, head) in [(Lang::Ja, ja), (Lang::En, en)] {
+                let launch = launch.text_in(lang);
+                assert!(
+                    launch.starts_with(head),
+                    "{kind:?}（{lang:?}）の起動の警告の見出しが kind の語でない:\n  want: {head}…\n  got:  {launch}"
+                );
+                assert_eq!(
+                    show[0].text_in(lang),
+                    launch,
+                    "{kind:?}（{lang:?}）: profiles show の warnings と起動の警告がずれる"
+                );
+            }
+        }
+
+        // 言わない側の境界: model が無い・[1m] でない・claude 以外の master / solo（#127）は両 kind とも黙る
+        let silent = [
+            Profile::default(),
+            Profile {
+                model: Some("claude-opus-4-6".into()),
+                ..Default::default()
+            },
+            Profile {
+                model: Some("gpt-5[1m]".into()),
+                master_agent: Some("codex".into()),
+                ..Default::default()
+            },
+        ];
+        for profile in &silent {
+            for kind in [ProfileKind::Master, ProfileKind::Solo] {
+                assert!(
+                    profile_one_m_model_note(profile, "p1", kind).is_none(),
+                    "{kind:?}: 言わないはずの形で警告が出る: {profile:?}"
+                );
+                // worker の [1m]（#2915）は別の口なので、本人の見出しの警告が無いことだけを見る
+                let own = format!("[警告] {} のモデル", kind.as_str());
+                let show = profile_warnings(profile, "p1", kind);
+                assert!(
+                    !show
+                        .iter()
+                        .any(|n| n.text_in(Lang::Ja).starts_with(&own)),
+                    "{kind:?}: 言わないはずの形で warnings に本人の [1m] 警告が出る: {profile:?} → {show:?}"
+                );
+            }
+        }
     }
 }

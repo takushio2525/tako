@@ -27,13 +27,15 @@ tako solo docs       # 旧形式サフィックス、role=solo:docs
 - タブ名は**役割名（`solo` / `solo-<名前>`）にしない**（#2127 / FR-2.12.15）。起動で
   **作業フォルダのリポジトリ名**（リポジトリの外ならフォルダ名。HOME で立てたら触らない）を
   自動名で付け、以後は solo が作業内容で `tako_rename_tab(source: "auto")` を呼んで付け直す。
-  `--tab` の新しいタブはそのフォルダで開く。ユーザーが手で付けた名前は上書きしない
+  `--tab` の新しいタブはプロファイルの `cwd`、無ければそのフォルダで開く（master と同じ 1 実装
+  `master_launch::new_tab_cwd`。#2989）。ユーザーが手で付けた名前は上書きしない
 
 ## 前提条件
 
 - tako がインストール済み（`tako` CLI が PATH に通っている）
 - `claude` CLI がインストール済み（`claude --version` で確認）
-- tako MCP が登録済み（`tako setup-mcp` で自動登録）
+- tako MCP が登録済み（`tako setup-mcp` で自動登録）。tako が起こす claude の master / solo / worker は
+  登録が無くても起動の行で tako の MCP を受け取る（#2912。下の「アカウント」）。登録が効くのは人が手で開いた claude
 - codex master / worker・agy worker を使う場合はそれぞれの CLI（`codex` / `agy`）がインストール済みであること（任意）
 
 ## セットアップ
@@ -119,8 +121,29 @@ tako が起こす **claude の worker**（spawn / run / git resolve / 会話を�
   で呼ばれた `mcp__<server>__*` のうち user scope のものを、そのプロジェクトの `mcp_servers` へ写す。
   写すのは名前だけで本文は残さない。元のファイルは `projects.yaml.pre-v1.bak`
 - **対象外**: master / solo のセッション・人が手で開く claude。agy の worker は
-  能力マトリクス `worker_mcp_scope`（agy = unsupported。起動ごとの手段が CLI に無い）
+  能力マトリクス `worker_mcp_scope`（agy = unsupported。起動ごとの手段が CLI に無い = 1.5.3 の
+  `--settings` は settings.json のキーだけを受け、MCP は別ファイルの `mcp_config.json`。#2831）
 - A/B は `TAKO_2412_LEGACY=1`（user scope を全部持ち込む #2412 前の起動。codex も戻る）
+
+#### tako の MCP は起動の行で渡す（Issue #2912）
+
+claude の master / solo / worker は、tako の MCP を**その claude の設定 dir の登録に頼らず**、起動の行で受け取る:
+`--mcp-config=<data_dir>/worker-mcp/tako-<hash>.json`（中身は tako のブリッジ 1 つ。`tako setup-mcp` の登録と
+同じ形で、`env` は書かず claude の env = ペインごとの `TAKO_*` を継ぐ）。#2912 の前は登録だけに頼っていたので、
+アカウント（下の「アカウント」）の設定 dir に登録が無いと、そのアカウントで起こした claude から tako のツールが 0 本だった。
+
+- **対象**: worker の spawn / run / git resolve / 会話を保った再起動 / 再起動をまたぐ復元（断片は `agent::worker_mcp_args` の
+  1 実装）と、`tako master` / `tako solo` / 引き継ぎの後任 / スマホからの master 起動 / 会話の再開
+  （`build_master_cmd_with_plan_in_typed`）。codex は #986 の `-c` の一時注入のまま、agy は手段が無いので登録のまま
+- **実測**（claude 2.1.323・一時の `CLAUDE_CONFIG_DIR` + 偽 Messages API + 起動を記録する偽 MCP）:
+  同じ名前の `tako` が user scope / local scope / `.mcp.json` にあっても `--mcp-config` 側だけが起きる（二重にならない）。
+  `--settings` の `deniedMcpServers`（#2412）はそのまま効く。`--strict-mcp-config` は `.mcp.json` と local scope まで
+  止めるので**使わない**。`--mcp-config` は値を何個でも取るので**`=` で 1 語**にする（離すと後ろの語まで設定として読む）
+- **書けたときだけ付ける**: ファイルが無い `--mcp-config` は claude ごと起動しない。worker は書けなければ外して
+  `warnings`（`McpLaunchUnwritable`）、master / solo は persist.log へ理由を残し、どちらも登録に頼る形で起動する。
+  会話の再開は下見では書かず `materialize` で書く。spawn の応答の `mcp.tako_config_file` に渡したファイルが載る
+- A/B は `TAKO_2912_LEGACY=1`（起動の行で渡さない = #2912 前）。番犬は `issue2912_claude_launch_mcp_watchdog`、
+  実経路は `scripts/test-account-mcp-2912.sh`
 
 #### 再開（resume）の worker（Issue #2447）
 
@@ -226,7 +249,21 @@ worker_model_policy: inherit
 - **model 未指定（キー自体を書かない）**: `--model` を付けずに claude を起動し、
   claude CLI の既定モデルに委ねる。**これが既定**（どのプランでも確実に起動する）
 - **`[1m]` 付きモデル**: 1M コンテキスト版は Max / API プラン限定。**明示 opt-in のみ**。
-  Pro プランでは master が起動できないため、起動時に警告が出る
+  Pro プランでは master が起動できないため、起動時に警告が出る。worker の警告（`tako master` の起動と
+  `profiles list` / `show` / `set` の `warnings`）は spawn が実際に付ける model（アカウントの
+  `default_model` → `worker_agents.claude.model` → ポリシーの段 = `resolved_worker_model` と同じ値）で
+  判定し、既定の worker が claude のときだけ出す（worker を spawn しない solo のプロファイルには出さない。#2915）。
+  プロファイル本人の `model` の警告は `orchestrator::profile_one_m_model_note` の 1 実装で、見出しの語は
+  プロファイルの種別（`ProfileKind::as_str` = master / solo）から取る。`profiles show --solo` の `warnings` と
+  `tako solo` の起動の警告はどちらも「solo のモデル」（#2925。前は show だけ「master のモデル」と言っていた）
+- **`[1m]` 警告の解除の案内はモデルを決めた段から組む**（#2918。型 `orchestrator::OneMClear`・コマンドは
+  `OneMClear::command` の 1 か所）。プロファイル名入りのそのまま打てる形で、段ごとに効く解除が違う:
+  master / solo の `model` → `profiles set <名前> --clear-model`（solo は `--solo` 付き。無いと同名の
+  master のプロファイルを触る）・ポリシーの段（fixed の `worker_model`）→ `--clear-worker-model`・
+  `worker_agents.claude.model` → `--agent claude --clear-agent-model`・アカウントの `default_model` →
+  `accounts add <アカウント>` で `default_model` だけを落として登録し直す（`accounts add` は丸ごと置き換えるので
+  config_dir / inherit / description / default_effort は書いてあるまま付け直す。アカウントは全プロファイルで共有と添える）。
+  #2918 より前は出どころに関係なく `--clear-model` だったので、worker の `[1m]` は打っても消えなかった
 - **旧バージョンからのマイグレーション**: 0.2.3 以前が default.yaml に書き込んだ
   `model: claude-opus-4-6[1m]`（旧既定値と完全一致の場合のみ）は、`tako master` /
   `tako setup` / spawn 時に自動で除去される（`default.yaml.backup-1m` にバックアップ）。
@@ -257,6 +294,41 @@ spawn の応答は `model`（`--model` に**宣言した**値。`null` = CLI 既
 宣言どおりのモデルで動いているとは限らない（アカウントの entitlement・モデルの廃止で claude が
 無言で別のモデルへ解決する = #1638）。実際のモデルは spawn の時点では分からないので、
 `workers` / `worker_status` の `model_actual` を見る（下の `workers` 節）。
+
+**`profiles show` / `set` の「resolved」は spawn と同じ 1 実装（#2891）**。アカウント（spawn 指定 >
+`worker_account` > `master_account`）→ 系統（spawn 指定 > `worker_agent` > claude）→ 上の表の順、を
+`Profile::plan_worker_launch_typed` が 1 か所で決め、spawn（`spawn_place`）と `profile_to_json` の両方が呼ぶ。
+応答の `resolved_worker_model` / `resolved_worker_effort` / `resolved_worker_agent` は spawn が agent / model /
+effort / account を省いて立てたときの値、`resolved_workers.<系統>` は `spawn --agent <系統>` の値と出どころ
+（spawn の応答と同じ `model_source` / `effort_source` の語）。spawn が断る状態（未登録のアカウント・不正な
+系統名）では null と `resolved_worker_error`（spawn と同じ断りの文）。修正前の欄はポリシーの段だけ
+（`Profile::resolve_worker_effort()`）を載せていたので、`worker_agents.<agent>.effort` やアカウントの既定が
+効いていても古い値を「resolved」と名乗っていた（欄の名前と型はそのまま・値の意味を spawn の実値へ直した。
+名指しで読むのは master / setup の対話の LLM だけで、どちらも実値として読んでいた）。
+
+**使われない `worker_model` / `worker_effort` は master のプロファイルの応答の `warnings` に注記**
+（`ReplyNote::WorkerSettingUnused`・日英は表示言語）。理由は 3 つ: ポリシーが inherit / delegate（使うのは
+fixed だけ）・既定の worker が codex / agy（claude の語彙を渡さない = #1013 のマトリクス）・上の段（アカウントの
+既定 / `worker_agents.<系統>`）が先に決める。`tako setup` が作るプロファイル（inherit +
+`worker_agents.claude.effort`）では `--worker-effort` はポリシーでも上の段でも使われないので、注記は
+`--agent <系統> --agent-<欄> <値>` を案内する（アカウントの既定が決めているときは案内しない）。solo は worker を
+spawn しないので出さない。番犬は `tests/issue2891_resolved_worker_launch.rs`（MCP の tools/call → dispatch で
+show の resolved と spawn の応答・起動コマンドの `--model` / `--effort` を突き合わせる + ソースの形）。
+
+**`tako master` の起動の行と master の system prompt の worker の値も同じ 1 実装（#2907）**。既定の worker の
+値は `Profile::default_worker_launch`（`plan_worker_launch_typed(None, None, None, None)` を見せる形にしたもの）
+が 1 か所で出し、prompt の「Worker Model Policy」節の値の行・その下の「Available Worker Agents」の行
+（系統ごとに `spawn --agent <系統>` と同じ解決）・Session Identity の「Worker model policy」行・起動の行
+（`ReplyNote::worker_policy`。Session Identity は同じ本文の日本語）がすべてそれを読む。ポリシーの文
+（「master と同じ」「fixed」）が spawn の値を言えるとき（上の段が無い・既定の worker が claude・inherit なら
+master も claude）は #2907 より前の文とバイト一致のまま。言えないときは頭の 1 行を「model / effort を省いた
+spawn が使う値」へ替え、上の段が決めた欄は同じ行の括弧で出どころ（`worker_agents.<系統>` / アカウント）を
+添える（行は増やさない）。起動の行は `inherit（worker の既定: <model> / <effort>。effort は worker_agents.claude）`
+の形（`ReplyNote::WorkerPolicyResolved`）。spawn が断る状態（未登録のアカウント）は prompt の組み立てと
+起動を止めず、値の代わりに spawn と同じ断りの理由を出す（`ReplyNote::WorkerPolicyUnresolved`）。修正前は 3 か所とも
+ポリシーの段の値で、inherit + `worker_agents.claude.effort: medium` で「Effort: high」と書き、同じ prompt の
+「Available Worker Agents」の「effort medium」と食い違っていた。番犬は
+`tests/issue2907_prompt_worker_policy_values.rs`（prompt / 起動の行と spawn の起動コマンドの突き合わせ + ソースの形）。
 
 ### master のエージェント種別（claude / codex。Issue #127）
 
@@ -328,6 +400,11 @@ worker_agents:               # エージェント別の worker 設定（任意�
     入るまで作られない）。「まだ何も言えない」を idle と誤認しないための正しい側
   - `TAKO_984_LEGACY=1`（codex）/ `TAKO_1033_LEGACY=1`（agy）で同一バイナリのまま
     画面推定だけの旧挙動へ戻せる
+  - **器（tmux / psmux）の無いペインでも同じ**（#2805）。ペイン → 会話 ID は器のペインの pid からでは
+    なく PTY 直下の子 pid から辿る（#728 の claude と同じ二段構え。分岐は `dispatch.rs` の
+    `codex_thread_for_pane` / `agy_conversation_for_pane`）。report の第 2 層（transcript）もこれを通るので、
+    器なしでも `report` は `source: transcript`（`transcript_agent: codex` / `agy`）を返す。
+    `TAKO_2805_LEGACY=1` で器なしでは引かない旧挙動へ戻せる
 - **codex の背景ターミナル待ち（#1015）**: `• Waiting for background terminal (1m 04s …)` は
   **走っている**行、`• Waited for background terminal · <cmd>` は**完了済みの履歴**行で、
   どちらも `• ` で始まる。狭いペインでは codex が行末を `…` で切って `esc to interrupt` が
@@ -385,9 +462,15 @@ worker_agents:               # エージェント別の worker 設定（任意�
 - **持ち込む MCP（#2412）**: claude の worker は tako の MCP だけで起動し、user scope の MCP は
   `--settings` の `deniedMcpServers` で止める（`.mcp.json` / local scope はそのまま）。足すのは
   プロジェクトの `mcp_servers`。詳細は上の「worker の MCP」
-- **事前信頼**: spawn 時に各 CLI の信頼設定（claude: `~/.claude.json` / codex:
-  `~/.codex/config.toml` / agy: `~/.gemini/antigravity-cli/settings.json`）へ書き込み、
-  信頼ダイアログ自体を出さない。書けなかった場合もダイアログ検出 → Enter 承諾でフォールバック
+- **事前信頼**: spawn 時に各 CLI の信頼設定（claude: `<config dir>/.claude.json` / codex:
+  `$CODEX_HOME/config.toml` / agy: `~/.gemini/antigravity-cli/settings.json`）へ書き込み、
+  信頼ダイアログ自体を出さない。書けなかった場合もダイアログ検出 → Enter 承諾でフォールバック。
+  書き先は worker に渡る env 計画から決める（`orchestrator::agent::ensure_trusted_in`）: claude の config dir は
+  アカウント指定の `CLAUDE_CONFIG_DIR`（#558）、codex の `CODEX_HOME` は worker の MCP と同じ
+  `worker_mcp::codex_home_for`（プロファイルの env → tako の `CODEX_HOME` → `~/.codex`。相対は worker の cwd から。#2816）。
+  書き込みは共通の書き手 `config_io::update_agent_config`（書き込みごとに固有の tmp 名・`sync_all`・元の mode の
+  引き継ぎ・パスごとの錠・置き換える直前の読み直し。#3045）なので、worker を並べて spawn しても同じ
+  `.claude.json` を壊さず、本体が直前に書いた設定も消さない（FR-2.30.14）
 - **タスク振り分け**: `worker_model_policy: delegate` + `delegate_guidance` に
   「軽い調査は codex (gpt-5.6-luna)、重実装は claude」等と書くと、master がタスクごとに
   agent / model を選んで spawn する（system prompt に Available Worker Agents 一覧が注入される）
@@ -467,6 +550,12 @@ claude は `CLAUDE_CONFIG_DIR` が**設定されている**だけで Keychain �
 direnv 等が設定してくる値も確実に消す。既定パスを明示指定して登録しようとすると
 add が警告を返す。
 
+**アカウントの設定 dir に tako の MCP の登録は要らない**（#2912）。tako が起こす claude は起動の行で
+tako の MCP を受け取る（上の「tako の MCP は起動の行で渡す」）。`tako setup-mcp` が登録するのは打ったシェルの
+`CLAUDE_CONFIG_DIR` の 1 か所だけで、その登録が効くのは人が手で開いた claude。診断（`tako check-health` /
+`tako setup --check`）はアカウントごとに `mcp.claude.account.<名前>` の項目を出す（その設定 dir の登録の有無・
+パスが消えていれば警告と `CLAUDE_CONFIG_DIR=<dir> tako setup-mcp` の手順）。
+
 ## 基本的な使い方
 
 ### 1. master を起動する
@@ -518,13 +607,29 @@ master は結果を確認してユーザーに報告する。
 | オプション | 説明 |
 |---|---|
 | `-<プロファイル名>` | プロファイル指定（省略時は default。タブ名は管轄プロジェクトの名前 = #2120。旧形式のサフィックス指定も後方互換で動く） |
-| `--tab` | 常に新規タブで起動する |
+| `--tab` | 常に新規タブで起動する（タブはプロファイルの `cwd` で開く。#2989） |
 
 起動先ペインは **pid 祖先辿り → `TAKO_PANE_ID` → stale pane map（#210）** の順で解決し、
 どれでも特定できなければ「呼び出し元不明」として新規タブを作りそこで起動する（#567）。
 アプリ再起動やシェルの再利用で `TAKO_PANE_ID` が古くなっていても起動は止まらない
 （読み替え・フォールバックが起きたときは案内と `unset TAKO_PANE_ID` を表示する）。
 `tako solo` も同じ解決順。
+
+**新しいタブはプロファイルの `cwd` で開く**（#2989）。起動の行に `cd` は入らないので、master の作業
+フォルダは流し込み先のペインのシェルの cwd で決まる。`--tab`・呼び出し元不明の新しいタブは
+`master_launch::new_tab_cwd` の 1 実装で開く先を決める（solo・返答の配送で立てる master も同じ表）:
+`cwd` があれば master も solo もそこ、無ければ master はアプリの既定・solo は立てたフォルダ。
+スマホの「+ master」はプロファイル一覧の `cwd` でタブを作る（同じ値）。#2989 前は `tako master --tab`
+だけ `cwd` があってもアプリの既定で開いていた（A/B `TAKO_2989_LEGACY=1`）。インライン起動
+（`--tab` なし）は呼び出し元ペインのシェルのフォルダのまま。番犬は
+`crates/tako-cli/tests/issue2989_master_tab_cwd.rs`
+
+**新しいタブの起動行はシェルの準備を待って届く**（#2826）。`--tab`・呼び出し元不明のときは TabNew の
+直後に起動行を `Request::Send` で送る。作りたてのシェル（まだ最初のプロンプトを出していない）への
+改行つきの 1 行は dispatch が worker の spawn と同じ送達フロー（シェル準備待ち → エコー確認 → 分離 Enter）
+へ寄せる（判断は `tako_core::shell_send::shell_wait`。Windows の器 = psmux では即時に書くと全損した）。
+CLI 側は何も変えていない = 出力は従来と同じ。インライン起動（自分のペイン = プロンプトを出した
+シェル）は従来どおり即時に書く。詳細は `.agent/requirements.md` の FR-2.2.2 追補 5
 
 **default.yaml を読めなくても立てるが、黙らない**（#2227）。プロファイルの読み込みは
 `master_launch::load_profile` の 1 実装で、CLI・スマホの「+ master」・返答の配送（#1450）が
@@ -719,7 +824,12 @@ MCP は `tako_orchestrator_layout` が同名パラメータで 1:1。
 
 1. **事前信頼**: spawn 時に `~/.claude.json` の `projects.<cwd>.hasTrustDialogAccepted` を
    立て、初回フォルダの信頼ダイアログ自体を出さない（ダイアログが送信プロンプトを
-   消費する問題の根治）。書けなかった場合もダイアログ検出 → Enter 承諾でフォールバック
+   消費する問題の根治）。書けなかった場合もダイアログ検出 → Enter 承諾でフォールバック。
+   Windows の claude は鍵を作業 dir の `\` を `/` にした形で持つので、鍵はその形で書く
+   （`claude_tui::claude_project_key`。#1886。`\` 区切りの鍵は信頼済みと読まれず、確認が通るまで tako mod も読まれない）。
+   claude は鍵を自分のプロセスの作業 dir の形で引き、8.3 の短い形を正規化しない（ペインの PowerShell は位置を
+   長い形にするのでシェル経由の起動は長い形、直起動・cmd.exe は渡した形）。作業 dir が短い形なら長い形
+   （境界 B34 `platform::long_path`）の鍵と渡された形の鍵の両方を書く（`claude_project_keys`。#2843。A/B `TAKO_2843_LEGACY=1`）
 2. **貼り付けと送信の分離**: プロンプト本体は bracketed paste で入力欄へ貼り、送信の
    Enter は分離した単独キーとして遅延送信する（マルチラインもそのまま渡る。
    改行の 2 スペース平坦化は廃止）
@@ -856,7 +966,9 @@ WORKER_ERROR の種別と推奨リカバリ（`worker_status` の `error.kind` /
 | `usage_limit` | usage limit 到達で停止 | `wait_reset` | 解除時刻まで待ってから続行指示 |
 | `limit_dialog` | rate limit 起因の選択ダイアログ（codex のモデル切替等）で停止 | `respond_dialog` | ダイアログの選択肢に応答 |
 
-`worker_status` は `has_running_children`（tmux セッション配下で実行中の子プロセスがあるか）と
+`worker_status` は `has_running_children`（ペインのシェルの配下で実行中の子プロセスがあるか。器ありは器のセッションの
+ペイン、器なしは PTY 直下の子（ペインのシェル）を根に、**シェル自身を除いた子孫**を数える = #2804。agent の TUI も
+シェルの子なので、生きている間は true・agent が終わってシェルだけ残ったら false）と
 `collapsed`（TUI 折りたたみ状態か）も返す。`collapsed` が true のとき read の画面テキストは
 不完全な可能性があるため、`has_running_children` と `status` フィールドを優先的に使うこと
 

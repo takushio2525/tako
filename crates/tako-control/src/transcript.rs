@@ -19,7 +19,6 @@
 //!   素通しするとチャット UI に生 XML が並ぶ
 
 use std::collections::VecDeque;
-use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -201,10 +200,9 @@ pub fn read_messages_typed(session_id: &str, tail: usize) -> Result<Value, crate
     }
     let path = find_transcript(session_id)
         .ok_or_else(|| RemoteRefusal::TranscriptNotFound(session_id.to_string()))?;
-    let file =
-        std::fs::File::open(&path).map_err(|e| RemoteRefusal::TranscriptOpen(e.to_string()))?;
-    let reader = std::io::BufReader::new(file);
-    let messages = normalize_lines(reader.lines().map_while(Result::ok), tail);
+    // #3042: 末尾だけ読む 1 実装（応答は全行の読みとバイト一致。判断できなければ全行の読みへ落ちる）
+    let messages = crate::transcript_tail::read_tail(&path, tail)
+        .map_err(|e| RemoteRefusal::TranscriptOpen(e.to_string()))?;
     Ok(json!({
         "session_id": session_id,
         "messages": messages,
@@ -215,11 +213,10 @@ pub fn read_messages_typed(session_id: &str, tail: usize) -> Result<Value, crate
 ///
 /// [`read_messages`] は毎回 config ディレクトリを走査して所在を探すが、GUI モードの
 /// チャットビューは 2 秒ごとに同じファイルを見るので、解決済みのパスを使い回して
-/// `read_dir` を省く（同時に「更新の有無」を mtime で判断する呼び出し側の前提とも合う）
+/// `read_dir` を省く（同時に「更新の有無」を mtime で判断する呼び出し側の前提とも合う）。
+/// 読みは [`read_messages_typed`] と同じ末尾読みの 1 実装（#3042）
 pub fn read_messages_at(path: &Path, tail: usize) -> Result<Vec<Value>, String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("transcript を開けない: {e}"))?;
-    let reader = std::io::BufReader::new(file);
-    Ok(normalize_lines(reader.lines().map_while(Result::ok), tail))
+    crate::transcript_tail::read_tail(path, tail).map_err(|e| format!("transcript を開けない: {e}"))
 }
 
 // ─────────────── コンテキスト使用量（Issue #1021） ───────────────
@@ -245,11 +242,11 @@ pub fn last_context_usage_at(path: &Path) -> Option<tako_core::ctx_usage::Transc
     if let Some(found) = scan_tail_for_usage(path) {
         return Some(found);
     }
-    // 末尾の窓に usage 行が無い（巨大なツール出力が続いた等）ときだけ全走査へ落ちる
+    // 末尾の窓に usage 行が無い（巨大なツール出力が続いた等）ときだけ全走査へ落ちる。
+    // 行の読みは 1 実装（UTF-8 でない行も打ち切らない = その後ろの usage 行も見る。#3050）
     let file = std::fs::File::open(path).ok()?;
-    let reader = std::io::BufReader::new(file);
     let mut last = None;
-    for line in reader.lines().map_while(Result::ok) {
+    for line in crate::transcript_lines::lines(std::io::BufReader::new(file)) {
         if let Some(u) = usage_from_line(&line) {
             last = Some(u);
         }
@@ -325,10 +322,8 @@ pub fn first_assistant_model_at(path: &Path) -> Option<String> {
     use std::io::Read;
     let file = std::fs::File::open(path).ok()?;
     let reader = std::io::BufReader::new(file.take(FIRST_MODEL_SCAN_BYTES));
-    reader
-        .lines()
-        .map_while(Result::ok)
-        .find_map(|line| assistant_model_from_line(&line))
+    // 行の読みは 1 実装（UTF-8 でない行も打ち切らない。#3050）
+    crate::transcript_lines::lines(reader).find_map(|line| assistant_model_from_line(&line))
 }
 
 /// transcript の 1 行から本筋の assistant 行のモデルを読む（該当しなければ `None`）
@@ -364,10 +359,14 @@ pub fn without_system_notices(mut value: Value) -> Value {
 /// セッションカタログ（Issue #112）の `show` 用。ファイルは先頭から
 /// ストリーム読みして最初の該当行で打ち切るため、巨大 transcript でも軽い
 pub fn first_user_text(session_id: &str, max_chars: usize) -> Option<String> {
-    let path = find_transcript(session_id)?;
-    let file = std::fs::File::open(&path).ok()?;
-    let reader = std::io::BufReader::new(file);
-    for line in reader.lines().map_while(Result::ok) {
+    first_user_text_at(&find_transcript(session_id)?, max_chars)
+}
+
+/// [`first_user_text`] のパス指定版（所在が既に分かっているとき）。行の読みは 1 実装
+/// （UTF-8 でない行も打ち切らない = その後ろの発話も見る。#3050）
+pub fn first_user_text_at(path: &Path, max_chars: usize) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    for line in crate::transcript_lines::lines(std::io::BufReader::new(file)) {
         let Ok(obj) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -669,214 +668,341 @@ fn strip_all_tags(text: &str) -> String {
 }
 
 /// JSONL の行イテレータを正規化メッセージ列（末尾 tail 件）へ変換する。
-/// メモリは tail 件分のみ保持する（大きな transcript でも安全）
+/// メモリは tail 件分のみ保持する（大きな transcript でも安全）。
+///
+/// 1 行ずつ [`line_event`] で「畳み込みの 1 手」へ直し、[`Fold`] へ積む。末尾だけを読む道
+/// （[`crate::transcript_tail`]。#3042）も同じ 2 つを通るので、行の解釈と状態の変化はここにしか無い
 pub fn normalize_lines(lines: impl Iterator<Item = String>, tail: usize) -> Vec<Value> {
-    let tail = tail.max(1);
-    let mut out: VecDeque<Value> = VecDeque::with_capacity(tail + 1);
-    // 直前の assistant エントリの requestId（複数行にまたがる応答の統合用）
-    let mut last_request_id: Option<String> = None;
-
+    let mut fold = Fold::new(tail);
     for line in lines {
-        let Ok(obj) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        // サブエージェント（サイドチェーン）の会話は本会話に混ぜない
-        if obj["isSidechain"].as_bool() == Some(true) {
-            continue;
-        }
-        match obj["type"].as_str() {
-            // #737: 生成中に打たれた指示は claude のキューへ入り、その時点で
-            // `queue-operation` 行として記録される。**本物の user 行になるのは
-            // 配送された後**（長いターンでは数分後）で、ターン内へ差し込まれた場合は
-            // 一生 user 行にならない。ここを読まないと「busy 中に送った発話が
-            // 吹き出しとして出ない」（実測で確定した #737 追加要件 5 の根因）
-            Some("queue-operation") => {
-                match obj["operation"].as_str() {
-                    // content を持つのは enqueue だけ（実 transcript 3416 本で
-                    // enqueue 6555 件が全件 content つき）
-                    Some("enqueue") => {
-                        // 中身は user 行と同じ分類にかける。`<task-notification>` 等の
-                        // システム注入がキューに入ることもあるため（実測 1760 件）、
-                        // 通し方を user 行と揃えないと生 XML が吹き出しになる。
-                        // 通知は本物の user 行として後から必ず来るのでここでは出さない
-                        let UserContent::Speech { text, images } =
-                            classify_user_content(&obj["content"])
-                        else {
-                            continue;
-                        };
-                        // `queued` = 表示用の「送信待ち」印（キューから出たら消える）。
-                        // `from_queue` = 本物の user 行と突き合わせるための印
-                        // （配送のされ方が 2 通りあるので、表示状態とは別に持つ）
-                        let mut entry = json!({
-                            "role": "user", "text": text,
-                            "queued": true, "from_queue": true,
-                        });
-                        if images > 0 {
-                            entry["attachments"] = json!(vec![json!({ "kind": "image" }); images]);
-                        }
-                        if let Some(ts) = obj["timestamp"].as_str() {
-                            entry["timestamp"] = json!(ts);
-                        }
-                        out.push_back(entry);
-                        last_request_id = None;
-                        if out.len() > tail {
-                            out.pop_front();
+        fold.apply(line_event(&line));
+    }
+    fold.finish()
+}
+
+/// transcript の 1 行を、畳み込み（[`Fold`]）の 1 手へ直したもの（#3042）。
+///
+/// 行の解釈（JSON の解析・発話の分類・ツールの要約）はここまでで終わり、前の行の状態に依る判断
+/// （同じ requestId の統合・通知の集約・送信待ちの印の突き合わせ）は [`Fold::apply`] だけが行う。
+/// 末尾の窓の読み（[`crate::transcript_tail`]）は、この手の並びを見て「窓より前の状態が効かない切れ目」を探す
+#[derive(Debug, Clone)]
+pub(crate) enum LineEvent {
+    /// 状態を変えない行（JSON でない・サイドチェーン・tool_result だけの user 行・system / summary 等の
+    /// 補助行・中身の無い assistant 行・発話でないキューの印・知らない種類の queue-operation）
+    Ignore,
+    /// キューへ入った発話（`queue-operation` の enqueue。#737）。「送信待ち」の印を積む
+    Enqueue {
+        text: String,
+        images: usize,
+        timestamp: Option<String>,
+    },
+    /// キューから出た（dequeue / remove / popAll）。最も古い「送信待ち」の印を外す
+    Dequeue,
+    /// 本物の user 発話（#715 の分類で `Speech`）
+    Speech {
+        text: String,
+        images: usize,
+        timestamp: Option<String>,
+    },
+    /// システム通知（#715 の分類で `Notice`）
+    Notice {
+        summary: String,
+        timestamp: Option<String>,
+    },
+    /// 中身のある assistant 行（同じ requestId の続きは直前のエントリへ統合する）
+    Assistant {
+        request_id: Option<String>,
+        text: String,
+        thinking: String,
+        tools: Vec<Value>,
+        timestamp: Option<String>,
+    },
+}
+
+/// 1 行を畳み込みの 1 手へ直す（純関数。前の行の状態を見ない）
+pub(crate) fn line_event(line: &str) -> LineEvent {
+    let Ok(obj) = serde_json::from_str::<Value>(line) else {
+        return LineEvent::Ignore;
+    };
+    // サブエージェント（サイドチェーン）の会話は本会話に混ぜない
+    if obj["isSidechain"].as_bool() == Some(true) {
+        return LineEvent::Ignore;
+    }
+    let timestamp = || obj["timestamp"].as_str().map(str::to_string);
+    match obj["type"].as_str() {
+        // #737: 生成中に打たれた指示は claude のキューへ入り、その時点で
+        // `queue-operation` 行として記録される。**本物の user 行になるのは
+        // 配送された後**（長いターンでは数分後）で、ターン内へ差し込まれた場合は
+        // 一生 user 行にならない。ここを読まないと「busy 中に送った発話が
+        // 吹き出しとして出ない」（実測で確定した #737 追加要件 5 の根因）
+        Some("queue-operation") => match obj["operation"].as_str() {
+            // content を持つのは enqueue だけ（実 transcript 3416 本で
+            // enqueue 6555 件が全件 content つき）
+            Some("enqueue") => {
+                // 中身は user 行と同じ分類にかける。`<task-notification>` 等の
+                // システム注入がキューに入ることもあるため（実測 1760 件）、
+                // 通し方を user 行と揃えないと生 XML が吹き出しになる。
+                // 通知は本物の user 行として後から必ず来るのでここでは出さない
+                match classify_user_content(&obj["content"]) {
+                    UserContent::Speech { text, images } => LineEvent::Enqueue {
+                        text,
+                        images,
+                        timestamp: timestamp(),
+                    },
+                    _ => LineEvent::Ignore,
+                }
+            }
+            Some("dequeue") | Some("remove") | Some("popAll") => LineEvent::Dequeue,
+            _ => LineEvent::Ignore,
+        },
+        // #715: 本物の発話 / システム注入 / 表示なし を分類する
+        Some("user") => match classify_user_content(&obj["message"]["content"]) {
+            UserContent::Skip => LineEvent::Ignore,
+            UserContent::Speech { text, images } => LineEvent::Speech {
+                text,
+                images,
+                timestamp: timestamp(),
+            },
+            UserContent::Notice { summary } => LineEvent::Notice {
+                summary,
+                timestamp: timestamp(),
+            },
+        },
+        Some("assistant") => {
+            let request_id = obj["requestId"].as_str().map(|s| s.to_string());
+            let Some(blocks) = obj["message"]["content"].as_array() else {
+                return LineEvent::Ignore;
+            };
+            let mut text = String::new();
+            let mut thinking = String::new();
+            let mut tools: Vec<Value> = Vec::new();
+            for block in blocks {
+                match block["type"].as_str() {
+                    Some("text") => {
+                        if let Some(t) = block["text"].as_str() {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(t);
                         }
                     }
-                    // キューから出た = 送信された。どのメッセージかは content が
-                    // 無い（dequeue）ので特定できないため、FIFO で最も古い
-                    // 「送信待ち」の印を落とす
-                    Some("dequeue") | Some("remove") | Some("popAll") => {
-                        if let Some(entry) = out.iter_mut().find(|e| e["queued"] == json!(true)) {
-                            entry["queued"] = json!(false);
+                    Some("thinking") => {
+                        if let Some(t) = block["thinking"].as_str() {
+                            if !thinking.is_empty() {
+                                thinking.push('\n');
+                            }
+                            thinking.push_str(t);
                         }
+                    }
+                    Some("tool_use") => {
+                        let name = block["name"].as_str().unwrap_or("unknown");
+                        tools.push(json!({
+                            "name": name,
+                            "summary": tool_summary(&block["input"]),
+                        }));
                     }
                     _ => {}
                 }
             }
-            Some("user") => {
-                // #715: 本物の発話 / システム注入 / 表示なし を分類する
-                let mut entry = match classify_user_content(&obj["message"]["content"]) {
-                    UserContent::Skip => continue,
-                    UserContent::Speech { text, images } => {
-                        // #737: キュー経由で既に出してある発話が配送されてきた。
-                        // 同じ本文を 2 回並べない（1 対 1 で消費するので、同じ文面を
-                        // 2 回送った場合はきちんと 2 個出る）。**まだ手元に残っている
-                        // ものだけ**を対象にするので、tail から押し出された後に
-                        // 本物が来ても取り違えて消すことはない
-                        if let Some(queued) = out
-                            .iter_mut()
-                            .find(|e| e["from_queue"] == json!(true) && e["text"] == json!(&text))
-                        {
-                            queued["from_queue"] = json!(false);
-                            queued["queued"] = json!(false);
-                            if let Some(ts) = obj["timestamp"].as_str() {
-                                queued["timestamp"] = json!(ts);
-                            }
-                            last_request_id = None;
-                            continue;
-                        }
-                        let mut entry = json!({ "role": "user", "text": text });
-                        if images > 0 {
-                            entry["attachments"] = json!(vec![json!({ "kind": "image" }); images]);
-                        }
-                        entry
-                    }
-                    UserContent::Notice { summary } => {
-                        // 連続するシステム通知は 1 エントリへまとめる（Monitor の通知が
-                        // 何十件も続くと、tail の枠を食い潰して会話が見えなくなる）
-                        if let Some(prev) = out.back_mut() {
-                            if prev["kind"] == "notice" {
-                                let count = prev["count"].as_u64().unwrap_or(1) + 1;
-                                prev["count"] = json!(count);
-                                if !summary.is_empty() {
-                                    prev["text"] = json!(summary);
-                                }
-                                last_request_id = None;
-                                continue;
-                            }
-                        }
-                        json!({ "role": "system", "kind": "notice", "text": summary, "count": 1 })
-                    }
-                };
-                if let Some(ts) = obj["timestamp"].as_str() {
+            if text.is_empty() && thinking.is_empty() && tools.is_empty() {
+                return LineEvent::Ignore;
+            }
+            LineEvent::Assistant {
+                request_id,
+                text,
+                thinking,
+                tools,
+                timestamp: timestamp(),
+            }
+        }
+        _ => LineEvent::Ignore,
+    }
+}
+
+/// 正規化の畳み込みの状態（末尾 `tail` 件と、直前の assistant エントリの requestId）。
+///
+/// 前の行の状態を持ち越すのは 4 つだけ: ①同じ requestId の連続 assistant 行の統合（`last_request_id` と
+/// 末尾のエントリ）②連続する通知の集約（末尾のエントリ）③送信待ちの印の FIFO（`out` の `queued`）
+/// ④キューの発話と本物の user 行の突き合わせ（`out` の `from_queue`）。末尾の窓の読み（#3042）は
+/// この 4 つが窓の境界をまたがないことを確かめてから窓の結果を使う
+pub(crate) struct Fold {
+    tail: usize,
+    out: VecDeque<Value>,
+    // 直前の assistant エントリの requestId（複数行にまたがる応答の統合用）
+    last_request_id: Option<String>,
+    /// 新しいエントリを積んだ回数（押し出した分も数える。#3042 の窓の判定が使う）
+    pushes: usize,
+}
+
+impl Fold {
+    pub(crate) fn new(tail: usize) -> Self {
+        let tail = tail.max(1);
+        Self {
+            tail,
+            out: VecDeque::with_capacity(tail + 1),
+            last_request_id: None,
+            pushes: 0,
+        }
+    }
+
+    /// 新しいエントリを積んだ回数
+    pub(crate) fn pushes(&self) -> usize {
+        self.pushes
+    }
+
+    /// 末尾へ積み、`tail` 件を超えた分を先頭から押し出す
+    fn push(&mut self, entry: Value) {
+        self.out.push_back(entry);
+        self.pushes += 1;
+        if self.out.len() > self.tail {
+            self.out.pop_front();
+        }
+    }
+
+    /// 1 手ぶん進める
+    pub(crate) fn apply(&mut self, event: LineEvent) {
+        match event {
+            LineEvent::Ignore => {}
+            LineEvent::Enqueue {
+                text,
+                images,
+                timestamp,
+            } => {
+                // `queued` = 表示用の「送信待ち」印（キューから出たら消える）。
+                // `from_queue` = 本物の user 行と突き合わせるための印
+                // （配送のされ方が 2 通りあるので、表示状態とは別に持つ）
+                let mut entry = json!({
+                    "role": "user", "text": text,
+                    "queued": true, "from_queue": true,
+                });
+                if images > 0 {
+                    entry["attachments"] = json!(vec![json!({ "kind": "image" }); images]);
+                }
+                if let Some(ts) = timestamp {
                     entry["timestamp"] = json!(ts);
                 }
-                out.push_back(entry);
-                last_request_id = None;
-                if out.len() > tail {
-                    out.pop_front();
+                self.last_request_id = None;
+                self.push(entry);
+            }
+            // キューから出た = 送信された。どのメッセージかは content が
+            // 無い（dequeue）ので特定できないため、FIFO で最も古い
+            // 「送信待ち」の印を落とす
+            LineEvent::Dequeue => {
+                if let Some(entry) = self.out.iter_mut().find(|e| e["queued"] == json!(true)) {
+                    entry["queued"] = json!(false);
                 }
             }
-            Some("assistant") => {
-                let request_id = obj["requestId"].as_str().map(|s| s.to_string());
-                let Some(blocks) = obj["message"]["content"].as_array() else {
-                    continue;
-                };
-                let mut text = String::new();
-                let mut thinking = String::new();
-                let mut tools: Vec<Value> = Vec::new();
-                for block in blocks {
-                    match block["type"].as_str() {
-                        Some("text") => {
-                            if let Some(t) = block["text"].as_str() {
-                                if !text.is_empty() {
-                                    text.push('\n');
-                                }
-                                text.push_str(t);
-                            }
+            LineEvent::Speech {
+                text,
+                images,
+                timestamp,
+            } => {
+                // #737: キュー経由で既に出してある発話が配送されてきた。
+                // 同じ本文を 2 回並べない（1 対 1 で消費するので、同じ文面を
+                // 2 回送った場合はきちんと 2 個出る）。**まだ手元に残っている
+                // ものだけ**を対象にするので、tail から押し出された後に
+                // 本物が来ても取り違えて消すことはない
+                if let Some(queued) = self
+                    .out
+                    .iter_mut()
+                    .find(|e| e["from_queue"] == json!(true) && e["text"] == json!(&text))
+                {
+                    queued["from_queue"] = json!(false);
+                    queued["queued"] = json!(false);
+                    if let Some(ts) = timestamp {
+                        queued["timestamp"] = json!(ts);
+                    }
+                    self.last_request_id = None;
+                    return;
+                }
+                let mut entry = json!({ "role": "user", "text": text });
+                if images > 0 {
+                    entry["attachments"] = json!(vec![json!({ "kind": "image" }); images]);
+                }
+                if let Some(ts) = timestamp {
+                    entry["timestamp"] = json!(ts);
+                }
+                self.last_request_id = None;
+                self.push(entry);
+            }
+            LineEvent::Notice { summary, timestamp } => {
+                // 連続するシステム通知は 1 エントリへまとめる（Monitor の通知が
+                // 何十件も続くと、tail の枠を食い潰して会話が見えなくなる）
+                if let Some(prev) = self.out.back_mut() {
+                    if prev["kind"] == "notice" {
+                        let count = prev["count"].as_u64().unwrap_or(1) + 1;
+                        prev["count"] = json!(count);
+                        if !summary.is_empty() {
+                            prev["text"] = json!(summary);
                         }
-                        Some("thinking") => {
-                            if let Some(t) = block["thinking"].as_str() {
-                                if !thinking.is_empty() {
-                                    thinking.push('\n');
-                                }
-                                thinking.push_str(t);
-                            }
-                        }
-                        Some("tool_use") => {
-                            let name = block["name"].as_str().unwrap_or("unknown");
-                            tools.push(json!({
-                                "name": name,
-                                "summary": tool_summary(&block["input"]),
-                            }));
-                        }
-                        _ => {}
+                        self.last_request_id = None;
+                        return;
                     }
                 }
-                if text.is_empty() && thinking.is_empty() && tools.is_empty() {
-                    continue;
+                let mut entry =
+                    json!({ "role": "system", "kind": "notice", "text": summary, "count": 1 });
+                if let Some(ts) = timestamp {
+                    entry["timestamp"] = json!(ts);
                 }
+                self.last_request_id = None;
+                self.push(entry);
+            }
+            LineEvent::Assistant {
+                request_id,
+                text,
+                thinking,
+                tools,
+                timestamp,
+            } => {
                 // 同一 requestId の連続 assistant 行は 1 エントリへ統合
                 let merged = request_id.is_some()
-                    && request_id == last_request_id
-                    && matches!(out.back(), Some(prev) if prev["role"] == "assistant");
+                    && request_id == self.last_request_id
+                    && matches!(self.out.back(), Some(prev) if prev["role"] == "assistant");
                 if merged {
-                    let prev = out.back_mut().expect("直前エントリの存在は検査済み");
+                    let prev = self.out.back_mut().expect("直前エントリの存在は検査済み");
                     merge_assistant(prev, &text, &thinking, tools);
-                } else {
-                    let mut entry = json!({ "role": "assistant" });
-                    if !text.is_empty() {
-                        entry["text"] = json!(text);
-                    }
-                    if !thinking.is_empty() {
-                        entry["thinking"] = json!(thinking);
-                    }
-                    if !tools.is_empty() {
-                        entry["tools"] = json!(tools);
-                    }
-                    if let Some(ts) = obj["timestamp"].as_str() {
-                        entry["timestamp"] = json!(ts);
-                    }
-                    out.push_back(entry);
-                    last_request_id = request_id;
-                    if out.len() > tail {
-                        out.pop_front();
-                    }
+                    return;
                 }
-            }
-            _ => {}
-        }
-    }
-    // 承認待ち（approval）は transcript からは判定しない（#425 再設計）。
-    // transcript は「ツール実行中（auto mode で承認不要）」と「承認待ちで停止」を
-    // 区別できない — どちらも「末尾 tool_use + tool_result 未着」で同一に見えるため、
-    // 実行に時間がかかるツールの間じゅう誤った承認カードが出ていた。
-    // 承認待ちの正は画面の permission ダイアログ実在（remote::attach_permission_dialogs）
-
-    // テキスト内の選択肢パターンを検出（「1. xxx 2. yyy」形式）
-    if let Some(last) = out.back_mut() {
-        if last["role"] == "assistant" {
-            if let Some(text) = last["text"].as_str() {
-                let choices = extract_choices(text);
-                if !choices.is_empty() {
-                    last["choices"] = json!(choices);
+                let mut entry = json!({ "role": "assistant" });
+                if !text.is_empty() {
+                    entry["text"] = json!(text);
                 }
+                if !thinking.is_empty() {
+                    entry["thinking"] = json!(thinking);
+                }
+                if !tools.is_empty() {
+                    entry["tools"] = json!(tools);
+                }
+                if let Some(ts) = timestamp {
+                    entry["timestamp"] = json!(ts);
+                }
+                self.last_request_id = request_id;
+                self.push(entry);
             }
         }
     }
 
-    out.into_iter().collect()
+    /// 畳み終えた末尾 `tail` 件（最後の assistant の選択肢を足す）
+    pub(crate) fn finish(mut self) -> Vec<Value> {
+        // 承認待ち（approval）は transcript からは判定しない（#425 再設計）。
+        // transcript は「ツール実行中（auto mode で承認不要）」と「承認待ちで停止」を
+        // 区別できない — どちらも「末尾 tool_use + tool_result 未着」で同一に見えるため、
+        // 実行に時間がかかるツールの間じゅう誤った承認カードが出ていた。
+        // 承認待ちの正は画面の permission ダイアログ実在（remote::attach_permission_dialogs）
+
+        // テキスト内の選択肢パターンを検出（「1. xxx 2. yyy」形式）
+        if let Some(last) = self.out.back_mut() {
+            if last["role"] == "assistant" {
+                if let Some(text) = last["text"].as_str() {
+                    let choices = extract_choices(text);
+                    if !choices.is_empty() {
+                        last["choices"] = json!(choices);
+                    }
+                }
+            }
+        }
+        self.out.into_iter().collect()
+    }
 }
 
 /// テキストから選択肢パターンを抽出する。
@@ -955,10 +1081,14 @@ pub fn last_assistant_texts(session_id: &str, count: usize) -> Result<Vec<String
     }
     let path = find_transcript(session_id)
         .ok_or_else(|| format!("session {session_id} の transcript が見つからない"))?;
-    let file = std::fs::File::open(&path).map_err(|e| format!("transcript を開けない: {e}"))?;
-    let reader = std::io::BufReader::new(file);
+    last_assistant_texts_at(&path, count)
+}
+
+/// [`last_assistant_texts`] のパス指定版。行の読みは 1 実装（UTF-8 でない行も打ち切らない。#3050）
+pub fn last_assistant_texts_at(path: &Path, count: usize) -> Result<Vec<String>, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("transcript を開けない: {e}"))?;
     Ok(extract_assistant_texts(
-        reader.lines().map_while(Result::ok),
+        crate::transcript_lines::lines(std::io::BufReader::new(file)),
         count.max(1),
     ))
 }
@@ -1887,5 +2017,220 @@ mod tests {
             first_assistant_model_at(&path).as_deref(),
             Some("claude-opus-5")
         );
+    }
+
+    /// #2768: Windows の claude が書く会話の写し（`C:\…` 入り・CRLF・Windows 形のスラグのフォルダ）を、
+    /// 所在の解決から正規化まで通す。`tako_remote_messages` はこの 2 つ（`find_transcript` →
+    /// `normalize_lines`）を呼ぶだけで daemon を通らない。パスは架空のプレースホルダ（#927）
+    #[test]
+    fn issue2768_windowsの会話の写しを読める() {
+        let cwd = r"C:\Users\winuser\dev\my proj";
+        let file = r"C:\Users\winuser\dev\my proj\src\main.rs";
+        let command = r"Get-ChildItem -LiteralPath 'C:\Users\winuser\dev\my proj\src'";
+        let sid = "27680000-aaaa-4bbb-8ccc-dddddddddddd";
+        let rows = [
+            json!({"type": "user", "cwd": cwd, "sessionId": sid,
+                "message": {"role": "user", "content": format!("{file} を読んで")}}),
+            json!({"type": "assistant", "cwd": cwd, "requestId": "r1",
+                "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Read",
+                    "input": {"file_path": file}}]}}),
+            // tool_result だけの user 行は会話に出ない（r1 と r2 は別の応答のまま）
+            json!({"type": "user", "cwd": cwd,
+                "message": {"role": "user", "content": [{"type": "tool_result",
+                    "tool_use_id": "t1", "content": "fn main() {}"}]}}),
+            json!({"type": "assistant", "cwd": cwd, "requestId": "r2",
+            "message": {"content": [
+                {"type": "tool_use", "id": "t2", "name": "PowerShell",
+                    "input": {"command": command}},
+                {"type": "text", "text": format!("{file} を読みました")},
+            ]}}),
+        ];
+        let body: String = rows.iter().map(|row| format!("{row}\r\n")).collect();
+
+        let config = tako_core::test_residue::ScratchDir::new("i2768-transcript");
+        let slug = crate::worker_mcp::project_slug(cwd);
+        assert_eq!(
+            slug, "C--Users-winuser-dev-my-proj",
+            "claude が Windows の cwd から作るフォルダ名の形"
+        );
+        let dir = config.path().join("projects").join(&slug);
+        std::fs::create_dir_all(&dir).expect("create_dir_all");
+        std::fs::write(dir.join(format!("{sid}.jsonl")), body).expect("write");
+
+        let found = locate_transcript_in(&[config.path().to_path_buf()], Some(config.path()), sid)
+            .expect("Windows 形のスラグのフォルダから所在を解決できる");
+        assert!(
+            found
+                .path
+                .ends_with(Path::new(&slug).join(format!("{sid}.jsonl"))),
+            "{found:?}"
+        );
+        assert!(found.is_default);
+
+        let msgs = read_messages_at(&found.path, 30).expect("読める");
+        assert_eq!(msgs.len(), 3, "{msgs:?}");
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[0]["text"], format!("{file} を読んで"));
+        // `\` は 1 文字のまま（二重化も `/` への置き換えもしない）
+        assert_eq!(msgs[1]["tools"][0]["name"], "Read");
+        assert_eq!(msgs[1]["tools"][0]["summary"], file);
+        assert_eq!(msgs[2]["tools"][0]["summary"], command);
+        assert_eq!(msgs[2]["text"], format!("{file} を読みました"));
+    }
+
+    // ─────────────── UTF-8 でない行（#3050） ───────────────
+
+    /// 壊れた行: JSON としては読める（文字列の中の多バイト文字が途中で切れた）
+    const BROKEN_IN_STRING: &[u8] = b"{\"type\":\"user\",\"message\":{\"content\":\"\xe3\x81\"}}\n";
+    /// 壊れた行: JSON としても読めない（書きかけで落ちた行に、次の起動の行がつながった）
+    const BROKEN_JOINED: &[u8] =
+        b"{\"type\":\"assistant\",\"message\":{\"model\":\"x\",\"usage\":{\"input_tokens\":7\xe3\x81{\"type\":\"user\"}\n";
+
+    fn usage_line(tokens: u64, model: &str) -> String {
+        json!({"type": "assistant", "requestId": format!("u{tokens}"),
+            "message": {"model": model, "usage": {"input_tokens": tokens,
+                "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0},
+                "content": [{"type": "text", "text": format!("架空の本文 {tokens}")}]}})
+        .to_string()
+    }
+
+    /// 架空の会話（壊れた行より前と後ろにそれぞれ見出し・usage・モデル・本文がある形）を書く。
+    /// 末尾は usage を含まない 1 MiB 超の行で埋める（ctx の分子の末尾読みに入らない = 全走査へ落ちる）
+    fn write_conversation_3050(path: &Path) {
+        fn push(bytes: &mut Vec<u8>, line: &str) {
+            bytes.extend_from_slice(line.as_bytes());
+            bytes.push(b'\n');
+        }
+        let mut bytes = Vec::new();
+        // 壊れた行より前: 見出しにならない発話（画像メタだけ）と、モデル・usage の行
+        let image_meta = json!({"type": "user",
+            "message": {"content": "[Image: original 10x10, displayed at 5x5.]"}});
+        push(&mut bytes, &image_meta.to_string());
+        push(&mut bytes, &usage_line(100, "claude-sonnet-5"));
+        bytes.extend_from_slice(BROKEN_JOINED);
+        bytes.extend_from_slice(BROKEN_IN_STRING);
+        // 壊れた行より後ろ: 最初の本物の発話・usage の行
+        let speech = json!({"type": "user", "message": {"content": "壊れた行の後の架空の依頼"}});
+        push(&mut bytes, &speech.to_string());
+        push(&mut bytes, &usage_line(200, "claude-opus-5"));
+        let filler = "架空の長い出力".repeat(60);
+        for i in 0..1200 {
+            let tool_result = json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "content": format!("{i} {filler}")}]}});
+            push(&mut bytes, &tool_result.to_string());
+        }
+        assert!(bytes.len() as u64 > USAGE_TAIL_BYTES + (64 << 10));
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// 全走査の読み 5 つの答え（見出し・ctx の分子・実際のモデル・report の本文・末尾の会話）
+    type Observed3050 = (
+        Option<String>,
+        Option<u64>,
+        Option<String>,
+        Vec<String>,
+        Vec<Value>,
+    );
+
+    fn observe_3050(path: &Path) -> Observed3050 {
+        (
+            first_user_text_at(path, 80),
+            last_context_usage_at(path).map(|c| c.total_input_tokens),
+            first_assistant_model_at(path),
+            last_assistant_texts_at(path, 5).unwrap(),
+            read_messages_at(path, 3).unwrap(),
+        )
+    }
+
+    #[test]
+    fn utf8でない行の後ろも全走査の読みが読む_3050() {
+        let scratch = tako_core::test_residue::ScratchDir::new("transcript-3050");
+        let path = scratch.path().join("s.jsonl");
+        write_conversation_3050(&path);
+        let (heading, tokens, model, texts, tail) = observe_3050(&path);
+        // 見出し: 壊れた行より前に本物の発話が無い → JSON として読める壊れた行（U+FFFD）が最初の発話
+        assert_eq!(heading.as_deref(), Some("\u{FFFD}"));
+        // ctx の分子: 末尾 1 MiB に usage が無いので全走査。壊れた行より後ろの usage（200）を採る
+        assert_eq!(tokens, Some(200));
+        // 実際のモデル: 壊れた行より前の最初の応答（JSON として読めない行は飛ばす）
+        assert_eq!(model.as_deref(), Some("claude-sonnet-5"));
+        // report の本文: 壊れた行より後ろの応答まで
+        assert_eq!(texts, vec!["架空の本文 100", "架空の本文 200"]);
+        // 末尾の会話: 壊れた行より後ろまで出る（末尾は tool_result だけの行 = 会話に出ない）
+        let texts: Vec<&str> = tail.iter().filter_map(|m| m["text"].as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["\u{FFFD}", "壊れた行の後の架空の依頼", "架空の本文 200"]
+        );
+    }
+
+    #[test]
+    fn 実際のモデルと見出しは壊れた行より前に無ければ後ろから読む_3050() {
+        let scratch = tako_core::test_residue::ScratchDir::new("transcript-3050");
+        let path = scratch.path().join("m.jsonl");
+        let mut bytes = b"\xff\xfe\n".to_vec();
+        bytes.extend_from_slice(BROKEN_JOINED);
+        bytes.extend_from_slice(
+            format!(
+                "{}\n{}\n",
+                json!({"type": "user", "message": {"content": "架空の最初の発話"}}),
+                usage_line(300, "claude-opus-5")
+            )
+            .as_bytes(),
+        );
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            first_user_text_at(&path, 80).as_deref(),
+            Some("架空の最初の発話")
+        );
+        assert_eq!(
+            first_assistant_model_at(&path).as_deref(),
+            Some("claude-opus-5")
+        );
+        // 端: 壊れた行だけ（改行なし）/ 空
+        std::fs::write(&path, b"\xe3\x81").unwrap();
+        assert_eq!(first_user_text_at(&path, 80), None);
+        assert_eq!(last_context_usage_at(&path), None);
+        assert!(last_assistant_texts_at(&path, 3).unwrap().is_empty());
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(first_assistant_model_at(&path), None);
+    }
+
+    /// A/B（`TAKO_3050_LEGACY=1`）: 5 つの読みが修正前と同じく壊れた行で打ち切る
+    #[test]
+    fn legacy_3050は全走査の読みも壊れた行で打ち切る() {
+        if tako_core::run_alone!(legacy_3050は全走査の読みも壊れた行で打ち切る) {
+            return;
+        }
+        let scratch = tako_core::test_residue::ScratchDir::new("transcript-3050");
+        let path = scratch.path().join("s.jsonl");
+        write_conversation_3050(&path);
+        let fixed = observe_3050(&path);
+        std::env::set_var(crate::transcript_lines::LEGACY_ENV, "1");
+        let legacy = observe_3050(&path);
+        std::env::remove_var(crate::transcript_lines::LEGACY_ENV);
+        let (heading, tokens, model, texts, tail) = legacy.clone();
+        assert_eq!(heading, None, "見出しの発話は壊れた行より後ろにしか無い");
+        assert_eq!(
+            tokens,
+            Some(100),
+            "全走査が壊れた行で止まり、前の usage を返す"
+        );
+        assert_eq!(model.as_deref(), Some("claude-sonnet-5"));
+        assert_eq!(texts, vec!["架空の本文 100"]);
+        // 末尾の会話も壊れた行の手前（最後は壊れた行より前の応答）で終わる
+        assert_eq!(
+            tail.last().map(|m| &m["text"]),
+            Some(&json!("架空の本文 100"))
+        );
+        assert!(!serde_json::to_string(&tail)
+            .unwrap()
+            .contains("壊れた行の後"));
+        // 修正後（env を外した同じプロセス）とは 4 つが違う（モデルは壊れた行より前で決まるので同じ）
+        assert_ne!(fixed.0, legacy.0);
+        assert_ne!(fixed.1, legacy.1);
+        assert_eq!(fixed.2, legacy.2);
+        assert_ne!(fixed.3, legacy.3);
+        assert_ne!(fixed.4, legacy.4);
     }
 }

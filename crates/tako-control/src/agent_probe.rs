@@ -48,11 +48,44 @@ pub fn blocked() -> bool {
     tako_core::paths::is_test_process() && !tako_core::paths::issue944_legacy()
 }
 
-/// エージェント CLI を問い合わせ目的で起こす。
+/// #2951 の A/B の env（`1` = 修正前と同じく、モデル一覧（`codex debug models` / `agy models`）と
+/// stale binary の版（`claude --version`）を上限なしの [`run`] で待つ）
+pub const ISSUE2951_LEGACY_ENV: &str = "TAKO_2951_LEGACY";
+
+/// #2951 の A/B が立っているか（**門はここ 1 か所**）。呼ばれるたびに読む（テストが `run_alone!` の子で
+/// 切り替えられるよう、値を覚えない）。呼び手は `if crate::agent_probe::issue2951_legacy() {` の形で置く
+/// （番犬が A/B の旧経路の腕として読む形）
+pub fn issue2951_legacy() -> bool {
+    matches!(
+        std::env::var(ISSUE2951_LEGACY_ENV).ok().as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// #2967 の A/B の env（`1` = 修正前と同じく、MCP の登録（`claude mcp remove` / `add`・`codex mcp list` / `add`・
+/// `agy mcp add`）を上限なしの `Command::output()` で待つ）
+pub const ISSUE2967_LEGACY_ENV: &str = "TAKO_2967_LEGACY";
+
+/// #2967 の A/B が立っているか（**門はここ 1 か所**）。呼ばれるたびに読む（テストが `run_alone!` の子で
+/// 切り替えられるよう、値を覚えない）。呼び手は `if crate::agent_probe::issue2967_legacy() {` の形で置く
+/// （番犬 `issue2967_unbounded_cli_wait_watchdog` が A/B の旧経路の腕として読む形）
+pub fn issue2967_legacy() -> bool {
+    matches!(
+        std::env::var(ISSUE2967_LEGACY_ENV).ok().as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// エージェント CLI を問い合わせ目的で起こす（**上限なし**）。
 ///
 /// 禁じられているときは**プロセスを 1 つも作らずに** `None` を返す
 /// （CLI が入っていない CI と同じ「取得できない」経路へ倒れるので、
-/// 結果もローカル / CI で揃う）。#586 のコンソール窓抑止もここで一度だけ当てる
+/// 結果もローカル / CI で揃う）。#586 のコンソール窓抑止もここで一度だけ当てる。
+///
+/// **製品の既定の経路では使わない**（#2942 / #2951）: 返らない CLI が 1 つあると呼び手ごと固まる。
+/// 呼んでよいのは A/B の旧経路の腕（`TAKO_2942_LEGACY` / `TAKO_2255_LEGACY` の認証・`TAKO_2951_LEGACY` の
+/// モデル一覧と版）だけで、番犬 `issue2951_agent_probe_unbounded_watchdog` が腕の外の呼び手を名指す。
+/// 問い合わせは [`output_with_timeout`] / [`output_within`] を通す
 pub fn run(cmd: &mut std::process::Command) -> Option<std::process::Output> {
     if blocked() {
         return None;
@@ -81,7 +114,13 @@ pub fn output_with_timeout(program: &str, args: &[&str]) -> tako_core::probe::Ou
 /// [`output_with_timeout`] の上限を呼び手が決める版（#2255）。
 ///
 /// 環境診断の認証確認（`setup_bootstrap::auth_state_within`）は setup の probe より短い上限
-/// （`probe::auth_probe_timeout`）で打ち切る。門番・知らせの出し方は [`output_with_timeout`] と同じ
+/// （`probe::auth_probe_timeout`）で打ち切る。門番・知らせの出し方は [`output_with_timeout`] と同じ。
+///
+/// **打ち切ったら孫まで止める**（#2942）: 子に自分のプロセスグループを率いさせ、待ちの 1 実装が
+/// グループごと畳む（`probe::output_with_timeout_grouped`。unix。Windows は入れ物 = Job Object が
+/// 止める = #2462）。直接の子だけを kill すると、`claude` の包み（シェル → `node`）や
+/// `claude mcp list` が起こす MCP サーバが孤児として残る。A/B（`TAKO_2942_LEGACY=1`）は修正前と同じく
+/// 親のグループで起こす（unix は直接の子だけを kill = 孫が残る）
 pub fn output_within(
     program: &str,
     args: &[&str],
@@ -93,7 +132,42 @@ pub fn output_within(
             reason: "検証プロセスからの問い合わせは禁じられています（#1261）".to_string(),
         };
     }
-    let outcome = tako_core::probe::output_with_timeout(program, args, budget);
+    let outcome = if tako_core::probe::issue2942_legacy() {
+        tako_core::probe::output_with_timeout(program, args, budget)
+    } else {
+        tako_core::probe::output_with_timeout_grouped(program, args, budget)
+    };
+    if let Some(notice) = outcome.timeout_notice() {
+        eprintln!("  {notice}");
+    }
+    outcome
+}
+
+/// **組み立て済みの** `Command` でエージェント CLI を起こし、上限つきで待つ（#2967）。
+///
+/// 問い合わせ（[`output_with_timeout`]）と違い、作業ディレクトリを持つ（`claude mcp add --scope project` は
+/// そのプロジェクトの `.mcp.json` へ書く）・名札を呼び手が決める（`claude mcp add … -- <tako の実体> mcp serve` の
+/// 引数をそのまま名札にすると、開発ビルドの実ホームパスが知らせ・応答へ載る = #927）書き込みの口のためにある。
+/// 上限は [`output_with_timeout`] と同じ `probe::probe_timeout()`（既定 15 秒。`mcp add` / `mcp remove` /
+/// `mcp list` は設定の読み書きで、登録済みの MCP サーバへ 1 台ずつ繋いで回る `claude mcp list`（実測 5.26 秒 =
+/// #1503）より重くならない）。
+///
+/// 門番（テストプロセスからは起こさない = #1261）・孫まで止める打ち切り（子にグループを率いさせる =
+/// `probe::group_output_with_timeout`。#2942）・打ち切りの知らせ（stderr。#1503）は [`output_within`] と同じ。
+/// コンソールウィンドウの抑止（#586）はここで当てる
+pub fn command_with_timeout(
+    cmd: &mut std::process::Command,
+    label: &str,
+) -> tako_core::probe::Outcome {
+    if blocked() {
+        return tako_core::probe::Outcome::Failed {
+            label: label.to_string(),
+            reason: "検証プロセスからの問い合わせは禁じられています（#1261）".to_string(),
+        };
+    }
+    tako_core::platform::process::no_console_window(cmd);
+    let outcome =
+        tako_core::probe::group_output_with_timeout(cmd, label, tako_core::probe::probe_timeout());
     if let Some(notice) = outcome.timeout_notice() {
         eprintln!("  {notice}");
     }

@@ -23,6 +23,11 @@
 // （`persist_diag`）。子プロセス側の対策は `platform::process::no_console_window`
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// 出力マクロ（`eprintln!` 等）を std の版から差し替える。**他の `mod` より先に置く**
+// （マクロは宣言より後ろにしか効かない。理由は `tako_core::stdio` の先頭 = #1758 / #1805 / #2936）
+#[macro_use]
+mod stdio;
+
 mod about_window;
 mod autorename;
 mod chat_view;
@@ -66,6 +71,7 @@ mod resource_panes;
 mod resources_panel;
 mod right_panel;
 mod run_menu_ui;
+mod scroll_ipc;
 mod search_panel;
 /// visual-test `tasks-input` の送信の間の判定（#2721。純関数なのでテストでも回す）。置き場は
 /// `self_test/` だが、テスト用の足場の `mod x;` はクレートの根で宣言する（セルフテストのインラインの
@@ -280,16 +286,6 @@ fn resume_input(command: &str) -> Vec<u8> {
 /// タブバーの高さ（px）
 const TAB_BAR_HEIGHT: f32 = 44.0;
 
-/// in-window メニューバー行の高さ（px。Issue #657）。
-///
-/// macOS はメニューが OS のグローバルメニューバーへ載るのでこの行を持たない（= 0）。
-/// Windows は `gpui_windows` がウィンドウメニューを一切作らないため、tako が
-/// 自前の 1 行として描く（`menu_bar.rs`）
-#[cfg(target_os = "macos")]
-const MENU_BAR_HEIGHT: f32 = 0.0;
-#[cfg(not(target_os = "macos"))]
-const MENU_BAR_HEIGHT: f32 = 30.0;
-
 /// 上部クローム（メニューバー行 + タブバー行）の合計高さ（px。Issue #657）。
 ///
 /// **ペイン矩形・IME アンカー・境界ドラッグの当たり判定はすべてこれを起点にする**。
@@ -297,7 +293,7 @@ const MENU_BAR_HEIGHT: f32 = 30.0;
 /// 「クリック位置と選択位置が合わない」「候補ウィンドウが 30px 上に出る」といった
 /// 形で壊れる。上段に行を足すときはこの関数だけを直せば全経路が追従する
 const fn top_chrome_height() -> f32 {
-    MENU_BAR_HEIGHT + TAB_BAR_HEIGHT
+    platform::window_chrome::MENU_BAR_HEIGHT + TAB_BAR_HEIGHT
 }
 /// 人工ちらつきの注入（#932。検出力の実証用。既定は無効）
 fn inject_flicker() -> bool {
@@ -517,6 +513,8 @@ struct ScrollCtl {
     pending_wheel: i32,
     /// send-keys 実行中フラグ（実行中は `pending_wheel` に溜めて直列化する）
     wheel_sending: bool,
+    /// CLI / MCP のスクロールの受付順の列（#3027。問い合わせは background・着地で受付順に当てる）
+    ipc: scroll_ipc::IpcScrollQueue,
 }
 
 impl Default for ScrollCtl {
@@ -534,6 +532,7 @@ impl Default for ScrollCtl {
             wants_sgr: true,
             pending_wheel: 0,
             wheel_sending: false,
+            ipc: scroll_ipc::IpcScrollQueue::default(),
         }
     }
 }
@@ -1365,6 +1364,39 @@ fn sync_session_catalog(
     if let Err(e) = tako_control::sessions::sync_detected(detected, panes) {
         eprintln!("warning: セッションカタログの同期に失敗: {e}");
     }
+}
+
+/// 走査で分かった会話をカタログと worker レジストリへ書く。**background から呼ぶ**。
+/// persist ON の走査と persist OFF の mod の報告だけの腕（#2753）が同じ 1 実装を通る
+fn record_detected_sessions(
+    detected: &[tako_control::sessions::DetectedSession],
+    pane_meta: &[tako_control::sessions::PaneMetaSnapshot],
+) {
+    if detected.is_empty() {
+        // #2020: claude を 1 本も検出しなかった = 会話がすべて終わった。
+        // 溜めていた「最後に見えた時刻」をここで書く（無ければ I/O しない）
+        sync_session_catalog(&[], &[]);
+        return;
+    }
+    sync_session_catalog(detected, pane_meta);
+    // #390: worker レジストリへも session_id を反映
+    // （prompt 到達の証跡。未変更ならファイル書き込みしない）
+    // #728: 器が無ければペイン ID キーで引く
+    for d in detected {
+        use tako_control::orchestrator::registry;
+        let result = match (&d.tmux_session, d.pane) {
+            (Some(ts), _) => registry::record_session_detected(ts, &d.session_id),
+            (None, Some(pane)) => registry::record_session_detected_by_pane(pane, &d.session_id),
+            (None, None) => Ok(()),
+        };
+        if let Err(e) = result {
+            eprintln!("warning: worker レジストリの session 反映に失敗: {e}");
+        }
+    }
+    // #1638: 会話の分かった worker の実際のモデルを transcript で確かめる
+    // （spawn 直後はこの走査が即時に回る）。食い違いは persist.log へ 1 行。
+    // 未確定の worker が居なければ transcript には触らない
+    tako_control::orchestrator::registry::observe_pending_models();
 }
 
 /// persist 診断ログ（Issue #30）: `<data_dir>/persist.log` へ追記 + stderr へも出す
@@ -2376,6 +2408,11 @@ pub(crate) struct LspGotoMenu {
     landing: tako_control::LspGotoLanding,
 }
 
+/// 「セットアップを実行 / 続ける」を押した直後の二度押しを打ち直さない長さ（#2879）。押してから setup が
+/// 起きて走っている印を立てるまで（ログインシェルの起動 + 移行の段）のあいだに、2 本目の `tako setup` を
+/// 1 本目の入力（導入の `[Y/n]`）へ打ち込まないため
+const WELCOME_REPRESS_GUARD: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// dispatch の内側（`tako welcome next|auto`・確かめの着地）で頼まれた初回起動の導線の続き（#1510）。
 /// ペインを開く・background を起こすには Context が要るので、`after_dispatch` が消化する
 #[derive(Default)]
@@ -2481,6 +2518,10 @@ struct TakoApp {
         HashMap<PaneId, (tako_core::prompt_delivery::Status, std::time::Instant)>,
     /// 新規ペインの素のシェルへ起動コマンドを送り届けるステートマシン（Issue #640）
     command_flows: Vec<ShellCommandFlow>,
+    /// 素のシェルとして新しく起こしたペインと、その時刻（#2826）。作りたてのシェルへの
+    /// `tako send` / `tako_send_input` を送達フローへ寄せる判断の材料（`fresh_shell_age`）。
+    /// 明示コマンドのペイン・器への繋ぎ直し・復元では入れない（同じペインを起こし直したら消す）
+    fresh_shell_spawns: HashMap<PaneId, std::time::Instant>,
     /// 起動コマンドを送り終えた時点のシェル統合の印（Issue #1940）。この後に
     /// コマンド終了の印（OSC 133;D）が来たら、起動したエージェントがすぐ終わった
     /// = 起動失敗。TUI の起動を待つ送達フローがこれを見て、待たずに理由つきで決着する
@@ -2532,6 +2573,8 @@ struct TakoApp {
     scroll_accum: HashMap<PaneId, f32>,
     /// バックエンド / ネスト tmux スクロールの UI 状態（ミラー + フェード表示）
     scroll_ctls: HashMap<PaneId, ScrollCtl>,
+    /// CLI / MCP のスクロールの次の受付の札（#3027。UI スレッドの準備で受付順に配る）
+    next_scroll_ticket: u64,
     /// フェード再描画・ミラー増分追従ティッカーの稼働中フラグ
     scroll_ticker: bool,
     /// 右サイドバー情報パネル（tmux 一覧 FR-2.13 / 集約センター FR-2.10）の表示状態。
@@ -2618,6 +2661,9 @@ struct TakoApp {
     /// 参照検索・呼び出し階層・型階層の結果（#1685。問い合わせたペインごとに 1 つ・閉じたら消す）。
     /// 右パネルの references ビューと CLI / MCP の `tako lsp results` 等が dispatch 経由でこの 1 つを読み書きする
     lsp_xref: tako_core::lsp::xref::XrefStore,
+    /// 言語サーバの帯（未導入など）の文の器のスクロール（#2751。ペインごと・帯の文の指紋つき = 文が
+    /// 変わったら頭へ戻す）。帯は描画（`&self`）の中で組むので `RefCell`。閉じたペインのぶんは消す
+    lsp_bar_scrolls: std::cell::RefCell<HashMap<PaneId, lsp_status_ui::BarScroll>>,
     /// 参照・階層の GUI の状態（問い合わせ中の印・子を問い合わせているノード）
     lsp_xref_ui: references_panel::XrefUi,
     /// ワークスペース横断検索の結果（#1694。最後に出した 1 回ぶん・閉じたら手放す）。
@@ -2655,6 +2701,8 @@ struct TakoApp {
     ssh_links: HashMap<String, ssh_folders::SshAutoLink>,
     /// ホスト → リモートフォルダの復帰待ち（#1040。**切断中だけ**存在する）
     remote_recovery: HashMap<String, ssh_folders::RemoteRecovery>,
+    /// 生死の判定を背景で待っているホスト（#2976。着地で外す = 同じホストへ 2 本目の `ssh -O check` を起こさない）
+    remote_liveness_judging: std::collections::HashSet<String>,
     /// 却下済みの (ペイン, ポート)。ポートが消えるまで再提案しない
     dismissed_ports: std::collections::HashSet<(PaneId, u16)>,
     /// tmux バックエンド永続化（Phase 5.5 / FR-5）の有効状態（dispatch から切替）
@@ -2749,9 +2797,15 @@ struct TakoApp {
     /// 押し出し中にもう一度保存されたペイン（#966）。終わってから 1 回だけ押し直す
     /// （保存のたびに背景ジョブを積み上げると、遅い相手で順序が入れ替わる）
     remote_push_again: std::collections::HashSet<PaneId>,
+    /// CLI / MCP の保存の押し出し（#3026 の背景の段）の着地で拾った「もう 1 回押し出す」ペイン。
+    /// 着地（dispatch）には Context が無いので、後処理（`after_dispatch`）が GUI の背景の押し出しで流す
+    remote_repush_pending: std::collections::HashSet<PaneId>,
     /// リモート操作の通知（#919）。サイドバー上部に出す。
     /// **失敗は自動で消さない**（静かな失敗を作らないため）
     remote_notice: Option<RemoteNotice>,
+    /// 通知欄の中のスクロール（#2760）。通知欄は高さに上限があり、超えた分は中で
+    /// スクロールして読む。新しい通知を出すたびに頭へ戻す（`set_remote_notice`）
+    notice_scroll: gpui::ScrollHandle,
     /// いま SFTP で取得中のリモートファイル（#1010）。ツリーの行にスピナーを出す。
     /// GUI の「開く」は取得を背景へ出すので、**押した瞬間から終わるまで**ここに居る
     /// （CLI / MCP は同期のまま = #966 の切り分けと同じ）
@@ -2799,7 +2853,8 @@ struct TakoApp {
     /// drop / mouse-up でクリア。gpui の active_drag は型を公開しないため自前で追跡し、
     /// ドロップ先オーバーレイの生成判定 + ラベル出し分けに使う
     drag_kind: Option<DragKind>,
-    /// ファイル D&D 中に cmd が押されているか（#415: パス入力表示の切替に使用）
+    /// ファイル D&D 中に主修飾（macOS = ⌘ / Windows = Ctrl）が押されているか（#415: パス入力表示の
+    /// 切替に使用）。判定は「修飾 + クリック」と同じ `keybindings::platform_modifier_active`（#2844）
     drop_cmd_held: bool,
     /// ドラッグ中のドロップ先（ペイン, 挿入位置）。挿入プレビュー表示の状態
     drop_target: Option<(PaneId, DropZone)>,
@@ -2921,6 +2976,8 @@ struct TakoApp {
     limit_resume: limit_autoresume::LimitResumeTrackers,
     /// 上限の告知が画面から消えたのを最初に見た時刻（#1710。ペインの記憶を捨てる猶予）
     limit_seen_absent: limit_autoresume::LimitSeenAbsence,
+    /// 自動復帰の見回りの生死（#2928。最後に段が走った時刻。`supervisor status` / `limit-resume` が読む）
+    limit_patrol: limit_autoresume::LimitPatrol,
     /// 自動復帰の全体の既定（Issue #1945。settings.json の `limit_resume_all`）。
     /// 以後にエージェントになったペインが最初に採る値で、一括ボタンが書く
     limit_resume_all: bool,
@@ -2941,6 +2998,9 @@ struct TakoApp {
     /// 出さなくなった（実測: フッターはモデル名と cwd だけ / 数値は `/status` の
     /// モーダルの中）ため成立しない。ここが実データの出どころになる
     codex_limits: HashMap<PaneId, tako_control::codex_session::RateLimits>,
+    /// agy の利用枠（最後に画面へ出た `/usage` を読んだもの。リセットを過ぎた枠は出さない）。
+    /// agy は残量をディスクにもログにも書かないので、`/usage` の画面が唯一の出どころ
+    agy_limits: Option<tako_core::agy_quota::AgyLimitsMemory>,
     /// #1021: transcript から算出した ctx%（画面が黙っている master ペインぶん）。
     /// #749 の閾値判定が画面の値を補えるように background で控えておく
     transcript_ctx: HashMap<PaneId, u32>,
@@ -3152,6 +3212,9 @@ struct TakoApp {
     /// 追従の確かめ直しの予約（#2737。[`preview_render::FollowRecheck`]）。追従はまだ描いていない
     /// 行を 1 行ぶんの高さで見積もるので、描いた後にキャレットが器の外なら追い直す
     preview_follow_recheck: HashMap<PaneId, preview_render::FollowRecheck>,
+    /// 一度描いた背の高い（折り返した）行の実寸（#2757。[`preview_render::RowHeightMemo`]）。
+    /// 追従がカーソル行を器に入れるのに、器の外へ出た上の行の高さも要る
+    preview_row_heights: HashMap<PaneId, preview_render::RowHeightMemo>,
     /// 開いた直後に飛ぶ先（FR-3.27 / #1676）。値は仮想リストの item 番号（0 始まり）で、
     /// 行ジャンプは code 表示へ倒すので `line - 1` と一致する。`ListState` は
     /// **描くときに作られる**ので `OpenFile` を処理している時点ではまだ飛べず、
@@ -3201,6 +3264,8 @@ struct TakoApp {
     webview_address_bar: HashMap<u64, crate::text_field::TextField>,
     /// アドレスバー編集中の pane_id（同時に 1 つのみ）
     webview_address_bar_active: Option<PaneId>,
+    /// dock の URL 欄・アドレスバーで断った URL の理由（#2937。出し方は [`WebUrlRefusal`]）
+    webview_url_refusal: Option<WebUrlRefusal>,
     /// wry の親にする GPUI ウィンドウの生ハンドル（初回 render で採取）
     window_raw_handle: Option<webview::WindowHandleBox>,
     /// キー入力の宛先を Web ビューから GPUI へ戻した回数（#1481 の計器。診断専用）
@@ -3240,6 +3305,8 @@ struct TakoApp {
     welcome_onboarding: tako_control::welcome::Onboarding,
     /// 導線のボタンで開いたペインと、そのとき押した段（同じ段をもう一度押したら打ち直さずに見せる）
     welcome_pane: Option<(PaneId, &'static str)>,
+    /// 導線のボタンでタブへ打った時刻（#2879。押した直後の二度押しで setup を 2 本打たない）
+    welcome_pressed_at: Option<std::time::Instant>,
     /// dispatch の内側で頼まれた導線の続き（Context が要るので `after_dispatch` で消化する）
     welcome_pending: WelcomePending,
     /// 見張りのループが走っているか / 確かめが飛んでいるか（重ねて撃たない）
@@ -3602,7 +3669,7 @@ fn catch_up_backend_close(
     let (last_history, last_bytes, anchor) = backend_baseline(manager, pane)?;
     // 増分が無くても、probe の後に伸びた行を揃えで拾う
     let plan = backend_close_plan(&probe, last_history, last_bytes, budget);
-    let mut lines =
+    let mut lines: Vec<String> =
         tako_core::tmux::capture_scrollback_plain(Some(socket), session, plan.lines_to_read())
             .ok()?;
     let screen = lines.split_off(lines.len().checked_sub(height)?);
@@ -4593,6 +4660,47 @@ impl RemoteNotice {
     }
 }
 
+/// Web ビューの URL を断った理由（#2937）。
+///
+/// 汎用のトーストが無いので、**打った場所**へ出す（dock = URL 欄の下・アドレスバー = 開いたままの
+/// バーの下の本文）。欄の文字列が断ったときのまま（`typed`）の間だけ出す = 打ち直し・貼り付け・
+/// 変換のどの経路で直しても消える。検査そのものは `webview::validate_url`（= `tako_control::web_url`）の 1 実装
+struct WebUrlRefusal {
+    place: WebUrlPlace,
+    typed: String,
+    reason: HostRefusal,
+}
+
+/// URL を打つ GUI の欄（#2937）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WebUrlPlace {
+    /// Web ビュー dock の URL 欄（Enter・「開く」）
+    Dock,
+    /// Web ビューペインのアドレスバー（Enter）
+    AddressBar(PaneId),
+}
+
+/// アドレスバーで断った URL の理由を本文の位置に描く（#2937）。バーを編集中はネイティブの
+/// Web ビューを隠しているので、本文は GPUI が描く（エラーオーバーレイ #327 と同じ置き場）
+fn render_webview_url_refusal(pane_id: PaneId, text: &str, theme: &Theme) -> gpui::Div {
+    div()
+        .flex_1()
+        .bg(rgba(theme.background))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .p(px(16.0))
+        .child(
+            div()
+                .id(("web-url-refusal", pane_id.as_u64()))
+                .max_w(px(420.0))
+                .text_size(px(12.0))
+                .text_color(hsla(theme.red))
+                .child(SharedString::from(text.to_string())),
+        )
+}
+
 /// リモートへの書き戻しの進行状態（#966）。
 ///
 /// GUI の ⌘S は「ローカルの写しへ書く（同期・即時）」→「リモートへ押し出す（背景）」の
@@ -5113,8 +5221,9 @@ impl TakoApp {
         if tmux_persist && tmux_available {
             // 生き残っている既存サーバーへ最新 conf を再適用する（conf は
             // サーバー起動時にしか読まれないため、バージョン更新の設定変更が
-            // ここで同期されないと永久に届かない）
-            tako_core::tmux_backend::sync_conf(&tako_core::tmux_backend::socket_name());
+            // ここで同期されないと永久に届かない）。届け方は器ごとに違う（psmux は
+            // セッションごとに別サーバーなので器ごとに読ませる = #2484）ので器へ任せる
+            tako_core::backend::backend().sync_config();
         }
         let mut restored: Vec<tako_control::layout::RestoredPane> = Vec::new();
         let mut collapsed_tmux_tabs: std::collections::HashSet<TabId> =
@@ -5303,6 +5412,7 @@ impl TakoApp {
             prompt_flows: Vec::new(),
             prompt_delivery_states: HashMap::new(),
             command_flows: Vec::new(),
+            fresh_shell_spawns: HashMap::new(),
             launch_baselines: HashMap::new(),
             agent_relaunches: Vec::new(),
             relaunch_flow_events: Vec::new(),
@@ -5324,6 +5434,7 @@ impl TakoApp {
             hovered_scrollbar: None,
             scroll_accum: HashMap::new(),
             scroll_ctls: HashMap::new(),
+            next_scroll_ticket: 0,
             scroll_ticker: false,
             panel_visible: false,
             panel_view: PanelView::default(),
@@ -5343,7 +5454,9 @@ impl TakoApp {
             preview_remote_read_only: std::collections::HashSet::new(),
             preview_remote_push: HashMap::new(),
             remote_push_again: std::collections::HashSet::new(),
+            remote_repush_pending: std::collections::HashSet::new(),
             remote_notice: None,
+            notice_scroll: gpui::ScrollHandle::new(),
             remote_file_loading: HashMap::new(),
             ssh_connect: HashMap::new(),
             pane_context_menu: None,
@@ -5406,6 +5519,7 @@ impl TakoApp {
             lsp_completion: lsp_completion_ui::LspCompletionUi::default(),
             lsp_hover: lsp_hover_ui::LspHoverUi::default(),
             lsp_xref: Default::default(),
+            lsp_bar_scrolls: Default::default(),
             lsp_xref_ui: Default::default(),
             workspace_search: Default::default(),
             search_ui: Default::default(),
@@ -5422,6 +5536,7 @@ impl TakoApp {
             ssh_skip_log: tako_control::ssh_detect::SshSkipLog::default(),
             ssh_links: HashMap::new(),
             remote_recovery: HashMap::new(),
+            remote_liveness_judging: std::collections::HashSet::new(),
             dismissed_ports: std::collections::HashSet::new(),
             tmux_persist,
             scrollback_lines: initial_scrollback_lines(),
@@ -5495,6 +5610,7 @@ impl TakoApp {
             handoff_policy_cache: HashMap::new(),
             limit_resume: HashMap::new(),
             limit_seen_absent: HashMap::new(),
+            limit_patrol: Default::default(),
             limit_resume_all: tako_control::settings::load().limit_resume_all,
             limit_resume_summary: Default::default(),
             pane_resident: HashMap::new(),
@@ -5507,6 +5623,7 @@ impl TakoApp {
             transcript_ctx_scan: handoff_ctx::TranscriptCtxScan::default(),
             codex_limits_scan: limit_autoresume::CodexLimitsScan::default(),
             codex_metrics: AgentMetrics::default(),
+            agy_limits: None,
             limit_service: tako_control::settings::load().limit_service(),
             lang_setting: {
                 // UI 表示言語を最初の render 前に確定する（Issue #435。既定 = OS ロケール）
@@ -5595,6 +5712,7 @@ impl TakoApp {
             preview_text_layouts: HashMap::new(),
             preview_body_lists: HashMap::new(),
             preview_follow_recheck: HashMap::new(),
+            preview_row_heights: HashMap::new(),
             preview_pending_reveal: HashMap::new(),
             preview_md_block_index: HashMap::new(),
             preview_line_starts: HashMap::new(),
@@ -5611,6 +5729,7 @@ impl TakoApp {
             webview_dock_url_focused: false,
             webview_address_bar: HashMap::new(),
             webview_address_bar_active: None,
+            webview_url_refusal: None,
             window_raw_handle: None,
             webview_key_focus_returns: 0,
             pending_webview_restore: Vec::new(),
@@ -5625,8 +5744,11 @@ impl TakoApp {
             // 「このプロセスが最初の 1 回目か」を正しく反映する
             welcome_banner: tako_control::welcome::should_show_on_launch(),
             welcome_live: tako_control::welcome::onboarding_enabled(),
-            welcome_onboarding: tako_control::welcome::Onboarding::default(),
+            welcome_onboarding: tako_control::welcome::Onboarding::new(
+                tako_control::welcome::flow(),
+            ),
             welcome_pane: None,
+            welcome_pressed_at: None,
             welcome_pending: WelcomePending::default(),
             welcome_watch_running: false,
             welcome_probe_inflight: false,
@@ -6412,6 +6534,12 @@ impl TakoApp {
         if webview::async_build_enabled() {
             app.webview_build_wake = Some(Self::spawn_webview_builder(cx));
         }
+        // #2948: Web ビューのページが先取りした tako の打鍵を配る常駐タスク（Windows の
+        // WebView2 の AcceleratorKeyPressed から届く。macOS は #326 の monitor が AppKit の
+        // イベントをそのまま gpui へ通すので、このタスクには何も届かない）
+        Self::spawn_webview_shortcut_relay(cx);
+        // #3014: 「Finder で表示」の入れ子のイベントループの注入の受け口（検証プロセスだけ）
+        Self::install_reveal_reentry_probe(cx);
 
         // IPC リクエストを UI スレッドで dispatch するループ。
         // 操作セマンティクスは tako-control::dispatch に一元化されている（設計原則 5）
@@ -6602,6 +6730,11 @@ impl TakoApp {
         // ペインごとに保存して `claude --resume` へ使う。外部コマンドは background で実行し、
         // 検出失敗時は直前の成功値を壊さない。既存 persist トグルが CLI / MCP 共通の制御点。
         //
+        // #2753: 門は `sessions::scan_plan`（純関数）だけが決める。persist OFF でもセッションカタログと
+        // worker レジストリの会話 ID は tako mod の報告から書く（`plan.processes` が偽 = 子プロセスの走査と
+        // 復元の種は持たない）。修正前は persist OFF で一度も書かず、隔離 GUI で起こした master の会話が
+        // `tako sessions show` から引けなかった
+        //
         // #368: Node 起動コスト削減。3 層で無駄を排除する:
         //   1) 間隔延長（5s→30s）+ イベント駆動即時スキャン（spawn / PromptFlow 完了）
         //   2) 前段ガード: バックエンドに実行中子プロセスがなければ Node 起動を丸ごとスキップ
@@ -6627,8 +6760,8 @@ impl TakoApp {
                 // #2017: mod の報告に会話 ID が新しく載っているペインは `claude agents --json` に
                 // 問わない（`from_mod`。判断は監視と同じ `claude_mod::monitor_plan`）。走査が要るのは
                 // 残りのペイン（`scan_backends` / `scan_pids`）に居る claude だけ
-                let (should_scan, backends, pane_pids, probes, scan_backends, scan_pids, from_mod) =
-                    this.update(cx, |app: &mut TakoApp, _| {
+                let (plan, backends, pane_pids, probes, scan_backends, scan_pids, from_mod) = this
+                    .update(cx, |app: &mut TakoApp, _| {
                         let mut backends: Vec<String> = Vec::new();
                         // 器を持たないペインの (tako ペイン ID, PTY 直下の子 pid)
                         let mut pane_pids: Vec<(u64, u32)> = Vec::new();
@@ -6695,13 +6828,18 @@ impl TakoApp {
                                 pty_pid,
                             });
                         }
-                        let should = app.tmux_persist
-                            && !app.secondary
-                            && !(backends.is_empty() && pane_pids.is_empty())
-                            && std::env::var_os("TAKO_SELF_TEST").is_none();
-                        match should {
+                        let plan = tako_control::sessions::scan_plan(
+                            tako_control::sessions::ScanGate {
+                                persist: app.tmux_persist,
+                                secondary: app.secondary,
+                                self_test: std::env::var_os("TAKO_SELF_TEST").is_some(),
+                                has_targets: !(backends.is_empty() && pane_pids.is_empty()),
+                            },
+                            tako_control::sessions::legacy_2753(),
+                        );
+                        match plan.catalog {
                             true => (
-                                true,
+                                plan,
                                 backends,
                                 pane_pids,
                                 probes,
@@ -6713,11 +6851,26 @@ impl TakoApp {
                         }
                     })
                     .unwrap_or_default();
-                if !should_scan {
+                if !plan.catalog {
                     last_scan = Some(std::time::Instant::now());
                     // #2020: 走査しない間も、溜めた last_seen_at は書く（無ければ I/O しない）
                     cx.background_executor()
                         .spawn(async { sync_session_catalog(&[], &[]) })
+                        .await;
+                    continue;
+                }
+                if !plan.processes {
+                    // #2753: persist OFF。子プロセスを 1 本も起こさず（前段ガード・`claude agents --json`・
+                    // codex / agy の採取をしない）、復元の種（resume の写し・layout.json）にも触らない。
+                    // 書くのは mod の報告が答えた会話だけ（カタログ + worker レジストリ）
+                    last_scan = Some(std::time::Instant::now());
+                    let pane_meta =
+                        this.update(cx, |app: &mut TakoApp, _| app.collect_pane_meta_snapshots());
+                    let Ok(pane_meta) = pane_meta else {
+                        break;
+                    };
+                    cx.background_executor()
+                        .spawn(async move { record_detected_sessions(&from_mod, &pane_meta) })
                         .await;
                     continue;
                 }
@@ -6852,46 +7005,9 @@ impl TakoApp {
                     break;
                 };
                 // カタログの書き込み（ファイルロック + アトミック書き込み）は background で
-                if !detected.is_empty() {
-                    cx.background_executor()
-                        .spawn(async move {
-                            sync_session_catalog(&detected, &pane_meta);
-                            // #390: worker レジストリへも session_id を反映
-                            // （prompt 到達の証跡。未変更ならファイル書き込みしない）
-                            // #728: 器が無ければペイン ID キーで引く
-                            for d in &detected {
-                                use tako_control::orchestrator::registry;
-                                let result = match (&d.tmux_session, d.pane) {
-                                    (Some(ts), _) => {
-                                        registry::record_session_detected(ts, &d.session_id)
-                                    }
-                                    (None, Some(pane)) => {
-                                        registry::record_session_detected_by_pane(
-                                            pane,
-                                            &d.session_id,
-                                        )
-                                    }
-                                    (None, None) => Ok(()),
-                                };
-                                if let Err(e) = result {
-                                    eprintln!(
-                                        "warning: worker レジストリの session 反映に失敗: {e}"
-                                    );
-                                }
-                            }
-                            // #1638: 会話の分かった worker の実際のモデルを transcript で確かめる
-                            // （spawn 直後はこの走査が即時に回る）。食い違いは persist.log へ 1 行。
-                            // 未確定の worker が居なければ transcript には触らない
-                            tako_control::orchestrator::registry::observe_pending_models();
-                        })
-                        .await;
-                } else {
-                    // #2020: claude を 1 本も検出しなかった = 会話がすべて終わった。
-                    // 溜めていた「最後に見えた時刻」をここで書く（無ければ I/O しない）
-                    cx.background_executor()
-                        .spawn(async { sync_session_catalog(&[], &[]) })
-                        .await;
-                }
+                cx.background_executor()
+                    .spawn(async move { record_detected_sessions(&detected, &pane_meta) })
+                    .await;
             }
         })
         .detach();
@@ -7208,6 +7324,7 @@ impl TakoApp {
                             app.collect_ssh_scan_targets(),
                             app.ssh_scan.clone(),
                             app.ssh_auto_tracked(),
+                            app.ssh_adopt_settled_panes(),
                         )
                     };
                     app.detect_new_failures();
@@ -7359,7 +7476,7 @@ impl TakoApp {
                         settings,
                         running_children_scan,
                         stale_outcome,
-                        ssh_state,
+                        (ssh_state, ssh_adopt_bin),
                         codex_limits,
                         transcript_ctx,
                     ) = cx
@@ -7369,7 +7486,7 @@ impl TakoApp {
                             let sleep_guard_active = settings.sleep_guard_mode
                                 == tako_control::sleep_guard::SleepGuardMode::WhileAgentsRunning;
                             let (running_targets, running_prev) = running_children_scan;
-                            let (ssh_targets, ssh_prev, ssh_tracked) = ssh_scan;
+                            let (ssh_targets, ssh_prev, ssh_tracked, ssh_settled) = ssh_scan;
                             let now = std::time::Instant::now();
                             let rescan_running =
                                 tako_control::agents::should_rescan_running_children(
@@ -7420,6 +7537,12 @@ impl TakoApp {
                                 snapshot.as_ref().filter(|_| rescan_ssh || ssh_share),
                                 now,
                             );
+                            // #2969: 着地の引き取りが打ち直す 1 行の ssh の実体は、引き取るペインがあるときだけ
+                            // ここ（background）で引く（UI スレッドでログインシェルを待たない）
+                            let ssh_adopt_bin = crate::ssh_folders::adopt_ssh_bin(
+                                &ssh_state,
+                                ssh_settled.as_deref(),
+                            );
                             // 採り直した回は前回と突き合わせ、busy の集合が変わっていたら次の tick で
                             // 確かめ直す（#2477。1 瞬間だけ居た子を 60 秒の保険まで残さない）
                             let running_state =
@@ -7447,7 +7570,7 @@ impl TakoApp {
                                 settings,
                                 running_state,
                                 stale_outcome,
-                                ssh_state,
+                                (ssh_state, ssh_adopt_bin),
                                 codex_limits,
                                 transcript_ctx,
                             )
@@ -7467,12 +7590,20 @@ impl TakoApp {
                         // #372: 走査結果をそのまま渡す（busy の数え方を呼び出し側へ
                         // 散らさない。保存も apply_sleep_guard の中で行う）
                         app.apply_sleep_guard(&settings, running_children_scan);
-                        if stale_outcome.is_some_and(|outcome| app.apply_stale_binary_scan(outcome))
-                        {
+                        // #2961: 着地の区間を測る（UI スレッドで外部プロセスを待てば perf.log に名指しで出る）
+                        let stale_changed = {
+                            let _s = tako_control::diag::perf_span("periodic_land:stale_binary");
+                            stale_outcome
+                                .is_some_and(|outcome| app.apply_stale_binary_scan(outcome))
+                        };
+                        if stale_changed {
                             cx.notify();
                         }
-                        // #976: 検知の反映はメモリ操作だけ（接続の確認は次の段で背景へ）
-                        app.apply_ssh_scan(ssh_state)
+                        // #976: 検知の反映はメモリ操作だけ（接続の確認は次の段で背景へ）。
+                        // #2969: 引き取りの ssh の実体は背景の走査が引いた答え。区間を測る
+                        // （UI スレッドで外部プロセスを待てば perf.log に名指しで出る）
+                        let _s = tako_control::diag::perf_span("periodic_land:ssh_scan");
+                        app.apply_ssh_scan_with(ssh_state, ssh_adopt_bin)
                     });
                     let Ok(ssh_jobs) = ok else {
                         break;
@@ -7500,26 +7631,18 @@ impl TakoApp {
                         })
                         .detach();
                     }
-                    // #1040: 切断したリモートフォルダの自動復帰。判定（`remote_fs::liveness` =
-                    // ソケットの stat）は UI で、**繋ぎ直しと保留の押し出しは background**。
-                    // 待ちが 1 件も無ければジョブは出ない = 平常時のコストはゼロ
-                    let Ok(recovery_jobs) =
-                        this.update(cx, |app: &mut TakoApp, _cx| app.drive_remote_recovery())
-                    else {
-                        break;
-                    };
-                    for host in recovery_jobs {
-                        let this = this.clone();
-                        cx.spawn(async move |cx| {
-                            let outcome = cx
-                                .background_executor()
-                                .spawn(async move { ssh_folders::probe_and_push(&host) })
-                                .await;
-                            let _ = this.update(cx, |app: &mut TakoApp, cx| {
-                                app.apply_remote_recovery(outcome, cx);
-                            });
+                    // #1040: 切断したリモートフォルダの自動復帰。生死の判定（`remote_fs::liveness` =
+                    // ログインシェルで ssh を引き `ssh -O check` を待つ）も、繋ぎ直しと保留の押し出しも
+                    // **background**（#2976。修正前は判定を UI で待った）。ここは仕事の積み込みだけで、
+                    // 判定はこの tick で待たない（着地は `land_remote_liveness`）
+                    if this
+                        .update(cx, |app: &mut TakoApp, cx| {
+                            let _s = tako_control::diag::perf_span("periodic_prep:remote_recovery");
+                            app.drive_remote_recovery(cx);
                         })
-                        .detach();
+                        .is_err()
+                    {
+                        break;
                     }
                 }
                 // ② background: GUI モードのチャット読み取り（#702）。sleep_guard の
@@ -7593,6 +7716,22 @@ impl TakoApp {
                             process_pane_log_jobs(&mgr, &socket, log_jobs);
                         })
                         .await;
+                }
+                // ② background: tmux が pane-died を捨てて死んだまま残った器を閉じる（#2985）。
+                // 死んだペインは上の取り込みの器の一覧（`list-panes -a`）に相乗りして覚えているので、
+                // ここで確かめるのは錠 1 回だけ。子プロセス（tmux 1 本）は回収が要る器があるときだけ
+                {
+                    let socket = tako_core::tmux_backend::socket_name();
+                    if tako_core::tmux_backend::missed_pane_died_pending(&socket) {
+                        cx.background_executor()
+                            .spawn(async move {
+                                tako_core::tmux_backend::reap_missed_pane_died(
+                                    &socket,
+                                    tako_control::diag::persist_log,
+                                );
+                            })
+                            .await;
+                    }
                 }
                 // 全体上限の強制は低頻度（約 60 秒ごと）で十分
                 pane_log_tick = pane_log_tick.wrapping_add(1);
@@ -7822,8 +7961,10 @@ impl TakoApp {
         // listen ポート検知（FR-2.4.2）。ペイン配下の LISTEN 中 TCP ポートを 3 秒毎に
         // 拾って list / MCP へ公開し、新規ポートには提案チップを立てる（FR-2.4.3）。
         // 「ペイン配下」の判定材料は OS で違う（macOS = 制御端末の rdev、
-        // Windows = PTY 直下の子 pid の子孫）ので、材料の解釈は `ports::pane_key` に
-        // 任せてここでは不透明キーとして扱う（#524）。スキャンはバックグラウンドで行う
+        // Windows = 根の pid の子孫。器のペインの根は器の中のシェル = #2935）ので、材料の解釈は
+        // `ports::pane_key` に任せてここでは不透明キーとして扱う（#524）。スキャンはバックグラウンドで行う。
+        // 器の中のシェルの pid は起こした直後に器へ 1 回聞いた値の写し（下の `pane_facts` の
+        // リトライ）で、この 3 秒の走査は器へ問い合わせない
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(3)).await;
             let Ok(pane_keys) = this.update(cx, |app: &mut TakoApp, _| {
@@ -7833,8 +7974,11 @@ impl TakoApp {
                 app.terminals
                     .iter()
                     .filter_map(|(pane, session)| {
-                        let key =
-                            tako_core::ports::pane_key(session.tty_name(), session.child_pid())?;
+                        let key = tako_core::ports::pane_key(
+                            session.tty_name(),
+                            session.child_pid(),
+                            session.container_shell_pid(),
+                        )?;
                         Some((*pane, key))
                     })
                     .collect::<Vec<_>>()
@@ -8256,6 +8400,11 @@ impl TakoApp {
         self.drain_resources_pending(cx);
         // #1510: dispatch の内側（`tako welcome next|auto` / 確かめの着地）で頼まれた導線の続き
         self.drain_welcome_pending(cx);
+        // #3026: CLI / MCP の保存の押し出しの最中に GUI の保存（⌘S・自動保存）が来たペインを、着地の後に
+        // 最新の本文でもう 1 回押し出す（GUI の背景の押し出しの「終わってから 1 回だけ押し直す」と同じ）
+        for pane in std::mem::take(&mut self.remote_repush_pending) {
+            self.push_preview_remote_async(pane, false, cx);
+        }
         // セッション起動後の遅延書き込み（orchestrator spawn の claude 起動コマンド等）
         for (pane, data) in std::mem::take(&mut self.pending_writes) {
             if let Some(session) = self.terminals.get(&pane) {
@@ -8351,6 +8500,8 @@ impl TakoApp {
     ) -> OffloadLanded {
         let _span = tako_control::diag::perf_span("ipc_turn");
         let needs_frame = next.changes_layout() && !Self::ipc_redraw_legacy();
+        // #3027: 器のペインのスクロールの着地（受信ループの同期の腕の `was_scroll` と同じ後処理を下で行う）
+        let scroll_landing = matches!(next, tako_control::OffloadContinuation::MirrorScroll(_));
         let prev_window = self.workspace.active_window_id();
         let landed = tako_control::land_offload(self, next, origin);
         // #2657: 着地がアクティブウィンドウをまたいだら（close でウィンドウの最後のタブを閉じた等）
@@ -8368,6 +8519,13 @@ impl TakoApp {
                 OffloadLanded::Again(job, settled.err(), redraw)
             }
             tako_control::OffloadLanding::Done(mut result) => {
+                // #3027: CLI / MCP のスクロールでも UI のスクロールバー・ミラーの読み込みが同じ状態を共有する
+                // （開発不変条件: UI と AI 操作の等価性。同期の腕の `sync_scroll_from_dispatch` と同じ）
+                if scroll_landing {
+                    if let Ok(value) = &result {
+                        self.sync_scroll_from_dispatch(value, cx);
+                    }
+                }
                 let redraw = self.after_dispatch(&mut result, needs_frame, cx);
                 OffloadLanded::Done(result, redraw)
             }
@@ -10992,6 +11150,8 @@ impl TakoApp {
             tako_core::claude_mod::LIST_SEP,
         ));
         self.claude_mod.record_spawn(pane_id.as_u64(), &injection);
+        // #2826: 素のシェル（起動コマンドの指定が無い）として起こすか。器で包む前に控える
+        let bare_shell = options.command.is_none();
         // 明示コマンドはログインシェル経由で実行する（.app の最小 PATH では
         // `tmux attach` や `npm` が直接 exec で見つからない。2026-06-12 リグレッション (7)）
         options.command = options.command.map(tako_core::login_shell_command);
@@ -11015,6 +11175,8 @@ impl TakoApp {
         };
         // #641: 復元の直後の全滅から救済するシェルは器を使わない（器の不調に巻き込まれない）
         let direct = self.direct_spawn.remove(&pane_id);
+        // #2826: 既にある器のセッションへ繋いだか（繋ぎ直し・復元 = 中のシェルは作りたてではない）
+        let mut reused_container = false;
         if let Some(name) = reattach_to {
             options = tako_core::tmux_backend::reattach_options(
                 options,
@@ -11023,6 +11185,7 @@ impl TakoApp {
             );
             container_pin = tako_core::encoding_pin::ContainerPin::for_session(&name);
             backend_session = Some(name);
+            reused_container = true;
         } else {
             // #885: 器を配るか・器の中でどう起こすかは backend が答える（reserve の名前の検査 =
             // #428・器ごとの組み立て。psmux はここで器のオーナー記録を取る = #177）。器を持たない
@@ -11040,6 +11203,8 @@ impl TakoApp {
             container_pin = spawn.pin;
             if let Some(session) = spawn.session {
                 let name = session.into_string();
+                // 復元したペイン（layout.json の器の名前 = `new-session -A` が既存へ繋ぐ）
+                reused_container = existing.is_some();
                 self.backend_sessions.insert(pane_id, name.clone());
                 backend_session = Some(name);
                 container_spawn = true;
@@ -11062,6 +11227,7 @@ impl TakoApp {
         options
             .scrollback_lines
             .get_or_insert(self.scrollback_lines);
+        let spawned_at = std::time::Instant::now();
         let (mut session, mut rx) =
             match TerminalSession::spawn_in(INITIAL_COLS, INITIAL_ROWS, options, container_pin) {
                 Ok(spawned) => spawned,
@@ -11073,15 +11239,26 @@ impl TakoApp {
                     return Err(e);
                 }
             };
+        // #2826: 素のシェルとして新しく起こしたペインを控える（作りたてのシェルへの送信を
+        // 送達フローへ寄せる判断の材料）。起こし直したペインの古い控えは消す
+        self.note_fresh_shell(
+            pane_id,
+            (bare_shell && !reused_container).then_some(spawned_at),
+        );
         // #2625: 器（tmux）のペインは、閉じるときに attach クライアントを先に帰してから PTY を
         // 閉じる（tty の最後の close を器のサーバーの中で起こさない = サーバー全体を止めない）。
         // 閉じる経路（× / ⌘W / CLI / MCP / タブ・窓ごと）はすべて端末の drop を通るのでここで決める。
         // #2634: 器なしの `tako tmux open` のペインも PTY 直下の子が（利用者の）tmux サーバーの
-        // attach クライアントなので同じ順で閉じる（`track_tmux_view` は spawn より先に呼ばれる）
+        // attach クライアントなので同じ順で閉じる（`track_tmux_view` は spawn より先に呼ばれる）。
+        // #2803: 器なしの素のペインも同じ順で閉じる（シェルが HUP で終わる間際に端末へ書くと、
+        // 読まないままの wait とシェルの exit が互いに待ち、プロセス・PTY の fd・スレッドが残る）
         if (backend_session.is_some() && tako_core::tmux_backend::hang_up_client_on_close())
             || (backend_session.is_none()
                 && self.tmux_view_panes.contains_key(&pane_id)
                 && tako_core::tmux_backend::hang_up_view_client_on_close())
+            || (backend_session.is_none()
+                && !self.tmux_view_panes.contains_key(&pane_id)
+                && tako_core::pty_loop::hang_up_direct_on_close())
         {
             session.hang_up_client_on_close();
         }
@@ -11209,7 +11386,10 @@ impl TakoApp {
         .detach();
         // バックエンド構成では配下プロセスの制御端末は tmux サーバー側のペイン tty になる。
         // ポート検知（FR-2.4.2）と tmuxview（FR-2.13.2）の突き合わせ先をそちらへ差し替える
-        // （セッション起動直後はまだ取れないことがあるためバックグラウンドでリトライ）
+        // （セッション起動直後はまだ取れないことがあるためバックグラウンドでリトライ）。
+        // #2935: 器の中のシェルの pid も同じ 1 回の問い合わせから端末へ写す（Windows の
+        // ポート検知の根。再 attach したペインでは器のサーバーが PTY 直下の子の子孫に居ない）
+        let serial = source.serial;
         if let Some(name) = backend_session {
             let socket = tako_core::tmux_backend::socket_name();
             cx.spawn(async move |this, cx| {
@@ -11233,6 +11413,14 @@ impl TakoApp {
                         // そのペインの cwd 追従とコマンド状態が黙って死ぬ）
                         if let Some(pid) = facts.pid {
                             app.set_osc_sink_writer(pane_id, pid);
+                            // #2935: この端末（張り替え後の別の端末ではない）にだけ写す
+                            if let Some(session) = app
+                                .terminals
+                                .get_mut(&pane_id)
+                                .filter(|s| s.serial() == serial)
+                            {
+                                session.set_container_shell_pid(Some(pid));
+                            }
                         }
                         let sink_armed = app
                             .osc_sinks
@@ -11242,7 +11430,8 @@ impl TakoApp {
                             (&facts.tty, app.terminals.get_mut(&pane_id))
                         {
                             session.set_tty_name(Some(tty.clone()));
-                            return !sink_armed; // tty は解決済み → 側路が張れたら終了
+                            // tty は解決済み → 側路が張れて器のシェルの pid も分かったら終了
+                            return !sink_armed || facts.pid.is_none();
                         }
                         true // 未解決 → リトライ
                     });
@@ -12703,6 +12892,8 @@ impl TakoApp {
         self.preview_edits.remove(&pane_id);
         // #1685: そのペインで検索した参照・階層の結果も消す（保持件数を 0 へ戻す）
         self.lsp_xref.remove(pane_id);
+        // #2751: 帯の文の器のスクロール
+        self.lsp_bar_scrolls.get_mut().remove(&pane_id);
         self.remove_preview_image_cache(pane_id);
         self.preview_views.remove(&pane_id);
         self.preview_scroll_handles.remove(&pane_id);
@@ -13977,9 +14168,7 @@ impl TakoApp {
         };
         // セルフテスト中はユーザー設定を汚さない（dispatch 側と同方針）
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.theme = next.as_str().into();
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.theme = next.as_str().into()) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
             // 保存した設定（プリセット・色オーバーライド）を読み直して適用する。
@@ -14103,6 +14292,22 @@ impl TakoApp {
                 .pane_settle
                 .get(&pane_id)
                 .map(|settle| settle.state(has_role)),
+        }
+    }
+
+    /// 素のシェルとして新しく起こしたペインを控える（#2826。`None` = 控えを消す）。
+    /// 作りたてと見なす上限（`shell_send::FRESH_PANE_WINDOW`）を過ぎた控えはここで捨てる
+    fn note_fresh_shell(&mut self, pane: PaneId, spawned_at: Option<std::time::Instant>) {
+        let window = tako_core::shell_send::FRESH_PANE_WINDOW;
+        self.fresh_shell_spawns
+            .retain(|_, at| at.elapsed() < window);
+        match spawned_at {
+            Some(at) => {
+                self.fresh_shell_spawns.insert(pane, at);
+            }
+            None => {
+                self.fresh_shell_spawns.remove(&pane);
+            }
         }
     }
 
@@ -14254,9 +14459,7 @@ impl TakoApp {
         tako_core::shell_integration::refresh_autosuggest_hint_text();
         // セルフテスト中はユーザー設定を汚さない（dispatch 側と同方針）
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.language = next.as_str().into();
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.language = next.as_str().into()) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -14267,9 +14470,9 @@ impl TakoApp {
         if std::env::var_os("TAKO_SELF_TEST").is_some() {
             return;
         }
-        let mut settings = tako_control::settings::load();
-        settings.sidebar_width = self.sidebar_width as u32;
-        if let Err(e) = tako_control::settings::save(&settings) {
+        if let Err(e) =
+            tako_control::settings::mutate(|s| s.sidebar_width = self.sidebar_width as u32)
+        {
             eprintln!("warning: 設定を保存できない: {e}");
         }
     }
@@ -14357,14 +14560,22 @@ impl TakoApp {
     // --- 初回起動の導線（Issue #1510）--------------------------------------
 
     /// 起動時の入口。バナーを出す起動（初回 / 導線の途中）でだけ動く。
-    /// setup が一度も最後まで走っていなければ自動の段から、走っていれば確かめるだけ
-    /// （= 2 回目の起動で自動の段を繰り返さない。失敗していれば残りから再開する）
+    /// #2879 のボタン起点の形（既定）は**確かめるだけ**で、何も走らせず何も書かない（11/10 の指示）。
+    /// #1510 の形（A/B `TAKO_2879_LEGACY=1`）だけ、setup が一度も最後まで走っていなければ自動の段から
+    /// （= 2 回目の起動で自動の段を繰り返さない。失敗していれば残りから再開する）。判断は
+    /// `welcome::startup_action`（番犬 `issue2879_no_setup_on_launch_watchdog`）
     fn start_welcome_onboarding(&mut self, cx: &mut Context<Self>) {
+        use tako_control::welcome::{Flow, Startup};
         if !self.welcome_banner || !self.welcome_live {
             return;
         }
-        // 初回起動（settings.json がまだ無い）なら導線を始めた印を残す（以後の起動でも出し続ける）
-        if !tako_control::settings::load().welcome_onboarding {
+        let flow = self.welcome_onboarding.flow;
+        if flow == Flow::Guided {
+            // #2879: 起動しただけでは何も書かない（印は最初のボタンで書く）。初回のこのプロセスでは、
+            // ほかの設定の保存にも印を載せる（先に別の設定を変えた人の次の起動でバナーを消さない）
+            tako_control::welcome::carry_guided_on_first_launch();
+        } else if !tako_control::settings::load().welcome_onboarding {
+            // #1510 の形（A/B）: 初回起動なら導線を始めた印を残す（以後の起動でも出し続ける）
             if let Err(e) = tako_control::welcome::begin_onboarding() {
                 eprintln!("warning: 初回起動の導線の状態を保存できない: {e}");
             }
@@ -14372,10 +14583,10 @@ impl TakoApp {
         let completed = tako_control::setup::load_config()
             .map(|config| config.setup.completed)
             .unwrap_or(false);
-        if completed {
-            self.probe_welcome(cx);
-        } else {
-            self.start_welcome_auto(cx);
+        // 判断は welcome の純関数（#2879: ボタン起点の形では起動時に setup を走らせない）
+        match tako_control::welcome::startup_action(flow, completed) {
+            Startup::Probe => self.probe_welcome(cx),
+            Startup::Auto => self.start_welcome_auto(cx),
         }
     }
 
@@ -14519,22 +14730,51 @@ impl TakoApp {
         launch: tako_control::welcome::Launch,
         cx: &mut Context<Self>,
     ) {
-        use tako_control::welcome::Launch;
+        use tako_control::welcome::{Flow, Launch};
+        // #2879: 最初のボタンで導線の印を書く（起動しただけでは書かない。以後の起動でも出し続ける）
+        if self.welcome_onboarding.flow == Flow::Guided
+            && !matches!(launch, Launch::Master)
+            && std::env::var_os("TAKO_SELF_TEST").is_none()
+        {
+            if let Err(e) = tako_control::welcome::mark_guided() {
+                eprintln!("warning: 初回起動の導線の状態を保存できない: {e}");
+            }
+        }
         match launch {
             Launch::Master => self.run_master_command(cx),
             Launch::Auto => self.start_welcome_auto(cx),
+            // #2879: setup・対話が走っている = そのタブを見せるだけ（走っている setup の入力へ打たない）
+            Launch::Focus => {
+                if let Some((pane, _)) = self
+                    .welcome_pane
+                    .filter(|(pane, _)| self.terminals.contains_key(pane))
+                {
+                    self.jump_to_pane(pane, cx);
+                }
+            }
+            // #2879: 自分で PATH を足し終えた = 確かめ直す
+            Launch::Recheck => self.probe_welcome(cx),
             Launch::Pane { title, line } => {
-                let kind = self
-                    .welcome_onboarding
-                    .step
+                let step = self.welcome_onboarding.step.clone();
+                let kind = step
                     .as_ref()
                     .map_or("unknown", tako_control::welcome::NextStep::kind);
+                // #2879: 「セットアップを実行 / 続ける」は、走っているあいだ別の段（running）になるので、
+                // 同じ段が出ている = 前の setup は終わっている = 打ち直してよい。ただし押した直後
+                // （setup がまだ起きて印を立てる前）の二度押しは打たない
+                let retype = self.welcome_onboarding.flow == Flow::Guided
+                    && step
+                        .as_ref()
+                        .is_some_and(tako_control::welcome::retypes_on_repress)
+                    && self
+                        .welcome_pressed_at
+                        .is_none_or(|at| at.elapsed() >= WELCOME_REPRESS_GUARD);
                 let alive = self
                     .welcome_pane
                     .filter(|(pane, _)| self.terminals.contains_key(pane));
                 let pane = match alive {
                     // 同じ段をもう一度押した = まだそのタブで進めている。打ち直さずにそのタブを見せる
-                    Some((pane, pressed)) if pressed == kind => {
+                    Some((pane, pressed)) if pressed == kind && !retype => {
                         self.jump_to_pane(pane, cx);
                         return;
                     }
@@ -14550,6 +14790,7 @@ impl TakoApp {
                     },
                 };
                 self.welcome_pane = Some((pane, kind));
+                self.welcome_pressed_at = Some(std::time::Instant::now());
                 self.welcome_onboarding
                     .start_watch(std::time::Instant::now());
                 self.ensure_welcome_watch(cx);
@@ -15101,8 +15342,9 @@ impl TakoApp {
             // #1137: 多重化が無いプラットフォームでは上のソケットが**構造的に作られない**
             // ので、`pane` 経路には成功を言える出口が残らない。代わりの出口（規則 ⑥）を
             // 使うかどうかはここで決める。A/B の legacy では「多重化が在る」と申告して
-            // ⑥ を止める（= #1137 前）
-            let multiplexing = tako_core::platform::ssh_client::multiplexing_available()
+            // ⑥ を止める（= #1137 前）。ControlPath の置き場が取れないホストも
+            // ソケットが作られないので同じ扱い（#2855）
+            let multiplexing = tako_core::remote_fs::multiplexing_for(&st.host)
                 || ssh_progress::legacy_silent_success();
             if std::env::var("TAKO_1090_DIAG").as_deref() == Ok("1") {
                 let nonempty: Vec<&String> =
@@ -15437,7 +15679,10 @@ impl TakoApp {
     /// `begin_ssh_connect` が呼ばれず、切断しても無言でローカルへ落ちていた（実測）。
     /// 検知は既にそのペインを見つけている（`remote-folder auto` が使っている材料）
     /// ので、**同じ材料をここでも使う**（新しい走査は増やさない）
-    fn adopt_ssh_connect(&mut self, pane: PaneId, destination: &str) {
+    ///
+    /// 打ち直す 1 行の ssh の実体（`ssh_bin`）は走査（background）の段が引いて運ぶ（#2969。[`ssh_folders::adopt_ssh_bin`]）。
+    /// ここは UI スレッドなので、ログインシェルの `command -v ssh` は待たない
+    fn adopt_ssh_connect(&mut self, pane: PaneId, destination: &str, ssh_bin: Option<&str>) {
         use tako_core::ssh_progress::ConnectPhase;
         if Self::legacy_1446() {
             return;
@@ -15463,8 +15708,14 @@ impl TakoApp {
         // `ps` の行が引用を失っている（空白で連結されている）うえ、外から来た文字列を
         // シェルへ流し込むことになるため。`~/.ssh/config` の Host 設定は
         // `remote_ssh_argv` が反映するので、`ssh <host>` と打った普通の使い方は同じ形に
-        // 戻る（手で足した引数は引き継がれない = 打ち直した行がペインに見える）
-        let argv = tako_control::dispatch::remote_ssh_argv(destination);
+        // 戻る（手で足した引数は引き継がれない = 打ち直した行がペインに見える）。
+        // ssh の実体は走査（background）が引いた答え（#2969。引いていなければ素の `ssh` = 待たない側）。
+        // A/B は修正前と同じくここでログインシェルに聞く
+        let argv = if crate::ssh_folders::issue2969_legacy() {
+            tako_control::dispatch::remote_ssh_argv(destination)
+        } else {
+            tako_control::dispatch::remote_ssh_argv_with(destination, ssh_bin.map(str::to_string))
+        };
         let line = tako_control::launch_cmd::command_line(
             tako_control::launch_cmd::launch_dialect(),
             &argv,
@@ -15485,6 +15736,25 @@ impl TakoApp {
                 "手打ちの ssh を検知"
             }
         ));
+    }
+
+    /// [`Self::adopt_ssh_connect`] が触らないペイン（追跡していて、諦めた / 失敗の表示で止まっていない）。
+    /// 走査（background）は、検知したペインがこの外にあるときだけ ssh の実体を引く（#2969。
+    /// [`ssh_folders::adopt_ssh_bin`]）。引き取りが止めてある（#1446 / #2969 の A/B）なら `None` = 引かない
+    fn ssh_adopt_settled_panes(&self) -> Option<Vec<u64>> {
+        use tako_core::ssh_progress::ConnectPhase;
+        if Self::legacy_1446() || crate::ssh_folders::issue2969_legacy() {
+            return None;
+        }
+        Some(
+            self.ssh_connect
+                .iter()
+                .filter(|(_, st)| {
+                    !matches!(st.phase, ConnectPhase::Failed { .. } | ConnectPhase::GaveUp)
+                })
+                .map(|(pane, _)| pane.as_u64())
+                .collect(),
+        )
     }
 
     /// 保存する SSH 追跡（#1446）。**接続が成立した実績のあるペインだけ**を残す
@@ -15816,9 +16086,8 @@ impl TakoApp {
             RecentEntry::Repository { .. } => RecentEntry::Repository { path: path_str },
             _ => RecentEntry::Directory { path: path_str },
         };
-        let mut recent = tako_control::data_files::load_recent();
-        recent.push(recent_entry);
-        recent.save();
+        // 錠の内側で読み・足し・書く（書けなくても開くのは止めない = 修正前と同じ。#3046）
+        let _ = tako_control::data_files::mutate_recent(|recent| recent.push(recent_entry));
 
         cx.notify();
     }
@@ -16291,6 +16560,9 @@ impl TakoApp {
     /// `updated` は false で、何が起きるかを `installer_started` / `quitting` で返す。
     /// 起こせなければ Err（今の版のまま動き続ける）。macOS（`.app` は差し替え済み）は
     /// 従来どおり CLI / MCP からは起動し直さない
+    ///
+    /// #3023: CLI / MCP の `apply` は background の仕事（`update_checker::apply_job`）が適用まで済ませ、
+    /// ここ（`update_hand_over` の着地）は UI スレッドで layout を書き終えて起こすだけ
     fn hand_over_to_installer(
         &mut self,
         restart: &update_checker::Restart,
@@ -16310,6 +16582,20 @@ impl TakoApp {
         json["quitting"] = true.into();
         json["installer_log"] = prepared.log_path.display().to_string().into();
         Ok(())
+    }
+
+    /// 適用の仕事の答えを同期の腕で受ける（#3023）: 済んだ・断った答えはそのまま、Windows のインストーラーへの
+    /// 引き渡しは background の腕と同じ着地（`update_hand_over`）を通す
+    fn land_update_applied(
+        &mut self,
+        applied: tako_control::UpdateApplied,
+    ) -> Result<serde_json::Value, String> {
+        match applied {
+            tako_control::UpdateApplied::Done(result) => result,
+            tako_control::UpdateApplied::HandOver(hand_over) => {
+                <Self as tako_control::SystemHost>::update_hand_over(self, hand_over)
+            }
+        }
     }
 
     pub(crate) fn open_update_window_impl(&mut self, cx: &mut Context<Self>) {
@@ -17250,7 +17536,7 @@ impl TakoApp {
                 {
                     eprintln!("warning: 退避できない {}: {io}", remote.label());
                 }
-                let message = format!("{} / {} / {}", e.summary(), e.next_step(), e.detail);
+                let message = tako_control::RemotePreviewPushed::failure_message(&e);
                 self.preview_remote_push.insert(
                     pane_id,
                     RemotePush::Failed {
@@ -17296,6 +17582,36 @@ impl TakoApp {
         self.apply_remote_push_result(pane_id, &remote, &bytes, result)
     }
 
+    /// リモートへの押し出しの写し（#3026。CLI / MCP の保存と実行の前の保存の UI の段）。押し出す本文・宛先を写し、
+    /// 同じファイルへの書き戻しの順番札を取って「押し出し中」の印を立てる（**ssh / sftp は待たない**。待つのは
+    /// dispatch の background の段 = `RemotePreviewPush::run`）。リモート由来でない・#966 の A/B なら `None`
+    fn preview_remote_push_place(
+        &mut self,
+        pane_id: PaneId,
+        force: bool,
+    ) -> Result<Option<tako_control::RemotePreviewPush>, String> {
+        if Self::remote_edit_legacy() {
+            return Ok(None);
+        }
+        let Some(remote) = self.preview_remote_ref(pane_id) else {
+            return Ok(None);
+        };
+        let Some(bytes) = self.preview_remote_payload(pane_id) else {
+            return Err(HostRefusal::EditNotStarted.into());
+        };
+        // 札は本文を写したのと同じ時点で取る（札の順 = 本文の新しさの順）
+        let ticket = tako_core::remote_fs::push_ticket(&remote.host, &remote.path);
+        self.preview_remote_push
+            .insert(pane_id, RemotePush::Uploading);
+        Ok(Some(tako_control::RemotePreviewPush {
+            pane: pane_id,
+            remote,
+            bytes: std::sync::Arc::new(bytes),
+            force,
+            ticket,
+        }))
+    }
+
     /// リモートへ**背景で**押し出す（GUI の ⌘S / 保存ボタン / 自動保存 / 競合の帯の上書き保存）。
     ///
     /// ネットワーク I/O を UI スレッドで待たない（実測: ControlMaster に相乗りしても
@@ -17322,12 +17638,16 @@ impl TakoApp {
         let target = remote.clone();
         // 押し出す内容は最大 8MiB。背景ジョブと結果反映で 2 重に持たないよう Arc で渡す
         let payload = std::sync::Arc::new(bytes);
+        // #3026: 同じファイルへの書き戻しは札の順（= 本文を写した順）に 1 本ずつ。CLI / MCP の保存（背景の段）と
+        // 重なっても、古い本文が後から被さらない。札は本文を写したここ（UI スレッド）で取る
+        let ticket = tako_core::remote_fs::push_ticket(&remote.host, &remote.path);
         cx.spawn(async move |this, cx| {
             let host = target.host.clone();
             let path = target.path.clone();
             let body = payload.clone();
             let result = cx
                 .background_spawn(async move {
+                    ticket.wait_turn()?;
                     tako_core::remote_fs::save_file(&host, &path, &body, force)
                 })
                 .await;
@@ -18545,8 +18865,11 @@ impl TakoApp {
         } else {
             CsiUMode::ModifiedOnly
         };
-        if let Some(bytes) = keystroke_to_bytes(keystroke, csi_u) {
-            let pane = self.focused_pane();
+        let pane = self.focused_pane();
+        // #729: ただし CSI u を運べない器（psmux）のペインでは修飾付き Enter を ESC CR へ落とす。
+        // 判定はペイン単位（そのペインの器）で、AI の送信（`tako_send_input` の keys）と同じ 1 本
+        let extended_keys = TmuxHost::pane_extended_keys(self, pane);
+        if let Some(bytes) = keystroke_to_bytes(keystroke, csi_u, extended_keys) {
             // #2425: 起動待ちのペインへは流さない（後から打つ起動コマンドと入力行で混ざる）。
             // 受け付けなかったことは帯に出す。処理済みを宣言して IME への回送（insertText）も止める
             if self.launch_wait_holds_input(pane, cx) {
@@ -18927,7 +19250,57 @@ impl TakoApp {
             .map(|field| field.text().to_string())
             .unwrap_or_default();
         self.discard_app_text_ime(AppTextInput::WebAddress);
+        // 閉じたバーの断り（#2937）は持ち越さない
+        if self
+            .webview_url_refusal
+            .as_ref()
+            .is_some_and(|r| r.place == WebUrlPlace::AddressBar(pane))
+        {
+            self.webview_url_refusal = None;
+        }
         Some((pane, text))
+    }
+
+    /// dock の URL 欄・アドレスバーに出す URL の断り（#2937）。その欄が画面に出ていて、
+    /// 文字列が断ったときのままの間だけ返す（[`WebUrlRefusal`]）
+    fn web_url_refusal_at(&self, place: WebUrlPlace) -> Option<&HostRefusal> {
+        let refusal = self
+            .webview_url_refusal
+            .as_ref()
+            .filter(|r| r.place == place)?;
+        let now = match place {
+            WebUrlPlace::Dock => self
+                .webview_dock_open
+                .then(|| self.webview_dock_url.text())?,
+            WebUrlPlace::AddressBar(pane) => {
+                if self.web_address_bar_editing() != Some(pane) {
+                    return None;
+                }
+                self.webview_address_bar.get(&pane.as_u64())?.text()
+            }
+        };
+        (now.trim() == refusal.typed).then_some(&refusal.reason)
+    }
+
+    /// GUI の欄で打たれた URL を正規化して検査する（#2937）。断ったら理由をその欄へ出す印を立てて
+    /// `None`、通れば正規化した URL を返す。検査は wry へ渡す直前（`webview.rs`）と同じ 1 実装
+    fn accept_typed_web_url(&mut self, place: WebUrlPlace, typed: &str) -> Option<String> {
+        let typed = typed.trim().to_string();
+        let normalized = webview::normalize_url(&typed);
+        match webview::validate_url(&normalized) {
+            Ok(()) => {
+                self.webview_url_refusal = None;
+                Some(normalized)
+            }
+            Err(reason) => {
+                self.webview_url_refusal = Some(WebUrlRefusal {
+                    place,
+                    typed,
+                    reason,
+                });
+                None
+            }
+        }
     }
 
     /// Web ビューのアドレスバーへ文字列を入れる（#1750。**挿入はここ 1 本**。4 経路は
@@ -19560,6 +19933,27 @@ impl TakoApp {
             .collect()
     }
 
+    /// agy の (5h, 7d) の使用率（ステータスバーと `tako limit-service --refresh` が同じ値を引く）
+    pub(crate) fn agy_limits_now(&self) -> (Option<u32>, Option<u32>) {
+        self.agy_limits
+            .map(|m| m.current(std::time::Instant::now()))
+            .unwrap_or((None, None))
+    }
+
+    /// `tako limit-service --refresh` の agy 欄。`observed_secs_ago` は `/usage` を読んでからの秒数
+    /// （null = まだ一度も `/usage` が画面に出ていない）
+    fn agy_limits_json(&self) -> serde_json::Value {
+        let (five_hour, week) = self.agy_limits_now();
+        let mem = self.agy_limits.as_ref();
+        serde_json::json!({
+            "5h": five_hour,
+            "7d": week,
+            "group": mem.map(|m| m.usage.active.as_str()),
+            "source": mem.map(|_| "usage_screen"),
+            "observed_secs_ago": mem.map(|m| m.observed_at.elapsed().as_secs()),
+        })
+    }
+
     /// 構造化ソースから codex のメトリクスを組む（#985）。
     ///
     /// **画面スクレイピング（#357）は codex 0.150.1 では成立しない**（実測: TUI の
@@ -19596,6 +19990,8 @@ impl TakoApp {
         use tick_screens::TickSource;
         let mut best_claude: Option<AgentMetrics> = None;
         let mut best_codex: Option<AgentMetrics> = None;
+        // agy の `/usage` が出ているペイン（フォーカス順で最初の 1 枚）
+        let mut best_agy: Option<tako_core::agy_quota::AgyUsage> = None;
         // フォーカスペインを優先し、なければ他のペインから取得
         let focused = self.workspace.active_tab().tree().focused();
         let pane_ids: Vec<PaneId> = std::iter::once(focused)
@@ -19616,6 +20012,9 @@ impl TakoApp {
             if let Some(session) = screens.source(&self.terminals, *pid) {
                 if gate_alt_screen && !session.is_alt_screen() {
                     continue;
+                }
+                if best_agy.is_none() {
+                    best_agy = session.agy_usage();
                 }
                 if let Some(m) = session.agent_metrics() {
                     let has_data =
@@ -19664,6 +20063,14 @@ impl TakoApp {
             .codex_metrics_from_limits()
             .or(best_codex)
             .unwrap_or_default();
+        // agy: `/usage` が画面に出ていれば読み直す。出ていなければ前に読んだ値を持ち越す
+        // （リセットを過ぎた枠を出さない判定は表示側の `AgyLimitsMemory::current`）
+        if let Some(usage) = best_agy {
+            self.agy_limits = Some(tako_core::agy_quota::AgyLimitsMemory {
+                observed_at: std::time::Instant::now(),
+                usage,
+            });
+        }
         // usage トークン推移の履歴（#217 スパークライン。取れたときだけ・変化時だけ積む）
         if let Some(tok) = self
             .agent_metrics
@@ -19963,8 +20370,13 @@ impl TakoApp {
             };
 
             if running_path != current_path {
-                let spawned_version =
-                    tako_control::stale_binary::extract_version_from_path(&running_path);
+                // #2961: 版は背景の走査が読んだもの（`claude --version` を UI スレッドで待たない）。
+                // A/B（`TAKO_2961_LEGACY=1`）は修正前と同じくここで読む
+                let spawned_version = if tako_control::dispatch::sync_arm_offload_legacy() {
+                    tako_control::stale_binary::extract_version_from_path(&running_path)
+                } else {
+                    result.running_version.clone().unwrap_or_default()
+                };
                 self.stale_binary_banners.insert(
                     pane_id,
                     StaleBinaryBanner {
@@ -20383,6 +20795,7 @@ impl TakoApp {
                     tmux_session: None,
                     await_prompt: false,
                     paste_guard: None,
+                    attachments: Vec::new(),
                 },
                 PaneOrigin::User,
             );
@@ -20479,6 +20892,7 @@ impl TakoApp {
                     tmux_session: None,
                     await_prompt: false,
                     paste_guard: None,
+                    attachments: Vec::new(),
                 },
                 PaneOrigin::User,
             );
@@ -20560,7 +20974,8 @@ impl TakoApp {
             ))
             .on_drag_move::<FileDrag>(cx.listener(
                 move |this, e: &DragMoveEvent<FileDrag>, window, cx| {
-                    this.drop_cmd_held = window.modifiers().platform;
+                    this.drop_cmd_held =
+                        crate::keybindings::platform_modifier_active(&window.modifiers());
                     this.update_drop_target(
                         pane_id,
                         e.bounds,
@@ -20604,7 +21019,7 @@ impl TakoApp {
                 this.drop_tmux_session(pane_id, drag.clone(), cx);
             }))
             .on_drop::<FileDrag>(cx.listener(move |this, drag: &FileDrag, window, cx| {
-                let cmd_held = window.modifiers().platform;
+                let cmd_held = crate::keybindings::platform_modifier_active(&window.modifiers());
                 if cmd_held {
                     this.drop_file_to_underlying_terminal(&drag.paths, pane_id, cx);
                 } else {
@@ -20613,7 +21028,8 @@ impl TakoApp {
             }))
             .on_drag_move::<ExternalPaths>(cx.listener(
                 move |this, e: &DragMoveEvent<ExternalPaths>, window, cx| {
-                    this.drop_cmd_held = window.modifiers().platform;
+                    this.drop_cmd_held =
+                        crate::keybindings::platform_modifier_active(&window.modifiers());
                     this.update_drop_target(
                         pane_id,
                         e.bounds,
@@ -20625,7 +21041,8 @@ impl TakoApp {
             ))
             .on_drop::<ExternalPaths>(cx.listener(
                 move |this, paths: &ExternalPaths, window, cx| {
-                    let cmd_held = window.modifiers().platform;
+                    let cmd_held =
+                        crate::keybindings::platform_modifier_active(&window.modifiers());
                     this.drop_files(pane_id, paths.paths(), cmd_held, cx);
                 },
             ))
@@ -21948,7 +22365,8 @@ impl TakoApp {
     }
 
     /// dispatch（CLI / MCP）の Scroll 実行後に必要なら非同期ロードを起動する
-    /// （`ControlHost::backend_scroll_view` は同期処理のため spawn できない）
+    /// （`ControlHost::backend_scroll_view` / `backend_scroll_land` は cx を持たないため spawn できない）。
+    /// 受信ループの同期の腕と、#3027 の器のペインの着地（`land_offload_on_ui`）の両方から呼ぶ
     fn sync_scroll_from_dispatch(&mut self, value: &serde_json::Value, cx: &mut Context<Self>) {
         let Some(pane) = value["pane"].as_u64() else {
             return;
@@ -22325,6 +22743,8 @@ impl TakoApp {
                             ctl.loading
                                 || ctl.pending_rows != 0.0
                                 || ctl.mirror.is_some()
+                                // #3027: CLI / MCP のスクロールの着地待ち（受付の列と札を畳まない）
+                                || ctl.ipc.in_flight()
                                 || Some(*id) == dragging
                                 || Some(*id) == hovered
                                 || scrollbar_alpha(ctl.last_activity.elapsed().as_millis()) > 0.0
@@ -23352,7 +23772,13 @@ impl TakoApp {
                     base.cursor(CursorStyle::Arrow)
                 }
             };
-        let body = if let Some((error_msg, failed_url)) = &error_state {
+        // #2937: アドレスバーで断った URL の理由（バーを開いたまま = ネイティブの Web ビューは隠れている）
+        let url_refusal = self
+            .web_url_refusal_at(WebUrlPlace::AddressBar(pane_id))
+            .map(|reason| reason.to_string());
+        let body = if let Some(text) = url_refusal {
+            render_webview_url_refusal(pane_id, &text, &theme)
+        } else if let Some((error_msg, failed_url)) = &error_state {
             self.render_webview_error_overlay(pane_id, error_msg, failed_url, &theme, cx)
         } else if phase != webview::WebViewPhase::Ready {
             self.render_webview_pending_body(pane_id, phase, &url, &theme, cx)
@@ -23950,6 +24376,75 @@ impl TakoApp {
         wake_tx
     }
 
+    /// #3014 の注入の受け口（検証プロセスで `TAKO_3014_INJECT_NESTED_LOOP=task|timer` のときだけ繋ぐ。
+    /// 門は `os_integration::reveal_inject_nested_loop` の 1 実装 = 本番の GUI では何も繋がない）。
+    ///
+    /// 偽の `activateFileViewerSelectingURLs:`（`platform::finder_reveal`）が入れ子のイベントループの
+    /// 中から gpui へ再入する口を、この GUI の App へ繋ぐ。`Task` は前景タスクを 1 本積み（本番の
+    /// .ips と同じ形）、`Timer` は run loop のタイマーの callout から同期で App を借りる（窓の
+    /// コールバック等の再入と同じ形）。どちらも `AsyncApp::update_entity` の `borrow_mut()` を通るので、
+    /// AppKit を App の借用の内側で呼ぶ形（`TAKO_3014_LEGACY=1`）なら本番と同じ
+    /// `RefCell already borrowed` で落ち、借用の外なら借りられた（`ok=1`）と記録の口へ書く
+    fn install_reveal_reentry_probe(cx: &mut Context<Self>) {
+        use tako_control::platform::os_integration::{self as os, RevealReentry};
+        if os::reveal_inject_nested_loop().is_none() {
+            return;
+        }
+        let weak = cx.entity().downgrade();
+        let async_cx = cx.to_async();
+        os::set_reveal_reentry_probe(Box::new(move |kind| match kind {
+            RevealReentry::Task => {
+                let weak = weak.clone();
+                async_cx
+                    .spawn(async move |cx| {
+                        let ok = weak.update(cx, |_, _| ()).is_ok();
+                        os::note_reveal_reentry(RevealReentry::Task, ok);
+                    })
+                    .detach();
+            }
+            RevealReentry::Timer => {
+                let mut cx = async_cx.clone();
+                let ok = weak.update(&mut cx, |_, _| ()).is_ok();
+                os::note_reveal_reentry(RevealReentry::Timer, ok);
+            }
+        }));
+    }
+
+    /// Web ビューのページが先取りした tako の打鍵を配る常駐タスク（#2948）。
+    ///
+    /// Windows の WebView2 は、ページがキー入力の宛先のあいだの打鍵を `AcceleratorKeyPressed` で
+    /// tako へ見せる。そこで tako の割り当てに当たると判定した打鍵（判定は macOS の #326 と同じ
+    /// 1 実装 `keybindings::webview_key_route`）はページへ渡さず（`Handled`）、ここへ届く。
+    /// macOS の #326 が「宛先を gpui の描画ビューへ戻し、同じイベントを gpui へ通す」のと同じく、
+    /// ①宛先を tako へ戻す（#1481 の 1 実装 `return_webview_key_focus`。tako のショートカットを
+    /// 押した = ページを離れる操作なので、フォーカスペインが可視の Web ビューでも戻す = `force`）
+    /// ②同じ打鍵を Web ビューの親の窓へ `dispatch_keystroke` で配る（GPUI のキーバインド判定 →
+    /// アクション。Ctrl+Shift+T なら新しいタブ）。
+    ///
+    /// どちらも WebView2 のコールバックの**外**（この前景タスク）で行う: コールバックの中で
+    /// `SetFocus` を呼ぶと、答えを待って打鍵を止めている WebView2 の窓への同期送信になる
+    fn spawn_webview_shortcut_relay(cx: &mut Context<Self>) {
+        let (tx, mut rx) = unbounded::<Keystroke>();
+        webview::set_app_shortcut_sink(tx);
+        cx.spawn(async move |this, cx| {
+            while let Some(keystroke) = rx.next().await {
+                let Ok(owner) = this.update(cx, |app, _| {
+                    app.return_webview_key_focus(true);
+                    app.window_raw_handle.as_ref().map(|h| h.owner())
+                }) else {
+                    return;
+                };
+                let Some(owner) = owner else {
+                    continue;
+                };
+                let _ = owner.update(cx, |_, window, cx| {
+                    window.dispatch_keystroke(keystroke, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
     /// 生成待ちがあれば生成タスクを起こす（#724。生成タスクが無い = 同期で生成する環境では何もしない）
     fn wake_webview_builder(&self) {
         let Some(wake) = &self.webview_build_wake else {
@@ -24230,6 +24725,21 @@ impl TakoApp {
         };
         match ks.key.as_str() {
             "enter" => {
+                let typed = self
+                    .webview_address_bar
+                    .get(&pane_id.as_u64())
+                    .map(|field| field.text().trim().to_string())
+                    .unwrap_or_default();
+                // #2937: 断る URL はバーを開いたまま、理由を本文へ出す（打ち直せる）。
+                // 修正前は閉じてから navigate の断りを捨てていた（何も起きないように見えた）
+                if !typed.is_empty()
+                    && self
+                        .accept_typed_web_url(WebUrlPlace::AddressBar(pane_id), &typed)
+                        .is_none()
+                {
+                    cx.notify();
+                    return true;
+                }
                 let url = self
                     .close_web_address_bar()
                     .map(|(_, url)| url)
@@ -24308,7 +24818,12 @@ impl TakoApp {
     /// URL を指定して Web ビューペインを開く（#207。dock UI からの共通入口）。
     /// create_webview + フォーカスペイン右分割で表示し、dock を閉じる
     fn open_webview_from_dock(&mut self, url: &str, cx: &mut Context<Self>) {
-        let normalized = webview::normalize_url(url);
+        // #2937: 断る URL は dock を開いたまま、理由を URL 欄の下へ出す（target=_blank は
+        // `process_pending_new_windows` が先に同じ検査で落とすのでここで断らない）
+        let Some(normalized) = self.accept_typed_web_url(WebUrlPlace::Dock, url) else {
+            cx.notify();
+            return;
+        };
         match self.create_webview(&normalized) {
             Ok(id) => {
                 self.webview_show_from_dock(id, cx);
@@ -24459,7 +24974,23 @@ impl TakoApp {
                 .border_color(hsla(theme.border_subtle))
                 .overflow_hidden()
                 .children(rows)
-                .child(self.render_webview_dock_url_input(&theme, cx)),
+                .child(self.render_webview_dock_url_input(&theme, cx))
+                // #2937: 断った URL の理由（欄の文字列が断ったときのままの間だけ）
+                .when_some(
+                    self.web_url_refusal_at(WebUrlPlace::Dock)
+                        .map(|reason| reason.to_string()),
+                    |d, text| {
+                        d.child(
+                            div()
+                                .id("webdock-url-refusal")
+                                .flex_none()
+                                .px(px(4.0))
+                                .text_size(px(11.0))
+                                .text_color(hsla(theme.red))
+                                .child(SharedString::from(text)),
+                        )
+                    },
+                ),
         )
     }
 
@@ -25816,7 +26347,9 @@ impl TakoApp {
                                         cx.stop_propagation();
                                         this.close_pane_with_confirm(
                                             pane_id,
-                                            event.modifiers().platform,
+                                            crate::keybindings::platform_modifier_active(
+                                                &event.modifiers(),
+                                            ),
                                             CloseOrigin::PaneButton,
                                             cx,
                                         );
@@ -26787,6 +27320,14 @@ impl SessionHost for TakoApp {
         Some(status.to_json())
     }
 
+    fn fresh_shell_age(&self, pane: PaneId) -> Option<std::time::Duration> {
+        self.fresh_shell_spawns.get(&pane).map(|at| at.elapsed())
+    }
+
+    fn command_flow_pending(&self, pane: PaneId) -> bool {
+        self.command_flows.iter().any(|c| c.pane == pane)
+    }
+
     fn queue_command_flow(&mut self, pane: PaneId, command: String) {
         self.command_flows.push(ShellCommandFlow {
             pane,
@@ -26952,9 +27493,7 @@ impl SessionHost for TakoApp {
         self.paste_guard_policy = policy.clone();
         // セルフテスト中はユーザー設定を汚さない（scrollback と同じ規約）
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.paste_guard_policy = policy;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.paste_guard_policy = policy) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -26965,9 +27504,7 @@ impl SessionHost for TakoApp {
         self.paste_guard = enabled;
         // セルフテスト中はユーザー設定を汚さない（scrollback と同じ規約）
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.paste_guard = enabled;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.paste_guard = enabled) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -26982,9 +27519,7 @@ impl SessionHost for TakoApp {
         self.mouse_click_forward = enabled;
         // セルフテスト中はユーザー設定を汚さない（scrollback と同じ規約）
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.mouse_click_forward = enabled;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.mouse_click_forward = enabled) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -27004,9 +27539,9 @@ impl SessionHost for TakoApp {
         self.unfocused_redraw_fps = tako_core::redraw_limit::clamp_fps(fps);
         // セルフテスト中はユーザー設定を汚さない（scrollback と同じ規約）
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.unfocused_redraw_fps = self.unfocused_redraw_fps;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| {
+                s.unfocused_redraw_fps = self.unfocused_redraw_fps
+            }) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -27022,9 +27557,7 @@ impl SessionHost for TakoApp {
         }
         // セルフテスト中はユーザー設定を汚さない（preview cache と同じ規約）
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.scrollback_lines = lines;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.scrollback_lines = lines) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -27120,12 +27653,11 @@ impl TmuxHost for TakoApp {
         }
         self.tmux_persist = enabled;
         if enabled && tako_core::backend::capabilities().survives_app_exit {
-            tako_core::tmux_backend::sync_conf(&tako_core::tmux_backend::socket_name());
+            // 届け方は器ごと（#2484）。tmux は `tmux_backend::sync_conf` と同じ
+            tako_core::backend::backend().sync_config();
         }
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.tmux_persist = enabled;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.tmux_persist = enabled) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
             if !enabled {
@@ -27171,58 +27703,34 @@ impl TmuxHost for TakoApp {
         let _ = self.apply_backend_windows(by_session.as_ref());
     }
 
+    /// #3027: 同期の口（段を持たない経路・A/B の `TAKO_3027_LEGACY=1`・セルフテストの直呼び）。
+    /// 段と同じ準備 → 問い合わせ → 着地をその場で順に通す（`scroll_ipc`）
     fn backend_scroll_view(
         &mut self,
         pane: PaneId,
         to: Option<usize>,
         delta: Option<i32>,
     ) -> Option<(usize, usize)> {
-        let source = self.mirror_source(pane)?;
-        let ctl = self.scroll_ctls.entry(pane).or_default();
-        ctl.last_activity = std::time::Instant::now();
-        if ctl.target.is_none() {
-            ctl.target = Some(match source {
-                MirrorSource::Backend(backend) => {
-                    let socket = tako_core::tmux_backend::socket_name();
-                    tako_core::scroll::resolve_target(&socket, &backend, &[None, Some(&socket)])
-                }
-                MirrorSource::Fixed(t) => t,
-            });
-        }
-        let target = ctl.target.as_ref().expect("直前に解決済み");
-        if let Some(s) = tako_core::scroll_mirror::history_state(target) {
-            ctl.known_history = s.history;
-            ctl.wants_mouse = Some(s.mouse);
-            ctl.wants_sgr = s.sgr;
-            if let Some(m) = ctl.mirror.as_mut() {
-                m.total_history = m.total_history.max(s.history);
-            }
-        }
-        let history = ctl.known_history;
-        let current = ctl
-            .mirror
-            .as_ref()
-            .map(|m| m.position)
-            .unwrap_or(ctl.pending_rows);
-        let goal = match (to, delta) {
-            (Some(t), None) => t as f32,
-            (None, Some(d)) => current + d as f32,
-            _ => current,
-        }
-        .clamp(0.0, history as f32);
-        match ctl.mirror.as_mut() {
-            Some(m) => {
-                m.position = goal;
-                if m.position <= 0.0 {
-                    ctl.mirror = None;
-                }
-                ctl.pending_rows = 0.0;
-            }
-            None => {
-                ctl.pending_rows = goal;
-            }
-        }
-        Some((goal.round() as usize, history))
+        self.mirror_scroll_now(pane, to, delta)
+    }
+
+    /// #3027: 準備（UI）。器には触らず、札と問い合わせの材料の写しだけを返す
+    fn backend_scroll_prepare(
+        &mut self,
+        pane: PaneId,
+        to: Option<usize>,
+        delta: Option<i32>,
+    ) -> Option<tako_control::MirrorScrollPrepared> {
+        self.mirror_scroll_prepare_ipc(pane, to, delta)
+    }
+
+    /// #3027: 着地（UI）。答えを反映し、受付順に位置を当てる
+    fn backend_scroll_land(
+        &mut self,
+        pane: PaneId,
+        landed: tako_control::MirrorScrollLanded,
+    ) -> Option<(usize, usize)> {
+        self.mirror_scroll_land_ipc(pane, landed)
     }
 }
 
@@ -27293,6 +27801,10 @@ impl UiStateHost for TakoApp {
         self.limit_resume_state_json(pane)
     }
 
+    fn limit_resume_patrol(&self) -> Option<serde_json::Value> {
+        Some(self.limit_resume_patrol_json())
+    }
+
     fn limit_resume_default(&self) -> bool {
         self.limit_resume_all
     }
@@ -27329,9 +27841,7 @@ impl UiStateHost for TakoApp {
         self.autorename.enabled = enabled;
         // 永続化（FR-2.12.4）。セルフテスト中はユーザー設定を汚さない
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.auto_rename = enabled;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.auto_rename = enabled) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -27352,9 +27862,7 @@ impl UiStateHost for TakoApp {
         }
         // 永続化（FR-3.24.3）。セルフテスト中はユーザー設定を汚さない
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.ssh_auto_folders = enabled;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.ssh_auto_folders = enabled) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -27380,9 +27888,7 @@ impl UiStateHost for TakoApp {
         }
         // 永続化（FR-2.4.4）。セルフテスト中はユーザー設定を汚さない
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.port_detect = enabled;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.port_detect = enabled) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -27399,9 +27905,7 @@ impl UiStateHost for TakoApp {
         tako_core::shell_integration::set_autosuggest(enabled);
         // 永続化（FR-2.4.5）。セルフテスト中はユーザー設定を汚さない
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.autosuggest = enabled;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.autosuggest = enabled) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -27417,9 +27921,7 @@ impl UiStateHost for TakoApp {
         tako_core::shell_integration::set_autosuggest_hint(enabled);
         // 永続化。セルフテスト中はユーザー設定を汚さない（set_autosuggest と同じ扱い）
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.autosuggest_hint = enabled;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.autosuggest_hint = enabled) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -27435,9 +27937,7 @@ impl UiStateHost for TakoApp {
         // 文言は Tab 確定の有無で出し分けるので、切替のたびに書き直す
         tako_core::shell_integration::refresh_autosuggest_hint_text();
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.autosuggest_tab = enabled;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.autosuggest_tab = enabled) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -27636,7 +28136,7 @@ impl UiStateHost for TakoApp {
         serde_json::json!({
             "claude": claude,
             "codex": m(&self.codex_metrics, "primary", "secondary"),
-            "agy": { "status": "unsupported" },
+            "agy": self.agy_limits_json(),
         })
     }
 
@@ -28215,17 +28715,25 @@ impl PreviewHost for TakoApp {
     fn set_preview_reload(&mut self, enabled: bool) {
         // セルフテスト中はユーザー設定を汚さない。
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.preview_live_reload = enabled;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.preview_live_reload = enabled) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
         // OS 監視の初期化に失敗したプロセスで ON を報告しない。
         let effective = enabled && self.preview_file_watcher.is_some();
-        if self.preview_reload.set_enabled(effective) {
+        // #3016: 既に ON でも `on` は同期し直す（無かった親が戻った dir をその場で付け直す口）
+        let resync = effective && !crate::preview_watch::issue3016_legacy();
+        if self.preview_reload.set_enabled(effective) || resync {
             self.sync_preview_watches();
         }
+    }
+
+    fn preview_watch_status(&self) -> tako_core::PreviewWatchStatus {
+        // OFF のあいだは監視していないので空（同期が空の集合を渡している）
+        self.preview_file_watcher
+            .as_ref()
+            .map(preview_watch::PreviewFileWatcher::status)
+            .unwrap_or_default()
     }
 
     fn preview_cache_stats(&self) -> tako_core::PreviewCacheStats {
@@ -28238,9 +28746,9 @@ impl PreviewHost for TakoApp {
         self.refresh_preview_budget();
         // セルフテスト中はユーザー設定を汚さない。
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.preview_cache_max_mb = max_bytes / 1024 / 1024;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) =
+                tako_control::settings::mutate(|s| s.preview_cache_max_mb = max_bytes / 1024 / 1024)
+            {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -29117,6 +29625,53 @@ impl PreviewHost for TakoApp {
         self.push_preview_remote_sync(pane, force)
     }
 
+    /// #3026: CLI / MCP の保存の UI の段。ローカルの写しへの保存は同期の保存と同じ口、リモートへは写すところまで
+    /// （ssh / sftp は dispatch の background の段）。`force` はリモートの競合検知にもそのまま渡る
+    fn save_preview_place(
+        &mut self,
+        pane: PaneId,
+        force: bool,
+    ) -> Result<Option<tako_control::RemotePreviewPush>, String> {
+        self.save_preview_local(pane, force)?;
+        self.preview_remote_push_place(pane, force)
+    }
+
+    /// #3026: 押し出しの着地。同じペインが同じリモートファイルを映していれば、同期の保存の後半と
+    /// 同じ口（`apply_remote_push_result`）で反映する。転送の間に閉じられた・別のファイルへ差し替わったなら
+    /// ペインへは触らず、失敗なら書きたかった内容だけを退避する（保存が無言で消えない = #966 の約束）
+    fn land_preview_push(
+        &mut self,
+        pushed: &tako_control::RemotePreviewPushed,
+    ) -> tako_control::PreviewPushLanding {
+        let pane = pushed.pane;
+        let same_file = self.previews.contains_key(&pane)
+            && self.preview_remote_origins.get(&pane) == Some(&pushed.remote);
+        if !same_file {
+            if let Err(e) = &pushed.result {
+                if let Err(io) = tako_core::remote_fs::record_pending(
+                    &pushed.remote.host,
+                    &pushed.remote.path,
+                    &pushed.bytes,
+                    e,
+                ) {
+                    eprintln!("warning: 退避できない {}: {io}", pushed.remote.label());
+                }
+            }
+            return tako_control::PreviewPushLanding::Gone;
+        }
+        let applied = self.apply_remote_push_result(
+            pane,
+            &pushed.remote,
+            &pushed.bytes,
+            pushed.result.clone(),
+        );
+        // 押し出しの最中に GUI の保存（⌘S・自動保存）が来ていれば、最新の本文でもう 1 回押し出す（後処理で流す）
+        if self.remote_push_again.remove(&pane) {
+            self.remote_repush_pending.insert(pane);
+        }
+        tako_control::PreviewPushLanding::Applied(applied)
+    }
+
     fn revert_preview(&mut self, pane: PaneId) -> Result<(), String> {
         self.revert_preview_local(pane)
     }
@@ -29662,9 +30217,7 @@ impl SystemHost for TakoApp {
     fn set_claude_mod_enabled(&mut self, enabled: bool) -> Result<(), String> {
         // セルフテスト中はユーザー設定を汚さない（`set_lsp_format_on_save` と同じ）
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.claude_mod = enabled;
-            tako_control::settings::save(&settings).map_err(|e| {
+            tako_control::settings::mutate(|s| s.claude_mod = enabled).map_err(|e| {
                 HostRefusal::SettingsNotSaved(tako_control::config_io::IoCause::of(&e))
             })?;
         }
@@ -29676,9 +30229,7 @@ impl SystemHost for TakoApp {
     fn set_lsp_format_on_save(&mut self, enabled: bool) -> Result<(), String> {
         // セルフテスト中はユーザー設定を汚さない（`set_preview_reload` と同じ）
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.lsp_format_on_save = enabled;
-            tako_control::settings::save(&settings).map_err(|e| {
+            tako_control::settings::mutate(|s| s.lsp_format_on_save = enabled).map_err(|e| {
                 HostRefusal::SettingsNotSaved(tako_control::config_io::IoCause::of(&e))
             })?;
         }
@@ -29694,9 +30245,7 @@ impl SystemHost for TakoApp {
     fn set_editor_auto_close(&mut self, enabled: bool) -> Result<(), String> {
         // セルフテスト中はユーザー設定を汚さない（`set_lsp_format_on_save` と同じ）
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.editor_auto_close = enabled;
-            tako_control::settings::save(&settings).map_err(|e| {
+            tako_control::settings::mutate(|s| s.editor_auto_close = enabled).map_err(|e| {
                 HostRefusal::SettingsNotSaved(tako_control::config_io::IoCause::of(&e))
             })?;
         }
@@ -29777,6 +30326,10 @@ impl SystemHost for TakoApp {
     fn update_status(&self) -> serde_json::Value {
         update_checker::update_status_json()
     }
+    /// #3018: IPC / MCP の status は background で答える（brew の子を UI スレッドで待たない。同期の腕と 1 実装）
+    fn update_status_job(&self) -> Option<tako_control::UpdateQueryJob> {
+        Some(Box::new(update_checker::update_status_json))
+    }
     fn open_update_window(&mut self) {
         self.pending_update_open = true;
     }
@@ -29813,96 +30366,55 @@ impl SystemHost for TakoApp {
         };
     }
     fn update_check(&self, channel: Option<&str>) -> serde_json::Value {
-        let ch = channel.and_then(|s| s.parse::<update_checker::Channel>().ok());
-        let format_info = |info: &update_checker::UpdateInfo| {
-            serde_json::json!({
-                "version": info.version,
-                "channel": info.channel.label(),
-                "download_url": info.download_url,
-                // 自分の環境向けにどの配布物を掴んだか（#595）
-                "asset_name": info.asset_name,
-            })
-        };
-        match ch {
-            Some(specific) => match update_checker::check_channel(specific) {
-                Ok(Some(info)) => {
-                    let mut j = format_info(&info);
-                    j["available"] = serde_json::json!(true);
-                    j
-                }
-                Ok(None) => serde_json::json!({ "available": false, "channel": specific.label() }),
-                Err(e) => {
-                    // `error` と `error_message` は同じ表示言語で組む（読むのは 1 回。#608 / #2365）
-                    let lang = tako_core::i18n::lang();
-                    let mut json = serde_json::json!({
-                        "available": false,
-                        "channel": specific.label(),
-                        "error": e.to_json_in(lang),
-                    });
-                    json["error_message"] = serde_json::Value::String(e.text_in(lang));
-                    json
-                }
-            },
-            None => match update_checker::check_all_channels() {
-                Ok(updates) => {
-                    let mut json = serde_json::json!({ "available": updates.stable.is_some() || updates.test.is_some() });
-                    if let Some(ref s) = updates.stable {
-                        json["stable"] = format_info(s);
-                    }
-                    if let Some(ref t) = updates.test {
-                        json["test"] = format_info(t);
-                    }
-                    if let Some(ref note) = updates.rate_limit_note {
-                        json["rate_limit_note"] = serde_json::Value::String(note.clone());
-                    }
-                    json
-                }
-                Err(e) => {
-                    let lang = tako_core::i18n::lang();
-                    let mut json = serde_json::json!({
-                        "available": false,
-                        "error": e.to_json_in(lang),
-                    });
-                    json["error_message"] = serde_json::Value::String(e.text_in(lang));
-                    json
-                }
-            },
-        }
+        update_checker::update_check_json(channel)
     }
+    /// #3018: IPC / MCP の check は background で答える（`gh auth token` と GitHub API を UI スレッドで待たない）
+    fn update_check_job(&self, channel: Option<&str>) -> Option<tako_control::UpdateQueryJob> {
+        let channel = channel.map(str::to_string);
+        Some(Box::new(move || {
+            update_checker::update_check_json(channel.as_deref())
+        }))
+    }
+    // #3023: 同期の腕（A/B の `TAKO_3023_LEGACY=1`・`TAKO_OFFLOAD=0`）も background の仕事と同じ本体
+    // （`update_checker::apply_job`）を通り、Windows のインストーラーへの引き渡しも同じ着地を通る
     fn update_apply(&mut self, channel: Option<&str>) -> Result<serde_json::Value, String> {
-        // 断り（チャンネル・確認の失敗・新しい版が無い）は枠と中身を同じ表示言語で組む（#2365）
-        let info = update_checker::update_target(channel)?;
-        // 差し替えの手段（#1042）や brew の結果は message に載る。dispatch が捨てると
-        // CLI / MCP からは「何が起きたか」が一切見えないので通す
-        let applied = update_checker::perform_update(&info)?;
-        let mut json = serde_json::json!({
-            "updated": true,
-            "version": info.version,
-            "channel": info.channel.label(),
-            "install_method": update_checker::detect_install_method().label(),
-            "message": applied.message,
-        });
-        self.hand_over_to_installer(&applied.restart, &mut json)?;
-        Ok(json)
+        let applied = update_checker::apply_job(tako_control::UpdateApplyKind::Apply, channel);
+        self.land_update_applied(applied)
     }
     fn update_apply_zip(&mut self, channel: Option<&str>) -> Result<serde_json::Value, String> {
-        let info = update_checker::update_target(channel)?;
-        let applied = update_checker::perform_update_zip(&info)?;
-        Ok(serde_json::json!({
-            "updated": true,
-            "version": info.version,
-            "channel": info.channel.label(),
-            "install_method": "zip (fallback)",
-            "message": applied.message,
-        }))
+        let applied = update_checker::apply_job(tako_control::UpdateApplyKind::ApplyZip, channel);
+        self.land_update_applied(applied)
     }
     fn update_repair(&mut self) -> Result<serde_json::Value, String> {
-        let msg = update_checker::repair_brew()?;
-        Ok(serde_json::json!({
-            "repaired": true,
-            "message": msg,
-            "install_method": update_checker::detect_install_method_full().label(),
+        let applied = update_checker::apply_job(tako_control::UpdateApplyKind::Repair, None);
+        self.land_update_applied(applied)
+    }
+    /// #3023: IPC / MCP の適用系は background で答える（確認・判別・ダウンロードと展開・brew を UI スレッドで待たない）
+    fn update_apply_job(
+        &self,
+        kind: tako_control::UpdateApplyKind,
+        channel: Option<&str>,
+    ) -> Option<tako_control::UpdateApplyJob> {
+        let channel = channel.map(str::to_string);
+        Some(Box::new(move || {
+            update_checker::apply_job(kind, channel.as_deref())
         }))
+    }
+    /// #3023: Windows の `apply` の着地（layout の保存と書き手の flush → インストーラーの起動 → 終了の予約）
+    fn update_hand_over(
+        &mut self,
+        hand_over: tako_control::UpdateHandOver,
+    ) -> Result<serde_json::Value, String> {
+        let tako_control::UpdateHandOver { reply, payload } = hand_over;
+        let pending = payload
+            .downcast::<update_checker::PendingHandOver>()
+            .map_err(|_| update_checker::UpdateRefusal::HandOverLost)?;
+        let update_checker::PendingHandOver { restart, slot } = *pending;
+        let mut json = reply;
+        self.hand_over_to_installer(&restart, &mut json)?;
+        // 札（適用を 1 本ずつ）はインストーラーを起こし終えてから返す
+        drop(slot);
+        Ok(json)
     }
 
     fn pane_log_config(&self) -> tako_core::pane_log::PaneLogConfig {
@@ -31209,7 +31721,7 @@ impl Render for TakoApp {
         let lang_now = tako_core::i18n::lang();
         if self.menus_lang != Some(lang_now) {
             self.menus_lang = Some(lang_now);
-            cx.set_menus(app_menus());
+            cx.set_menus(platform::window_chrome::app_menus());
             // in-window メニューバー（#657）も同じ契機で貼り直す。OS 側と同じ定義を
             // 使うので、mac のネイティブメニューと Windows の自前描画がずれない
             self.refresh_menu_defs();
@@ -31512,9 +32024,9 @@ impl Render for TakoApp {
 
         // D&D 中のみ、各ペインにドロップ先オーバーレイを重ねる（FR-2.16.10 / FR-3.11）。
         // gpui 側のドラッグが外部要因（Esc 等）で消えたフレームでは出さない。
-        // cmd 押下状態を描画フレームで同期（ドラッグ中に cmd を押し/離ししても反映。#415）
+        // 主修飾（Windows は Ctrl。#2844）の押下状態を描画フレームで同期（ドラッグ中に押し/離ししても反映。#415）
         if cx.has_active_drag() {
-            self.drop_cmd_held = window.modifiers().platform;
+            self.drop_cmd_held = crate::keybindings::platform_modifier_active(&window.modifiers());
         } else if self.drop_target.take().is_some() {
             // 外部ドラッグがウィンドウの外へ出たとき（`FileDropEvent::Exited`）は
             // gpui が `active_drag` を落とすだけで mouse up が来ないため、
@@ -32157,18 +32669,18 @@ impl TakoApp {
                                         .child(crate::ui_text::dialog::close_enter()),
                                 ),
                         )
-                        // #1203: スキップ判定は GPUI の platform 修飾を直接見ているので、
-                        // Windows（= Win キー・実質押せない）では案内ごと出さない
-                        .children(
-                            tako_core::platform::keys::platform_modifier(
-                                tako_core::platform::support::Platform::current(),
-                            )
-                            .map(|m| {
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(hsla(theme.text_overlay))
-                                    .child(crate::ui_text::dialog::close_skip_hint(m.symbol))
-                            }),
+                        // #1601: スキップの判定（`keybindings::platform_modifier_active`）と
+                        // 同じ表から引く（macOS = ⌘ / Windows = Ctrl）。両 OS とも押せるので
+                        // 案内を落とす分岐は無い
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(hsla(theme.text_overlay))
+                                .child(crate::ui_text::dialog::close_skip_hint(
+                                    &tako_core::platform::keys::modifier_click_prefix(
+                                        tako_core::platform::support::Platform::current(),
+                                    ),
+                                )),
                         ),
                 ),
         )
@@ -32743,17 +33255,12 @@ fn view_menu() -> gpui::Menu {
 /// 「ウインドウ」メニュー（#657）。ズーム項目のラベルだけプラットフォームで違う
 /// （macOS = 「拡大・縮小」のトグル、Windows = 「最大化・元のサイズに戻す」）。
 ///
-/// ラベルの選択は呼び出し側の `#[cfg]` ではなく**この中の `cfg!`** で行う。
-/// `#[cfg]` で片方の呼び出しを消すと、使われなくなった `ui_text::menu` の関数が
-/// **dead_code になり `clippy -D warnings` の CI が落ちる**（macOS で実際に落ちた）
+/// ラベルの選択は境界の `platform::window_chrome::zoom_label` が持つ（#2858。
+/// `#[cfg]` ではなく `cfg!` で選ぶ理由もそちらの注記）
 fn window_menu() -> gpui::Menu {
     use crate::ui_text::menu as m;
     use gpui::{Menu, MenuItem};
-    let zoom_label = if cfg!(target_os = "macos") {
-        m::zoom_window()
-    } else {
-        m::maximize_restore()
-    };
+    let zoom_label = platform::window_chrome::zoom_label();
     Menu::new(m::window()).items(vec![
         MenuItem::action(m::minimize(), MinimizeWindow),
         MenuItem::action(zoom_label, ZoomWindow),
@@ -32768,81 +33275,6 @@ fn window_menu() -> gpui::Menu {
             MenuItem::action(m::focus_down(), FocusDown),
         ])),
     ])
-}
-
-/// アプリメニューバーを構成する（macOS: tako / File / Edit / View / Window / Help。#485）。
-///
-/// **すべての項目は実在の動作に配線する**（無反応のダミーを置かない）。項目名は
-/// `ui_text::menu` が言語別に解決し、言語切替時は `TakoApp::render` が貼り直す。
-/// ショートカット表示は GPUI が `keybindings::key_bindings()` から自動で引く
-#[cfg(target_os = "macos")]
-fn app_menus() -> Vec<gpui::Menu> {
-    use crate::ui_text::menu as m;
-    use gpui::{Menu, MenuItem, SystemMenuType};
-    vec![
-        Menu::new(m::APP).items(vec![
-            MenuItem::action(m::about(), AboutTako),
-            MenuItem::action(m::check_updates(), CheckForUpdates),
-            MenuItem::separator(),
-            MenuItem::action(m::settings(), OpenSettings),
-            MenuItem::separator(),
-            MenuItem::os_submenu(m::services(), SystemMenuType::Services),
-            MenuItem::separator(),
-            MenuItem::action(m::hide_app(), HideApp),
-            MenuItem::action(m::hide_others(), HideOthers),
-            MenuItem::action(m::show_all(), ShowAllApps),
-            MenuItem::separator(),
-            MenuItem::action(m::quit(), Quit),
-        ]),
-        Menu::new(m::file()).items(file_menu_common_items()),
-        edit_menu(),
-        view_menu(),
-        window_menu(),
-        Menu::new(m::help()).items(vec![
-            MenuItem::action(m::documentation(), OpenDocumentation),
-            MenuItem::action(m::report_issue(), ReportIssue),
-        ]),
-    ]
-}
-
-/// アプリメニューバーを構成する（Windows: ファイル / 編集 / 表示 / ウインドウ / ヘルプ。#657）。
-///
-/// `gpui_windows` の `Platform::set_menus` は渡された `Menu` を内部に保存するだけで
-/// ウィンドウメニューを作らないため、この構成は tako が自前で 1 行として描く
-/// （`menu_bar.rs`）。並びは Explorer / VSCode の作法に合わせ、**アプリ名メニューを
-/// 持たない**。About・アップデート確認は「ヘルプ」、設定・終了は「ファイル」末尾。
-///
-/// # macOS 固有項目を構造的に持たない（**これは安全装置**）
-///
-/// - `HideOthers` / `ShowAllApps` は `gpui_windows` の `hide_other_apps` /
-///   `unhide_other_apps` が `unimplemented!()` なので、**到達させると panic =
-///   アプリごと abort**（器の無いペインは全滅）する。`keybindings::macos_only_bindings`
-///   がバインドを張らないことで塞いでいるのと同じ地雷を、メニュー側でも塞ぐ
-/// - `HideApp` は Windows の `hide()` が no-op なので置いても無反応（ダミー禁止）
-/// - `Services` は macOS の OS サブメニュー
-///
-/// この不変条件は `windowsのメニューにmacos固有の項目が無い` が固定している
-#[cfg(not(target_os = "macos"))]
-fn app_menus() -> Vec<gpui::Menu> {
-    use crate::ui_text::menu as m;
-    use gpui::{Menu, MenuItem};
-    let mut file_items = file_menu_common_items();
-    file_items.push(MenuItem::separator());
-    file_items.push(MenuItem::action(m::settings(), OpenSettings));
-    file_items.push(MenuItem::action(m::quit(), Quit));
-    vec![
-        Menu::new(m::file()).items(file_items),
-        edit_menu(),
-        view_menu(),
-        window_menu(),
-        Menu::new(m::help()).items(vec![
-            MenuItem::action(m::about(), AboutTako),
-            MenuItem::action(m::check_updates(), CheckForUpdates),
-            MenuItem::separator(),
-            MenuItem::action(m::documentation(), OpenDocumentation),
-            MenuItem::action(m::report_issue(), ReportIssue),
-        ]),
-    ]
 }
 
 /// カンプ準拠のタイトルバー統合設定（#217。タブバー行に traffic lights を同居させる）
@@ -32872,7 +33304,7 @@ fn apply_window_state(window: &mut Window, op: tako_control::protocol::WindowSta
                 window.zoom_window();
             }
         }
-        WindowStateOp::Restore => restore_window(window),
+        WindowStateOp::Restore => platform::window_chrome::restore_window(window),
     }
 }
 
@@ -32883,7 +33315,8 @@ fn apply_window_state(window: &mut Window, op: tako_control::protocol::WindowSta
 /// ここは「その矩形へ置く」だけを行う。
 ///
 /// GPUI が公開しているのは `Window::resize`（寸法のみ）だけで**移動の口が無い**ので、
-/// 位置は OS へ直接頼む（`restore_window` が user32 を直に呼ぶのと同じ作法）。
+/// 位置は OS へ直接頼む（境界 B36 の `platform::window_chrome::set_window_frame`。
+/// `restore_window` が user32 を直に呼ぶのと同じ作法）。
 /// 寸法も同じ 1 回の呼び出しで渡す: `Window::resize` は macOS では
 /// `setContentSize:` を**別スレッドへ投げる**ので、直後に位置を当てると
 /// どちらが先に効くかで最終位置が揺れる
@@ -32896,218 +33329,7 @@ fn apply_window_geometry(
         return;
     }
     let display_id = window.display(cx).map(|d| u64::from(d.id()));
-    set_window_frame(window, geometry, display_id);
-}
-
-/// 窓の矩形を OS へ当てる（macOS）。
-///
-/// GPUI の窓矩形は「**そのディスプレイの左上が原点**・y は下向き」（`MacDisplay::bounds`
-/// の原点が常に `(0,0)` で、窓の生成・読み戻しの両方が画面の原点を足し引きしている）。
-/// NSWindow の frame は「**主ディスプレイの左下が原点**・y は上向き」なので、
-/// CoreGraphics のグローバル矩形（左上原点）を挟んで変換する。
-#[cfg(target_os = "macos")]
-fn set_window_frame(
-    window: &Window,
-    geometry: tako_control::protocol::WindowGeometry,
-    display_id: Option<u64>,
-) {
-    use std::ffi::c_void;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CgPoint {
-        x: f64,
-        y: f64,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CgSize {
-        width: f64,
-        height: f64,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CgRect {
-        origin: CgPoint,
-        size: CgSize,
-    }
-
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        fn CGMainDisplayID() -> u32;
-        fn CGDisplayBounds(display: u32) -> CgRect;
-    }
-    // 宣言はクレート内の既存（`platform/pdf/macos.rs`）と**同じ形**にする。
-    // 別の型で宣言し直すと `clashing_extern_declarations` で落ちる
-    #[link(name = "objc", kind = "dylib")]
-    unsafe extern "C" {
-        fn sel_registerName(name: *const u8) -> *const c_void;
-        fn objc_msgSend(receiver: *const c_void, sel: *const c_void, ...) -> *const c_void;
-    }
-
-    /// `setFrame:display:` を呼ぶための型。**可変長で呼んではいけない**:
-    /// Apple ARM64 の可変長引数はスタックへ積まれるので、NSRect をそのまま渡すと
-    /// 引数が壊れる。同じシンボルを非可変長の型で呼び直す
-    type SetFrame = unsafe extern "C" fn(*const c_void, *const c_void, CgRect, bool);
-
-    let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let raw_window_handle::RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
-        return;
-    };
-    // SAFETY: NSView は GPUI が窓を持っているあいだ有効。ここはメインスレッド
-    // （`cx.defer` の中）なので AppKit を直接叩いてよい
-    unsafe {
-        let ns_view = appkit.ns_view.as_ptr() as *const c_void;
-        let ns_window = objc_msgSend(ns_view, sel_registerName(c"window".as_ptr() as *const u8));
-        if ns_window.is_null() {
-            return;
-        }
-        let display = display_id
-            .map(|id| id as u32)
-            .unwrap_or_else(|| CGMainDisplayID());
-        let db = CGDisplayBounds(display);
-        let main_height = CGDisplayBounds(CGMainDisplayID()).size.height;
-        // 置き先ディスプレイ内の座標 → グローバル（左上原点）→ Cocoa（左下原点）
-        let global_x = db.origin.x + f64::from(geometry.x);
-        let global_top = db.origin.y + f64::from(geometry.y);
-        let frame = CgRect {
-            origin: CgPoint {
-                x: global_x,
-                y: main_height - (global_top + f64::from(geometry.height)),
-            },
-            size: CgSize {
-                width: f64::from(geometry.width),
-                height: f64::from(geometry.height),
-            },
-        };
-        let set_frame: SetFrame = std::mem::transmute(objc_msgSend as *const ());
-        set_frame(
-            ns_window,
-            sel_registerName(c"setFrame:display:".as_ptr() as *const u8),
-            frame,
-            true,
-        );
-    }
-}
-
-/// 窓の矩形を OS へ当てる（Windows。Issue #1442）。
-///
-/// GPUI Windows の窓矩形は仮想デスクトップのグローバル座標を DPI 倍率で割った
-/// **論理ピクセル**（`logical_point(x, y, scale_factor)`）なので、`SetWindowPos` へ
-/// 渡すときは倍率を掛けて物理ピクセルへ戻す。
-#[cfg(target_os = "windows")]
-fn set_window_frame(
-    window: &Window,
-    geometry: tako_control::protocol::WindowGeometry,
-    _display_id: Option<u64>,
-) {
-    /// `SWP_NOZORDER | SWP_NOACTIVATE`（winuser.h）。前後関係と入力焦点は動かさない
-    const SWP_FLAGS: u32 = 0x0004 | 0x0010;
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn SetWindowPos(
-            hwnd: isize,
-            insert_after: isize,
-            x: i32,
-            y: i32,
-            cx: i32,
-            cy: i32,
-            flags: u32,
-        ) -> i32;
-    }
-
-    let Some(hwnd) = native_window_handle(window) else {
-        return;
-    };
-    let scale = window.scale_factor();
-    // SAFETY: HWND は GPUI が生きているあいだ有効。SetWindowPos は対象ウィンドウの
-    // スレッドへ送るだけで、この場でブロックしない
-    unsafe {
-        SetWindowPos(
-            hwnd,
-            0,
-            (geometry.x * scale) as i32,
-            (geometry.y * scale) as i32,
-            (geometry.width * scale) as i32,
-            (geometry.height * scale) as i32,
-            SWP_FLAGS,
-        );
-    }
-}
-
-/// 窓の矩形を OS へ当てる（macOS / Windows 以外）。移動の口が無いので寸法だけ当てる
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn set_window_frame(
-    _window: &Window,
-    _geometry: tako_control::protocol::WindowGeometry,
-    _display_id: Option<u64>,
-) {
-}
-
-/// メニューの「拡大・縮小」（`ZoomWindow`）の実体（macOS。Issue #657）。
-///
-/// NSWindow の zoom はトグルなので**現状のまま**素直に呼ぶ（挙動不変）
-#[cfg(not(target_os = "windows"))]
-fn toggle_window_zoom(window: &mut Window) {
-    window.zoom_window();
-}
-
-/// メニューの「最大化・元のサイズに戻す」（`ZoomWindow`）の実体（Windows。Issue #657）。
-///
-/// GPUI Windows の `zoom()` は `SW_MAXIMIZE` 固定でトグルにならない（#584 で判明）。
-/// メニュー項目が「最大化しかできない」のは動作の欠けなので、復元は #584 で用意した
-/// `restore_window`（user32 の `SW_RESTORE`）へ回して状態で出し分ける
-#[cfg(target_os = "windows")]
-fn toggle_window_zoom(window: &mut Window) {
-    if window.is_maximized() {
-        restore_window(window);
-    } else {
-        window.zoom_window();
-    }
-}
-
-/// 最大化を解除して元のサイズへ戻す（Issue #584）。
-///
-/// macOS は NSWindow の zoom がトグルなので `zoom_window()` がそのまま復元になる。
-#[cfg(not(target_os = "windows"))]
-fn restore_window(window: &mut Window) {
-    if window.is_maximized() {
-        window.zoom_window();
-    }
-}
-
-/// Windows の復元（Issue #584）。
-///
-/// GPUI Windows の `zoom()` は `SW_MAXIMIZE` 固定で、復元手段を公開していない
-/// （rev `cafbf4b5`）。GUI のキャプションボタンは `WM_NCLBUTTONUP` の中で GPUI が
-/// `IsZoomed` を見て `SW_NORMAL` を送っているが、その経路は NC ヒットテスト由来で
-/// しか通らない。CLI / MCP からも復元できるよう、ここだけ user32 の
-/// `ShowWindowAsync` を直接呼ぶ（`windows` クレートを足さない最小 FFI。
-/// 既存の CoreGraphics / PDFKit 呼び出しと同じ作法）。
-#[cfg(target_os = "windows")]
-fn restore_window(window: &mut Window) {
-    /// `SW_RESTORE`（winuser.h）。最小化・最大化を解除して元のサイズ・位置へ戻す
-    const SW_RESTORE: i32 = 9;
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn ShowWindowAsync(hwnd: isize, n_cmd_show: i32) -> i32;
-    }
-
-    let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw() else {
-        return;
-    };
-    // SAFETY: HWND は GPUI が生きている間有効。ShowWindowAsync は
-    // 対象ウィンドウのスレッドへポストするだけで、この場でブロックしない
-    unsafe {
-        ShowWindowAsync(win32.hwnd.get(), SW_RESTORE);
-    }
+    platform::window_chrome::set_window_frame(window, geometry, display_id);
 }
 
 thread_local! {
@@ -33775,6 +33997,12 @@ fn main() {
     // #1811: 製品の入口を通ったと宣言する（**必ず 1 文目**）。これが無いプロセスは
     // 置き場に関係なくテスト扱い = 本番の data dir / ホーム配下へ書かない
     tako_core::paths::mark_product_process();
+    // #2936: 標準出力・標準エラーへの書き込みの失敗で落ちない（GUI の規則。**必ず 2 文目**）。
+    // std の版は書けないと panic する（Windows の実測は受け継いだ std ハンドルが書けない別物を
+    // 指した `ERROR_ACCESS_DENIED`・macOS は読み手の閉じたパイプの EPIPE）。このクレートと
+    // tako-core / tako-control の出力マクロはどれも `tako_core::stdio` を通るので、ここ 1 か所で
+    // 起動の後で壊れた場合も含めて守られる。A/B は `TAKO_2936_LEGACY=1`
+    tako_core::stdio::adopt_gui_rule();
     // #2367: 器（tmux）の中のペインの子を起動時の fd 上限へ戻す段として起きたなら、soft を下げて
     // シェルを exec する（戻らない）。**ほかの初期化より前**（段はスレッドも窓も持たない）
     tako_core::platform::fd_limit::exec_container_child_if_requested();
@@ -33789,6 +34017,12 @@ fn main() {
     // 資源の走査が読む値）はプロセスの中で書き換えても変わらず、GUI 自身と子を起こしたペインのプロセスとして
     // 数えるため。戻るのは起こし直さないとき（何も外していない・A/B・起こし直した後・Windows）と失敗だけ
     let reexec_error = tako_core::host_env::reexec_if_stripped(&inherited_env);
+    // #2429: Windows では gpui を作る前に DirectComposition を切る（合成の木が子窓より上に重なり、
+    // Web ビュー（WebView2 の子 HWND）の中身を覆うため）。gpui がこの env を読むのは platform を作る
+    // 1 回だけなので `application()` の直後に外す（ペインの子へ渡さない）。利用者が外から渡した値は
+    // 上書きしない。判断と理由は境界 B11 `platform::webview_host`。**スレッドを起こす前**（env の
+    // 書き換えは別スレッドの読みと競る）。A/B は `TAKO_2429_LEGACY=1`
+    let compositor = platform::webview_host::prepare_compositor();
     // Issue #168: メインスレッド・ストール診断。重い区間（dispatch / render /
     // save_layout 等）の 2 秒超え継続を drop を待たず perf.log に記録する
     // #782: ここ（GUI プロセスのメインスレッド）を基準に、以後 perf_span は
@@ -33953,6 +34187,12 @@ fn main() {
         }
     }
     let app = application().with_assets(file_icons::TakoAssets);
+    // #2429: platform を作り終えた（env は読まれた）ので、tako が立てた分だけ外す。
+    // 記録は隔離の置き場が決まった後のここで persist.log へ
+    compositor.after_platform_created();
+    if let Some(line) = compositor.log_line() {
+        persist_diag(&line);
+    }
     // Dock クリックでウインドウ再表示（#312。赤ボタン close 後にプロセスが
     // 生存している状態で Dock アイコンをクリックすると呼ばれる。ウインドウが
     // 無ければ保存済みレイアウトから復元して新規ウインドウを開く）
@@ -33979,7 +34219,7 @@ fn main() {
         // 同じ面へ開く。通常起動（`TAKO_DISPLAY` 未指定 かつ 非隔離）では None のまま
         resolve_target_display(cx);
         cx.bind_keys(key_bindings());
-        cx.set_menus(app_menus());
+        cx.set_menus(platform::window_chrome::app_menus());
         // #872: 「ウィンドウが 0 枚になったらプロセスを終わらせるか」は tako が決める。
         // GPUI の既定（`QuitMode::Default`）は **非 macOS で「最後のウィンドウが閉じたら
         // 終了」** で、しかも `PostQuitMessage(0)` → `ExitProcess(0)` なので
@@ -34051,7 +34291,7 @@ fn main() {
             with_active_window(cx, |window| window.minimize_window());
         });
         cx.on_action(|_: &ZoomWindow, cx: &mut App| {
-            with_active_window(cx, toggle_window_zoom);
+            with_active_window(cx, platform::window_chrome::toggle_window_zoom);
         });
         cx.on_action(|_: &ToggleFullScreen, cx: &mut App| {
             with_active_window(cx, |window| window.toggle_fullscreen());
@@ -34196,6 +34436,12 @@ mod self_test {
     mod preview_reveal_2247;
     #[cfg(feature = "visual-test")]
     use preview_reveal_2247::preview_reveal_visual;
+    /// #3014: 「Finder で表示」をクリックのハンドラと同じ段から押し、AppKit の入れ子のイベントループで
+    /// gpui の前景タスクが走っても落ちないか（visual-test `reveal-nested-3014`）
+    #[cfg(feature = "visual-test")]
+    mod reveal_nested_3014;
+    #[cfg(feature = "visual-test")]
+    use reveal_nested_3014::reveal_nested_visual;
     /// #1956: 検出表の第 2 波を実のサーバで起こし、波線とホバーのカードを撮る（visual-test `lsp-servers`）
     #[cfg(feature = "visual-test")]
     mod lsp_servers_1956;
@@ -34206,6 +34452,22 @@ mod self_test {
     mod tree_keys;
     #[cfg(feature = "visual-test")]
     use tree_keys::tree_keys_visual;
+    /// #2760: ツリーの断りの通知が長いパスでも上限に収まり、行を押し出さないか（visual-test `tree-notice-2760`）
+    #[cfg(feature = "visual-test")]
+    mod tree_notice_2760;
+    #[cfg(feature = "visual-test")]
+    use tree_notice_2760::tree_notice_2760_visual;
+    /// #2937: Web ビューが解釈できない・開かせるべきでない URL をどの入口でも断り、GUI が落ちないか
+    /// （visual-test `webview-url-2937`）
+    #[cfg(feature = "visual-test")]
+    mod webview_url_2937;
+    #[cfg(feature = "visual-test")]
+    use webview_url_2937::webview_url_2937_visual;
+    /// #2751: 言語サーバの未導入の帯が狭いペインでも本文の行を押し出さないか（visual-test `lsp-band-2751`）
+    #[cfg(feature = "visual-test")]
+    mod lsp_band_2751;
+    #[cfg(feature = "visual-test")]
+    use lsp_band_2751::lsp_band_2751_visual;
     /// #1903: ステータスバーの 5h / 7d が mod の報告の値で描かれるか（visual-test `mod-limits`）
     #[cfg(feature = "visual-test")]
     mod mod_limits;
@@ -34297,6 +34559,11 @@ mod self_test {
     mod net_resume_2112;
     #[cfg(feature = "visual-test")]
     use net_resume_2112::net_resume_visual;
+    /// #2433: 設定画面の任意の依存ツールの行（UAC の出る依存のボタン。visual-test `setup-deps-2433`）
+    #[cfg(feature = "visual-test")]
+    mod setup_deps_2433;
+    #[cfg(feature = "visual-test")]
+    use setup_deps_2433::setup_deps_visual;
     /// #2016: tasks ビューの返答欄（IME・折り返し・送信の間）と返答の履歴（visual-test `tasks-input`）
     #[cfg(feature = "visual-test")]
     mod tasks_input_2016;
@@ -34558,7 +34825,9 @@ mod self_test {
             && delta.clock == 0
     }
 
-    /// 項目 113（#816 / #2344）の材料 = 測る窓のあいだの差分
+    /// 項目 113（#816 / #2344）の材料 = 測る窓のあいだの差分。
+    /// 項目 113 は unix だけで走るので、判定の型と関数は unix とテストにだけ置く（#1537）
+    #[cfg(any(unix, test))]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(crate) struct HiddenDeliveryDelta {
         /// 窓の長さ
@@ -34574,6 +34843,7 @@ mod self_test {
     }
 
     /// 項目 113 の判定（純粋関数。#2344）。3 本に割ってあり、どれで落ちたかが出力から決まる
+    #[cfg(any(unix, test))]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct HiddenDeliveryVerdict {
         /// 合図の往復（`hops − forced`）の上限 = 窓 / 再確認の間隔 + 2
@@ -34609,6 +34879,7 @@ mod self_test {
     ///
     /// 旧判定（「省いた数 ≥ 渡した数」）は比で、1 行の間隔と描き直しに制御列が付く割合で
     /// 割れていた（#2344 の実測: 4 回中 3 回）
+    #[cfg(any(unix, test))]
     pub(crate) fn hidden_delivery_verdict(
         d: HiddenDeliveryDelta,
         recheck: Duration,
@@ -36346,14 +36617,10 @@ mod self_test {
         });
 
         // --- 2. Web ビューのアドレスバー ---
-        // Windows の WebView2 は data: URL で落ちていた（項目 71 と同じ事情 = #724 症状②。
-        // 手当ては入ったが実機で未確認なので対象外のまま）
-        if cfg!(target_os = "windows") {
-            println!(
-                "TAKO_SELF_TEST_SKIPPED: 155 のアドレスバー（Web ビューが WebView2 側の非巻き戻し \
-                 panic で落ちていた。#724 の手当ては実機で未確認）"
-            );
-        } else {
+        // Windows の WebView2 は data: URL で落ちていた（項目 71 と同じ事情 = #724 症状②）。
+        // 手当て（#724）と wry 0.57（#2445）の後、実機（11/16）で同じ流れが落ちないことを
+        // 確かめたので Windows でも走らせる（#2429 / #2430）
+        {
             focus_origin(window, cx);
             // ツリーを畳み、幅の広い右のペインを**下へ**割って開く（アドレスバーに 20 桁強が
             // 入る幅を取る。狭いと短い入力でも前側を `…` で詰める側に入り、読みのぶん
@@ -40336,6 +40603,37 @@ mod self_test {
         !focused_contains(window, cx, forbidden)
     }
 
+    /// 設定画面のプロファイルのタブの読み直しの着地を待つ（#3028）。読み（list / show / accounts / projects）は
+    /// background なので、種別の切替・選択・タブの表示・書き込みの後は、着地を待ってから一覧・詳細を読む。
+    /// 上限まで来なければ偽（診断の 1 行つき）
+    async fn wait_profiles_landed(
+        settings: WindowHandle<settings_window::SettingsWindow>,
+        cx: &mut AsyncApp,
+        label: &str,
+    ) -> bool {
+        let timeout = state_wait_budget(Duration::from_secs(15), machine_busy());
+        let started = std::time::Instant::now();
+        loop {
+            if settings
+                .update(cx, |view, _, _| !view.st_profiles_loading())
+                .unwrap_or(false)
+            {
+                return true;
+            }
+            if started.elapsed() >= timeout {
+                println!(
+                    "TAKO_SELF_TEST_STATE_TIMEOUT: label={label:?} waited={:.1}s {}",
+                    started.elapsed().as_secs_f32(),
+                    env_line()
+                );
+                return false;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(20))
+                .await;
+        }
+    }
+
     /// **アプリの状態を時間ではなく状態で待つ**（#796 の作法を状態読みへ拡張。#1073）。
     ///
     /// なぜ要るか: シェル統合由来の状態（cwd / コマンド実行状態）は、**器が OSC を
@@ -41955,6 +42253,267 @@ mod self_test {
             .await;
     }
 
+    /// #3028: 設定画面のプロファイルのタブの読み直しが UI スレッドを止めず（background → 着地）、項目を待たずに
+    /// 続けて変えても書き込みが消えない・古い答えで戻らない・押した行き先が書き込みの後の読み直しで取り消されない
+    /// ことを、製品と同じ内部経路（チップ・入力欄の確定・タブの表示・削除の確認）で確かめる。
+    ///
+    /// 合成データ（default + q001〜q100 ほか）は `scripts/test-orchestrator-config-offload-3028.sh` が
+    /// `TAKO_ORCHESTRATOR_DIR` に置く。A/B（`TAKO_3028_LEGACY=1` = 読みがその場で映る修正前の形）でも回し、
+    /// 形の違う段（選択・種別がその場で映るか）は A/B の期待値で見る
+    #[cfg(feature = "visual-test")]
+    async fn profiles_3028_visual(window: WindowHandle<TakoApp>, cx: &mut AsyncApp) {
+        use crate::settings_window::profiles::ProfileField;
+        use crate::settings_window::SettingsTab;
+        use tako_control::dispatch::{dispatch_orchestrator_profiles, ProfilesParams};
+        use tako_control::orchestrator::ProfileKind;
+
+        let legacy = tako_control::dispatch::orchestrator_config_offload_legacy();
+        let mut failures: Vec<String> = Vec::new();
+        let mut judge = |ok: bool, what: &str| {
+            println!("[visual 3028] {} {what}", if ok { "OK" } else { "NG" });
+            if !ok {
+                failures.push(what.to_string());
+            }
+        };
+        // YAML の実値（CLI / MCP と同じ dispatch の 1 実装で読む）
+        let show = |name: &str| {
+            dispatch_orchestrator_profiles(ProfilesParams {
+                action: "show".into(),
+                name: Some(name.to_string()),
+                ..Default::default()
+            })
+            .ok()
+        };
+        let field = |v: &Option<serde_json::Value>, key: &str| {
+            v.as_ref()
+                .map(|v| v[key].clone())
+                .unwrap_or(serde_json::Value::Null)
+        };
+
+        window
+            .update(cx, |app, _, cx| {
+                app.open_settings_window_impl(Some(SettingsTab::Profiles), cx);
+            })
+            .ok();
+        let budget = state_wait_budget(Duration::from_secs(15), machine_busy());
+        let opened = wait_for_app_state(window, cx, "#3028 設定ウィンドウ", budget, |app| {
+            app.settings_window_handle.is_some()
+        })
+        .await;
+        let settings = window
+            .update(cx, |app, _, _| app.settings_window_handle)
+            .ok()
+            .flatten();
+        let (true, Some(settings)) = (opened, settings) else {
+            fail("visual-test #3028: 設定ウィンドウが開かない");
+        };
+        if !wait_profiles_landed(settings, cx, "#3028 開いた直後").await {
+            fail("visual-test #3028: 開いた直後の読み直しが着地しない");
+        }
+        let names = settings
+            .update(cx, |view, _, _| view.st_profiles_names())
+            .unwrap_or_default();
+        if names.len() < 101
+            || !["q005", "q006", "q007", "q008"]
+                .iter()
+                .all(|n| names.contains(&n.to_string()))
+        {
+            fail("visual-test #3028: 合成データが無い（scripts/test-orchestrator-config-offload-3028.sh から回す）");
+        }
+        println!("TAKO_3028_VISUAL: legacy={legacy} profiles={}", names.len());
+
+        // ① 読み直しは UI スレッドで待たない（タブを開き直した直後はまだ着地していない）。A/B はその場で映る
+        let (ui_ms, loading_after) = settings
+            .update(cx, |view, _, cx| {
+                let started = std::time::Instant::now();
+                view.set_tab(SettingsTab::General, cx);
+                view.set_tab(SettingsTab::Profiles, cx);
+                (started.elapsed().as_millis(), view.st_profiles_loading())
+            })
+            .unwrap_or((0, legacy));
+        println!("TAKO_3028_VISUAL: reopen ui_ms={ui_ms} loading_after={loading_after}");
+        judge(
+            loading_after != legacy,
+            "① タブを開き直した直後は background で読んでいる（A/B はその場で読み終わっている）",
+        );
+        judge(
+            wait_profiles_landed(settings, cx, "#3028 ① の着地").await,
+            "① 読み直しが着地する",
+        );
+
+        // ② 表示中のプロファイルの項目を、着地を待たずに 5 回続けて変える（同じ項目を 2 回も含む）
+        settings
+            .update(cx, |view, _, cx| view.st_profiles_select("q005", cx))
+            .ok();
+        wait_profiles_landed(settings, cx, "#3028 ② q005 を選ぶ").await;
+        let right_after = settings
+            .update(cx, |view, _, cx| {
+                view.st_profiles_commit(ProfileField::Model, "m3028-a", cx);
+                view.st_profiles_pick_effort("low", cx);
+                view.st_profiles_commit(ProfileField::Model, "m3028-b", cx);
+                view.st_profiles_commit(ProfileField::CtxThreshold, "58", cx);
+                view.st_profiles_commit(ProfileField::WorkerModel, "w3028-final", cx);
+                view.st_profiles_detail()
+            })
+            .ok()
+            .flatten();
+        judge(
+            field(&right_after, "model") == "m3028-b"
+                && field(&right_after, "ctx_threshold") == 58
+                && field(&right_after, "worker_model") == "w3028-final",
+            "② 書いた直後（着地の前）からフォームは書いた値を出す（次の操作が古い値から組まれない）",
+        );
+        judge(
+            wait_profiles_landed(settings, cx, "#3028 ② の着地").await,
+            "② 読み直しが着地する",
+        );
+        let yaml = show("q005");
+        let form = settings
+            .update(cx, |view, _, _| view.st_profiles_detail())
+            .ok()
+            .flatten();
+        let want = [
+            ("model", serde_json::json!("m3028-b")),
+            ("effort", serde_json::json!("low")),
+            ("ctx_threshold", serde_json::json!(58)),
+            ("worker_model", serde_json::json!("w3028-final")),
+        ];
+        judge(
+            want.iter().all(|(k, v)| field(&yaml, k) == *v),
+            "② 5 回の書き込みが 1 つも消えず、同じ項目は後の値（YAML）",
+        );
+        judge(
+            want.iter().all(|(k, v)| field(&form, k) == *v),
+            "② 着地の後のフォームも同じ値（古い値へ戻らない）",
+        );
+
+        // ③ 先に頼んだ読み直し（書き込みの前に読み始めた = 古い答え）は、後の書き込みの読み直しに負けて映らない
+        let dropped_before = settings
+            .update(cx, |view, _, _| view.st_profiles_stale_dropped())
+            .unwrap_or(0);
+        settings
+            .update(cx, |view, _, cx| {
+                view.set_tab(SettingsTab::General, cx);
+                view.set_tab(SettingsTab::Profiles, cx);
+                view.st_profiles_commit(ProfileField::Model, "m3028-c", cx);
+            })
+            .ok();
+        judge(
+            wait_profiles_landed(settings, cx, "#3028 ③ の着地").await,
+            "③ 読み直しが着地する",
+        );
+        let (form_c, dropped_after) = settings
+            .update(cx, |view, _, _| {
+                (view.st_profiles_detail(), view.st_profiles_stale_dropped())
+            })
+            .unwrap_or((None, dropped_before));
+        println!("TAKO_3028_VISUAL: stale_dropped {dropped_before} -> {dropped_after}");
+        judge(
+            field(&show("q005"), "model") == "m3028-c" && field(&form_c, "model") == "m3028-c",
+            "③ 書き込みの前に読み始めた答えで古い値へ戻らない（YAML とフォームが m3028-c）",
+        );
+        judge(
+            if legacy {
+                dropped_after == dropped_before
+            } else {
+                dropped_after > dropped_before
+            },
+            "③ 古い読み直しの答えは映さずに捨てた（A/B は読みが同期なので捨てるものが無い）",
+        );
+
+        // ④ チップを押した直後（着地の前）に項目を変えても、押した行き先は書き込みの後の読み直しで取り消されない。
+        //    書き込みは押した時点で表示していたプロファイルへ当たる（A/B は選択がその場で映るので q006 へ当たる）
+        let q006_before = field(&show("q006"), "model");
+        settings
+            .update(cx, |view, _, cx| {
+                view.st_profiles_select("q006", cx);
+                view.st_profiles_commit(ProfileField::Model, "m3028-d", cx);
+            })
+            .ok();
+        judge(
+            wait_profiles_landed(settings, cx, "#3028 ④ の着地").await,
+            "④ 読み直しが着地する",
+        );
+        let (current, form_d) = settings
+            .update(cx, |view, _, _| {
+                (view.st_profiles_current(), view.st_profiles_detail())
+            })
+            .unwrap_or(((ProfileKind::Master, None), None));
+        judge(
+            current == (ProfileKind::Master, Some("q006".to_string()))
+                && field(&form_d, "name") == "q006",
+            "④ 押したプロファイル（q006）が選ばれ、フォームもその詳細",
+        );
+        let (written_to, untouched) = if legacy {
+            ("q006", "q005")
+        } else {
+            ("q005", "q006")
+        };
+        judge(
+            field(&show(written_to), "model") == "m3028-d"
+                && field(&show(untouched), "model")
+                    == if legacy {
+                        serde_json::json!("m3028-c")
+                    } else {
+                        q006_before.clone()
+                    },
+            "④ 書き込みは押した時点で表示していたプロファイルへ当たり、もう一方は変わらない",
+        );
+
+        // ⑤ 種別の切替を押した直後（着地の前）に、表示中の一覧のチップを押す = 後の操作が勝つ（修正後だけの形。
+        //    A/B は切替がその場で映り、master のチップは押せない）
+        if !legacy {
+            settings
+                .update(cx, |view, _, cx| {
+                    view.st_profiles_set_kind(ProfileKind::Solo, cx);
+                    view.st_profiles_select("q007", cx);
+                })
+                .ok();
+            wait_profiles_landed(settings, cx, "#3028 ⑤ の着地").await;
+            let current = settings
+                .update(cx, |view, _, _| view.st_profiles_current())
+                .unwrap_or((ProfileKind::Solo, None));
+            judge(
+                current == (ProfileKind::Master, Some("q007".to_string())),
+                "⑤ 後から押したチップ（master の q007）が勝つ",
+            );
+        }
+
+        // ⑥ 削除の確認の直後に消えたプロファイルは一覧から外れ、先頭が選ばれる
+        settings
+            .update(cx, |view, _, cx| {
+                view.st_profiles_request_delete("q008");
+                view.st_profiles_confirm_delete(cx);
+            })
+            .ok();
+        judge(
+            wait_profiles_landed(settings, cx, "#3028 ⑥ の着地").await,
+            "⑥ 読み直しが着地する",
+        );
+        let (names, current) = settings
+            .update(cx, |view, _, _| {
+                (view.st_profiles_names(), view.st_profiles_current())
+            })
+            .unwrap_or_default();
+        judge(
+            !names.contains(&"q008".to_string())
+                && show("q008").is_none()
+                && current.1 == names.first().cloned(),
+            "⑥ 消したプロファイルは YAML からも一覧からも消え、先頭が選ばれる",
+        );
+
+        settings
+            .update(cx, |_, window, _| window.remove_window())
+            .ok();
+        window
+            .update(cx, |app, _, _| app.settings_window_handle = None)
+            .ok();
+        if !failures.is_empty() {
+            fail(&format!("visual-test #3028: {}", failures.join(" / ")));
+        }
+        println!("TAKO_3028_VISUAL: all ok");
+    }
+
     /// #738: 設定画面「プロファイル」タブのフォームが崩れないか。
     ///
     /// 見るのは**実際に描かれた矩形**（絶対配置 canvas で記録した実測値）で、
@@ -42128,6 +42687,10 @@ mod self_test {
             view.set_tab(SettingsTab::Profiles, cx);
             view.st_profiles_select(PROFILE, cx);
         });
+        // #3028: 選択は読み直し（background）の着地で映る。撮る前に待つ
+        if !wait_profiles_landed(settings, cx, "visual-test #738 の選択").await {
+            fail("visual-test #738: プロファイルの読み直しが着地しない");
+        }
 
         let set_theme = |mode: &'static str, cx: &mut AsyncApp| {
             let _ = window.update(cx, |app, _, cx| {
@@ -50429,6 +50992,11 @@ mod self_test {
                     profiles_form_visual(window, cx).await;
                     visual_exit(0);
                 }
+                // #3028: 設定画面のプロファイルのタブの読み直し（background → 着地）と続けての書き込み
+                "profiles-3028" => {
+                    profiles_3028_visual(window, cx).await;
+                    visual_exit(0);
+                }
                 "chat-table" => {
                     chat_table_visual(any, window, cx).await;
                     visual_exit(0);
@@ -50513,6 +51081,12 @@ mod self_test {
                 // #1536: 絵文字を置き換えたアイコンが実ピクセルで描かれているか
                 "no-emoji" => {
                     no_emoji_visual(any, window, cx).await;
+                    visual_exit(0);
+                }
+                // #1601: 「修飾 + クリック / Enter」の案内（確認スキップ・コミット欄・設定の
+                // 直接編集）の実画面と、設定の複数行欄の「修飾 + Enter」の実の打鍵経路
+                "modifier-hints-1601" => {
+                    modifier_hints_1601_visual(any, window, cx).await;
                     visual_exit(0);
                 }
                 // #1657: 実行ペインのタイトルバーに実行中 / 完了 / 失敗のバッジが
@@ -50694,6 +51268,11 @@ mod self_test {
                     preview_reveal_visual(any, window, cx).await;
                     visual_exit(0);
                 }
+                // #3014: クリックのハンドラと同じ段から押しても AppKit の入れ子のループで落ちないか（注入）
+                "reveal-nested-3014" => {
+                    reveal_nested_visual(any, window, cx).await;
+                    visual_exit(0);
+                }
                 // #1684: 実の rust-analyzer で右クリック → 項目 → 定義へ移動（無ければ SKIPPED）
                 "lsp-context-menu-real" => {
                     lsp_context_menu_real_visual(any, window, cx).await;
@@ -50759,6 +51338,21 @@ mod self_test {
                 // #1908: ↑ / ↓ / ← / → / Enter / ⇧⌘↑ / ⇧⌘↓・残り時間の数え下ろし
                 "tree-keys" => {
                     tree_keys_visual(any, window, cx).await;
+                    visual_exit(0);
+                }
+                // #2760: ツリーの断りの通知が長いパスでも上限に収まり、ツリーの行を押し出さないか
+                "tree-notice-2760" => {
+                    tree_notice_2760_visual(any, window, cx).await;
+                    visual_exit(0);
+                }
+                // #2937: javascript: ほか Web ビューが解釈できない URL をどの入口でも断り、GUI が落ちない
+                "webview-url-2937" => {
+                    webview_url_2937_visual(any, window, cx).await;
+                    visual_exit(0);
+                }
+                // #2751: 言語サーバの未導入の帯が狭いペインでも本文の行を押し出さないか
+                "lsp-band-2751" => {
+                    lsp_band_2751_visual(any, window, cx).await;
                     visual_exit(0);
                 }
                 // #1903: ステータスバーの 5h / 7d が mod の報告の値で描かれ、古くなると戻るか
@@ -50875,6 +51469,11 @@ mod self_test {
                     net_resume_visual(any, window, cx).await;
                     visual_exit(0);
                 }
+                // #2433: 設定画面の任意の依存ツールの行（Windows の腕は TAKO_2433_DEPS_FIXTURE で描く）
+                "setup-deps-2433" => {
+                    setup_deps_visual(any, window, cx).await;
+                    visual_exit(0);
+                }
                 // #1691: カーソルを括弧に置くと対の括弧が実ピクセルで強調され、対が無いと出ないか
                 "bracket-match" => {
                     bracket_match_visual(any, window, cx).await;
@@ -50916,13 +51515,14 @@ mod self_test {
                          tasks-accordion / tasks-tick / tasks-offload / shelve-tab / no-emoji / editor-keys / \
                          run-command-truncate / run-dropdown-1733 / run-board-1952 / viewport-lines / jump-keys / search-case / goto-hover / \
                          large-file-edit / large-file-decor / external-change / editor-font / tree-move / \
-                         tree-clipboard / tree-multiselect / tree-keyboard-copy / tree-keys / completion / completion-real / lsp-context-menu / lsp-held-2048 / \
+                         tree-clipboard / tree-multiselect / tree-keyboard-copy / tree-keys / tree-notice-2760 / lsp-band-2751 / completion / completion-real / lsp-context-menu / lsp-held-2048 / \
                          lsp-context-menu-real / md-edit-resume / md-find-restore / hover / hover-real / \
                          hover-1893 / hover-loading / hover-loading-real / mod-limits / mod-bar / ino-highlight / \
-                         syntax-alias / extra-syntax / net-resume / \
+                         syntax-alias / extra-syntax / net-resume / setup-deps-2433 / \
                          background-drawer / show-command-caller / tasks-input / preview-memory / \
                          workspace-search-1694 / workspace-replace-2045 / paste-guard / bracket-match / enter-1759 / \
-                         changelog-offload / changelog-expand / tasks-launch-2182 / palette-alias / preview-reveal-2247）"
+                         changelog-offload / changelog-expand / tasks-launch-2182 / palette-alias / preview-reveal-2247 / \
+                         reveal-nested-3014）"
                     );
                     // 窓とペインはもう開いている = 成功の出口と同じ後片付けを通す（#2491）
                     visual_exit(1);
@@ -52748,6 +53348,7 @@ mod self_test {
                             tmux_session: None,
                             await_prompt: false,
                             paste_guard: None,
+                            attachments: Vec::new(),
                         },
                         PaneOrigin::User,
                     );
@@ -52798,6 +53399,7 @@ mod self_test {
                                 tmux_session: None,
                                 await_prompt: false,
                                 paste_guard: None,
+                                attachments: Vec::new(),
                             },
                             PaneOrigin::User,
                         );
@@ -53337,6 +53939,12 @@ mod self_test {
             tree_multiselect_visual(any, window, cx).await;
             tree_keyboard_copy_visual(any, window, cx).await;
             tree_keys_visual(any, window, cx).await;
+            // #2760: ツリーの断りの通知の高さの上限と、パスの縮め
+            tree_notice_2760_visual(any, window, cx).await;
+            // #2751: 言語サーバの未導入の帯が狭いペインでも本文の行を押し出さない
+            lsp_band_2751_visual(any, window, cx).await;
+            // #2937: Web ビューが解釈できない URL をどの入口でも断り、GUI が落ちない
+            webview_url_2937_visual(any, window, cx).await;
 
             // #932: ちらつきの機械検証。**最後に回す**（専用タブを作り、分割・
             // プレビュー・連続出力まで状態を動かすので、他の節の前提を壊さない）
@@ -60577,6 +61185,8 @@ mod self_test {
             cursor_visible: bool,
             /// 実装の値（追従とページ移動が使う可視行数）
             follow_lines: usize,
+            /// 追従の確かめ直し（#2737）が済んでから測ったか（#2757。上限のフレームで済まなければ false）
+            settled: bool,
         }
         impl Probe {
             fn below(&self) -> Option<usize> {
@@ -60584,6 +61194,31 @@ mod self_test {
             }
             fn above(&self) -> Option<usize> {
                 self.cursor_visible.then(|| self.cursor - self.first)
+            }
+        }
+        /// #2757: ページ移動の歩幅の設計値（#1652 の `page_step` と同じ式 = 押した時点の可視 − 1、
+        /// 最低 1 行）。行の高さが揃わない（狭いペインで折り返す）と可視は位置ごとに変わるので、
+        /// 先頭から測った 1 つの値ではなく**押す前の実測**から数える
+        fn page_step(before: &Probe) -> usize {
+            before.count.saturating_sub(1).max(1)
+        }
+        /// #2757: 着地の余白の設計値（#2714 の詰めた余白。**着地した位置の**可視から数える）
+        fn landing_margin(at: &Probe) -> usize {
+            tako_core::editor_scroll::effective_margin(at.count, FOLLOW_MARGIN)
+        }
+        /// #2757: ページ移動の判定の前提（測る前に追従の確かめ直しが済んでいる・器に丸ごと入る行がある）。
+        /// 崩れたら着地や余白の失敗と読み違えないよう前提の欠けとして名指して止まる
+        fn page_premise(label: &str, probes: &[&Probe]) {
+            for p in probes {
+                check(
+                    p.settled && p.count > 0,
+                    &format!(
+                        "visual-test editor-font (#2757): 前提の欠け: {label} の判定の前提が崩れた（確かめ直しが \
+                         済んだ = {} / 器に丸ごと入る行 = {} 行）。追従が上限のフレームで止まらないか、器より背の \
+                         高い行が器を覆っている",
+                        p.settled, p.count
+                    ),
+                );
             }
         }
 
@@ -60717,10 +61352,26 @@ mod self_test {
 
         let probe = |cx: &mut AsyncApp, pane: PaneId| -> Probe {
             notify_and_draw(any, window, cx);
+            // #2757: 追従の確かめ直し（#2737）は描いた次のフレームで当たるので、その予約が
+            // 消えるまで描いてから測る（1 フレームで測ると寄せ直す前の着地を見る。上限つき）
+            let pending = |cx: &mut AsyncApp| {
+                window
+                    .update(cx, |app, _, _| {
+                        app.preview_follow_recheck.contains_key(&pane)
+                    })
+                    .unwrap_or(false)
+            };
+            let mut frames = 12;
+            while frames > 0 && pending(cx) {
+                notify_and_draw(any, window, cx);
+                frames -= 1;
+            }
+            let settled = !pending(cx);
             window
                 .update(cx, |app, _, _| {
                     let mut out = Probe {
                         pane_fs: app.pane_font_size(pane),
+                        settled,
                         ..Probe::default()
                     };
                     let Some(view) = app.preview_viewport_bounds(pane) else {
@@ -61076,7 +61727,7 @@ mod self_test {
         // (3) 拡大したままの ↓ の追従・Page Down / Up・クリックの位置
         walk_down(cx, &mut failures, pane, "zoom-in", zoomed.count);
         cursor(cx, pane, 0, None);
-        let _ = probe(cx, pane);
+        let p0 = probe(cx, pane);
         press(any, cx, "pagedown");
         let p1 = probe(cx, pane);
         report("zoom-page-down-1", &p1);
@@ -61086,32 +61737,40 @@ mod self_test {
         press(any, cx, "pageup");
         let p3 = probe(cx, pane);
         report("zoom-page-up", &p3);
-        let step = zoomed.count.saturating_sub(1);
+        // #2757: 歩幅は押す前の実測の可視から（#1652）、余白は着地した位置の可視から（#2714）数える。
+        // 窓が狭くて行が折り返すと、見える行が位置ごとに減るので歩幅も縮む（1400×880 では 23 / 23 / 23）
+        page_premise("⌘+ の Page Down / Up", &[&p0, &p1, &p2, &p3]);
+        let want1 = p0.cursor + page_step(&p0);
         expect(
             &mut failures,
-            p1.cursor == step && p1.below() == Some(FOLLOW_MARGIN),
+            p1.cursor == want1 && p1.below() == Some(landing_margin(&p1)),
             format!(
-                "⌘+ の Page Down: 着地 {} / 下の余白 {:?} が設計（{step} / {FOLLOW_MARGIN}）と違う",
+                "⌘+ の Page Down: 着地 {} / 下の余白 {:?} が設計（{want1} / {}）と違う",
                 p1.cursor,
-                p1.below()
+                p1.below(),
+                landing_margin(&p1)
             ),
         );
+        let want2 = p1.cursor + page_step(&p1);
         expect(
             &mut failures,
-            p2.cursor == step * 2 && p2.below() == Some(FOLLOW_MARGIN),
+            p2.cursor == want2 && p2.below() == Some(landing_margin(&p2)),
             format!(
-                "⌘+ の 2 回目の Page Down: 着地 {} / 下の余白 {:?}",
+                "⌘+ の 2 回目の Page Down: 着地 {} / 下の余白 {:?} が設計（{want2} / {}）と違う",
                 p2.cursor,
-                p2.below()
+                p2.below(),
+                landing_margin(&p2)
             ),
         );
+        let want3 = p2.cursor.saturating_sub(page_step(&p2));
         expect(
             &mut failures,
-            p3.cursor == step && p3.above() == Some(FOLLOW_MARGIN),
+            p3.cursor == want3 && p3.above() == Some(landing_margin(&p3)),
             format!(
-                "⌘+ の Page Up: 着地 {} / 上の余白 {:?} が設計（{step} / {FOLLOW_MARGIN}）と違う",
+                "⌘+ の Page Up: 着地 {} / 上の余白 {:?} が設計（{want3} / {}）と違う",
                 p3.cursor,
-                p3.above()
+                p3.above(),
+                landing_margin(&p3)
             ),
         );
         let target = p3.first + 2;
@@ -61191,12 +61850,15 @@ mod self_test {
             press(any, cx, "pagedown");
             let paged = probe(cx, pane);
             report(&format!("{label}-page-down"), &paged);
+            // #2757: 歩幅は「可視 − 1、最低 1 行」（可視 1 行の狭い器でも 1 行は進む = #1652）
+            page_premise(&format!("{label} の Page Down"), &[&p, &paged]);
             expect(
                 &mut failures,
-                paged.cursor + 1 == p.count && paged.cursor_visible,
+                paged.cursor == p.cursor + page_step(&p) && paged.cursor_visible,
                 format!(
-                    "{label}: Page Down の歩幅 {} が「実矩形の可視 {} 行 − 1」と違う",
-                    paged.cursor, p.count
+                    "{label}: Page Down の歩幅 {} が「実矩形の可視 {} 行 − 1（最低 1 行）」と違う",
+                    paged.cursor - p.cursor.min(paged.cursor),
+                    p.count
                 ),
             );
         }
@@ -61251,7 +61913,49 @@ mod self_test {
         for _ in 0..40 {
             press(any, cx, "down");
             let p = probe(cx, pane);
-            if !p.cursor_visible {
+            check(
+                p.settled,
+                "visual-test editor-font (#2757): 前提の欠け: 折り返しの ↓ で追従の確かめ直し（#2737）が \
+                 上限のフレームで済まない",
+            );
+            // #2757: 器より背の高い（長く折り返した）行は丸ごとは器に入らないので、キャレットの行
+            // （字の位置の 1 段）が器に入っているかで見る。描かれていない行（= 器の外）は None
+            let line = window
+                .update(cx, |app, _, _| {
+                    let view = app.preview_viewport_bounds(pane)?;
+                    let layout = app
+                        .preview_text_layouts
+                        .get(&pane)?
+                        .get(p.cursor)?
+                        .as_ref()?;
+                    let bounds = layout.bounds();
+                    let caret = layout.position_for_index(p.col)?;
+                    let tall = bounds.size.height > view.size.height;
+                    let caret_in = caret.y >= view.top() - px(0.5)
+                        && caret.y + layout.line_height() <= view.bottom() + px(0.5);
+                    Some((
+                        f32::from(bounds.top()),
+                        f32::from(bounds.bottom()),
+                        tall,
+                        caret_in,
+                    ))
+                })
+                .ok()
+                .flatten();
+            let seen = match line {
+                Some((_, _, true, caret_in)) => caret_in,
+                Some(_) => p.cursor_visible,
+                None => false,
+            };
+            println!(
+                "TAKO_VISUAL_PIXEL: editor-font wrapped-walk cursor={} visible={}..={} \
+                 line(top,bottom,tall)={:?} seen={seen}",
+                p.cursor,
+                p.first,
+                p.last,
+                line.map(|(top, bottom, tall, _)| (top, bottom, tall))
+            );
+            if !seen {
                 hidden.push(p.cursor);
             }
         }
@@ -61474,27 +62178,33 @@ mod self_test {
         press(any, cx, "pageup");
         let b2 = probe(cx, pane);
         report("big-page-up", &b2);
-        let big_step = b1.count.saturating_sub(1);
+        // #2757: 歩幅は押す前の実測の可視から、余白は着地した位置の可視から（#2714 の詰めた余白。
+        // 狭い窓で可視 4 行なら余白は 1 行）数える
+        page_premise("10 万行の Page Up / Down", &[&b1, &b2]);
+        let up_to = near.saturating_sub(page_step(&b1));
         expect(
             &mut failures,
-            b2.cursor == near - big_step && b2.above() == Some(FOLLOW_MARGIN),
+            b2.cursor == up_to && b2.above() == Some(landing_margin(&b2)),
             format!(
-                "10 万行: Page Up の着地 {} / 上の余白 {:?} が設計（{} / {FOLLOW_MARGIN}）と違う",
+                "10 万行: Page Up の着地 {} / 上の余白 {:?} が設計（{up_to} / {}）と違う",
                 b2.cursor,
                 b2.above(),
-                near - big_step
+                landing_margin(&b2)
             ),
         );
         press(any, cx, "pagedown");
         let b3 = probe(cx, pane);
         report("big-page-down", &b3);
+        page_premise("10 万行の Page Down", &[&b3]);
+        let down_to = b2.cursor + page_step(&b2);
         expect(
             &mut failures,
-            b3.cursor == near && b3.below() == Some(FOLLOW_MARGIN),
+            b3.cursor == down_to && b3.below() == Some(landing_margin(&b3)),
             format!(
-                "10 万行: Page Down の着地 {} / 下の余白 {:?} が設計（{near} / {FOLLOW_MARGIN}）と違う",
+                "10 万行: Page Down の着地 {} / 下の余白 {:?} が設計（{down_to} / {}）と違う",
                 b3.cursor,
-                b3.below()
+                b3.below(),
+                landing_margin(&b3)
             ),
         );
         press(any, cx, doc_end);
@@ -64147,6 +64857,8 @@ mod self_test {
                 format!("tako-vt1860-{}", std::process::id()),
             );
         }
+        // 使うのは macOS の ⑤⑥（別プロセスの AppKit との往復）だけ
+        #[cfg(target_os = "macos")]
         let pasteboard = std::env::var("TAKO_FILE_PASTEBOARD").unwrap_or_default();
         let p0 = ensure_fresh_scene(window, cx, "tree-clipboard").await;
         let mac = cfg!(target_os = "macos");
@@ -66145,6 +66857,269 @@ mod self_test {
         // 後始末: 既定を戻す（隔離 data dir の settings.json）
         check(click(cx), "1945 ⑧: ボタンの実矩形が無い");
         wait(cx, 100).await;
+    }
+
+    /// 「修飾 + クリック / Enter」の案内と判定（#1601）。
+    ///
+    /// 案内の 3 画面（確認ダイアログのスキップ・git のコミット欄・設定の settings.json
+    /// 直接編集）を実フレームで撮り（`TAKO_VISUAL_DUMP_DIR` へ `1601-*.png`）、設定の
+    /// 複数行欄で素の Enter / control + Enter / 主修飾 + Enter を**窓の実の打鍵経路**
+    /// （`dispatch_keystroke` → 窓の `on_key_down`）で押して、改行 / 改行 / 確定に分かれるかを見る。
+    /// 案内と判定は実行 OS の表で組むので、macOS で走らせれば macOS の見た目と判定
+    /// （#1601 の前から変わらないこと）を見ることになる。単独実行は
+    /// `TAKO_VISUAL_ONLY=modifier-hints-1601`
+    #[cfg(feature = "visual-test")]
+    async fn modifier_hints_1601_visual(
+        any: AnyWindowHandle,
+        window: WindowHandle<TakoApp>,
+        cx: &mut AsyncApp,
+    ) {
+        use tako_core::platform::keys;
+        let wait =
+            |cx: &mut AsyncApp, ms: u64| cx.background_executor().timer(Duration::from_millis(ms));
+        let save = |frame: &image::RgbaImage, name: &str| {
+            if let Ok(dump) = std::env::var("TAKO_VISUAL_DUMP_DIR") {
+                let _ = std::fs::create_dir_all(&dump);
+                let _ = frame.save(std::path::Path::new(&dump).join(name));
+            }
+        };
+        let platform = tako_core::platform::support::Platform::current();
+        // 画面に出る文言（render と同じ関数・同じ表）。PNG と突き合わせる控え
+        println!(
+            "TAKO_VISUAL_1601: platform={platform:?} confirm={:?} commit={:?} settings={:?}",
+            crate::ui_text::dialog::close_skip_hint(&keys::modifier_click_prefix(platform)),
+            crate::ui_text::panel::git_commit_placeholder("main", &keys::modifier_enter(platform)),
+            crate::ui_text::settings::advanced_edit_help(keys::platform_modifier(platform)),
+        );
+
+        // --- 1. 確認ダイアログ（× の素のクリックと同じ入口 = 修飾なし） ---
+        let set_role = |app: &mut TakoApp, pane: PaneId, role: Option<String>| {
+            if let Some(p) = app.workspace.active_tab_mut().tree_mut().get_mut(pane) {
+                p.set_role(role);
+            }
+        };
+        let target = window
+            .update(cx, |app, _, cx| {
+                let target = app.focused_pane();
+                // role 付き = 確認が入るペイン（セルフテスト 73 と同じ作り方）
+                set_role(app, target, Some("orchestrator-master:vt1601".into()));
+                app.confirm_close = true;
+                app.close_pane_with_confirm(target, false, CloseOrigin::PaneButton, cx);
+                cx.notify();
+                target
+            })
+            .unwrap_or_else(|_| fail("visual-test #1601: 窓を更新できない"));
+        wait(cx, 400).await;
+        let shown = window
+            .update(cx, |app, _, _| {
+                app.pending_close_confirm
+                    == Some(CloseConfirmTarget::Pane(target, CloseOrigin::PaneButton))
+            })
+            .unwrap_or(false);
+        check(
+            shown,
+            "visual-test #1601: 修飾なしの × で確認ダイアログが出る",
+        );
+        match capture_frame(any, cx) {
+            Some((frame, _)) => save(&frame, "1601-confirm-close.png"),
+            None => fail("visual-test #1601: 確認ダイアログのフレームを読み戻せない"),
+        }
+        // 主修飾ではないほう（macOS = control = 右クリック相当 / Windows = Win キー）は
+        // スキップにならない = ダイアログが出る。主修飾ならダイアログなしで閉じる。
+        // どちらも × の on_click が渡すのと同じ判定（keybindings::platform_modifier_active）を通す
+        let other = crate::keybindings::non_link_modifiers();
+        let primary = crate::keybindings::link_modifiers(true);
+        let (other_dialog, primary_closed) = window
+            .update(cx, |app, _, cx| {
+                app.close_confirm_cancelled(cx);
+                let before = app.workspace.active_tab().tree().len();
+                app.close_pane_with_confirm(
+                    target,
+                    crate::keybindings::platform_modifier_active(&other),
+                    CloseOrigin::PaneButton,
+                    cx,
+                );
+                let other_dialog = app.pending_close_confirm.is_some()
+                    && app.workspace.active_tab().tree().len() == before;
+                app.close_confirm_cancelled(cx);
+                // 閉じてよい 1 枚を足してから主修飾で閉じる（最後の 1 枚を閉じない）
+                let extra = Pane::new(PaneOrigin::User);
+                let extra_id = extra.id();
+                let split = app
+                    .workspace
+                    .active_tab_mut()
+                    .tree_mut()
+                    .split_with_ratio(target, SplitDirection::Right, 0.5, extra)
+                    .is_ok();
+                set_role(app, extra_id, Some("orchestrator-master:vt1601".into()));
+                let with_extra = app.workspace.active_tab().tree().len();
+                app.close_pane_with_confirm(
+                    extra_id,
+                    crate::keybindings::platform_modifier_active(&primary),
+                    CloseOrigin::PaneButton,
+                    cx,
+                );
+                let primary_closed = split
+                    && app.pending_close_confirm.is_none()
+                    && app.workspace.active_tab().tree().len() == with_extra - 1;
+                set_role(app, target, None);
+                app.confirm_close = false;
+                cx.notify();
+                (other_dialog, primary_closed)
+            })
+            .unwrap_or((false, false));
+        check(
+            other_dialog,
+            "visual-test #1601: 主修飾ではない修飾の × は確認を飛ばさない",
+        );
+        check(
+            primary_closed,
+            "visual-test #1601: 主修飾の × は確認なしで閉じる",
+        );
+
+        // --- 2. git のコミット欄（空・フォーカスなし = プレースホルダが出る） ---
+        let repo = std::env::temp_dir().join(format!("tako-vt1601-{}", std::process::id()));
+        remove_on_fail(&repo);
+        let _ = std::fs::remove_dir_all(&repo);
+        let git = |args: &[&str]| -> bool {
+            let mut cmd = std::process::Command::new("git");
+            tako_core::platform::process::no_console_window(&mut cmd)
+                .args(["-c", "user.name=tako-self-test"])
+                .args(["-c", "user.email=self-test@example.invalid"])
+                .args(args)
+                .current_dir(&repo)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        let repo_ready = std::fs::create_dir_all(&repo).is_ok()
+            && git(&["init", "-q", "-b", "main"])
+            && std::fs::write(repo.join("a.txt"), "a\n").is_ok()
+            && git(&["add", "-A"])
+            && git(&["commit", "-qm", "base"]);
+        check(repo_ready, "visual-test #1601: 使い捨ての git リポを作れる");
+        let pin = repo.display().to_string();
+        let tree_folder = |action: &str| tako_control::protocol::Request::TreeFolder {
+            action: action.into(),
+            path: Some(pin.clone()),
+            tab: None,
+            pane: None,
+            limit: None,
+        };
+        let _ = window.update(cx, |app, _, cx| {
+            let _ = tako_control::dispatch(app, tree_folder("add"), PaneOrigin::User);
+            app.panel_visible = true;
+            app.panel_view = PanelView::Git;
+            app.git_commit_input_focused = false;
+            app.git_commit.clear();
+            app.refresh_git(cx);
+        });
+        // 状態で待つ（#1902。回数の窓は混んだ機で使い切る）
+        let has_data = wait_for_app_state(
+            window,
+            cx,
+            "vt1601-git",
+            state_wait_budget(Duration::from_secs(8), machine_busy()),
+            |app| app.git_data.is_some(),
+        )
+        .await;
+        check(has_data, "visual-test #1601: git パネルにリポの状態が出る");
+        wait(cx, 300).await;
+        match capture_frame(any, cx) {
+            Some((frame, _)) => save(&frame, "1601-git-commit.png"),
+            None => fail("visual-test #1601: git パネルのフレームを読み戻せない"),
+        }
+        let _ = window.update(cx, |app, _, cx| {
+            let _ = tako_control::dispatch(app, tree_folder("remove"), PaneOrigin::User);
+            app.panel_visible = false;
+            cx.notify();
+        });
+        let _ = std::fs::remove_dir_all(&repo);
+
+        // --- 3. 設定の settings.json 直接編集（説明文 + 実の打鍵経路の Enter） ---
+        let _ = window.update(cx, |app, _, cx| {
+            app.open_settings_window_impl(Some(crate::settings_window::SettingsTab::Advanced), cx);
+        });
+        let opened = wait_for_app_state(
+            window,
+            cx,
+            "vt1601-settings",
+            state_wait_budget(Duration::from_secs(4), machine_busy()),
+            |app| app.settings_window_handle.is_some(),
+        )
+        .await;
+        let settings = window
+            .update(cx, |app, _, _| app.settings_window_handle)
+            .ok()
+            .flatten();
+        let (true, Some(settings)) = (opened, settings) else {
+            fail("visual-test #1601: 設定ウィンドウが開かない");
+        };
+        let settings_any: AnyWindowHandle = settings.into();
+        let _ = settings.update(cx, |view, window, cx| {
+            view.set_tab(crate::settings_window::SettingsTab::Advanced, cx);
+            window.resize(size(px(760.), px(600.)));
+            cx.notify();
+        });
+        wait(cx, 300).await;
+        match capture_frame(settings_any, cx) {
+            Some((frame, _)) => save(&frame, "1601-settings-advanced.png"),
+            None => fail("visual-test #1601: 設定ウィンドウのフレームを読み戻せない"),
+        }
+        let _ = settings.update(cx, |view, window, cx| {
+            view.vt_start_advanced_edit(window, cx);
+        });
+        wait(cx, 100).await;
+        let newlines = |cx: &mut AsyncApp| {
+            settings
+                .update(cx, |view, _, _| view.vt_advanced_edit_newlines())
+                .ok()
+                .flatten()
+        };
+        let press = |cx: &mut AsyncApp, spec: &str| {
+            let ks = Keystroke::parse(spec).unwrap_or_else(|_| fail("打鍵を組めない"));
+            // 窓の根のエンティティを借りずに流す（借りたままだと on_key_down が同じ
+            // エンティティを更新できずに panic する）
+            let _ = settings_any.update(cx, |_, window, cx| {
+                window.dispatch_keystroke(ks, cx);
+            });
+        };
+        // 主修飾ではないほう（macOS = ctrl / Windows = cmd = Win キー）の Enter
+        let other_spec = match platform {
+            tako_core::platform::support::Platform::MacOs => "ctrl-enter",
+            tako_core::platform::support::Platform::Windows => "cmd-enter",
+        };
+        let primary_spec = match platform {
+            tako_core::platform::support::Platform::MacOs => "cmd-enter",
+            tako_core::platform::support::Platform::Windows => "ctrl-enter",
+        };
+        let n0 = newlines(cx);
+        press(cx, "enter");
+        wait(cx, 100).await;
+        let n1 = newlines(cx);
+        press(cx, other_spec);
+        wait(cx, 100).await;
+        let n2 = newlines(cx);
+        press(cx, primary_spec);
+        wait(cx, 200).await;
+        let n3 = newlines(cx);
+        println!("TAKO_VISUAL_1601: newlines={n0:?} -> enter {n1:?} -> {other_spec} {n2:?} -> {primary_spec} {n3:?}");
+        check(
+            n0.is_some() && n1 == n0.map(|n| n + 1),
+            "visual-test #1601: 設定の複数行欄で素の Enter は改行",
+        );
+        check(
+            n2 == n1.map(|n| n + 1),
+            "visual-test #1601: 主修飾ではない修飾の Enter は確定せず改行",
+        );
+        check(
+            n3.is_none(),
+            "visual-test #1601: 主修飾の Enter で確定する（編集が閉じる）",
+        );
+        let _ = settings.update(cx, |_, window, _| window.remove_window());
+        let _ = window.update(cx, |app, _, _| app.settings_window_handle = None);
     }
 
     /// UI の絵文字を置き換えた 4 箇所が**実ピクセルで描かれている**か（#1536）。
@@ -75410,6 +76385,7 @@ mod self_test {
                             tmux_session: None,
                             await_prompt: false,
                             paste_guard: None,
+                            attachments: Vec::new(),
                         },
                         PaneOrigin::Cli,
                     )
@@ -76591,14 +77567,10 @@ mod self_test {
             //     unwrap しており、`data:` URL では `InvalidUri(Empty)` で panic する。
             //     しかもコールバック内なので**巻き戻せず abort** する（#724 症状②。
             //     実測スタックは Issue へ記録）。#724 で ipc を付けない（W2）・生成を App の
-            //     借用の外へ出す（W1）手当てを入れ、wry 0.57（#2445）で上流も unwrap をやめたが、
-            //     実機で通るのを確かめるまでは対象外のまま（クラッシュはセルフテスト全体を道連れにする）
-            if cfg!(target_os = "windows") {
-                println!(
-                    "TAKO_SELF_TEST_SKIPPED: 71（Web ビューが WebView2 側の非巻き戻し panic で \
-                     アプリごと落ちていた。#724 の手当ては実機で未確認）"
-                );
-            } else {
+            //     借用の外へ出す（W1）手当てを入れ、wry 0.57（#2445）で上流も unwrap をやめた。
+            //     実機（11/16）で同じ並びが落ちないことを確かめたので、#2429 / #2430 で Windows でも
+            //     走らせる（#1481 の宛先の検査も Windows の宛先 = gpui の窓のスレッドの focus で読む）
+            {
                 #[allow(clippy::too_many_arguments)]
                 fn web_req(
                     action: &str,
@@ -76994,27 +77966,37 @@ mod self_test {
                 }
                 // #1481: Web ビューを見たあと、ターミナルへ戻れば打鍵が届く。
                 //
-                //   **「届く」を決めているのは AppKit の実体 1 つ**（NSWindow の
-                //   first responder）。他項目の打鍵（`dispatch_keystroke`）は GPUI へ
-                //   直に流すので AppKit の責任連鎖を通らず、この症状は原理的に見えない。
+                //   **「届く」を決めているのは OS の実体 1 つ**（macOS = NSWindow の
+                //   first responder / Windows = gpui の窓のスレッドの focus の窓。#2430）。
+                //   他項目の打鍵（`dispatch_keystroke`）は GPUI へ直に流すので OS の配送を
+                //   通らず、この症状は原理的に見えない。
                 //   ここでは宛先そのものを読む（`key_focus_owner` = `クラス名@アドレス`。
-                //   gpui の描画ビュー = tako に届く / `WKWebView` 系 = ページに吸われる。
-                //   アドレスまで見るのは 2 枚のどちらが持っているかを言い分けるため）。
+                //   gpui の描画ビュー / `Zed::Window` = tako に届く / `WKWebView` 系・`Chrome_…` =
+                //   ページに吸われる。アドレスまで見るのは 2 枚のどちらが持っているかを言い分けるため）。
                 //
                 //   ユーザーの「ページをクリックした」は `WebView::focus()`
-                //   （= `makeFirstResponder:webview`）で作る。**クリックが AppKit 層で
-                //   起こすことと同じ**もので、GPUI のマウス経路は通らない
+                //   （macOS = `makeFirstResponder:webview` / Windows = WebView2 の `MoveFocus`）で作る。
+                //   **クリックが OS の層で起こすことと同じ**もので、GPUI のマウス経路は通らない
                 //   （ネイティブビューへのクリックは GPUI に見えないため、合成マウスでは
-                //   この前提を作れない）。**実マウスでのクリックは未検証**。
+                //   この前提を作れない）。実マウスでのクリックは Windows の実機で別に確かめる（#2430）。
+                //   Windows の `MoveFocus` はブラウザのプロセスで宛先を動かすので、移ったことは
+                //   **状態を待って**確かめる（`grab`。macOS は最初の 1 回で当たる）。
                 //
                 //   宛先の復帰を実時間では測らない（#796）。`clear_text_input_focus` は
-                //   操作と同じターンで走るので、操作 → 1 フレーム描く → 読むで確定する。
+                //   操作と同じターンで走る（Windows の `SetFocus` も同期）ので、操作 → 1 フレーム描く
+                //   → 読むで確定する。
                 //
                 //   A/B: `TAKO_1481_LEGACY=1` で「宛先を戻さない」修正前へ戻ると、
                 //   最初の経路（ターミナルをクリック）が `owner=WryWebView` で FAILED に
-                //   なる（セルフテストは最初の失敗で打ち切るので後続はそこまで届かない）
-                #[cfg(target_os = "macos")]
+                //   なる（セルフテストは最初の失敗で打ち切るので後続はそこまで届かない）。
+                //   Windows の `TAKO_2430_LEGACY=1`（宛先を読まない修正前）は前提の `grab` が
+                //   `holds=false`・素性 `Chrome_…` で FAILED になる
                 {
+                    /// 宛先が tako に在る（Web ビューが持っておらず、宛先そのものも在る）。
+                    /// 宙に浮いた形（素性が空・`@0x0`）を「戻った」と読み違えない（#2430）
+                    fn at_tako(o: &Option<(bool, String, u64)>) -> bool {
+                        matches!(o, Some((false, s, _)) if !s.is_empty() && !s.starts_with('@'))
+                    }
                     /// 宛先を読む: (Web ビューが持っているか, 素性, 戻した回数)
                     fn owner(
                         window: WindowHandle<TakoApp>,
@@ -77032,10 +78014,11 @@ mod self_test {
                             .ok()
                             .flatten()
                     }
-                    /// ページのクリック相当（AppKit の宛先を Web ビューへ移す）。
-                    /// **移したことをその場で確かめる**ので、前提が立たない回を
-                    /// 「直った」と読み違えない（#796 / #872 の素通り禁止）
-                    fn grab(
+                    /// ページのクリック相当（OS の宛先を Web ビューへ移す）。
+                    /// **移したことを確かめる**ので、前提が立たない回を
+                    /// 「直った」と読み違えない（#796 / #872 の素通り禁止）。
+                    /// Windows の `MoveFocus` はブラウザのプロセスで着地するので状態を待つ（#2430）
+                    async fn grab(
                         window: WindowHandle<TakoApp>,
                         cx: &mut AsyncApp,
                         id: u64,
@@ -77049,7 +78032,23 @@ mod self_test {
                                     .unwrap_or(false)
                             })
                             .unwrap_or(false);
-                        focused && matches!(owner(window, cx), Some((true, _, _)))
+                        focused && wait_page_holds(window, cx, None, "71-1481-grab").await
+                    }
+                    /// 宛先が Web ビュー側に在るまで待つ。2 枚目へ寄せ直すとき（`from` = 前の宛先の
+                    /// 素性）は、宛先が**別の**ページへ移るまで待つ
+                    async fn wait_page_holds(
+                        window: WindowHandle<TakoApp>,
+                        cx: &mut AsyncApp,
+                        from: Option<&str>,
+                        tag: &str,
+                    ) -> bool {
+                        wait_for_backend_state(cx, tag, text_wait_budget(25, 200, 20), |cx| {
+                            matches!(
+                                owner(window, cx),
+                                Some((true, o, _)) if from.is_none_or(|f| f != o)
+                            )
+                        })
+                        .await
                     }
                     let panes = window
                         .update(cx, |app, _, _| {
@@ -77069,7 +78068,7 @@ mod self_test {
                     };
                     // 前提: ページのクリック相当で宛先が Web ビューへ移る。
                     // ここではまだ描かない（描くと操作扱いの復帰が走る前の素の状態を見たい）
-                    let grabbed = grab(window, cx, web_id);
+                    let grabbed = grab(window, cx, web_id).await;
                     if !grabbed {
                         println!("TAKO_WV_KEYFOCUS: grab 失敗 owner={:?}", owner(window, cx));
                     }
@@ -77103,10 +78102,10 @@ mod self_test {
                         });
                         notify_and_draw(any, window, cx);
                         let o = owner(window, cx);
-                        if !matches!(&o, Some((false, _, _))) {
+                        if !at_tako(&o) {
                             println!("TAKO_WV_KEYFOCUS: click 後 owner={o:?}");
                         }
-                        matches!(o, Some((false, _, _)))
+                        at_tako(&o)
                     };
                     check(
                         click_ok,
@@ -77114,7 +78113,7 @@ mod self_test {
                     );
 
                     // 経路 2: `tako focus`（CLI / MCP と同一 dispatch + 後処理）
-                    let focus_ok = grab(window, cx, web_id)
+                    let focus_ok = grab(window, cx, web_id).await
                         && {
                             let _ = window.update(cx, |app, _, _| {
                                 let _ = tako_control::dispatch(
@@ -77130,10 +78129,10 @@ mod self_test {
                             });
                             notify_and_draw(any, window, cx);
                             let o = owner(window, cx);
-                            if !matches!(&o, Some((false, _, _))) {
+                            if !at_tako(&o) {
                                 println!("TAKO_WV_KEYFOCUS: tako focus 後 owner={o:?}");
                             }
-                            matches!(o, Some((false, _, _)))
+                            at_tako(&o)
                         };
                     check(
                         focus_ok,
@@ -77166,7 +78165,7 @@ mod self_test {
                                 let back = window
                                     .update(cx, |app, _, _| app.workspace.active_tab_id())
                                     .ok();
-                                let moved = grab(window, cx, web_id)
+                                let moved = grab(window, cx, web_id).await
                                     && {
                                         let _ = window.update(cx, |app, _, _| {
                                             let _ = tako_control::dispatch(
@@ -77180,12 +78179,12 @@ mod self_test {
                                         });
                                         notify_and_draw(any, window, cx);
                                         let o = owner(window, cx);
-                                        if !matches!(&o, Some((false, _, _))) {
+                                        if !at_tako(&o) {
                                             println!(
                                                 "TAKO_WV_KEYFOCUS: タブ切替後 owner={o:?}"
                                             );
                                         }
-                                        matches!(o, Some((false, _, _)))
+                                        at_tako(&o)
                                     };
                                 // 元のタブへ戻して後続の検査の前提を壊さない
                                 if let Some(back) = back {
@@ -77212,7 +78211,7 @@ mod self_test {
                     // URL 入力欄にフォーカスしたあと: アドレスバー編集中は Web ビューを
                     // 隠して GPUI に画面とキーを渡す（`webview_desired_bounds`）。
                     // 抜けるのは `clear_text_input_focus`（#503 と同じ集合）
-                    let addr_ok = grab(window, cx, web_id)
+                    let addr_ok = grab(window, cx, web_id).await
                         && {
                             let _ = window.update(cx, |app, _, cx| {
                                 app.webview_address_bar
@@ -77222,7 +78221,7 @@ mod self_test {
                             });
                             notify_and_draw(any, window, cx);
                             let o = owner(window, cx);
-                            if !matches!(&o, Some((false, _, _))) {
+                            if !at_tako(&o) {
                                 println!("TAKO_WV_KEYFOCUS: アドレスバー後 owner={o:?}");
                             }
                             // 編集状態から抜けて Web ビューを戻す（close 検査の前提）
@@ -77231,7 +78230,7 @@ mod self_test {
                                 cx.notify();
                             });
                             notify_and_draw(any, window, cx);
-                            matches!(o, Some((false, _, _)))
+                            at_tako(&o)
                         };
                     check(
                         addr_ok,
@@ -77277,9 +78276,10 @@ mod self_test {
                                 let ready2 =
                                     wait_webview_ready(window, cx, web2_id, "71-2nd-ready").await;
                                 notify_and_draw(any, window, cx);
-                                let ok = ready2 && grab(window, cx, web_id) && {
+                                let ok = ready2 && grab(window, cx, web_id).await && {
                                     // いまは 1 枚目のページが宛先
                                     let held1 = owner(window, cx);
+                                    let from = held1.as_ref().map(|(_, o, _)| o.clone());
                                     let _ = window.update(cx, |app, _, _| {
                                         let _ = tako_control::dispatch(
                                             app,
@@ -77292,6 +78292,16 @@ mod self_test {
                                         app.clear_text_input_focus();
                                     });
                                     notify_and_draw(any, window, cx);
+                                    // 寄せ直し（`WebView::focus()`）は Windows ではブラウザのプロセスで
+                                    // 着地するので、宛先が別のページへ移るまで待ってから読む（#2430。
+                                    // macOS は最初の 1 回で当たる）
+                                    let _ = wait_page_holds(
+                                        window,
+                                        cx,
+                                        from.as_deref(),
+                                        "71-1481-two",
+                                    )
+                                    .await;
                                     let held2 = owner(window, cx);
                                     // ①打鍵は Web ビュー側に残る（tako へ取り上げない）
                                     // ②戻した回数は増えない ③宛先は別のオブジェクトへ
@@ -77368,13 +78378,13 @@ mod self_test {
                                     });
                                     notify_and_draw(any, window, cx);
                                 };
-                                let ok = grab(window, cx, web_id) && {
+                                let ok = grab(window, cx, web_id).await && {
                                     move_to(cx, other);
                                     let o = owner(window, cx);
-                                    if !matches!(&o, Some((false, _, _))) {
+                                    if !at_tako(&o) {
                                         println!("TAKO_WV_KEYFOCUS: 別タブへ移した後 owner={o:?}");
                                     }
-                                    matches!(o, Some((false, _, _)))
+                                    at_tako(&o)
                                 };
                                 // 元のタブへ戻す（close 検査はこのタブのペイン数を見る）
                                 move_to(cx, home);
@@ -77388,7 +78398,7 @@ mod self_test {
                     );
 
                     // close 後の検査（下）のために、宛先を Web ビューへ戻しておく
-                    let grabbed_for_close = grab(window, cx, web_id);
+                    let grabbed_for_close = grab(window, cx, web_id).await;
                     check(
                         grabbed_for_close,
                         "項目 71 #1481 の前提（close 前に宛先が Web ビューに在る）",
@@ -77420,8 +78430,9 @@ mod self_test {
                     .unwrap_or(false);
                 check(closed, "Web ビュー close（完全破棄 + ペイン後始末）");
                 // #1481: ページごと破棄したあとも打鍵が届く。宛先のまま消えると
-                // ウィンドウの first responder が宙に浮き、どこへも届かなくなる
-                #[cfg(target_os = "macos")]
+                // ウィンドウの first responder（Windows = スレッドの focus の窓）が宙に浮き、
+                // どこへも届かなくなる。宙に浮いた形（宛先が無い = 素性が `@0x0`）は
+                // 「Web ビューが持っていない」でも通さない（#2430）
                 {
                     let o = window
                         .update(cx, |app, _, _| {
@@ -77433,11 +78444,13 @@ mod self_test {
                         })
                         .ok()
                         .flatten();
-                    if !matches!(&o, Some((false, _))) {
+                    let held_by_tako =
+                        matches!(&o, Some((false, s)) if !s.is_empty() && !s.starts_with('@'));
+                    if !held_by_tako {
                         println!("TAKO_WV_KEYFOCUS: close 後 owner={o:?}");
                     }
                     check(
-                        matches!(o, Some((false, _))),
+                        held_by_tako,
                         "Web ビューを閉じたあとも打鍵の宛先が tako に在る (#1481)",
                     );
                 }
@@ -84311,6 +85324,7 @@ mod self_test {
                                 tmux_session: None,
                                 await_prompt: false,
                                 paste_guard: None,
+                                attachments: Vec::new(),
                             },
                             PaneOrigin::User,
                         )
@@ -84441,6 +85455,7 @@ mod self_test {
                                 tmux_session: None,
                                 await_prompt: false,
                                 paste_guard: None,
+                                attachments: Vec::new(),
                             },
                             PaneOrigin::User,
                         )
@@ -84886,29 +85901,45 @@ mod self_test {
 
                 // (a) master 側だけに作り、solo 側の一覧に出ないことを見る
                 let created = fire(req("create", "master", Some(probe)), cx).is_some();
-                let (master_has, solo_has) = settings
-                    .update(cx, |view, _, cx| {
-                        view.st_profiles_set_kind(ProfileKind::Master, cx);
-                        let m = view.st_profiles_names().contains(&probe.to_string());
-                        view.st_profiles_set_kind(ProfileKind::Solo, cx);
-                        let s = view.st_profiles_names().contains(&probe.to_string());
-                        view.st_profiles_set_kind(ProfileKind::Master, cx);
-                        (m, s)
-                    })
-                    .unwrap_or((false, true));
+                // #3028: 読み直しは background なので、種別を切り替えるたびに着地を待ってから一覧を読む
+                let set_kind = |kind: ProfileKind, cx: &mut AsyncApp| {
+                    settings
+                        .update(cx, |view, _, cx| view.st_profiles_set_kind(kind, cx))
+                        .ok();
+                };
+                let names_have_probe = |cx: &mut AsyncApp| {
+                    settings
+                        .update(cx, |view, _, _| {
+                            view.st_profiles_names().contains(&probe.to_string())
+                        })
+                        .unwrap_or(false)
+                };
+                set_kind(ProfileKind::Master, cx);
+                let landed_m = wait_profiles_landed(settings, cx, "#721 master の一覧").await;
+                let master_has = names_have_probe(cx);
+                set_kind(ProfileKind::Solo, cx);
+                let landed_s = wait_profiles_landed(settings, cx, "#721 solo の一覧").await;
+                let solo_has = !landed_s || names_have_probe(cx);
+                set_kind(ProfileKind::Master, cx);
+                let landed_back = wait_profiles_landed(settings, cx, "#721 master へ戻す").await;
                 check(
-                    created && master_has && !solo_has,
+                    created && landed_m && landed_back && master_has && !solo_has,
                     "プロファイルタブ: master / solo の一覧が分かれる (#721)",
                 );
 
                 // (b) 入力欄・チップからの保存が yaml へ届き、show と一致する
                 settings
+                    .update(cx, |view, _, cx| view.st_profiles_select(probe, cx))
+                    .ok();
+                // #3028: 選択は読み直しの着地で映るので、待ってから選んだプロファイルの項目を変える
+                wait_profiles_landed(settings, cx, "#721 選択").await;
+                settings
                     .update(cx, |view, _, cx| {
-                        view.st_profiles_select(probe, cx);
                         view.st_profiles_commit(ProfileField::Model, "st721-model", cx);
                         view.st_profiles_pick_effort("low", cx);
                     })
                     .ok();
+                wait_profiles_landed(settings, cx, "#721 保存の後の読み直し").await;
                 let shown = fire(req("show", "master", Some(probe)), cx);
                 let roundtrip = shown
                     .as_ref()
@@ -84970,6 +86001,7 @@ mod self_test {
                             );
                         })
                         .ok();
+                    wait_profiles_landed(settings, cx, "#1002 候補の保存の後の読み直し").await;
                 }
                 let after_pick = fire(req("show", "master", Some(probe)), cx)
                     .and_then(|v| v["model"].as_str().map(String::from));
@@ -85017,6 +86049,7 @@ mod self_test {
                         })
                         .ok();
                 }
+                wait_profiles_landed(settings, cx, "#1119 起動フォルダの保存").await;
                 let cwd_saved = show_cwd(cx);
                 let cwd_form = settings
                     .update(cx, |view, _, _| {
@@ -85031,6 +86064,7 @@ mod self_test {
                         view.st_profiles_commit(ProfileField::Cwd, "", cx);
                     })
                     .ok();
+                wait_profiles_landed(settings, cx, "#1119 起動フォルダの解除").await;
                 let cwd_cleared = show_cwd(cx);
                 // ③ 存在しないパスは保存されず、CLI / MCP と同じ理由が message に出る。
                 // 期待文言は**同じ dispatch を直接叩いて**作る（テストに文言を直書きしない）
@@ -85056,6 +86090,7 @@ mod self_test {
                         })
                         .ok();
                 }
+                wait_profiles_landed(settings, cx, "#1119 弾かれた起動フォルダ").await;
                 let gui_message = settings
                     .update(cx, |view, _, _| view.st_profiles_message())
                     .ok()
@@ -85093,14 +86128,20 @@ mod self_test {
                     }
                     fire(r, cx).is_some()
                 };
-                let followed = settings
+                settings
                     .update(cx, |view, _, cx| {
                         // タブ表示のたびに読み直す経路（set_tab → refresh_tab_status）
                         view.set_tab(settings_window::SettingsTab::General, cx);
                         view.set_tab(settings_window::SettingsTab::Profiles, cx);
-                        view.st_profiles_names().contains(&copy.to_string())
                     })
-                    .unwrap_or(false);
+                    .ok();
+                // #3028: 読み直しは background。着地を待ってから一覧を読む
+                let followed = wait_profiles_landed(settings, cx, "#721 外部変更の再表示").await
+                    && settings
+                        .update(cx, |view, _, _| {
+                            view.st_profiles_names().contains(&copy.to_string())
+                        })
+                        .unwrap_or(false);
                 check(
                     copied && followed,
                     "プロファイルタブ: 外部からの変更が再表示で反映される (#721)",
@@ -85120,9 +86161,14 @@ mod self_test {
                     }
                     fire(r, cx).is_some()
                 };
-                let shows_warnings = settings
-                    .update(cx, |view, _, cx| {
-                        view.st_profiles_select(probe, cx);
+                settings
+                    .update(cx, |view, _, cx| view.st_profiles_select(probe, cx))
+                    .ok();
+                // #3028: 選んだプロファイルの詳細は読み直しの着地で映る
+                let landed_d = wait_profiles_landed(settings, cx, "#721 警告の再表示").await;
+                let shows_warnings = landed_d
+                    && settings
+                    .update(cx, |view, _, _| {
                         view.st_profiles_detail()
                             .and_then(|d| {
                                 d["warnings"].as_array().map(|w| {
@@ -85143,20 +86189,32 @@ mod self_test {
                 );
 
                 // (e) 削除は 1 回目で消えない（確認つき）。2 回目で実際に消える
-                let (survives_first, gone_after_confirm) = settings
+                settings
                     .update(cx, |view, _, cx| {
                         view.st_profiles_request_delete(copy);
                         view.set_tab(settings_window::SettingsTab::General, cx);
                         view.set_tab(settings_window::SettingsTab::Profiles, cx);
-                        let still_there = view.st_profiles_names().contains(&copy.to_string());
-                        view.st_profiles_request_delete(copy);
-                        view.st_profiles_confirm_delete(cx);
-                        (
-                            still_there,
-                            !view.st_profiles_names().contains(&copy.to_string()),
-                        )
                     })
-                    .unwrap_or((false, false));
+                    .ok();
+                // #3028: 一覧は読み直しの着地で映る（確認の 1 回目では消えていないことを着地の後に見る）
+                let landed_e1 = wait_profiles_landed(settings, cx, "#721 削除の確認の前").await;
+                let survives_first = landed_e1
+                    && settings
+                        .update(cx, |view, _, cx| {
+                            let still_there =
+                                view.st_profiles_names().contains(&copy.to_string());
+                            view.st_profiles_request_delete(copy);
+                            view.st_profiles_confirm_delete(cx);
+                            still_there
+                        })
+                        .unwrap_or(false);
+                let landed_e2 = wait_profiles_landed(settings, cx, "#721 削除の後").await;
+                let gone_after_confirm = landed_e2
+                    && settings
+                        .update(cx, |view, _, _| {
+                            !view.st_profiles_names().contains(&copy.to_string())
+                        })
+                        .unwrap_or(false);
                 check(
                     survives_first && gone_after_confirm,
                     "プロファイルタブ: 削除は確認を経てから実行される (#721)",
@@ -86716,6 +87774,7 @@ mod self_test {
                             tmux_session: None,
                             await_prompt: false,
                             paste_guard: None,
+                            attachments: Vec::new(),
                         },
                         PaneOrigin::User,
                     );
@@ -88681,6 +89740,7 @@ mod self_test {
                         tmux_session: None,
                         await_prompt: false,
                         paste_guard: None,
+                        attachments: Vec::new(),
                     },
                     cx,
                 )
@@ -89484,9 +90544,7 @@ mod self_test {
                         win.resize(vp);
                         cx.notify();
                     });
-                    let mut settings = tako_control::settings::load();
-                    settings.sidebar_width = saved;
-                    let _ = tako_control::settings::save(&settings);
+                    let _ = tako_control::settings::mutate(|s| s.sidebar_width = saved);
                     wait(cx, 200).await;
                 }
             }
@@ -92676,7 +93734,7 @@ mod self_test {
                             && lines.contains(r.update_note)
                             && lines.contains("管理者権限");
                         // 代行の可否が手順の宣言と一致すること
-                        // （Windows は claude だけ true = #989 のやること 6）
+                        // （#2791 から両 OS とも 3 系統 true。`TAKO_2791_LEGACY=1` なら Windows の codex / agy は false）
                         let can_run = st
                             .as_ref()
                             .and_then(|v| v["install_plan"]["can_run"].as_bool())
@@ -92773,6 +93831,7 @@ mod self_test {
                                     action: Some(action.into()),
                                     dep: dep.clone(),
                                     dry_run,
+                                    consent: None,
                                 },
                                 PaneOrigin::Cli,
                             )
@@ -93256,6 +94315,7 @@ mod self_test {
                     lid_battery_floor: tako_control::sleep_guard::DEFAULT_LID_BATTERY_FLOOR,
                     battery_percent: Some(80),
                     lid_skip_reason: None,
+                    lid_override_holder: None,
                 };
                 let device = Device::detect();
                 // チップのクリックハンドラが立てるのと同じ 2 つの状態を立てて開く
@@ -97950,6 +99010,7 @@ mod self_test {
                             lid_battery_floor: 20,
                             battery_percent: Some(80),
                             lid_skip_reason: None,
+                            lid_override_holder: None,
                         };
                         // 落ちた側は**判断した理由まで**持つ（読む側は再計算しない）
                         let dropped = sg::SleepGuardState {
@@ -105643,6 +106704,7 @@ mod drag_scroll_tests {
 #[cfg(test)]
 mod app_menu_tests {
     use super::*;
+    use crate::platform::window_chrome::app_menus;
     use gpui::{Menu, MenuItem};
 
     /// メニュー木を辿って (表示名, アクション名) を集める

@@ -20,6 +20,7 @@ use tako_core::{
 };
 
 use crate::health_text::{ContainerLimitNote, HealthText};
+use crate::host::PreviewPushLanding;
 use crate::orchestrator::ConfigError;
 use crate::os_refusal::OsRefusal;
 use crate::protocol::{error_code, Direction, FileOpKind, PreviewModeWire, Request};
@@ -433,6 +434,8 @@ pub enum Reason {
     ClickShape,
     /// `click.<key> を 0 以上の整数で指定する`
     ClickCell(String),
+    /// 添付（#2743）を写す先 = ペインの作業ディレクトリが分からない（`tako_send_input` の attachments）
+    AttachCwdUnknown,
     /// `axis は "x" か "y" を指定する`（`tako_resize_pane`）
     AxisXOrY,
     /// `enabled と reattach は併用できない（切替か再 attach のどちらか）`（`tako_persist`）
@@ -660,6 +663,9 @@ pub enum Reason {
     DialogVanishedWhileMoving,
     /// `選択肢「<label>」へカーソルを移動できなかったため応答を中止した（Enter は送っていません）`
     CursorNotLanded(String),
+    /// `選択肢「<label>」の確定キーを画面の案内から送れるキー名へ読めないため応答を中止した…`（#2841。キーの
+    /// 案内で答えるダイアログで、案内の綴りが `key_name_bytes` の語彙に無い選択肢を選ばれた。何も送らない）
+    ChoiceKeyUnreadable(String),
     /// ラベルで当たった選択肢のラベルが切り詰められている（#1143 / #2302）。`position` は 1 始まり
     ChoiceLabelTruncated {
         position: usize,
@@ -948,6 +954,19 @@ pub enum Reason {
     /// `実行前の保存に失敗したので実行しない（pane <pane>: <error>）`
     SaveBeforeRunFailed {
         pane: u64,
+        error: String,
+    },
+    /// `実行前の保存の途中も編集が続いたので、<rounds> 回で保存を打ち切り実行しない（pane <pane>）…`（#3026。
+    /// SSH 先のプレビューを背景で押し出す巡の上限）
+    SaveBeforeRunRounds {
+        pane: u64,
+        rounds: u8,
+    },
+    /// `保存の途中でプレビュー（ペイン <pane>）が閉じられた。<label> への書き戻しは失敗した（…）: <error>`
+    /// （#3026。SSH 先のプレビューの押し出しの最中にペインが閉じられた・別のファイルへ差し替わった）
+    PreviewClosedDuringSave {
+        pane: u64,
+        label: String,
         error: String,
     },
     /// `ファイルを読めない（<path>: <error>）`
@@ -1751,6 +1770,13 @@ impl Reason {
             }
             (Self::ClickCell(key), Ja) => format!("click.{key} を 0 以上の整数で指定する"),
             (Self::ClickCell(key), En) => format!("click.{key} must be an integer of 0 or more"),
+            (Self::AttachCwdUnknown, Ja) => {
+                "添付を写す先（ペインの作業ディレクトリ）が分からない".to_string()
+            }
+            (Self::AttachCwdUnknown, En) => {
+                "cannot tell where to copy the attachments (the pane's working directory is unknown)"
+                    .to_string()
+            }
             (Self::AxisXOrY, Ja) => "axis は \"x\" か \"y\" を指定する".to_string(),
             (Self::AxisXOrY, En) => "axis must be \"x\" or \"y\"".to_string(),
             (Self::ReattachWithEnabled, Ja) => {
@@ -2199,6 +2225,15 @@ impl Reason {
             (Self::CursorNotLanded(label), En) => format!(
                 "could not move the cursor to the choice \"{label}\", so the answer was \
                  cancelled (Enter was not sent)"
+            ),
+            (Self::ChoiceKeyUnreadable(label), Ja) => format!(
+                "選択肢「{label}」の確定キーを画面の案内から送れるキー名へ読めないため応答を中止した\
+                 （キーは送っていません。手動で応答してください）"
+            ),
+            (Self::ChoiceKeyUnreadable(label), En) => format!(
+                "the key that confirms the choice \"{label}\" cannot be read from the hint on the \
+                 screen as a key tako can send, so the answer was cancelled (no key was sent; \
+                 answer it by hand)"
             ),
             (
                 Self::ChoiceLabelTruncated {
@@ -2907,6 +2942,22 @@ impl Reason {
             (Self::SaveBeforeRunFailed { pane, error }, En) => {
                 format!("saving before the run failed, so it was not run (pane {pane}: {error})")
             }
+            (Self::SaveBeforeRunRounds { pane, rounds }, Ja) => format!(
+                "実行前の保存の途中も編集が続いたので、{rounds} 回で保存を打ち切り実行しない\
+                 （pane {pane}）。編集を止めてから走らせ直す"
+            ),
+            (Self::SaveBeforeRunRounds { pane, rounds }, En) => format!(
+                "editing went on while saving before the run, so saving stopped after {rounds} \
+                 rounds and the file was not run (pane {pane}). Stop editing and run it again"
+            ),
+            (Self::PreviewClosedDuringSave { pane, label, error }, Ja) => format!(
+                "保存の途中でプレビュー（ペイン {pane}）が閉じられた。{label} への書き戻しは失敗した\
+                 （書きたかった内容は手元に退避した。`tako remote-folder push` で再試行できる）: {error}"
+            ),
+            (Self::PreviewClosedDuringSave { pane, label, error }, En) => format!(
+                "the preview (pane {pane}) was closed while saving. Writing back to {label} failed \
+                 (the content is kept locally; retry with `tako remote-folder push`): {error}"
+            ),
             (Self::FileUnreadable { path, error }, Ja) => {
                 format!("ファイルを読めない（{path}: {error}）")
             }
@@ -5528,7 +5579,17 @@ fn preview_save(
     target: PaneId,
     force: bool,
 ) -> Result<Value, DispatchError> {
-    if let Err(message) = host.save_preview(target, force) {
+    let saved = host.save_preview(target, force);
+    preview_save_reply(host, target, saved)
+}
+
+/// 保存の結果から応答を組む（同期の保存 [`preview_save`] と、#3026 の背景の段の着地 [`remote_save_land`] の 1 実装）
+fn preview_save_reply(
+    host: &mut dyn ControlHost,
+    target: PaneId,
+    saved: Result<(), String>,
+) -> Result<Value, DispatchError> {
+    if let Err(message) = saved {
         // #1659: 外部変更で断られたなら抜け方を添える。リモートの競合（#1833）は添えない
         // （読み直し・差分はローカルの写しが相手。断りの文が強制保存を案内している）
         return Err(match host.preview_conflict(target) {
@@ -5548,6 +5609,310 @@ fn preview_save(
         out["remote"] = remote;
     }
     Ok(out)
+}
+
+// --- SSH 先のプレビューの保存の段（#3026） ---------------------------------------------
+//
+// SSH 先のファイルのプレビューの保存（`PreviewSave`・`Run` の実行の前の保存）は、リモートへの書き戻し
+// （ensure_master の ssh・stat / get / put / rename の sftp）を待つ。同期の腕は UI スレッドで待っていたので、
+// その間 GUI の画面もすべての IPC も止まった（返らない sftp で `dispatch:PreviewSave` 20081ms）。
+// GUI の ⌘S・自動保存は前から背景で押し出している（tako-app の `push_preview_remote_async`）。ここでは CLI / MCP の
+// 経路を 準備（UI）→ 転送（background）→ 着地（UI）に分ける:
+//
+// - 準備（[`remote_save_prepare`]。host を変えない）: SSH 先のプレビューの保存なら要求を写して UI の段へ回す
+// - UI の段（[`remote_save_place`]）: ローカルの写しへ保存し、押し出す本文と宛先を写して順番札を取る
+//   （[`crate::host::PreviewHost::save_preview_place`]）
+// - 転送（[`crate::host::RemotePreviewPush::run`]。background）: 札の番を待って ssh / sftp を待つ
+// - 着地（[`remote_save_land`]）: 結果をペインへ反映し（保存済みの印・競合の帯・失敗の退避）、今と同じ JSON で応答する
+//
+// 同じファイルへの保存が重なっても古い本文が後から書き戻されないのは、札（`remote_fs::PushTicket`）を本文を写した
+// のと同じ UI の段で取り、書き戻しを札の順に 1 本ずつ走らせるため（GUI の背景の押し出しも同じ札を取る）
+
+/// #3026 の A/B の env（`1` = 修正前と同じく、SSH 先のファイルのプレビューの保存（`PreviewSave`・`Run` の
+/// 実行の前の保存）を UI スレッドの同期の腕で答える = ssh / sftp を UI スレッドで待つ）
+pub const REMOTE_SAVE_OFFLOAD_LEGACY_ENV: &str = "TAKO_3026_LEGACY";
+
+/// #3026 の段へ出さず、修正前と同じく UI スレッドで待つか（**門はここ 1 か所**）。
+/// 要求のたびに読む（テストが `run_alone!` の子で切り替えられるよう、値を覚えない）
+pub fn remote_save_offload_legacy() -> bool {
+    matches!(
+        std::env::var(REMOTE_SAVE_OFFLOAD_LEGACY_ENV)
+            .ok()
+            .as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// 1 回の実行の前の保存で段を何巡まで回すか（#3026）。1 巡で SSH 先のプレビューを 1 枚押し出すので、同じファイルを
+/// 映す SSH 先のプレビューの枚数と、押し出しの間に入った編集のぶん。超えたら走らせずに理由を返す（UI で待たない）
+const MAX_RUN_SAVE_ROUNDS: u8 = 8;
+
+/// SSH 先のプレビューの保存の段（#3026）。`request` は `PreviewSave` か `Run`
+pub struct RemoteSaveJob {
+    request: Request,
+    /// `Run` の実行の前の保存で、前の巡までに保存したペイン（応答の `saved_panes` へ載せる）
+    saved: Vec<PaneId>,
+    /// 押し出した巡の数（`Run` の上限 [`MAX_RUN_SAVE_ROUNDS`]）
+    round: u8,
+}
+
+/// 押し出しの段（background。[`OffloadJob::RemoteSavePush`]）
+pub struct RemoteSavePushJob {
+    job: RemoteSaveJob,
+    push: crate::host::RemotePreviewPush,
+}
+
+/// 押し出しの着地へ運ぶもの（[`OffloadContinuation::RemoteSavePushed`]）
+pub struct RemoteSavePushedLanding {
+    job: RemoteSaveJob,
+    pushed: crate::host::RemotePreviewPushed,
+}
+
+/// UI の段・着地の結末
+enum RemoteSaveStep {
+    Done(Result<Value, DispatchError>),
+    Push(Box<RemoteSavePushJob>),
+}
+
+/// 準備（#3026。`prepare_offload` から呼ぶ。host を変えない）。SSH 先のプレビューの保存なら要求を写して UI の段へ
+/// 回す。それ以外（ローカルのファイル・未保存の SSH 先のプレビューが無い実行・引数の誤り）は `None` = 同期の腕
+/// （断りも同期の腕が今と同じ形で返す）
+fn remote_save_prepare(
+    host: &dyn ControlHost,
+    request: &Request,
+) -> Option<Result<OffloadJob, DispatchError>> {
+    if remote_save_offload_legacy() {
+        return None;
+    }
+    let remote = |pane: PaneId| host.preview_remote_state(pane).is_some();
+    let wanted = match request {
+        Request::PreviewSave { pane, .. } => {
+            resolve_pane(host.workspace(), *pane).is_ok_and(|(_, target)| remote(target))
+        }
+        // 束縛の並びは `Run` の腕の字面（`Request::Run {` + `path,`）と分ける（#1656 / #1732 の番犬が字面で腕を探す）
+        Request::Run {
+            tab, pane, path, ..
+        } => run_target_file(host, path, *pane, *tab).is_ok_and(|(_, first, file)| {
+            dirty_previews_of(host, &file, first)
+                .into_iter()
+                .any(remote)
+        }),
+        _ => false,
+    };
+    wanted.then(|| {
+        Ok(OffloadJob::RemoteSavePlace(Box::new(RemoteSaveJob {
+            request: request.clone(),
+            saved: Vec::new(),
+            round: 0,
+        })))
+    })
+}
+
+/// UI の段（#3026）。`PreviewSave` はローカルの写しへ保存して押し出しを写す。`Run` は未保存のプレビューを前から
+/// 保存し（ローカルのファイルはその場で）、SSH 先のものに当たったらそこで押し出しへ出す。未保存のプレビューが
+/// 無くなった巡で `Run` の腕を dispatch する（その腕の保存は空振りし、巡で保存したペインを `saved_panes` へ載せる）
+fn remote_save_place(
+    host: &mut dyn ControlHost,
+    job: RemoteSaveJob,
+    origin: PaneOrigin,
+) -> RemoteSaveStep {
+    match &job.request {
+        // 腕の字面は dispatch_inner の `{ pane, force }` と分ける（#1659 の番犬が字面で探す）
+        Request::PreviewSave {
+            pane,
+            force: overwrite,
+        } => {
+            let force = *overwrite;
+            let target = match resolve_pane(host.workspace(), *pane) {
+                Ok((_, target)) => target,
+                Err(e) => return RemoteSaveStep::Done(Err(e)),
+            };
+            match host.save_preview_place(target, force) {
+                Err(message) => {
+                    RemoteSaveStep::Done(preview_save_reply(host, target, Err(message)))
+                }
+                // 押し出しが要らなくなった（準備の後にローカルのファイルへ差し替わった）= 保存はここで済んだ
+                Ok(None) => RemoteSaveStep::Done(preview_save_reply(host, target, Ok(()))),
+                Ok(Some(push)) => RemoteSaveStep::Push(Box::new(RemoteSavePushJob { job, push })),
+            }
+        }
+        // 束縛の並びは `Run` の腕の字面（`Request::Run {` + `path,`）と分ける（#1656 / #1732 の番犬が字面で腕を探す）
+        Request::Run {
+            tab, pane, path, ..
+        } => {
+            let (_, first, file) = match run_target_file(host, path, *pane, *tab) {
+                Ok(found) => found,
+                Err(e) => return RemoteSaveStep::Done(Err(e)),
+            };
+            let RemoteSaveJob {
+                request,
+                mut saved,
+                round,
+            } = job;
+            for pane in dirty_previews_of(host, &file, first) {
+                if round >= MAX_RUN_SAVE_ROUNDS && host.preview_remote_state(pane).is_some() {
+                    return RemoteSaveStep::Done(Err(Reason::SaveBeforeRunRounds {
+                        pane: pane.as_u64(),
+                        rounds: round,
+                    }
+                    .operation()));
+                }
+                match host.save_preview_place(pane, false) {
+                    Err(error) => {
+                        return RemoteSaveStep::Done(Err(Reason::SaveBeforeRunFailed {
+                            pane: pane.as_u64(),
+                            error,
+                        }
+                        .operation()))
+                    }
+                    Ok(None) => saved.push(pane),
+                    Ok(Some(push)) => {
+                        return RemoteSaveStep::Push(Box::new(RemoteSavePushJob {
+                            job: RemoteSaveJob {
+                                request,
+                                saved,
+                                round: round + 1,
+                            },
+                            push,
+                        }))
+                    }
+                }
+            }
+            RemoteSaveStep::Done(with_run_presaved(&saved, || {
+                dispatch(host, request, origin)
+            }))
+        }
+        other => RemoteSaveStep::Done(Err(DispatchError::Operation(format!(
+            "SSH 先のプレビューの保存の段へ来た要求ではない: {}",
+            other.kind_name()
+        )))),
+    }
+}
+
+/// 着地（#3026）。押し出しの結果をペインへ反映し（[`crate::host::PreviewHost::land_preview_push`]）、`PreviewSave` は
+/// 同期の腕と同じ応答を組む。`Run` は失敗なら走らせずに断り、通れば次の巡（[`remote_save_place`]）へ進む
+fn remote_save_land(
+    host: &mut dyn ControlHost,
+    landing: RemoteSavePushedLanding,
+    origin: PaneOrigin,
+) -> RemoteSaveStep {
+    let RemoteSavePushedLanding { mut job, pushed } = landing;
+    let landed = host.land_preview_push(&pushed);
+    let pane = pushed.pane;
+    match (&job.request, landed) {
+        (Request::PreviewSave { .. }, PreviewPushLanding::Applied(saved)) => {
+            RemoteSaveStep::Done(preview_save_reply(host, pane, saved))
+        }
+        (Request::PreviewSave { .. }, PreviewPushLanding::Gone) => {
+            RemoteSaveStep::Done(remote_save_gone_reply(&pushed))
+        }
+        (Request::Run { .. }, landed) => {
+            let failed = match landed {
+                PreviewPushLanding::Applied(saved) => saved.err(),
+                PreviewPushLanding::Gone => {
+                    remote_save_gone_reply(&pushed).err().map(|e| e.to_string())
+                }
+            };
+            if let Some(error) = failed {
+                return RemoteSaveStep::Done(Err(Reason::SaveBeforeRunFailed {
+                    pane: pane.as_u64(),
+                    error,
+                }
+                .operation()));
+            }
+            job.saved.push(pane);
+            remote_save_place(host, job, origin)
+        }
+        (other, _) => RemoteSaveStep::Done(Err(DispatchError::Operation(format!(
+            "SSH 先のプレビューの保存の段へ来た要求ではない: {}",
+            other.kind_name()
+        )))),
+    }
+}
+
+/// 転送の間にプレビューが閉じられた・別のファイルへ差し替わったときの応答（#3026）。ペインの状態は読めないので、
+/// 押し出しの結果だけから組む。書けていれば `saved: true` と理由の注記（`pane_closed`）、書けなければ理由つきの断り
+/// （書きたかった内容は着地が退避済み = `tako remote-folder push` で再試行できる）
+fn remote_save_gone_reply(
+    pushed: &crate::host::RemotePreviewPushed,
+) -> Result<Value, DispatchError> {
+    let label = pushed.remote.label();
+    match &pushed.result {
+        Ok(report) => Ok(json!({
+            "pane": pushed.pane.as_u64(),
+            "saved": true,
+            "pane_closed": true,
+            "note": ReplyNote::PreviewClosedDuringSave {
+                pane: pushed.pane.as_u64(),
+                label: label.clone(),
+            }
+            .to_string(),
+            "remote": {
+                "host": pushed.remote.host,
+                "path": pushed.remote.path,
+                "label": label,
+                "state": "saved",
+                "bytes": report.bytes,
+                "conflict_checked": report.verified,
+            },
+        })),
+        Err(error) => Err(Reason::PreviewClosedDuringSave {
+            pane: pushed.pane.as_u64(),
+            label,
+            error: crate::host::RemotePreviewPushed::failure_message(error),
+        }
+        .operation()),
+    }
+}
+
+/// 段の結末を受け口へ渡す形にする（#3026）。押し出しは host を変えた（ローカルへ保存した・押し出し中の印）ので、
+/// 受け口に後処理（描き直し）をさせてから background へ出す = `Settled`
+fn remote_save_landing(step: RemoteSaveStep) -> OffloadLanding {
+    match step {
+        RemoteSaveStep::Done(result) => OffloadLanding::Done(result),
+        RemoteSaveStep::Push(job) => {
+            OffloadLanding::Settled(Box::new(OffloadJob::RemoteSavePush(job)))
+        }
+    }
+}
+
+/// もう一巡を出せない直の呼び手（[`finish_offload`]）は、UI の段から着地までを同じスレッドで順に通す（#3026）
+fn remote_save_drive(
+    host: &mut dyn ControlHost,
+    mut step: RemoteSaveStep,
+    origin: PaneOrigin,
+) -> Result<Value, DispatchError> {
+    loop {
+        match step {
+            RemoteSaveStep::Done(result) => return result,
+            RemoteSaveStep::Push(push) => {
+                let RemoteSavePushJob { job, push } = *push;
+                let pushed = push.run();
+                step = remote_save_land(host, RemoteSavePushedLanding { job, pushed }, origin);
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// 段（実行の前の保存の巡）で保存済みのペイン（#3026）。`Run` の腕の [`save_previews_before_run`] が応答の
+    /// `saved_panes` の先頭へ並べる（巡で保存したペインはもう未保存でないので、腕の保存は空振りする）
+    static RUN_PRESAVED: std::cell::RefCell<Vec<PaneId>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [`RUN_PRESAVED`] を置いて `f` を走らせる（抜けるときに前の値へ戻す）
+fn with_run_presaved<T>(saved: &[PaneId], f: impl FnOnce() -> T) -> T {
+    struct Restore(Vec<PaneId>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = std::mem::take(&mut self.0);
+            RUN_PRESAVED.with(|cell| *cell.borrow_mut() = previous);
+        }
+    }
+    let previous =
+        RUN_PRESAVED.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), saved.to_vec()));
+    let _restore = Restore(previous);
+    f()
 }
 
 // --- 名前の変更（#1686）-------------------------------------------------------
@@ -6848,13 +7213,13 @@ fn theme_color_write(
     should_save: bool,
     write: ColorWrite<'_>,
 ) -> Result<(), DispatchError> {
-    if should_save || target.is_some() {
-        let mut settings = crate::settings::load();
-        apply_color_write(&mut settings, target, host.theme_mode(), write)?;
-        if should_save {
-            crate::settings::save(&settings)
-                .map_err(|e| Reason::settings_save_failed(&e).operation())?;
-        }
+    let mode = host.theme_mode();
+    if should_save {
+        // 錠の内側で読み・当て・書く（#3046）。知らない `target` は書かずに断る
+        crate::settings::try_mutate(|settings| apply_color_write(settings, target, mode, write))
+            .map_err(|e| Reason::settings_save_failed(&e).operation())??;
+    } else if target.is_some() {
+        apply_color_write(&mut crate::settings::load(), target, mode, write)?;
     }
     host.reload_theme();
     Ok(())
@@ -7031,6 +7396,13 @@ pub enum OffloadJob {
     /// スマホの一覧（#1984）。`claude agents --json`（上限 15 秒）と器の `list-panes` を
     /// UI スレッドで待たない（workspace に触らないのでそのまま background から応答する）
     RemoteAgents,
+    /// 会話ログの末尾（`tako_remote_messages`。#3032）。会話ファイル（claude の transcript `.jsonl`）を先頭から全行読み、
+    /// 全行を JSON として解析してから末尾 `tail` 件を残すので（100 MB で `dispatch:RemoteMessages` 1617ms）、UI スレッドで
+    /// 読まない。写すのは要求の値だけ（workspace に触らないので background から応答する）
+    RemoteMessages {
+        session_id: String,
+        tail: Option<usize>,
+    },
     /// リモートの daemon の起動（#1555。host が渡した [`crate::host::RemoteStartJob`]）。
     /// 子の起動情報を最長 30 秒待ち、子は起動の途中で GUI の IPC へ probe を送るので、UI スレッドで
     /// 待つと子の読み取りの上限（10 秒）まで互いに待ち合う。workspace に触らないので background から応答する
@@ -7045,6 +7417,28 @@ pub enum OffloadJob {
     /// リモートの daemon の状態（#2630。host が渡した [`crate::host::RemoteStatusJob`]）。稼働中は 2 系統の同居の
     /// 調査で tailscale の CLI を最大 3 本起こすので、UI スレッドで待たない。workspace に触らないので background から応答する
     RemoteStatus(crate::host::RemoteStatusJob),
+    /// アプリ内更新の状態（`tako update` の既定 = status。#3018。host が渡した [`crate::host::UpdateQueryJob`]）。
+    /// 配布系統の判別が Caskroom の外の install なら `brew --version` / `brew list --cask` を待つので、UI スレッドで
+    /// 待たない（本番の `dispatch:Update` 581〜903ms）。`window_open`（更新画面が開いているか）は UI の状態なので
+    /// 準備の段で写す。workspace に触らないので background から応答する
+    UpdateStatus {
+        job: crate::host::UpdateQueryJob,
+        window_open: bool,
+    },
+    /// 更新の確認（`tako update check`。#3018）。`gh auth token` と GitHub API の GET を UI スレッドで待たない。
+    /// workspace に触らないので background から応答する
+    UpdateCheck(crate::host::UpdateQueryJob),
+    /// 更新の適用（`tako update apply` / `apply-zip` / `repair`。#3023。host が渡した [`crate::host::UpdateApplyJob`]）。
+    /// 確認（`gh auth token` + GitHub API）・判別（brew の子 2 本）・適用の本体（配布物のダウンロードと展開・
+    /// `brew upgrade` / `brew install --force`）を UI スレッドで待たない。済んだ・断った答えは background から応答し、
+    /// Windows の `apply` のインストーラーへの引き渡しだけを UI スレッドの着地
+    /// （[`OffloadContinuation::UpdateHandOver`]）へ戻す
+    UpdateApply(crate::host::UpdateApplyJob),
+    /// 器のペインへの CLI / MCP のスクロール（#3027）。準備の段（UI）で検査と受付（札・材料の写し）を済ませ、
+    /// ここ（background）で器への問い合わせ（スクロール実体の解決 = `list-panes` + `list-sessions`、
+    /// `history_state` = `display-message`）を待つ。位置の反映は UI スレッドの着地
+    /// （[`OffloadContinuation::MirrorScroll`]）へ戻す
+    MirrorScroll(Box<MirrorScrollJob>),
     /// 選択肢ダイアログへの応答（#2639）。届き方（[`crate::reach::DialogAccess`]）は UI スレッドで解決し、
     /// 応答の手順（[`respond_via`]）は番号キー / Enter の後に 400ms ずつの固定の待ちを挟むので background で回す
     /// （本番の `dispatch:OrchestratorRespond` 401〜414ms）。画面のグリッドは PTY の I/O スレッドが更新するので
@@ -7063,6 +7457,55 @@ pub enum OffloadJob {
     /// 投げた要求を、IPC / MCP と同じ口（`queue::answer` = `ipc::submit` が手前で答える関数）で答える。
     /// status は覚えが古ければ走査する（1 回 wall 11〜24 ms）ので UI スレッドで答えない
     Queue(Box<Request>),
+    /// 任意依存の検出と導入（`tako_setup_deps`。#2433）。検出（unix はログインシェル・tailscale は
+    /// `--version`）と導入器（brew / winget。UAC の確認を待つこともある）を UI スレッドで待たない。
+    /// workspace に触らないのでそのまま background から応答する
+    SetupDeps(Box<Request>),
+    /// エージェント CLI のゼロスタート導入（`tako_setup_bootstrap`。#2956）。状態の確かめ（認証の問い合わせ =
+    /// 上限 `auth_probe_timeout`・ログインシェルの PATH の読み取り）と導入（公式インストーラ）が外部プロセスを
+    /// 待つので UI スレッドで待たない。workspace に触らないのでそのまま background から応答する
+    SetupBootstrap(Box<Request>),
+    /// モデル一覧の実取得（`tako_setup_models`。#2956）。`codex debug models` / `agy models` を UI スレッドで
+    /// 待たない。workspace に触らないのでそのまま background から応答する
+    SetupModels(Box<Request>),
+    /// MCP の登録（`tako_setup_mcp`。#2961）。`claude mcp add` ほか・tako の実行ファイルの解決（ログインシェル）を
+    /// UI スレッドで待たない。UI スレッドでは project スコープのペインの cwd だけを写す（[`setup_mcp_prepare`]）
+    SetupMcp(Box<SetupMcpJob>),
+    /// `tako setup` の実行（`tako_setup`。#2961）。子プロセスの `tako setup`（上限 `setup_run_timeout`）を
+    /// UI スレッドで待たない。workspace に触らないのでそのまま background から応答する
+    SetupRun(Box<Request>),
+    /// AI 系設定の共有（`tako_config_share`。#2961）。git（init / commit / push / pull）を UI スレッドで待たない。
+    /// workspace に触らないのでそのまま background から応答する
+    ConfigShare(Box<Request>),
+    /// リモート接続の非対話セットアップ（`tako_remote_setup`。#2961）。tailscale の CLI（検出・状態・serve の設定）を
+    /// UI スレッドで待たない。workspace に触らないのでそのまま background から応答する
+    RemoteSetup(Box<Request>),
+    /// スクロールバックの採取（`tako_remote_scrollback`。#2961）。器のセッション名の解決（workspace を読む）は
+    /// UI スレッド、器の `capture-pane` は background（workspace に触らないのでそのまま応答する）
+    RemoteScrollback { session: String, lines: Option<u32> },
+    /// テスト・検証プロセスの残骸の掃除（`tako_test_residue`。#3029）。一時 dir の列挙・各 dir の大きさの再帰の
+    /// 走査・`remove_dir_all` を UI スレッドで待たない。workspace に触らないのでそのまま background から応答する
+    TestResidue { apply: bool },
+    /// 設定・データファイルの移行（`tako_migrate`。#3029）。永続ファイル一式の読み・検査（run は退避と書き換え）を
+    /// UI スレッドで待たない。workspace に触らないのでそのまま background から応答する
+    Migrate {
+        action: Option<String>,
+        schema: Option<String>,
+    },
+    /// ペインログの一覧・末尾の読み（`tako logs list` / `read` = `tako_logs`。#3029）。置き場の全件の走査と
+    /// ファイルの読みを UI スレッドで待たない。UI スレッドで写すのはライブのペインの現行ファイルの名前だけ
+    LogsScan(Box<LogsScanJob>),
+    /// リモートフォルダの操作（`tako_remote_folder`。#2961）。接続・一覧・取得・押し出し・接続の生死（ssh / sftp）を
+    /// UI スレッドで待たない。ツリーへ載せる・プレビューへ流す・フォルダを外すのは UI スレッドの着地
+    /// （[`OffloadContinuation::RemoteFolderOpened`] / [`OffloadContinuation::RemoteFileFetched`] /
+    /// [`OffloadContinuation::RemoteFolderClose`]）
+    RemoteFolder(Box<RemoteFolderJob>),
+    /// `close` の続き（#2961。[`remote_folder_close_masters`]）。外したホストの ControlMaster を畳んでから応答する
+    RemoteFolderCloseMasters(Box<RemoteFolderClosed>),
+    /// スリープ防止の OS への操作（`tako_sleep_guard` の蓋閉じの準備・片付け・電池の設定。#2961）。sudoers の登録・削除
+    /// （管理者の確認を待つ osascript）を UI スレッドで待たない。設定の書き込みと応答は着地
+    /// （[`OffloadContinuation::SleepGuardOs`]）
+    SleepGuardOs(SleepGuardOs),
     /// tmux 一覧（#1984）。UI スレッドでは tako のペインとの対応表だけを写し、
     /// `tmux list-sessions` ほか（ソケットごとに数本）は background で起こす
     TmuxList {
@@ -7097,6 +7540,9 @@ pub enum OffloadJob {
         row: usize,
         col: usize,
     },
+    /// 添付つきの送信（#2743）。送れる状態の確かめと写す先（ペインの cwd）の解決は UI スレッド、
+    /// 置き場への写し（1 件 20 MB まで）は background、送る本体は [`OffloadContinuation::SendAttached`]
+    SendAttach(Box<SendAttachJob>),
     /// ワークスペース横断検索（#1694）。UI スレッドでは探す範囲（workspace を読む）と右パネルへ
     /// 出す検索の登録だけを行い、走査と照合は background。出す検索の答えを置き場へ置くのは
     /// [`OffloadContinuation::WorkspaceSearch`] で UI スレッドへ戻す
@@ -7143,10 +7589,22 @@ pub enum OffloadJob {
     /// UI スレッドで待たない。本体は同期の腕と同じ [`dispatch_orchestrator_ledger`]
     /// （workspace に触らないのでそのまま background から応答する）
     OrchestratorLedger(Box<LedgerParams>),
+    /// orchestrator の設定の要求（#3028。`tako_orchestrator_projects` / `tako_orchestrator_profiles` /
+    /// `tako_orchestrator_accounts` の全 action）。projects.yaml（本番 47 KB・93 件）・profiles/*.yaml（list は 1 件ずつ
+    /// 解釈して起動の計画と警告を組む）・accounts.yaml の読み書きを UI スレッドで待たない（本番の
+    /// `dispatch:OrchestratorProjects` が 15 時間に 161 回・最大 98ms、profiles 101 件の list で 356ms）。本体は同期の腕と
+    /// 同じ [`orchestrator_config_reply`]（workspace に触らないのでそのまま background から応答する）
+    OrchestratorConfig(Box<Request>),
     /// worker の状態の追跡キーの解決と画面の採取（#2646。[`WorkerStatusJob`]）。レジストリ
     /// （workers.yaml）の読みと端末のロックを UI スレッドで待たない。worker 指定でペインがまだ
     /// 決まっていなければ、解決の後に [`OffloadContinuation::WorkerStatusSeed`] で UI スレッドへ戻す
     WorkerStatusQuery(Box<WorkerStatusJob>),
+    /// `orchestrator self` の組む段（#3017。[`SelfSeed::finish`]）。写す段（[`self_seed`] = メモリだけ）は先取りの
+    /// 着地（[`land_probed`]）か、先取りが要らなければ準備（[`self_prepare_unprobed`]）の UI スレッドで済ませ、
+    /// workers.yaml・transcript・プロファイルの YAML・引き継ぎファイルの読みと画面の採取をここで行う
+    /// （本番の `dispatch:OrchestratorSelf` 中央値 67ms・最大 646ms）。workspace に触らないのでそのまま
+    /// background から応答する
+    OrchestratorSelf(Box<SelfSeed>),
     /// spawn の記録と I/O の段（#2646。[`SpawnPlaced::record`]）。配置（ペインの分割）を UI スレッドで
     /// 済ませた後、worker の MCP の構成・事前信頼・カタログ / 台帳 / レジストリへの記録を background で行い、
     /// 起動の積み込みは [`OffloadContinuation::SpawnLaunch`] で UI スレッドへ戻す
@@ -7157,6 +7615,13 @@ pub enum OffloadJob {
     ClosePlace(Box<Request>),
     /// close の記録の段（#2657。[`CloseRecord::finish`]）。worker レジストリへ closed を書き終わってから応答する
     CloseRecord(Box<CloseRecord>),
+    /// SSH 先のプレビューの保存の UI の段へ戻す一巡（#3026）。準備（`prepare_offload`）は host を変えない約束なので、
+    /// ローカルへの保存と押し出しの写しは着地（[`OffloadContinuation::RemoteSavePlace`] → [`remote_save_place`]）で行う。
+    /// background では何も待たない
+    RemoteSavePlace(Box<RemoteSaveJob>),
+    /// SSH 先のプレビューの押し出し（#3026。ensure_master の ssh・stat / get / put / rename の sftp）。
+    /// UI スレッドで待たない。結果の反映と応答は着地（[`OffloadContinuation::RemoteSavePushed`]）
+    RemoteSavePush(Box<RemoteSavePushJob>),
 }
 
 /// 何のために「次にやること」を確かめるか（#1510）
@@ -7357,6 +7822,27 @@ pub enum OffloadContinuation {
     ClosePlace(Box<Request>),
     /// `tako mod` の着地（#2663。[`crate::claude_mod::land`]）。報告で読んだ ui.json の置き場を hub へ写して応答する
     Mod(Box<crate::claude_mod::Landing>),
+    /// 添付を写し終えた送信の着地（#2743。[`send_attached_land`]）
+    SendAttached(Box<SendAttachLanding>),
+    /// リモートフォルダを開く着地（#2961。[`remote_folder_open_land`]）
+    RemoteFolderOpened(Box<RemoteFolderOpenLanding>),
+    /// 取ったリモートファイルをプレビューへ流す着地（#2961。[`remote_file_fetched_land`]）
+    RemoteFileFetched(Box<RemoteFileFetchedLanding>),
+    /// リモートフォルダを外す着地（#2961。[`remote_folder_close_place`]）。続きの後始末は background
+    /// （[`OffloadJob::RemoteFolderCloseMasters`]）
+    RemoteFolderClose(Box<RemoteFolderArgs>),
+    /// スリープ防止の OS への操作の着地（#2961。[`sleep_guard_os_land`] = 設定の書き込みと応答）
+    SleepGuardOs(Box<SleepGuardOsLanding>),
+    /// SSH 先のプレビューの保存の UI の段（#3026。[`remote_save_place`]）。続きの押し出しは background
+    /// （[`OffloadJob::RemoteSavePush`]）
+    RemoteSavePlace(Box<RemoteSaveJob>),
+    /// 押し出しの着地（#3026。[`remote_save_land`]）
+    RemoteSavePushed(Box<RemoteSavePushedLanding>),
+    /// 更新の適用の着地（#3023。Windows の `apply` = インストーラーへの引き渡し）。host の
+    /// [`crate::host::SystemHost::update_hand_over`] が layout の保存・起動・終了の予約を行う
+    UpdateHandOver(Box<crate::host::UpdateHandOver>),
+    /// 器のペインのスクロールの着地（#3027。[`mirror_scroll_land`] = 受付順に位置を当てて応答する）
+    MirrorScroll(Box<MirrorScrollLanding>),
 }
 
 impl OffloadContinuation {
@@ -7380,6 +7866,12 @@ impl OffloadContinuation {
             | Self::SpawnLaunch(_) => false,
             // #2663: 同期の腕の判定（`protocol::changes_layout` の `Request::Mod`）と同じ = 幾何に触らない
             Self::Mod(_) => false,
+            // #2743: 同期の腕の判定（`Request::Send`）と同じ = ペインの中身だけ
+            Self::SendAttached(_) => false,
+            // #2961: 同期の腕の判定（`Request::SleepGuard`）と同じ = 設定と OS だけ（幾何に触らない）
+            Self::SleepGuardOs(_) => false,
+            // #3027: 同期の腕の判定（`Request::Scroll`）と同じ = 表示位置だけ（ポーリングで撃たれても描かない = #786）
+            Self::MirrorScroll(_) => false,
             // #1510: 押す（ペインを開く・master を起こす）ときだけタブが増える
             Self::Welcome(landing) => landing.probe_for == WelcomeProbeFor::Next,
             // #2086: 同期の腕と同じ判定（返答だけが真 = master を起こすとタブが増える）
@@ -7389,6 +7881,11 @@ impl OffloadContinuation {
             Self::Probed(probed) => crate::protocol::changes_layout(&probed.request),
             // #2657: close の UI の段は同期の腕と同じ判定（ペインを閉じる = 描き直す）
             Self::ClosePlace(request) => crate::protocol::changes_layout(request),
+            // #3026: 同期の腕と同じ判定（保存は幾何に触らない・実行はペインを作る）
+            Self::RemoteSavePlace(job) => crate::protocol::changes_layout(&job.request),
+            Self::RemoteSavePushed(landing) => {
+                crate::protocol::changes_layout(&landing.job.request)
+            }
             _ => true,
         }
     }
@@ -7466,6 +7963,36 @@ pub fn finish_offload(
             close_place(host, *request, origin).map(CloseRecord::finish)
         }
         OffloadContinuation::Mod(landing) => crate::claude_mod::land(host, *landing),
+        OffloadContinuation::SendAttached(landing) => send_attached_land(host, *landing, origin),
+        OffloadContinuation::RemoteFolderOpened(landing) => {
+            remote_folder_open_land(host, origin, *landing)
+        }
+        OffloadContinuation::RemoteFileFetched(landing) => {
+            remote_file_fetched_land(host, origin, *landing)
+        }
+        // #2961: もう一巡を出せない直の呼び手は、外す（UI）から後始末（background の続き）までを同じスレッドで順に通す
+        OffloadContinuation::RemoteFolderClose(args) => {
+            remote_folder_close_place(host, &args).map(remote_folder_close_masters)
+        }
+        OffloadContinuation::SleepGuardOs(landing) => {
+            let SleepGuardOsLanding { os, done } = *landing;
+            sleep_guard_os_land(os, done)
+        }
+        // #3026: もう一巡を出せない直の呼び手は、UI の段・押し出し・着地を同じスレッドで順に通す
+        OffloadContinuation::RemoteSavePlace(job) => {
+            let step = remote_save_place(host, *job, origin);
+            remote_save_drive(host, step, origin)
+        }
+        OffloadContinuation::RemoteSavePushed(landing) => {
+            let step = remote_save_land(host, *landing, origin);
+            remote_save_drive(host, step, origin)
+        }
+        // #3023: 同期の腕（`update_apply` の着地）と同じ host の口
+        OffloadContinuation::UpdateHandOver(hand_over) => host
+            .update_hand_over(*hand_over)
+            .map_err(DispatchError::Operation),
+        // #3027: 受付順に位置を当てて応答する（同期の腕と同じ応答の形）
+        OffloadContinuation::MirrorScroll(landing) => mirror_scroll_land(host, *landing),
     }
 }
 
@@ -7542,12 +8069,13 @@ pub fn prepare_offload(
                 q.tmux_session.as_deref(),
             );
             // A/B の `TAKO_1968_LEGACY=1` だけ、修正前と同じく子プロセスの有無を
-            // ここ（UI スレッド）で数える。通常は background の後段が数える（#1968）
-            let children_probed = crate::diag::issue1968_legacy();
-            let ctx = if children_probed {
-                probe_running_children(ctx)
+            // ここ（UI スレッド）で数える。通常は background の後段が数える（#1968）。
+            // 条件は `if …legacy() {` の形に置く（#1984 の番犬が A/B の旧経路の腕として読む。
+            // #2804 で後段の呼び出しが明示になり、番犬の辿りに写るようになった）
+            let (ctx, children_probed) = if crate::diag::issue1968_legacy() {
+                (probe_running_children(ctx), true)
             } else {
-                ctx
+                (ctx, false)
             };
             Some(Ok(OffloadJob::WorkerStatus {
                 ctx,
@@ -7839,8 +8367,14 @@ pub fn prepare_offload(
         ),
         // #1683: 保存時整形が ON のときだけ整形を挟む（OFF なら `None` = 従来どおり同期で保存）
         // 腕の字面は dispatch_inner の `{ pane, force }` と分ける（#1659 の番犬が字面で探す）
+        // #3026: SSH 先のプレビュー（保存時整形は挟まない）は ssh / sftp を UI スレッドで待たない段へ回す
+        // （A/B の `TAKO_3026_LEGACY=1` は修正前と同じく `None` = 同期の腕）
         Request::PreviewSave { force, pane } => lsp_format_on_save_prepare(host, *pane, *force)
-            .map(|job| job.map(|job| OffloadJob::LspFormat(Box::new(job)))),
+            .map(|job| job.map(|job| OffloadJob::LspFormat(Box::new(job))))
+            .or_else(|| remote_save_prepare(host, request)),
+        // #3026: 実行の前の保存（#1662）に未保存の SSH 先のプレビューがあれば、同じ段で押し出してから走らせる
+        // （無ければ `None` = 同期の腕。`Run` は先取り（#1984）の要るものを持たない）
+        Request::Run { .. } if !remote_save_offload_legacy() => remote_save_prepare(host, request),
         // #1682: 準備（引数の検査）は UI スレッド、問い合わせは background
         Request::LspCompletion {
             pane,
@@ -7939,6 +8473,32 @@ pub fn prepare_offload(
         {
             Some(Ok(OffloadJob::TmuxWrite(Box::new(request.clone()))))
         }
+        // #2743: 添付つきの送信は置き場への写し（ファイルの読み書き）を UI スレッドで待たない。
+        // ここ（UI）では送れる状態か（ダイアログ）と写す先（ペインの cwd）だけを決める
+        Request::Send {
+            pane,
+            text,
+            newline,
+            tmux_session,
+            await_prompt,
+            paste_guard,
+            attachments,
+        } if !attachments.is_empty() => Some(
+            attach_plan(host, *pane, tmux_session.as_deref(), text, *await_prompt).map(|cwd| {
+                OffloadJob::SendAttach(Box::new(SendAttachJob {
+                    parts: SendParts {
+                        pane: *pane,
+                        text: text.clone(),
+                        newline: *newline,
+                        tmux_session: tmux_session.clone(),
+                        await_prompt: *await_prompt,
+                        paste_guard: paste_guard.clone(),
+                    },
+                    cwd,
+                    attachments: attachments.clone(),
+                }))
+            }),
+        ),
         // #1961: 器のペインへのクリックは器を起こすので background へ（直接ペインは PTY への
         // 書き込みだけなので `None` = 同期の dispatch）
         Request::PaneClick { pane, row, col } => match pane_click_plan(host, *pane) {
@@ -8028,6 +8588,14 @@ pub fn prepare_offload(
         Request::RemoteAgents if !tako_core::probe::issue1984_legacy() => {
             Some(Ok(OffloadJob::RemoteAgents))
         }
+        // #3032: 会話ファイルの全行の読みと解析を UI スレッドで行わない（写すのは要求の値だけ = 所在の走査もしない）。
+        // A/B の `TAKO_3032_LEGACY=1` は修正前と同じ `None` = UI スレッドの同期の腕で読む
+        Request::RemoteMessages { session_id, tail } if !remote_messages_offload_legacy() => {
+            Some(Ok(OffloadJob::RemoteMessages {
+                session_id: session_id.clone(),
+                tail: *tail,
+            }))
+        }
         // #1555: daemon の起動を UI スレッドで待たない（子が起動の途中で GUI の IPC へ probe を送るので、
         // 待つと子の読み取りの上限 10 秒まで互いに待ち合う）。仕事を渡さない host（テスト等）と
         // A/B の `TAKO_1555_LEGACY=1` は同期の腕（`host.remote_start()`）
@@ -8044,6 +8612,48 @@ pub fn prepare_offload(
         Request::RemoteStatus if !crate::remote::stop_status_offload_legacy() => host
             .remote_status_job()
             .map(|job| Ok(OffloadJob::RemoteStatus(job))),
+        // #3018: アプリ内更新の状態（brew の子 2 本 × 判別）と確認（`gh auth token` + GitHub API）を UI スレッドで
+        // 待たない。適用（apply / apply-zip / repair）は次の腕（#3023）、画面・通知カードの操作は同期の腕のまま。
+        // 仕事を渡さない host（テスト等）と A/B の `TAKO_3018_LEGACY=1` は同期の腕
+        Request::Update { action, channel }
+            if !issue3018_legacy()
+                && matches!(action.as_deref().unwrap_or("status"), "status" | "check") =>
+        {
+            if action.as_deref() == Some("check") {
+                host.update_check_job(channel.as_deref())
+                    .map(|job| Ok(OffloadJob::UpdateCheck(job)))
+            } else {
+                host.update_status_job().map(|job| {
+                    Ok(OffloadJob::UpdateStatus {
+                        job,
+                        window_open: host.update_window_open(),
+                    })
+                })
+            }
+        }
+        // #3023: 適用（apply / apply-zip / repair）も確認・判別・ダウンロードと展開・brew を UI スレッドで待たない
+        // （その間 GUI の画面とすべての IPC が止まっていた）。Windows の apply のインストーラーへの引き渡しだけ
+        // UI スレッドの着地へ戻す。仕事を渡さない host（テスト等）と A/B の `TAKO_3023_LEGACY=1` は同期の腕
+        Request::Update { action, channel }
+            if !issue3023_legacy()
+                && action
+                    .as_deref()
+                    .and_then(crate::host::UpdateApplyKind::of)
+                    .is_some() =>
+        {
+            let kind = action
+                .as_deref()
+                .and_then(crate::host::UpdateApplyKind::of)?;
+            host.update_apply_job(kind, channel.as_deref())
+                .map(|job| Ok(OffloadJob::UpdateApply(job)))
+        }
+        // #3027: 器のペインへの CLI / MCP のスクロールは、器への問い合わせ（スクロール実体の解決 = 上限 5 秒 ×
+        // `list-panes` + `list-sessions`、`history_state` = 上限 5 秒）を UI スレッドで待たない。ここ（UI）では
+        // 検査と受付（札・材料の写し）だけを行い、問い合わせは background、位置の反映は着地（UI）。
+        // 器なしのペインは tmux を待たないので同期の腕のまま。段を持たない host と A/B の `TAKO_3027_LEGACY=1` は同期の腕
+        Request::Scroll { pane, to, delta } if !tako_core::scroll::issue3027_legacy() => {
+            mirror_scroll_prepare(host, *pane, *to, *delta)
+        }
         // #2639: ダイアログへの応答は番号キー / Enter の後に 400ms ずつ待つので、UI スレッドでは届き方の
         // 解決（同期の腕と同じ `respond_access`。届かない断りもここで同じ形に返る）だけを行い、応答の手順は
         // background で回す。A/B の `TAKO_2639_LEGACY=1` は同期の腕
@@ -8084,6 +8694,17 @@ pub fn prepare_offload(
                 limit: *limit,
             }))))
         }
+        // #3028: orchestrator の設定（projects.yaml・profiles/*.yaml・accounts.yaml）の読み書きを UI スレッドで待たない
+        // （本番の `dispatch:OrchestratorProjects` が 15 時間に 161 回・最大 98ms。profiles 101 件の list は 356ms）。
+        // 読み取りも書き込みも写すのは要求だけ（host に触らない）。書き込みはファイルごとの錠の下の read-modify-write
+        // なので、並んで走っても消えない。A/B の `TAKO_3028_LEGACY=1` は修正前と同じ `None` = UI スレッドで同期に答える
+        config @ (Request::OrchestratorProjects { .. }
+        | Request::OrchestratorProfiles { .. }
+        | Request::OrchestratorAccounts { .. })
+            if !orchestrator_config_offload_legacy() =>
+        {
+            Some(Ok(OffloadJob::OrchestratorConfig(Box::new(config.clone()))))
+        }
         // #2203: `show` は同じ段・期間・絞り込みで右パネルの usage ビューを開いてから、答えは同じ
         // background のジョブで返す（UI スレッドで行うのは引数の確かめと画面の段を置くことだけ）
         Request::Sessions {
@@ -8106,6 +8727,86 @@ pub fn prepare_offload(
         // ここへは来ない。ペインの優先度の既定（`queue::needs_ui`）はペインの模型を書くので UI の dispatch へ
         queued @ Request::Queue { .. } if !crate::queue::needs_ui(queued) => {
             Some(Ok(OffloadJob::Queue(Box::new(queued.clone()))))
+        }
+        // #2433: 依存の検出・導入を UI スレッドで待たない（winget の導入は数分・UAC の確認を待つ）。
+        // A/B の `TAKO_2433_LEGACY=1` は修正前と同じ `None` = UI スレッドで同期に答える
+        deps @ Request::SetupDeps { .. } if !crate::setup_deps::legacy_2433() => {
+            Some(Ok(OffloadJob::SetupDeps(Box::new(deps.clone()))))
+        }
+        // #2956: エージェント CLI の導入の状態の確かめ（認証の問い合わせ・ログインシェルの PATH）・導入（公式
+        // インストーラ）とモデル一覧の実取得（`codex debug models` / `agy models`）を UI スレッドで待たない
+        // （#2942 の修正後で 1 回最大 10 秒、修正前は返らない CLI で無期限に GUI が止まった）。アプリの状態に
+        // 依存しないので写すのは要求だけ。A/B の `TAKO_2956_LEGACY=1` は修正前と同じ `None` = UI スレッドで同期に答える
+        bootstrap @ Request::SetupBootstrap { .. } if !setup_query_offload_legacy() => {
+            Some(Ok(OffloadJob::SetupBootstrap(Box::new(bootstrap.clone()))))
+        }
+        models @ Request::SetupModels { .. } if !setup_query_offload_legacy() => {
+            Some(Ok(OffloadJob::SetupModels(Box::new(models.clone()))))
+        }
+        // #2961: MCP の登録（`claude mcp add` ほか）・`tako setup` の子プロセス・設定共有の git を UI スレッドで待たない
+        // （#2956 の番犬が洗い出した同期の腕の残り）。UI スレッドで写すのは project スコープのペインの cwd だけ。
+        // 書き込みは錠で届いた順に 1 本ずつ。A/B の `TAKO_2961_LEGACY=1` は修正前と同じ `None` = UI スレッドで同期に答える
+        Request::SetupMcp { scope, pane, agent } if !sync_arm_offload_legacy() => Some(
+            setup_mcp_prepare(host, scope.as_deref(), *pane, agent.clone())
+                .map(|job| OffloadJob::SetupMcp(Box::new(job))),
+        ),
+        run @ Request::SetupRun { .. } if !sync_arm_offload_legacy() => {
+            Some(Ok(OffloadJob::SetupRun(Box::new(run.clone()))))
+        }
+        share @ Request::ConfigShare { .. } if !sync_arm_offload_legacy() => {
+            Some(Ok(OffloadJob::ConfigShare(Box::new(share.clone()))))
+        }
+        // #2961: リモートのセットアップ（tailscale の CLI）と器のスクロールバックの採取（`capture-pane`）も UI スレッドで
+        // 待たない。採取は器のセッション名の解決（workspace を読む）だけをここで行う（解けなければ同期の腕と同じ断り）
+        remote_setup @ Request::RemoteSetup { .. } if !sync_arm_offload_legacy() => {
+            Some(Ok(OffloadJob::RemoteSetup(Box::new(remote_setup.clone()))))
+        }
+        Request::RemoteScrollback { pane_id, lines } if !sync_arm_offload_legacy() => {
+            Some(scrollback_target_session(host, pane_id).map(|session| {
+                OffloadJob::RemoteScrollback {
+                    session,
+                    lines: *lines,
+                }
+            }))
+        }
+        // #3029: 残骸の掃除（一時 dir の列挙・大きさの再帰の走査・`remove_dir_all`）・設定の移行（永続ファイル一式の
+        // 読み・退避・書き換え）・ペインログの一覧と読み（置き場の全件の `read_dir` + `metadata`）を UI スレッドで
+        // 待たない（隔離 GUI の実測で残骸 15,000 ファイルの apply が 619ms・ログ 10,600 本の一覧が 110ms の専有）。
+        // 写すのは要求と、ログの読みのライブのペインの現行ファイルの名前（メモリ）だけ。並ぶ掃除・移行は錠で 1 本ずつ。
+        // A/B の `TAKO_3029_LEGACY=1` は修正前と同じ `None` = UI スレッドで同期に答える
+        Request::TestResidue { apply } if !disk_scan_offload_legacy() => {
+            Some(Ok(OffloadJob::TestResidue { apply: *apply }))
+        }
+        Request::Migrate { action, schema } if !disk_scan_offload_legacy() => {
+            Some(Ok(OffloadJob::Migrate {
+                action: action.clone(),
+                schema: schema.clone(),
+            }))
+        }
+        Request::Logs {
+            action,
+            pane,
+            session_id,
+            lines,
+            ..
+        } if logs_scan_action(action) && !disk_scan_offload_legacy() => {
+            Some(Ok(OffloadJob::LogsScan(Box::new(logs_scan_prepare(
+                host,
+                action,
+                *pane,
+                session_id.clone(),
+                *lines,
+            )))))
+        }
+        // #2961: リモートフォルダの接続・一覧・取得・押し出し・接続の生死（ssh / sftp）を UI スレッドで待たない。
+        // action ごとに段を分ける（[`remote_folder_prepare`]）。待たない action（auto / pending）は `None` = 同期の腕
+        Request::RemoteFolder { .. } if !sync_arm_offload_legacy() => {
+            remote_folder_prepare(host, request)
+        }
+        // #2961: 蓋閉じの準備・片付け（sudoers の登録・削除 = 管理者の確認を待つ osascript）と電池の設定を開く `open` を
+        // UI スレッドで待たない。設定の書き込みと応答は着地（UI）。status / set は待たないので `None` = 同期の腕
+        Request::SleepGuard { action, .. } if !sync_arm_offload_legacy() => {
+            sleep_guard_prepare(action.as_deref())
         }
         Request::TmuxList { socket } if !tako_core::probe::issue1984_legacy() => {
             Some(Ok(OffloadJob::TmuxList {
@@ -8144,17 +8845,665 @@ pub fn prepare_offload(
         // 要るものの判断（`probe_needs`）も空の答えの内側で回す（判断の途中で待たない）
         _ if !tako_core::probe::issue1984_legacy() => {
             let needs = with_ui_probes(&UiProbes::default(), || probe_needs(host, request))?;
-            (!needs.is_empty()).then(|| {
-                Ok(OffloadJob::Probe(Box::new(ProbeJob {
-                    request: request.clone(),
-                    probes: UiProbes::default(),
-                    needs,
-                    round: 1,
-                })))
-            })
+            if needs.is_empty() {
+                // #3017: 先取りの要らない self（`caller_pid` を載せない MCP・`--pane` の名指し・器の無いペイン）も
+                // workers.yaml・transcript・プロファイル・引き継ぎファイルを UI スレッドで読まない
+                return self_prepare_unprobed(host, request);
+            }
+            Some(Ok(OffloadJob::Probe(Box::new(ProbeJob {
+                request: request.clone(),
+                probes: UiProbes::default(),
+                needs,
+                round: 1,
+            }))))
         }
         _ => None,
     }
+}
+
+/// `tako_setup_deps` の応答（同期の腕と background の腕 = [`OffloadJob::SetupDeps`] が通る 1 実装。#2433）。
+/// 導入（brew / winget）は利用者が終わりを待つと分かって撃つ要求なので、応答の上限は持たない
+/// （`protocol::default_reply_timeout`）
+fn setup_deps_reply(request: &Request) -> Result<Value, DispatchError> {
+    let Request::SetupDeps {
+        action,
+        dep,
+        dry_run,
+        consent,
+    } = request
+    else {
+        unreachable!("setup_deps_reply は SetupDeps だけを受ける");
+    };
+    match action.as_deref().unwrap_or("status") {
+        "status" => Ok(serde_json::json!({
+            "deps": crate::setup_deps::status_json(),
+            "install_command": "tako setup deps install",
+        })),
+        "install" => crate::setup_deps::install_typed(
+            dep.as_deref(),
+            crate::setup_deps::DepInstallOptions {
+                dry_run: dry_run.unwrap_or(false),
+                // GUI 内 dispatch には端末が無いので出力は捕捉して応答へ載せる
+                interactive: false,
+                // UAC が出うる導入は呼び手の明示の同意があるときだけ（#2433。MCP の consent・設定画面のボタン）
+                consent: consent.unwrap_or(false),
+            },
+        )
+        .map_err(SetupRefusal::operation),
+        other => Err(Reason::UnknownValue {
+            key: "action",
+            got: other.to_string(),
+            allowed: "status / install".into(),
+        }
+        .invalid()),
+    }
+}
+
+/// #3018 の A/B の env（`1` = 修正前と同じく `tako update`（status / check）を UI スレッドの同期の腕で答え、
+/// GUI の更新確認が `brew` / `gh` を素の名前・上限なしで待ち、GitHub API の GET も上限なしで待つ）
+pub const ISSUE3018_LEGACY_ENV: &str = "TAKO_3018_LEGACY";
+
+/// #3018 の A/B が立っているか（**門はここ 1 か所**。tako-app の更新確認の上限と絶対パスもここを見る）。
+/// 要求のたびに読む（テストが `run_alone!` の子で切り替えられるよう、値を覚えない）
+pub fn issue3018_legacy() -> bool {
+    matches!(
+        std::env::var(ISSUE3018_LEGACY_ENV).ok().as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// #3023 の A/B の env（`1` = 修正前と同じく `tako update apply` / `apply-zip` / `repair` を UI スレッドの同期の腕で
+/// 答え、配布物のダウンロードを上限なしで待つ）
+pub const ISSUE3023_LEGACY_ENV: &str = "TAKO_3023_LEGACY";
+
+/// #3023 の A/B が立っているか（**門はここ 1 か所**。tako-app のダウンロードの上限もここを見る）。
+/// 要求のたびに読む（テストが `run_alone!` の子で切り替えられるよう、値を覚えない）
+pub fn issue3023_legacy() -> bool {
+    matches!(
+        std::env::var(ISSUE3023_LEGACY_ENV).ok().as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// `tako update`（status）の応答（同期の腕と background の腕 = [`OffloadJob::UpdateStatus`] が通る 1 実装。#3018）。
+/// `window_open` は専用画面が開いているか（#616。設定画面の status と同じ役割）
+fn update_status_reply(mut status: Value, window_open: bool) -> Value {
+    status["window_open"] = json!(window_open);
+    status
+}
+
+/// `Scroll` の検査（同期の腕と準備の段の 1 実装。#3027）。ペインの解決・端末の有無・`to` / `delta` の片方だけ
+/// （順も修正前の同期の腕と同じ = 同じ要求には同じ断りを返す）
+fn scroll_check(
+    host: &dyn ControlHost,
+    pane: Option<u64>,
+    to: Option<u64>,
+    delta: Option<i32>,
+) -> Result<PaneId, DispatchError> {
+    let (_, target) = resolve_pane(host.workspace(), pane)?;
+    host.session(target)
+        .ok_or(DispatchError::NoSession(target.as_u64()))?;
+    if matches!((to, delta), (Some(_), Some(_)) | (None, None)) {
+        return Err(Reason::ScrollToOrDelta.invalid());
+    }
+    Ok(target)
+}
+
+/// `Scroll` の応答（同期の腕と着地の 1 実装。#3027）
+fn scroll_reply(pane: PaneId, offset: usize, history: usize) -> Value {
+    json!({
+        "pane": pane.as_u64(),
+        "offset": offset,
+        "history": history,
+    })
+}
+
+/// 器のペインのスクロールの準備（#3027。**UI スレッド**）。検査は同期の腕と同じ [`scroll_check`]（断りは
+/// そのまま返す）。器なしのペイン（tmux を待たない）と段を持たない host は `None` = 同期の腕。
+/// 器への問い合わせはここでは起こさない（host が受付の札と材料の写しだけを返す）
+fn mirror_scroll_prepare(
+    host: &mut dyn ControlHost,
+    pane: Option<u64>,
+    to: Option<u64>,
+    delta: Option<i32>,
+) -> Option<Result<OffloadJob, DispatchError>> {
+    let target = match scroll_check(host, pane, to, delta) {
+        Ok(target) => target,
+        Err(e) => return Some(Err(e)),
+    };
+    if !host.is_mirror_scroll_pane(target) {
+        return None;
+    }
+    let to = to.map(|t| t as usize);
+    let prepared = host.backend_scroll_prepare(target, to, delta)?;
+    Some(Ok(OffloadJob::MirrorScroll(Box::new(MirrorScrollJob {
+        pane: target,
+        ticket: prepared.ticket,
+        to,
+        delta,
+        query: prepared.query,
+    }))))
+}
+
+/// 器のペインのスクロールの background の仕事（#3027。[`OffloadJob::MirrorScroll`]）
+pub struct MirrorScrollJob {
+    pane: PaneId,
+    ticket: u64,
+    to: Option<usize>,
+    delta: Option<i32>,
+    query: crate::host::MirrorScrollQueryJob,
+}
+
+impl MirrorScrollJob {
+    /// 器への問い合わせ（**background**）。host が写した材料で解決 + `history_state` を回す
+    fn run(self) -> MirrorScrollLanding {
+        let probe = (self.query)();
+        MirrorScrollLanding {
+            pane: self.pane,
+            landed: crate::host::MirrorScrollLanded {
+                ticket: self.ticket,
+                to: self.to,
+                delta: self.delta,
+                probe,
+            },
+        }
+    }
+}
+
+/// 器のペインのスクロールの着地の材料（#3027。[`OffloadContinuation::MirrorScroll`]）
+pub struct MirrorScrollLanding {
+    pane: PaneId,
+    landed: crate::host::MirrorScrollLanded,
+}
+
+/// 器のペインのスクロールの着地（#3027。**UI スレッド**）。問い合わせの最中にペインが閉じられていれば
+/// 理由つきで断る（`PaneNotFound`。host の受付の列はペインと一緒に片付く）。位置は host が受付順に当てる
+/// （[`crate::host::TmuxHost::backend_scroll_land`]）。修正前の同期の腕と同じタグで測る
+/// （perf.log の `dispatch:Scroll` を続けて比べられる）
+fn mirror_scroll_land(
+    host: &mut dyn ControlHost,
+    landing: MirrorScrollLanding,
+) -> Result<Value, DispatchError> {
+    let _span = crate::diag::perf_span("dispatch:Scroll");
+    let MirrorScrollLanding { pane, landed } = landing;
+    let (_, target) = resolve_pane(host.workspace(), Some(pane.as_u64()))?;
+    let (offset, history) = host
+        .backend_scroll_land(target, landed)
+        .ok_or_else(|| Reason::MirrorScrollUnsupported.operation())?;
+    Ok(scroll_reply(target, offset, history))
+}
+
+/// #2956 の A/B の env（`1` = 修正前と同じく `SetupBootstrap` / `SetupModels` を UI スレッドの同期の腕で答える）
+pub const SETUP_QUERY_OFFLOAD_LEGACY_ENV: &str = "TAKO_2956_LEGACY";
+
+/// `SetupBootstrap` / `SetupModels` を background へ出さず、修正前と同じく UI スレッドで待つか（#2956 の A/B。
+/// **門はここ 1 か所**）。要求のたびに読む（テストが `run_alone!` の子で切り替えられるよう、値を覚えない）
+pub fn setup_query_offload_legacy() -> bool {
+    matches!(
+        std::env::var(SETUP_QUERY_OFFLOAD_LEGACY_ENV)
+            .ok()
+            .as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// setup の書き込みを 1 本ずつにする錠（#2956 / #2961）。対象は `tako_setup_bootstrap` の書き込み（`dry_run` でない
+/// `install`・`path`・`undo-path`）・`tako_setup_mcp` の登録・`tako_setup`（子の `tako setup` 全体）。
+/// UI スレッドで答えていた間はこれらが届いた順に 1 本ずつ走っていた。background へ出した後も、公式インストーラの
+/// 同時実行・同じ rc ファイルへの PATH の書き足し・同じエージェントの設定ファイルへの MCP の登録が重ならないよう
+/// 順序を保つ（確かめ・計画は錠を取らない）。子の `tako setup` は GUI へ IPC を投げないので、錠を持ったまま子を
+/// 待っても待ち合いにはならない
+static SETUP_WRITE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// [`SETUP_WRITE_SERIAL`] を取る（前の持ち手が panic していても順序だけは保つ）
+fn setup_write_serial() -> std::sync::MutexGuard<'static, ()> {
+    SETUP_WRITE_SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `tako_setup_bootstrap` の応答（同期の腕と background の腕 = [`OffloadJob::SetupBootstrap`] が通る 1 実装。#2956）。
+/// 読み取り・書き込みともプロセス内で完結する（アプリ状態に依存しない）。導入は利用者が終わりを待つと分かって
+/// 撃つ要求なので、応答の上限は持たない（`protocol::default_reply_timeout`）
+fn setup_bootstrap_reply(request: &Request) -> Result<Value, DispatchError> {
+    let Request::SetupBootstrap {
+        action,
+        agent,
+        dry_run,
+        reason,
+    } = request
+    else {
+        unreachable!("setup_bootstrap_reply は SetupBootstrap だけを受ける");
+    };
+    let action = action.as_deref().unwrap_or("status");
+    // 対象の系統。**省略時は claude**（#868 からの既定を変えない）。
+    // 未知の名前は黙って claude にしない（別の系統を入れてしまうため）
+    let target = match agent.as_deref() {
+        Some(name) => {
+            crate::setup_bootstrap::parse_agent_typed(name).map_err(SetupRefusal::invalid)?
+        }
+        None => tako_core::platform::agent_install::AgentKind::Claude,
+    };
+    let dry_run = dry_run.unwrap_or(false);
+    let writes = match action {
+        "path" | "undo-path" => true,
+        "install" => !dry_run,
+        _ => false,
+    };
+    let _serial = writes.then(setup_write_serial);
+    match action {
+        "status" => crate::setup_bootstrap::status_for_typed(target)
+            .map(|s| s.to_json())
+            .map_err(SetupRefusal::operation),
+        // 3 系統ぶんを一度に（`tako setup --check` と同じ材料。#989）
+        "status-all" => Ok(crate::setup_bootstrap::status_all_json()),
+        "install" => crate::setup_bootstrap::install_for_typed(
+            target,
+            crate::setup_bootstrap::InstallOptions {
+                dry_run,
+                // GUI 内 dispatch には端末が無いので出力は捕捉して応答へ載せる
+                interactive: false,
+            },
+        )
+        .map_err(SetupRefusal::operation),
+        "path" => {
+            crate::setup_bootstrap::ensure_path_for_typed(target).map_err(SetupRefusal::operation)
+        }
+        "undo-path" => {
+            crate::setup_bootstrap::undo_path_for_typed(target).map_err(SetupRefusal::operation)
+        }
+        // 自動導入が通らないときの引き継ぎ計画（#1057。**読み取り専用**）。
+        // 実際に相手を起こすのは端末を持つ側（CLI）か、AI なら
+        // `tako_orchestrator_spawn` / `tako_run` の仕事
+        "handoff" => crate::setup_bootstrap::handoff_plan_for_typed(target, reason.as_deref())
+            .map_err(SetupRefusal::operation),
+        other => Err(Reason::UnknownValue {
+            key: "action",
+            got: other.to_string(),
+            allowed: "status / status-all / install / path / undo-path / handoff".into(),
+        }
+        .invalid()),
+    }
+}
+
+/// `tako_setup_models` の応答（同期の腕と background の腕 = [`OffloadJob::SetupModels`] が通る 1 実装。#2956）。
+/// 読み取り専用・プロセス内完結（アプリ状態に依存しない）。実取得は各 CLI の一覧コマンドで、
+/// 選んだ値の反映は `OrchestratorProfiles`（--model / --effort）が担当する（#1002）
+fn setup_models_reply(request: &Request) -> Result<Value, DispatchError> {
+    let Request::SetupModels { agent } = request else {
+        unreachable!("setup_models_reply は SetupModels だけを受ける");
+    };
+    use crate::agent_models;
+    let catalogs = match agent.as_deref() {
+        None | Some("") | Some("all") => agent_models::catalog_all(),
+        Some(name) => {
+            let kind = crate::orchestrator::agent::WorkerAgent::parse_typed(name)
+                .map_err(ConfigError::invalid)?;
+            vec![agent_models::catalog(kind)]
+        }
+    };
+    Ok(serde_json::json!({
+        "agents": catalogs
+            .iter()
+            .map(agent_models::ModelCatalog::to_json)
+            .collect::<Vec<_>>(),
+        "apply_command": ReplyNote::ModelsApplyCommand.to_string(),
+    }))
+}
+
+/// #2961 の A/B の env（`1` = 修正前と同じく、#2956 の番犬が洗い出した同期の腕（`SetupMcp` / `SetupRun` /
+/// `ConfigShare` ほか）を UI スレッドの同期の腕で答える）
+pub const SYNC_ARM_OFFLOAD_LEGACY_ENV: &str = "TAKO_2961_LEGACY";
+
+/// #2961 の腕を background へ出さず、修正前と同じく UI スレッドで待つか（**門はここ 1 か所**）。
+/// 要求のたびに読む（テストが `run_alone!` の子で切り替えられるよう、値を覚えない）
+pub fn sync_arm_offload_legacy() -> bool {
+    matches!(
+        std::env::var(SYNC_ARM_OFFLOAD_LEGACY_ENV).ok().as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// #3029 の A/B の env（`1` = 修正前と同じく `TestResidue` / `Migrate` / `Logs`（list・read）を UI スレッドの
+/// 同期の腕で答える = ディスクの走査・削除を UI スレッドで待つ）
+pub const DISK_SCAN_OFFLOAD_LEGACY_ENV: &str = "TAKO_3029_LEGACY";
+
+/// #3029 の腕を background へ出さず、修正前と同じく UI スレッドで走査するか（**門はここ 1 か所**）。
+/// 要求のたびに読む（テストが `run_alone!` の子で切り替えられるよう、値を覚えない）
+pub fn disk_scan_offload_legacy() -> bool {
+    matches!(
+        std::env::var(DISK_SCAN_OFFLOAD_LEGACY_ENV).ok().as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// 残骸の掃除（`tako_test_residue`）を 1 本ずつにする錠（#3029）。UI スレッドで答えていた間は届いた順に 1 本ずつ
+/// 走っていた。background へ出した後に apply が重なると、両方が同じ残骸を列挙して消しにかかり（`remove_dir_all` の
+/// 途中で相手が消した = 「もう無い」も消した数に入る）、消した数を二重に数える。見るだけ（dry-run）も同じ錠を
+/// 取る（掃除の途中の半端な置き場を数えない = 修正前と同じく、掃除の前か後のどちらかを答える）
+static TEST_RESIDUE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 明示の移行（`tako_migrate`）を 1 本ずつにする錠（#3029）。run は読み → 退避（`.pre-v<N>.bak`）→ 書き換えの
+/// read-modify-write なので、重なると同じ旧形式を 2 本が移して退避と記録を二重にする（修正前は UI スレッドで
+/// 直列だった = 2 本目は移した後のファイルを読んで「最新」と答えた）。status も同じ錠を取る（移行の途中の
+/// 半分だけ移った状態を答えない）
+static MIGRATE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 錠を取る（前の持ち手が panic していても順序だけは保つ）
+fn disk_scan_serial(lock: &'static std::sync::Mutex<()>) -> std::sync::MutexGuard<'static, ()> {
+    lock.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `tako_test_residue` の応答（同期の腕と background の腕 = [`OffloadJob::TestResidue`] が通る 1 実装。#3029）。
+/// 判定・削除・JSON 化は `tako_core::test_residue` の 1 実装（CLI の `tako test-residue` と同じ）
+fn test_residue_reply(apply: bool) -> Result<Value, DispatchError> {
+    let _serial = disk_scan_serial(&TEST_RESIDUE_SERIAL);
+    let (temp, items, outcome) = tako_core::test_residue::sweep_temp(apply);
+    if apply {
+        crate::diag::persist_log(&outcome.log_line());
+    }
+    Ok(tako_core::test_residue::report_json(
+        &temp, &items, &outcome,
+    ))
+}
+
+/// `tako_migrate` の応答（同期の腕と background の腕 = [`OffloadJob::Migrate`] が通る 1 実装。#3029）。
+/// 本体は CLI（`tako migrate`）と同じ `migrations::report_json`
+fn migrate_reply(action: Option<&str>, schema: Option<&str>) -> Result<Value, DispatchError> {
+    let _serial = disk_scan_serial(&MIGRATE_SERIAL);
+    crate::migrations::report_json(action.unwrap_or("status"), schema)
+        .map_err(DispatchError::InvalidParams)
+}
+
+/// `tako_setup_mcp` の background の仕事（#2961。[`setup_mcp_prepare`] が UI スレッドで作る）
+pub struct SetupMcpJob {
+    agent: Option<String>,
+    scope: McpScope,
+    /// 応答の `scope` 欄（要求の綴り。省略は `global`）
+    scope_label: String,
+}
+
+/// `tako_setup_mcp` の準備（同期の腕と `prepare_offload` が通る 1 実装。#2961）。workspace を読むのは
+/// project スコープのペインの cwd（キャッシュ済みの値）だけで、外部プロセスは起こさない
+fn setup_mcp_prepare(
+    host: &dyn ControlHost,
+    scope: Option<&str>,
+    pane: Option<u64>,
+    agent: Option<String>,
+) -> Result<SetupMcpJob, DispatchError> {
+    let scope_label = scope.unwrap_or("global");
+    let scope = match scope_label {
+        "project" => {
+            let (_, target) = resolve_pane(host.workspace(), pane)?;
+            let cwd = host
+                .session(target)
+                .and_then(|s| s.cwd())
+                .ok_or_else(|| Reason::CwdUnavailable.operation())?;
+            McpScope::Project(cwd.to_path_buf())
+        }
+        _ => McpScope::User,
+    };
+    Ok(SetupMcpJob {
+        agent,
+        scope,
+        scope_label: scope_label.to_string(),
+    })
+}
+
+/// `tako_setup_mcp` の応答（同期の腕と background の腕 = [`OffloadJob::SetupMcp`] が通る 1 実装。#2961）。
+/// 登録は書き込みなので [`SETUP_WRITE_SERIAL`] の内側で 1 本ずつ
+fn setup_mcp_reply(job: &SetupMcpJob) -> Result<Value, DispatchError> {
+    let _serial = setup_write_serial();
+    setup_mcp_agents(job.agent.as_deref(), &job.scope, &job.scope_label)
+}
+
+/// #2961 の検証専用の注入の env（[`setup_run_binary`]。検証プロセスでだけ読む）
+pub const ISSUE2961_INJECT_SETUP_BIN_ENV: &str = "TAKO_2961_INJECT_SETUP_BIN";
+
+/// `tako_setup` が起こす tako の実行ファイル（[`resolve_tako_binary`]）。
+///
+/// **検証プロセス（`TAKO_ISOLATED` 等。`tako_core::paths::is_verification_process`）でだけ**、
+/// `TAKO_2961_INJECT_SETUP_BIN` が指す偽物へ差し替えられる: 隔離 GUI でも `resolve_tako_binary` は
+/// /Applications の本物を選ぶので、そのままでは返らない子を作れず、本物の `tako setup`（導入器まで起こす）を
+/// 砂場で走らせることになる。本番の GUI は env があっても読まない（`scripts/test-sync-arm-offload-2961.sh`）
+fn setup_run_binary() -> String {
+    setup_run_binary_with(
+        tako_core::paths::is_verification_process(),
+        || std::env::var_os(ISSUE2961_INJECT_SETUP_BIN_ENV),
+        resolve_tako_binary,
+    )
+}
+
+/// [`setup_run_binary`] の判断（env と実行ファイルの解決を引数で受ける = テストが本物を引かずに検査できる）。
+/// env は検証プロセスのときだけ読む（本番の GUI では読みもしない）。空は差し替えない
+fn setup_run_binary_with(
+    verification: bool,
+    injected: impl FnOnce() -> Option<std::ffi::OsString>,
+    resolve: impl FnOnce() -> String,
+) -> String {
+    if verification {
+        if let Some(bin) = injected().filter(|bin| !bin.is_empty()) {
+            return bin.to_string_lossy().into_owned();
+        }
+    }
+    resolve()
+}
+
+/// `tako_setup` の応答（同期の腕と background の腕 = [`OffloadJob::SetupRun`] が通る 1 実装。#2961）。
+/// 子の `tako setup` は上限 `setup_run_timeout` で打ち切る（応答の上限 `default_reply_timeout` は持たない）。
+/// setup の書き込みなので [`SETUP_WRITE_SERIAL`] の内側で 1 本ずつ
+fn setup_run_reply(request: &Request) -> Result<Value, DispatchError> {
+    let Request::SetupRun { answers } = request else {
+        unreachable!("setup_run_reply は SetupRun だけを受ける");
+    };
+    let answers_value = answers.clone().unwrap_or_else(|| serde_json::json!({}));
+    let parsed: crate::setup::SetupAnswers = serde_json::from_value(answers_value)
+        .map_err(|e| SetupRefusal::AnswersMalformed(e.to_string()).invalid())?;
+    parsed.validate_typed().map_err(SetupRefusal::invalid)?;
+    let answers_json = serde_json::to_string(&parsed)
+        .map_err(|e| SetupRefusal::AnswersEncode(e.to_string()).operation())?;
+    let tako_bin = setup_run_binary();
+    let _serial = setup_write_serial();
+    run_setup_cli(&tako_bin, &answers_json)
+}
+
+/// `tako_config_share` の書き込み（git の init / commit / push / pull・配線の付け外し）を 1 本ずつにする錠（#2961）。
+/// UI スレッドで答えていた間は届いた順に 1 本ずつ走っていた。同じ共有リポジトリへの git が重ならないよう
+/// background へ出した後も順序を保つ（status / list は錠を取らない）
+static CONFIG_SHARE_WRITE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// `tako_config_share` の応答（同期の腕と background の腕 = [`OffloadJob::ConfigShare`] が通る 1 実装。#2961）。
+/// git の push / pull はネットワーク・認証まで待つので応答の上限は持たない（`default_reply_timeout`。#1991 の
+/// git の書き込みと同じ扱い）
+fn config_share_reply(request: &Request) -> Result<Value, DispatchError> {
+    let Request::ConfigShare {
+        action,
+        target,
+        path,
+        remote,
+        message,
+        no_push,
+    } = request
+    else {
+        unreachable!("config_share_reply は ConfigShare だけを受ける");
+    };
+    let action = action.as_deref().unwrap_or("status");
+    let writes = !matches!(action, "status" | "list");
+    let _serial = writes.then(|| {
+        CONFIG_SHARE_WRITE_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    });
+    dispatch_config_share(
+        action,
+        target.as_deref(),
+        path.as_deref(),
+        remote.as_deref(),
+        message.as_deref(),
+        *no_push,
+    )
+}
+
+/// `tako_remote_setup` の `run`（tailscale の serve の設定・QR の書き出し）を 1 本ずつにする錠（#2961）。
+/// UI スレッドで答えていた間は届いた順に 1 本ずつ走っていた。background へ出した後も serve の設定が重ならないよう
+/// 順序を保つ（`check` は錠を取らない）
+static REMOTE_SETUP_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// `tako_remote_setup` の応答（同期の腕と background の腕 = [`OffloadJob::RemoteSetup`] が通る 1 実装。#2961）。
+/// tailscale の CLI は 1 本ずつ上限つき（`TAILSCALE_TIMEOUT`）で待つ
+fn remote_setup_reply(request: &Request) -> Result<Value, DispatchError> {
+    let Request::RemoteSetup { action, answers } = request else {
+        unreachable!("remote_setup_reply は RemoteSetup だけを受ける");
+    };
+    match action.as_str() {
+        "run" => {
+            let parsed: crate::remote_setup::RemoteSetupAnswers = answers
+                .clone()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| crate::RemoteRefusal::SetupAnswersInvalid(e.to_string()).invalid())?
+                .unwrap_or_default();
+            let _serial = REMOTE_SETUP_SERIAL
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::remote_setup::run_noninteractive(&parsed)
+                .map_err(crate::RemoteRefusal::operation)
+        }
+        "check" => Ok(crate::remote_setup::check_status()),
+        other => Err(Reason::UnknownActionPlain {
+            got: other.to_string(),
+            allowed: "run / check",
+        }
+        .invalid()),
+    }
+}
+
+/// `tako_remote_scrollback` の応答（同期の腕と background の腕 = [`OffloadJob::RemoteScrollback`] が通る 1 実装。
+/// #2961）。器のセッション名は解決済み（[`scrollback_target_session`]）。器の `capture-pane` は上限つき
+/// （`TMUX_QUERY_TIMEOUT`）
+fn remote_scrollback_reply(session: &str, lines: Option<u32>) -> Result<Value, DispatchError> {
+    let result = crate::remote::scrollback_session(session, lines.unwrap_or(1000))
+        .map_err(crate::RemoteRefusal::operation)?;
+    Ok(json!({ "lines": result }))
+}
+
+/// #3032 の A/B の env（`1` = 修正前と同じく、MCP `tako_remote_messages` の会話ファイルの読みと全行の解析を
+/// UI スレッドの同期の腕で行う）
+pub const REMOTE_MESSAGES_OFFLOAD_LEGACY_ENV: &str = "TAKO_3032_LEGACY";
+
+/// #3032 の腕を background へ出さず、修正前と同じく UI スレッドで読むか（**門はここ 1 か所**）。
+/// 要求のたびに読む（テストが `run_alone!` の子で切り替えられるよう、値を覚えない）
+pub fn remote_messages_offload_legacy() -> bool {
+    matches!(
+        std::env::var(REMOTE_MESSAGES_OFFLOAD_LEGACY_ENV)
+            .ok()
+            .as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// `tako_remote_messages` の応答（同期の腕と background の腕 = [`OffloadJob::RemoteMessages`] が通る 1 実装。#3032）。
+/// 会話ファイルを先頭から全行読んで解析する（会話が長いほど遅い）ので、GUI では background の段で呼ぶ。
+/// 断りは表示言語で文にする（#2365。言語は全体の設定なので、どのスレッドで組んでも同じ文）
+fn remote_messages_reply(session_id: &str, tail: Option<usize>) -> Result<Value, DispatchError> {
+    crate::transcript::read_messages_typed(session_id, tail.unwrap_or(30))
+        .map_err(crate::RemoteRefusal::operation)
+}
+
+/// スリープ防止の OS への操作のうち外部プロセスを待つもの（#2961。`tako_sleep_guard` の action）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SleepGuardOs {
+    /// 蓋閉じ継続の準備（macOS は sudoers の登録 = 管理者の確認を待つ osascript）
+    InstallLid,
+    /// 蓋閉じ継続の片付け（macOS は sudoers の削除 + `disablesleep 0`）
+    RemoveLid,
+    /// 電池の設定を開く（`open`）
+    OpenBattery,
+}
+
+impl SleepGuardOs {
+    fn of(action: &str) -> Option<Self> {
+        match action {
+            "install-lid-sleep" => Some(Self::InstallLid),
+            "remove-lid-sleep" => Some(Self::RemoveLid),
+            "open-battery-settings" => Some(Self::OpenBattery),
+            _ => None,
+        }
+    }
+}
+
+/// `tako_sleep_guard` の準備（`prepare_offload` の腕。#2961）。外部プロセスを待つ action だけジョブにし、
+/// `status` / `set`（設定の読み書きと IOKit の読み = 待たない）と知らない action は `None` = 同期の腕
+fn sleep_guard_prepare(action: Option<&str>) -> Option<Result<OffloadJob, DispatchError>> {
+    SleepGuardOs::of(action.unwrap_or("status")).map(|os| Ok(OffloadJob::SleepGuardOs(os)))
+}
+
+/// sudoers の登録・削除を 1 本ずつにする錠（#2961）。UI スレッドで答えていた間は届いた順に 1 本ずつ走っていた
+static SLEEP_GUARD_OS_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 外部プロセスを待つ段（background。UI スレッドで呼ぶのは同期の腕 = テスト・直呼び・A/B だけ）
+fn sleep_guard_os_run(os: SleepGuardOs) -> Result<Option<String>, DispatchError> {
+    let _serial = SLEEP_GUARD_OS_SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // 手段（macOS = sudoers 登録 / Windows = 権限不要）は `sleep_guard` 側に閉じているので、
+    // ここは OS を意識しない単一経路にする（#697）。CLI（`tako sleep-guard install-lid-sleep`）と
+    // 同じ関数を通るので 3 経路で挙動が食い違わない
+    match os {
+        SleepGuardOs::InstallLid => crate::sleep_guard::prepare_lid_control_typed()
+            .map(Some)
+            .map_err(OsRefusal::operation),
+        SleepGuardOs::RemoveLid => crate::sleep_guard::teardown_lid_control_typed()
+            .map(Some)
+            .map_err(OsRefusal::operation),
+        SleepGuardOs::OpenBattery => crate::sleep_guard::open_battery_settings_typed()
+            .map(|()| None)
+            .map_err(OsRefusal::operation),
+    }
+}
+
+/// 着地（UI スレッド。#2961）: 設定の書き込みと応答。設定ファイルは UI スレッドの他の書き手（テーマ・言語ほか）と
+/// 同じスレッドで読み書きする（background から書くと、同じファイルの読み → 書きが重なって片方の変更が消える）
+fn sleep_guard_os_land(
+    os: SleepGuardOs,
+    done: Result<Option<String>, DispatchError>,
+) -> Result<Value, DispatchError> {
+    let result = done?;
+    match os {
+        SleepGuardOs::InstallLid => {
+            crate::settings::mutate(|s| {
+                s.lid_sleep_mode = crate::sleep_guard::LidSleepMode::WhileAgentsRunning;
+            })
+            .map_err(|e| Reason::settings_save_failed(&e).operation())?;
+            Ok(serde_json::json!({
+                "result": result,
+                "lid_sleep_mode": "while-agents-running",
+                // 手段が sudoers ではない OS もあるので、実態を読んで返す
+                // （固定の true を返すと Windows で嘘になる）
+                "sudoers_installed": crate::sleep_guard::is_sudoers_installed(),
+                "lid_setup_required": crate::sleep_guard::lid_setup_pending(),
+            }))
+        }
+        SleepGuardOs::RemoveLid => {
+            crate::settings::mutate(|s| s.lid_sleep_mode = crate::sleep_guard::LidSleepMode::Off)
+                .map_err(|e| Reason::settings_save_failed(&e).operation())?;
+            Ok(serde_json::json!({
+                "result": result,
+                "lid_sleep_mode": "off",
+                "sudoers_installed": crate::sleep_guard::is_sudoers_installed(),
+            }))
+        }
+        SleepGuardOs::OpenBattery => Ok(serde_json::json!({
+            "result": ReplyNote::BatterySettingsOpened.to_string(),
+        })),
+    }
+}
+
+/// スリープ防止の着地へ運ぶもの（#2961）
+pub struct SleepGuardOsLanding {
+    os: SleepGuardOs,
+    done: Result<Option<String>, DispatchError>,
 }
 
 impl OffloadJob {
@@ -8184,6 +9533,45 @@ impl OffloadJob {
             OffloadJob::ModAction(job) => OffloadOutcome::OnUi(OffloadContinuation::Mod(Box::new(
                 crate::claude_mod::Landing::reply(job.run()),
             ))),
+            // #2961: 待つのはここ（background）。ツリー・プレビュー・フォルダを外すのは UI スレッドの着地
+            OffloadJob::RemoteFolder(job) => match remote_folder_run(*job) {
+                RemoteFolderStep::Reply(reply) => OffloadOutcome::Reply(reply),
+                RemoteFolderStep::Opened(landing) => {
+                    OffloadOutcome::OnUi(OffloadContinuation::RemoteFolderOpened(landing))
+                }
+                RemoteFolderStep::Fetched(landing) => {
+                    OffloadOutcome::OnUi(OffloadContinuation::RemoteFileFetched(landing))
+                }
+                RemoteFolderStep::Close(args) => {
+                    OffloadOutcome::OnUi(OffloadContinuation::RemoteFolderClose(args))
+                }
+            },
+            OffloadJob::RemoteFolderCloseMasters(closed) => {
+                OffloadOutcome::Reply(Ok(remote_folder_close_masters(*closed)))
+            }
+            // #3026: 何も待たずに保存の UI の段へ戻す（ローカルへの保存と押し出しの写しは着地だけ）
+            OffloadJob::RemoteSavePlace(job) => {
+                OffloadOutcome::OnUi(OffloadContinuation::RemoteSavePlace(job))
+            }
+            // #3026: 待つのはここ（background）。結果の反映と応答は UI スレッドの着地
+            OffloadJob::RemoteSavePush(push) => {
+                let RemoteSavePushJob { job, push } = *push;
+                let pushed = push.run();
+                OffloadOutcome::OnUi(OffloadContinuation::RemoteSavePushed(Box::new(
+                    RemoteSavePushedLanding { job, pushed },
+                )))
+            }
+            // #2961: 待つのはここ（background）。設定の書き込みと応答は UI スレッドの着地
+            OffloadJob::SleepGuardOs(os) => OffloadOutcome::OnUi(
+                OffloadContinuation::SleepGuardOs(Box::new(SleepGuardOsLanding {
+                    os,
+                    done: sleep_guard_os_run(os),
+                })),
+            ),
+            // #3027: 器への問い合わせ（解決 + history_state）はここ（background）。位置の反映は UI スレッドの着地
+            OffloadJob::MirrorScroll(job) => {
+                OffloadOutcome::OnUi(OffloadContinuation::MirrorScroll(Box::new(job.run())))
+            }
             OffloadJob::LspGoto(job) => {
                 OffloadOutcome::OnUi(OffloadContinuation::LspGoto(Box::new(job.run())))
             }
@@ -8192,6 +9580,10 @@ impl OffloadJob {
             }
             OffloadJob::LspRename(job) => {
                 OffloadOutcome::OnUi(OffloadContinuation::LspRename(Box::new(job.run())))
+            }
+            // #2743: 写し終えたら送る本体を UI スレッドへ戻す（ペインへ書くのは UI スレッドだけ）
+            OffloadJob::SendAttach(job) => {
+                OffloadOutcome::OnUi(OffloadContinuation::SendAttached(Box::new(job.run())))
             }
             OffloadJob::FileCopy(job) => {
                 let outcomes = run_copy_items(&job.items, job.naming, job.ticket.progress());
@@ -8273,16 +9665,28 @@ impl OffloadJob {
                 )))
             }
             // #1510: 確かめ（待つ）は background、GUI へ渡す・押すのは UI スレッドへ戻す
+            // #2879: 導線の形（ボタン起点 / #1510 の自動の段）で確かめ方とボタンの中身が変わる
             OffloadJob::Welcome(probe_for) => {
-                let step = crate::welcome::probe();
-                let launch = (probe_for == WelcomeProbeFor::Next)
-                    .then(|| crate::welcome::launch_for(&step, crate::welcome::default_dialect()));
+                let flow = crate::welcome::flow();
+                let step = crate::welcome::probe_in(flow);
+                let launch = (probe_for == WelcomeProbeFor::Next).then(|| {
+                    crate::welcome::launch_for_flow(&step, crate::welcome::default_dialect(), flow)
+                });
                 OffloadOutcome::OnUi(OffloadContinuation::Welcome(Box::new(WelcomeLanding {
                     probe_for,
                     step,
                     launch,
                 })))
             }
+            // #3023: 適用の本体は background で済ませ、Windows のインストーラーへの引き渡しだけ UI スレッドへ戻す
+            OffloadJob::UpdateApply(job) => match job() {
+                crate::host::UpdateApplied::Done(result) => {
+                    OffloadOutcome::Reply(result.map_err(DispatchError::Operation))
+                }
+                crate::host::UpdateApplied::HandOver(hand_over) => {
+                    OffloadOutcome::OnUi(OffloadContinuation::UpdateHandOver(Box::new(hand_over)))
+                }
+            },
             other => OffloadOutcome::Reply(other.run_reply()),
         }
     }
@@ -8315,6 +9719,10 @@ impl OffloadJob {
             // #2646: 同期の腕（`Request::OrchestratorLedger`）と同じ本体・同じ応答・同じ断り。台帳の書き込みは
             // ファイルのロック（`Ledger::mutate_typed`）で 1 本ずつになる
             OffloadJob::OrchestratorLedger(params) => dispatch_orchestrator_ledger(*params),
+            // #3028: 同期の腕（`Request::OrchestratorProjects` / `Profiles` / `Accounts`）と同じ本体・同じ応答・同じ断り
+            OffloadJob::OrchestratorConfig(request) => orchestrator_config_reply(*request),
+            // #3017: 同期の腕（`dispatch_orchestrator_self`）と同じ組む段・同じ応答・同じ断り
+            OffloadJob::OrchestratorSelf(seed) => seed.finish(),
             OffloadJob::Workers {
                 live_panes,
                 limit_resume_panes,
@@ -8340,6 +9748,10 @@ impl OffloadJob {
             OffloadJob::RunResolve { ctx } => finish_run_resolve(&ctx),
             OffloadJob::RunConfigSketch(job) => job.run(),
             OffloadJob::RemoteAgents => remote_agents_reply(),
+            // #3032: 同期の腕（`Request::RemoteMessages`）と同じ関数
+            OffloadJob::RemoteMessages { session_id, tail } => {
+                remote_messages_reply(&session_id, tail)
+            }
             // #1555: 同期の腕（`host.remote_start().map_err(DispatchError::Operation)`）と同じ応答
             OffloadJob::RemoteStart(job) => job().map_err(DispatchError::Operation),
             // #2630: 同期の腕（`Request::RemoteStop` / `Request::RemoteStatus`）と同じ応答
@@ -8351,6 +9763,11 @@ impl OffloadJob {
             }
             .map_err(DispatchError::Operation),
             OffloadJob::RemoteStatus(job) => Ok(job()),
+            // #3018: 同期の腕（`Request::Update` の status / check）と同じ応答
+            OffloadJob::UpdateStatus { job, window_open } => {
+                Ok(update_status_reply(job(), window_open))
+            }
+            OffloadJob::UpdateCheck(job) => Ok(job()),
             // #2639: 同期の腕（`dispatch_orchestrator_respond`）と同じ手順・同じ応答・同じ監査記録。
             // UI スレッドで 1 本ずつ走っていた順序を錠で保つ（同じダイアログへ重なった 2 本の応答で
             // キーが混ざらない。後の 1 本は解消した画面を読み直して断る）
@@ -8372,6 +9789,25 @@ impl OffloadJob {
             .map_err(DispatchError::Operation),
             // #1995: `ipc::submit` が手前で答えるのと同じ関数（接続のスレッドの代わりに background）
             OffloadJob::Queue(request) => crate::queue::answer(&request),
+            // #2433: 同期の腕（`Request::SetupDeps`）と同じ関数
+            OffloadJob::SetupDeps(request) => setup_deps_reply(&request),
+            // #2956: 同期の腕（`Request::SetupBootstrap` / `Request::SetupModels`）と同じ関数
+            OffloadJob::SetupBootstrap(request) => setup_bootstrap_reply(&request),
+            OffloadJob::SetupModels(request) => setup_models_reply(&request),
+            // #2961: 同期の腕（`Request::SetupMcp` / `Request::SetupRun` / `Request::ConfigShare`）と同じ関数
+            OffloadJob::SetupMcp(job) => setup_mcp_reply(&job),
+            OffloadJob::SetupRun(request) => setup_run_reply(&request),
+            OffloadJob::ConfigShare(request) => config_share_reply(&request),
+            OffloadJob::RemoteSetup(request) => remote_setup_reply(&request),
+            OffloadJob::RemoteScrollback { session, lines } => {
+                remote_scrollback_reply(&session, lines)
+            }
+            // #3029: 同期の腕（`Request::TestResidue` / `Request::Migrate` / `Request::Logs` の list・read）と同じ関数
+            OffloadJob::TestResidue { apply } => test_residue_reply(apply),
+            OffloadJob::Migrate { action, schema } => {
+                migrate_reply(action.as_deref(), schema.as_deref())
+            }
+            OffloadJob::LogsScan(job) => logs_scan_reply(&job),
             OffloadJob::UsageShow { query, shown } => crate::usage::usage_payload(
                 &query,
                 crate::usage::Refresh::Budget(crate::usage::MCP_REFRESH_BUDGET),
@@ -8449,6 +9885,9 @@ impl OffloadJob {
                 "コピーは run_staged で走らせる（ツリーの読み直しに UI スレッドの続きが要る）"
                     .into(),
             )),
+            OffloadJob::SendAttach(_) => Err(DispatchError::Operation(
+                "添付つきの送信は run_staged で走らせる（送る本体に UI スレッドの続きが要る）".into(),
+            )),
             OffloadJob::LspCompletion(_) => Err(DispatchError::Operation(
                 "補完は run_staged で走らせる（絞り込みと確定に UI スレッドの続きが要る）".into(),
             )),
@@ -8505,6 +9944,27 @@ impl OffloadJob {
                 "tako mod の続きは run_staged で走らせる（置き場の写しと描き直しに UI スレッドの続きが要る）"
                     .into(),
             )),
+            OffloadJob::RemoteSavePlace(_) | OffloadJob::RemoteSavePush(_) => {
+                Err(DispatchError::Operation(
+                    "SSH 先のプレビューの保存の段は run_staged で走らせる（ペインへの反映に UI スレッドの続きが要る）"
+                        .into(),
+                ))
+            }
+            OffloadJob::RemoteFolder(_)
+            | OffloadJob::RemoteFolderCloseMasters(_)
+            | OffloadJob::SleepGuardOs(_) => {
+                Err(DispatchError::Operation(
+                    "リモートフォルダ・スリープ防止の段は run_staged で走らせる（ツリー・設定の書き込みに UI スレッドの続きが要る）"
+                        .into(),
+                ))
+            }
+            OffloadJob::UpdateApply(_) => Err(DispatchError::Operation(
+                "更新の適用は run_staged で走らせる（Windows のインストーラーへの引き渡しに UI スレッドの続きが要る）"
+                    .into(),
+            )),
+            OffloadJob::MirrorScroll(_) => Err(DispatchError::Operation(
+                "器のペインのスクロールは run_staged で走らせる（位置の反映に UI スレッドの続きが要る）".into(),
+            )),
         }
     }
 }
@@ -8545,6 +10005,9 @@ pub struct UiProbes {
     tmux_open: Option<(TmuxOpenKey, Result<TmuxOpenLookup, String>)>,
     /// `orchestrator self` の会話 ID と状態（#2017。`claude agents --json` + 器の pid 祖先辿り）
     self_scan: Option<SelfScan>,
+    /// ssh の実体（#2961。`remote_fs::ssh_bin` = unix はログインシェルの `command -v ssh`）。
+    /// 外側の `Some` = 引いた・内側の `None` = 見つからなかった
+    ssh_bin: Option<Option<String>>,
 }
 
 /// `orchestrator self` が走査で採った答え（#2017。[`UiProbes::self_scan`]）
@@ -8583,6 +10046,8 @@ pub struct ProbeNeeds {
     /// `orchestrator self` の器のセッション名と、走査が要るか（#2017。`false` = mod の報告が
     /// 答えている = background は何もしない。UI スレッドの dispatch を必ず先取りの内側で回すため）
     self_scan: Option<(String, bool)>,
+    /// ssh の実体を引く（#2961。SSH ペインの argv）
+    ssh_bin: bool,
 }
 
 impl ProbeNeeds {
@@ -8594,6 +10059,7 @@ impl ProbeNeeds {
             && self.git_conflict.is_none()
             && self.tmux_open.is_none()
             && self.self_scan.is_none()
+            && !self.ssh_bin
     }
 
     /// 子プロセスを待つ問い合わせの本体。**UI スレッドで呼ばないこと**（`run_staged` から）
@@ -8640,6 +10106,9 @@ impl ProbeNeeds {
             if let Some((socket, session)) = self.tmux_open {
                 let found = compute_tmux_open_lookup(socket.as_deref(), &session);
                 probes.tmux_open = Some(((socket, session), found));
+            }
+            if self.ssh_bin {
+                probes.ssh_bin = Some(tako_core::remote_fs::ssh_bin());
             }
         });
     }
@@ -8743,7 +10212,8 @@ fn agent_preflight(
 /// tako の実行ファイル（MCP の一時注入・起動コマンドに埋める）。
 ///
 /// 先取りの内側では background が引いた答えだけを使う（#1984）。答えが無ければ
-/// PATH の問い合わせ（unix はログインシェル）を飛ばした解決で済ませる
+/// PATH の問い合わせ（unix はログインシェル）を飛ばした解決で済ませる（インストーラーの
+/// 記録 = レジストリの読み取りは子プロセスを起こさないので飛ばさない。#2931）
 fn tako_binary() -> String {
     match probed(|p| p.tako_bin.clone()) {
         Probed::Answer(bin) => bin,
@@ -8752,6 +10222,7 @@ fn tako_binary() -> String {
             &|| None,
             std::env::current_exe().ok().as_deref(),
             &tako_cli_file_name(),
+            tako_install_location().as_deref(),
         ),
         Probed::Outside => resolve_tako_binary(),
     }
@@ -8859,6 +10330,26 @@ fn agent_need(
         Probed::Answer(_)
     );
     (!known).then_some(agent)
+}
+
+/// SSH ペインの argv（[`remote_ssh_argv`]）。
+///
+/// 先取りの内側（UI スレッドの dispatch）では background が引いた ssh の実体だけを使う（#2961）。
+/// 答えが無ければ素の `ssh`（起こすときに PATH で引く = 待たない側。見つからなかったときと同じ形）
+fn remote_ssh_argv_probed(ssh_host: &str) -> Vec<String> {
+    match probed(|p| p.ssh_bin.clone()) {
+        Probed::Answer(ssh_bin) => remote_ssh_argv_with(ssh_host, ssh_bin),
+        Probed::Missing => remote_ssh_argv_with(ssh_host, None),
+        Probed::Outside => remote_ssh_argv(ssh_host),
+    }
+}
+
+/// ssh の実体の先取りが要るか（#2961。既に答えがあれば要らない）
+fn ssh_bin_need() -> bool {
+    !matches!(
+        probed(|p| p.ssh_bin.as_ref().map(|_| ())),
+        Probed::Answer(_)
+    )
 }
 
 fn tako_bin_need() -> bool {
@@ -9059,6 +10550,12 @@ fn probe_needs(host: &dyn ControlHost, request: &Request) -> Option<ProbeNeeds> 
         Request::StaleBinary { action, pane } if action.as_deref() == Some("restart") => {
             Some(restart_needs(host, *pane))
         }
+        // #2961: SSH ペインの argv の ssh の実体（unix はログインシェルの `command -v ssh`）を UI スレッドで
+        // 引かない。A/B の `TAKO_2961_LEGACY=1` は修正前と同じ = 先取りなしで同期の腕がその場で引く
+        Request::OpenRemote { .. } if !sync_arm_offload_legacy() => Some(ProbeNeeds {
+            ssh_bin: ssh_bin_need(),
+            ..ProbeNeeds::default()
+        }),
         _ => None,
     }
 }
@@ -9159,6 +10656,27 @@ pub fn land_offload(
                 Err(e) => OffloadLanding::Done(Err(e)),
             }
         }
+        // #2961: フォルダを外す（UI = host を変えた）ので、受け口に後処理をさせてから ControlMaster の後始末を
+        // background へ出す = `Settled`
+        OffloadContinuation::RemoteFolderClose(args) => {
+            match remote_folder_close_place(host, &args) {
+                Ok(closed) => OffloadLanding::Settled(Box::new(
+                    OffloadJob::RemoteFolderCloseMasters(Box::new(closed)),
+                )),
+                Err(e) => OffloadLanding::Done(Err(e)),
+            }
+        }
+        // #3026: ローカルへの保存と押し出しの写し（UI）。押し出しは host を変えたので `Settled` で background へ。
+        // UI スレッドに残る段も修正前と同じタグで測る（perf.log の `dispatch:PreviewSave` / `dispatch:Run` を続けて比べられる）
+        OffloadContinuation::RemoteSavePlace(job) => {
+            let _span = crate::diag::perf_span(format!("dispatch:{}", job.request.kind_name()));
+            remote_save_landing(remote_save_place(host, *job, origin))
+        }
+        OffloadContinuation::RemoteSavePushed(landing) => {
+            let _span =
+                crate::diag::perf_span(format!("dispatch:{}", landing.job.request.kind_name()));
+            remote_save_landing(remote_save_land(host, *landing, origin))
+        }
         // #2663: 置き場の写しだけ（UI）。修正前と同じタグで測る（perf.log の `dispatch:Mod` を続けて比べられる）
         OffloadContinuation::Mod(landing) => {
             let _span = crate::diag::perf_span("dispatch:Mod");
@@ -9168,16 +10686,64 @@ pub fn land_offload(
     }
 }
 
-/// 先取りの答えが揃った要求の着地（#1984 / #2646）。
+/// 先取りの要らない要求の準備（#3017。UI スレッド・メモリだけ）。self は写す段（[`self_seed`]）をここで済ませて
+/// 組む段（[`OffloadJob::OrchestratorSelf`]）を background へ出す。self でない要求と A/B の
+/// `TAKO_3017_LEGACY=1` は `None` = 修正前と同じ同期の腕（子プロセスを起こさない）
+fn self_prepare_unprobed(
+    host: &dyn ControlHost,
+    request: &Request,
+) -> Option<Result<OffloadJob, DispatchError>> {
+    let Request::OrchestratorSelf {
+        pane,
+        caller_role,
+        caller_pid,
+    } = request
+    else {
+        return None;
+    };
+    if self_offload_legacy() {
+        return None;
+    }
+    Some(
+        with_ui_probes(&UiProbes::default(), || {
+            self_seed(host, *pane, caller_role.as_deref(), *caller_pid)
+        })
+        .map(|seed| OffloadJob::OrchestratorSelf(Box::new(seed))),
+    )
+}
+
+/// 先取りの答えが揃った要求の着地（#1984 / #2646 / #3017）。
 ///
 /// spawn（A/B の `TAKO_2646_LEGACY=1` を除く）は配置の段（[`spawn_place`]）だけをここ（UI）で行い、
 /// 記録と I/O の段を background へ出す（[`OffloadLanding::Settled`] = 受け口がペインの PTY を立てて
-/// 描いてから出す）。他の要求は従来どおり先取りの答えの内側で dispatch する
+/// 描いてから出す）。self（A/B の `TAKO_3017_LEGACY=1` を除く）は写す段（[`self_seed`]）だけをここで行い、
+/// 組む段を background へ出す（[`OffloadLanding::Again`]）。他の要求は従来どおり先取りの答えの内側で dispatch する
 fn land_probed(
     host: &mut dyn ControlHost,
     probed: Box<ProbedRequest>,
     origin: PaneOrigin,
 ) -> OffloadLanding {
+    // #3017: self は写す段（メモリだけ）だけをここ（UI）で行い、workers.yaml・transcript・プロファイル・
+    // 引き継ぎファイルの読みと画面の採取は background へ。host は変えていない（読むだけ）ので後処理の
+    // 要らない一巡にする。UI スレッドに残る段も修正前と同じタグで測る（perf.log を続けて比べられる）
+    if !self_offload_legacy() {
+        if let Request::OrchestratorSelf {
+            pane,
+            caller_role,
+            caller_pid,
+        } = &probed.request
+        {
+            let _span = crate::diag::perf_span("dispatch:OrchestratorSelf");
+            return match with_ui_probes(&probed.probes, || {
+                self_seed(host, *pane, caller_role.as_deref(), *caller_pid)
+            }) {
+                Ok(seed) => {
+                    OffloadLanding::Again(Box::new(OffloadJob::OrchestratorSelf(Box::new(seed))))
+                }
+                Err(e) => OffloadLanding::Done(Err(e)),
+            };
+        }
+    }
     if !orchestrator_offload_legacy() {
         if let Some(params) = spawn_params_of(&probed.request) {
             // UI スレッドに残る配置の段も同じタグで測る（修正前は spawn 全体がこのタグだった）
@@ -9355,6 +10921,167 @@ pub fn orchestrator_offload_legacy() -> bool {
     )
 }
 
+/// A/B: #3017 前へ戻す（`orchestrator self` の workers.yaml・transcript・プロファイル・引き継ぎファイルの
+/// 読みと応答の組み立てを UI スレッドで同期に済ませる）
+pub const SELF_OFFLOAD_LEGACY_ENV: &str = "TAKO_3017_LEGACY";
+
+/// `orchestrator self` の読みを background へ出さず、修正前と同じく UI スレッドで待つか（#3017 の A/B。
+/// **門はここ 1 か所**）。要求のたびに読む（テストが `run_alone!` の子で切り替えられるよう、値を覚えない）
+pub fn self_offload_legacy() -> bool {
+    matches!(
+        std::env::var(SELF_OFFLOAD_LEGACY_ENV).ok().as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// A/B: #3028 前へ戻す（MCP の `tako_orchestrator_projects` / `tako_orchestrator_profiles` /
+/// `tako_orchestrator_accounts` の YAML の読み書きを UI スレッドの同期の腕で済ませ、設定画面の
+/// プロファイルのタブの読み直しも UI スレッドで待つ）
+pub const CONFIG_OFFLOAD_LEGACY_ENV: &str = "TAKO_3028_LEGACY";
+
+/// orchestrator の設定（projects.yaml・profiles/*.yaml・accounts.yaml）の要求を background へ出さず、修正前と
+/// 同じく UI スレッドで待つか（#3028 の A/B。**門はここ 1 か所**。設定画面のプロファイルのタブも同じ門を読む）。
+/// 要求のたびに読む（テストが `run_alone!` の子で切り替えられるよう、値を覚えない）
+pub fn orchestrator_config_offload_legacy() -> bool {
+    matches!(
+        std::env::var(CONFIG_OFFLOAD_LEGACY_ENV).ok().as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// orchestrator の設定の要求（`OrchestratorProjects` / `OrchestratorProfiles` / `OrchestratorAccounts`）の応答（#3028）。
+///
+/// 同期の腕（`dispatch_inner`）・background のジョブ（[`OffloadJob::OrchestratorConfig`]）・設定画面の
+/// プロファイルのタブの読み直し（background）が通る **1 実装**。host に触らない（ファイルの読み書きだけ）。
+/// 書き込みはどれもファイルごとの錠（`config_io::lock_exclusive_typed` = プロセスをまたいでもスレッドを
+/// またいでも 1 本ずつ）の下の read-modify-write なので、background で並んで走っても片方が消えない
+/// （CLI は手元で同じ関数を呼ぶので、GUI と CLI の並びも同じ錠で守られている）。
+/// この 3 つ以外の要求は受けない（呼び手は 3 つのどれかだけを渡す）
+pub fn orchestrator_config_reply(request: Request) -> Result<Value, DispatchError> {
+    match request {
+        Request::OrchestratorProjects {
+            action,
+            key,
+            cwd,
+            description,
+            servers,
+        } => match action.as_str() {
+            // #2412: worker へ持ち込む MCP の設定
+            "mcp" | "mcp_add" | "mcp_remove" => {
+                dispatch_orchestrator_projects_mcp(&action, key, servers)
+            }
+            _ => dispatch_orchestrator_projects(&action, key, cwd, description),
+        },
+        Request::OrchestratorProfiles {
+            action,
+            name,
+            kind,
+            from,
+            projects,
+            clear_projects,
+            master_agent,
+            clear_master_agent,
+            model,
+            worker_model,
+            effort,
+            worker_effort,
+            clear_model,
+            clear_worker_model,
+            worker_agent,
+            clear_worker_agent,
+            agent,
+            agent_model,
+            clear_agent_model,
+            agent_effort,
+            clear_agent_effort,
+            agent_skip_permissions,
+            agent_args,
+            worker_model_policy,
+            tab_naming_convention,
+            env_set,
+            env_unset,
+            master_account,
+            clear_master_account,
+            worker_account,
+            clear_worker_account,
+            ctx_threshold,
+            clear_ctx_threshold,
+            auto_handoff,
+            clear_auto_handoff,
+            limit_resume,
+            clear_limit_resume,
+            bypass_sandbox,
+            remote_control,
+            cwd,
+            clear_cwd,
+        } => dispatch_orchestrator_profiles(ProfilesParams {
+            action,
+            name,
+            kind,
+            from,
+            projects,
+            clear_projects,
+            cwd,
+            clear_cwd,
+            master_agent,
+            clear_master_agent,
+            model,
+            worker_model,
+            effort,
+            worker_effort,
+            clear_model,
+            clear_worker_model,
+            worker_agent,
+            clear_worker_agent,
+            agent,
+            agent_model,
+            clear_agent_model,
+            agent_effort,
+            clear_agent_effort,
+            agent_skip_permissions,
+            worker_model_policy,
+            agent_args,
+            tab_naming_convention,
+            env_set,
+            env_unset,
+            master_account,
+            clear_master_account,
+            worker_account,
+            clear_worker_account,
+            ctx_threshold,
+            clear_ctx_threshold,
+            auto_handoff,
+            clear_auto_handoff,
+            limit_resume,
+            clear_limit_resume,
+            bypass_sandbox,
+            remote_control,
+        }),
+        // #504: アカウントレジストリの CRUD
+        Request::OrchestratorAccounts {
+            action,
+            name,
+            config_dir,
+            inherit,
+            description,
+            default_model,
+            default_effort,
+        } => dispatch_orchestrator_accounts(
+            &action,
+            name.as_deref(),
+            config_dir.as_deref(),
+            inherit,
+            description.as_deref(),
+            default_model.as_deref(),
+            default_effort.as_deref(),
+        ),
+        other => unreachable!(
+            "orchestrator_config_reply は projects / profiles / accounts だけを受ける: {}",
+            other.kind_name()
+        ),
+    }
+}
+
 /// **#2646 の検出力の注入**（`TAKO_2646_INJECT_IO_MS=<ms>`）: orchestrator 系のファイルの読み書きの段
 /// （台帳の操作・worker レジストリでの追跡キーの解決・spawn の記録）を 1 回ずつこの ms だけ遅らせる。
 /// 負荷は作らず、遅い読み書き（大きな台帳・書き手のロック待ち）の区間だけを伸ばす。実経路テスト
@@ -9434,6 +11161,8 @@ fn verify_ctx_pane_identity(
         if ctx.pane_exists && ctx.backend_session.as_deref() != Some(expect) {
             ctx.pane_exists = false;
             ctx.backend_session = None;
+            // #2805: 器なしのペインの根も別の worker のもの
+            ctx.pty_pid = None;
             ctx.live_tail = None;
             ctx.full_screen = None;
             ctx.has_running_children = false;
@@ -10165,26 +11894,37 @@ fn dispatch_inner(
             tmux_session,
             await_prompt,
             paste_guard,
+            attachments,
         } => {
-            // #2050: 鍵らしき文字の判定（AI の送信は警告だけ・人の中継は段に従う）。
-            // 送る前に止めるときは送達の経路へ入らない
-            let (warning, ack) =
-                match send_paste_gate(host, pane, &text, paste_guard.as_deref(), origin)? {
-                    SendGate::Blocked(reply) => return Ok(reply),
-                    SendGate::Pass => (None, None),
-                    SendGate::Deliver { warning, ack } => (warning, ack),
-                };
-            let acked = ack.map(|pane| (pane, text.clone()));
-            let out = send_to_pane(host, pane, text, newline, tmux_session, await_prompt)?;
-            // 届けた値はそのペインの確認済み（mod の送信時の確認で二度確かめない）
-            if let Some((pane, text)) = acked {
-                crate::paste_guard::note_delivered(pane, &text);
-            }
-            Ok(match warning {
-                Some(warning) => with_paste_guard(out, warning),
-                None => out,
-            })
+            // #2743: 添付はペインの作業ディレクトリの置き場へ写してから、そのパスを本文へ足して送る。
+            // IPC / MCP は写す段を background へ出す（[`OffloadJob::SendAttach`]）ので、ここで写すのは
+            // offload を通らない同期の呼び手（テスト・`TAKO_OFFLOAD=0`）だけ
+            let staged = if attachments.is_empty() {
+                Vec::new()
+            } else {
+                let cwd = attach_plan(host, pane, tmux_session.as_deref(), &text, await_prompt)?;
+                stage_attachments(&cwd, &attachments)?
+            };
+            send_reply(
+                host,
+                origin,
+                SendParts {
+                    pane,
+                    text,
+                    newline,
+                    tmux_session,
+                    await_prompt,
+                    paste_guard,
+                },
+                staged,
+            )
         }
+
+        Request::SendKeys {
+            pane,
+            keys,
+            tmux_session,
+        } => send_keys_to_pane(host, pane, &keys, tmux_session.as_deref()),
 
         Request::Read {
             pane,
@@ -10377,27 +12117,22 @@ fn dispatch_inner(
             }))
         }
         Request::Scroll { pane, to, delta } => {
-            let (_, target) = resolve_pane(host.workspace(), pane)?;
-            let session = host
-                .session(target)
-                .ok_or(DispatchError::NoSession(target.as_u64()))?;
-            if matches!((to, delta), (Some(_), Some(_)) | (None, None)) {
-                return Err(Reason::ScrollToOrDelta.invalid());
-            }
+            let target = scroll_check(host, pane, to, delta)?;
             // バックエンドペイン（Phase 5.5）・TmuxOpen ビューペイン（#181）の
             // スクロールバックは tmux 側にあり、表示はホスト UI のローカルミラー
             // （#159。UI のホイール / スクロールバーと同じ層。開発不変条件）。
-            // 旧 copy-mode 駆動は廃止した（行単位 + tmux 往復 + キー飲まれの 3 制約のため）
+            // 旧 copy-mode 駆動は廃止した（行単位 + tmux 往復 + キー飲まれの 3 制約のため）。
+            // #3027: GUI の IPC の受け口は `prepare_offload` → `OffloadJob::MirrorScroll`（器を UI スレッドで
+            // 待たない）。ここへ来るのは段を持たない host・`TAKO_OFFLOAD=0`・A/B の `TAKO_3027_LEGACY=1`・直呼び
             if host.is_mirror_scroll_pane(target) {
                 let (offset, history) = host
                     .backend_scroll_view(target, to.map(|t| t as usize), delta)
                     .ok_or_else(|| Reason::MirrorScrollUnsupported.operation())?;
-                return Ok(json!({
-                    "pane": target.as_u64(),
-                    "offset": offset,
-                    "history": history,
-                }));
+                return Ok(scroll_reply(target, offset, history));
             }
+            let session = host
+                .session(target)
+                .ok_or(DispatchError::NoSession(target.as_u64()))?;
             match (to, delta) {
                 (Some(offset), None) => session.scroll_to(offset as usize),
                 (None, Some(lines)) => session.scroll_display(lines),
@@ -11014,7 +12749,10 @@ fn dispatch_inner(
                     target.as_u64()
                 ));
             }
-            Ok(limit_resume_entry(host, target))
+            let mut v = limit_resume_entry(host, target);
+            // #2928: 見回り（2 秒 tick の段）の生死。ペインの状態だけでは「動いていない」に気付けない
+            v["patrol"] = json!(host.limit_resume_patrol());
+            Ok(v)
         }
 
         // #1857: 判断（器の生死・他のクライアント）と PTY の張り替えは端末を持つ host の
@@ -11090,15 +12828,12 @@ fn dispatch_inner(
                 // #789: 永続化するのは要求値ではなく**実際に適用された幅**
                 // （旧実装は要求値を書いていたので、クランプ後の画面の幅と
                 // settings.json の値が食い違っていた）
-                let mut settings = crate::settings::load();
-                settings.sidebar_width = host.sidebar_width() as u32;
-                let _ = crate::settings::save(&settings);
+                let width = host.sidebar_width() as u32;
+                let _ = crate::settings::mutate(|s| s.sidebar_width = width);
             }
             if let Some(sh) = show_hidden {
                 host.set_filetree_show_hidden(sh);
-                let mut settings = crate::settings::load();
-                settings.show_hidden_files = sh;
-                let _ = crate::settings::save(&settings);
+                let _ = crate::settings::mutate(|s| s.show_hidden_files = sh);
             }
             let (visible, width, view) = host.panel_state();
             Ok(json!({
@@ -11281,7 +13016,13 @@ fn dispatch_inner(
             if let Some(enabled) = enabled {
                 host.set_preview_reload(enabled);
             }
-            Ok(json!({ "enabled": host.preview_reload_enabled() }))
+            // #3016: 監視の状態（監視できないファイルと理由の種類）も同じ応答で返す
+            let watch = host.preview_watch_status();
+            Ok(json!({
+                "enabled": host.preview_reload_enabled(),
+                "watched": watch.watched,
+                "unwatched": preview_unwatched_json(&watch),
+            }))
         }
         Request::PreviewCache { max_mb } => {
             if let Some(max_mb) = max_mb {
@@ -12197,6 +13938,9 @@ fn dispatch_inner(
         // #1993 / #1994: 通常は受け口（`ipc::submit`）が答えるのでここへは来ない。来たら（UI スレッドの
         // 同期の dispatch）**採らずに**覚えだけを返す（走査は 1 回 11 ms = UI の 1 フレームを超える）。
         // 順番待ちの操作も走査の覚えを読むだけ
+        // #2731: 変化の出来事の購読。IPC / MCP の要求は `ipc::submit` が手前で答える（待つのは
+        // 接続のスレッド）。ここへ来るのは GUI の中からの呼び出しだけなので、決して待たない
+        events @ Request::Events { .. } => crate::events::answer(&events, false),
         Request::Queue {
             action,
             job,
@@ -12464,20 +14208,10 @@ fn dispatch_inner(
             limit,
         ),
 
+        // GUI では `prepare_offload` が background へ出す（#2961。`claude mcp add` ほかを UI スレッドで待たない）
         Request::SetupMcp { scope, pane, agent } => {
-            let scope_str = scope.as_deref().unwrap_or("global");
-            let mcp_scope = match scope_str {
-                "project" => {
-                    let (_, target) = resolve_pane(host.workspace(), pane)?;
-                    let cwd = host
-                        .session(target)
-                        .and_then(|s| s.cwd())
-                        .ok_or_else(|| Reason::CwdUnavailable.operation())?;
-                    McpScope::Project(cwd.to_path_buf())
-                }
-                _ => McpScope::User,
-            };
-            setup_mcp_agents(agent.as_deref(), &mcp_scope, scope_str)
+            let job = setup_mcp_prepare(host, scope.as_deref(), pane, agent)?;
+            setup_mcp_reply(&job)
         }
 
         Request::VideoPlayback { pane, action } => {
@@ -12513,19 +14247,11 @@ fn dispatch_inner(
             Ok(resp)
         }
 
-        Request::OrchestratorProjects {
-            action,
-            key,
-            cwd,
-            description,
-            servers,
-        } => match action.as_str() {
-            // #2412: worker へ持ち込む MCP の設定
-            "mcp" | "mcp_add" | "mcp_remove" => {
-                dispatch_orchestrator_projects_mcp(&action, key, servers)
-            }
-            _ => dispatch_orchestrator_projects(&action, key, cwd, description),
-        },
+        // #3028: projects / profiles / accounts は host に触らない（YAML の読み書きだけ）。GUI の IPC / MCP は
+        // `prepare_offload` が background へ出す（UI スレッドで待たない）。ここ（A/B と `dispatch` の直呼び）も同じ 1 実装
+        request @ (Request::OrchestratorProjects { .. }
+        | Request::OrchestratorProfiles { .. }
+        | Request::OrchestratorAccounts { .. }) => orchestrator_config_reply(request),
 
         // #1453: 走っている master を専用プロファイルへその場で寄せる
         Request::OrchestratorAdopt {
@@ -12534,111 +14260,6 @@ fn dispatch_inner(
             caller_role,
             caller_pid,
         } => dispatch_orchestrator_adopt(host, &name, pane, caller_role.as_deref(), caller_pid),
-
-        Request::OrchestratorProfiles {
-            action,
-            name,
-            kind,
-            from,
-            projects,
-            clear_projects,
-            master_agent,
-            clear_master_agent,
-            model,
-            worker_model,
-            effort,
-            worker_effort,
-            clear_model,
-            clear_worker_model,
-            worker_agent,
-            clear_worker_agent,
-            agent,
-            agent_model,
-            clear_agent_model,
-            agent_effort,
-            clear_agent_effort,
-            agent_skip_permissions,
-            agent_args,
-            worker_model_policy,
-            tab_naming_convention,
-            env_set,
-            env_unset,
-            master_account,
-            clear_master_account,
-            worker_account,
-            clear_worker_account,
-            ctx_threshold,
-            clear_ctx_threshold,
-            auto_handoff,
-            clear_auto_handoff,
-            limit_resume,
-            clear_limit_resume,
-            bypass_sandbox,
-            remote_control,
-            cwd,
-            clear_cwd,
-        } => dispatch_orchestrator_profiles(ProfilesParams {
-            action,
-            name,
-            kind,
-            from,
-            projects,
-            clear_projects,
-            cwd,
-            clear_cwd,
-            master_agent,
-            clear_master_agent,
-            model,
-            worker_model,
-            effort,
-            worker_effort,
-            clear_model,
-            clear_worker_model,
-            worker_agent,
-            clear_worker_agent,
-            agent,
-            agent_model,
-            clear_agent_model,
-            agent_effort,
-            clear_agent_effort,
-            agent_skip_permissions,
-            worker_model_policy,
-            agent_args,
-            tab_naming_convention,
-            env_set,
-            env_unset,
-            master_account,
-            clear_master_account,
-            worker_account,
-            clear_worker_account,
-            ctx_threshold,
-            clear_ctx_threshold,
-            auto_handoff,
-            clear_auto_handoff,
-            limit_resume,
-            clear_limit_resume,
-            bypass_sandbox,
-            remote_control,
-        }),
-
-        // #504: アカウントレジストリの CRUD
-        Request::OrchestratorAccounts {
-            action,
-            name,
-            config_dir,
-            inherit,
-            description,
-            default_model,
-            default_effort,
-        } => dispatch_orchestrator_accounts(
-            &action,
-            name.as_deref(),
-            config_dir.as_deref(),
-            inherit,
-            description.as_deref(),
-            default_model.as_deref(),
-            default_effort.as_deref(),
-        ),
 
         // #666: AI コマンド提案カード
         Request::ShowCommand {
@@ -12661,22 +14282,8 @@ fn dispatch_inner(
             focus,
         ),
 
-        // #513: AI 系設定の git ベース共有
-        Request::ConfigShare {
-            action,
-            target,
-            path,
-            remote,
-            message,
-            no_push,
-        } => dispatch_config_share(
-            action.as_deref().unwrap_or("status"),
-            target.as_deref(),
-            path.as_deref(),
-            remote.as_deref(),
-            message.as_deref(),
-            no_push,
-        ),
+        // #513: AI 系設定の git ベース共有。GUI では `prepare_offload` が background へ出す（#2961。git を UI スレッドで待たない）
+        request @ Request::ConfigShare { .. } => config_share_reply(&request),
 
         Request::OrchestratorLayout {
             policy,
@@ -12827,6 +14434,8 @@ fn dispatch_inner(
             auto_resume_dead,
             max_retries,
             lines,
+            // #2928: 上限の自動復帰の見回りの生死（`mode: auto` だけでは動いているか分からなかった）
+            host.limit_resume_patrol(),
         ),
 
         Request::OrchestratorLedger {
@@ -12868,10 +14477,9 @@ fn dispatch_inner(
         // IPC / MCP 経由は prepare_offload が background へ出す（#1984）
         Request::RemoteAgents => remote_agents_reply(),
 
-        Request::RemoteMessages { session_id, tail } => {
-            crate::transcript::read_messages_typed(&session_id, tail.unwrap_or(30))
-                .map_err(crate::RemoteRefusal::operation)
-        }
+        // #3032: IPC / MCP は `prepare_offload` が background へ出す（`OffloadJob::RemoteMessages`）。ここへ来るのは
+        // `TAKO_OFFLOAD=0`・A/B の `TAKO_3032_LEGACY=1`・直呼び
+        Request::RemoteMessages { session_id, tail } => remote_messages_reply(&session_id, tail),
 
         // ペアリング済み端末の管理（#283 / #1452）。
         //
@@ -12926,35 +14534,17 @@ fn dispatch_inner(
             dispatch_remote_shortcuts(&action, path.as_deref(), name.as_deref())
         }
 
+        // GUI では `prepare_offload` が器のセッション名を解いて採取を background へ出す（#2961）
         Request::RemoteScrollback { pane_id, lines } => {
             // 数値の PaneId は **app 自身の workspace** で器のセッションへ解決する（#972）。
             // remote 側にも IPC 経由の解決があるが、それは CLI（別プロセス）用で、
             // ここから使うと自分自身への入れ子 IPC になる
             let session = scrollback_target_session(host, &pane_id)?;
-            let result = crate::remote::scrollback_session(&session, lines.unwrap_or(1000))
-                .map_err(crate::RemoteRefusal::operation)?;
-            Ok(json!({ "lines": result }))
+            remote_scrollback_reply(&session, lines)
         }
 
-        Request::RemoteSetup { action, answers } => match action.as_str() {
-            "run" => {
-                let parsed: crate::remote_setup::RemoteSetupAnswers = answers
-                    .map(serde_json::from_value)
-                    .transpose()
-                    .map_err(|e| {
-                        crate::RemoteRefusal::SetupAnswersInvalid(e.to_string()).invalid()
-                    })?
-                    .unwrap_or_default();
-                crate::remote_setup::run_noninteractive(&parsed)
-                    .map_err(crate::RemoteRefusal::operation)
-            }
-            "check" => Ok(crate::remote_setup::check_status()),
-            other => Err(Reason::UnknownActionPlain {
-                got: other.to_string(),
-                allowed: "run / check",
-            }
-            .invalid()),
-        },
+        // GUI では `prepare_offload` が background へ出す（#2961。tailscale の CLI を UI スレッドで待たない）
+        request @ Request::RemoteSetup { .. } => remote_setup_reply(&request),
 
         Request::Web {
             action,
@@ -13094,13 +14684,15 @@ fn dispatch_inner(
             let action = action.as_deref().unwrap_or("status");
             let ch = channel.as_deref();
             match action {
+                // #3018: ここへ来るのは仕事を渡さない host・`TAKO_OFFLOAD=0`・A/B の `TAKO_3018_LEGACY=1`
+                // （GUI の IPC の受け口は `prepare_offload` → `OffloadJob::UpdateStatus` / `UpdateCheck`）
                 "status" => {
-                    let mut json = host.update_status();
-                    // #616: 専用画面が開いているか（設定画面の status と同じ役割）
-                    json["window_open"] = json!(host.update_window_open());
-                    Ok(json)
+                    let status = host.update_status();
+                    Ok(update_status_reply(status, host.update_window_open()))
                 }
                 "check" => Ok(host.update_check(ch)),
+                // #3023: ここへ来るのは仕事を渡さない host・`TAKO_OFFLOAD=0`・A/B の `TAKO_3023_LEGACY=1`
+                // （GUI の IPC の受け口は `prepare_offload` → `OffloadJob::UpdateApply`。GUI の同期の腕も同じ本体を通る）
                 "apply" => host.update_apply(ch).map_err(DispatchError::Operation),
                 "apply-zip" => host.update_apply_zip(ch).map_err(DispatchError::Operation),
                 "repair" => host.update_repair().map_err(DispatchError::Operation),
@@ -13123,9 +14715,7 @@ fn dispatch_inner(
                     host.set_update_card_dismissed(dismissed);
                     // ユーザー設定を汚さない（Theme / Welcome と同方針）
                     if !cfg!(test) && std::env::var_os("TAKO_SELF_TEST").is_none() {
-                        let mut settings = crate::settings::load();
-                        settings.update_card_dismissed = key;
-                        if let Err(e) = crate::settings::save(&settings) {
+                        if let Err(e) = crate::settings::mutate(|s| s.update_card_dismissed = key) {
                             return Err(Reason::UpdateCardSaveFailed(
                                 crate::config_io::IoCause::of(&e),
                             )
@@ -13168,117 +14758,29 @@ fn dispatch_inner(
             crate::setup::changes_status_typed().map_err(SetupRefusal::operation)
         }
 
-        Request::SetupBootstrap {
-            action,
-            agent,
-            dry_run,
-            reason,
-        } => {
-            // 読み取り・書き込みともプロセス内で完結する（アプリ状態に依存しない）
-            let action = action.as_deref().unwrap_or("status");
-            // 対象の系統。**省略時は claude**（#868 からの既定を変えない）。
-            // 未知の名前は黙って claude にしない（別の系統を入れてしまうため）
-            let target = match agent.as_deref() {
-                Some(name) => crate::setup_bootstrap::parse_agent_typed(name)
-                    .map_err(SetupRefusal::invalid)?,
-                None => tako_core::platform::agent_install::AgentKind::Claude,
-            };
-            match action {
-                "status" => crate::setup_bootstrap::status_for_typed(target)
-                    .map(|s| s.to_json())
-                    .map_err(SetupRefusal::operation),
-                // 3 系統ぶんを一度に（`tako setup --check` と同じ材料。#989）
-                "status-all" => Ok(crate::setup_bootstrap::status_all_json()),
-                "install" => crate::setup_bootstrap::install_for_typed(
-                    target,
-                    crate::setup_bootstrap::InstallOptions {
-                        dry_run: dry_run.unwrap_or(false),
-                        // GUI 内 dispatch には端末が無いので出力は捕捉して応答へ載せる
-                        interactive: false,
-                    },
-                )
-                .map_err(SetupRefusal::operation),
-                "path" => crate::setup_bootstrap::ensure_path_for_typed(target)
-                    .map_err(SetupRefusal::operation),
-                "undo-path" => crate::setup_bootstrap::undo_path_for_typed(target)
-                    .map_err(SetupRefusal::operation),
-                // 自動導入が通らないときの引き継ぎ計画（#1057。**読み取り専用**）。
-                // 実際に相手を起こすのは端末を持つ側（CLI）か、AI なら
-                // `tako_orchestrator_spawn` / `tako_run` の仕事
-                "handoff" => {
-                    crate::setup_bootstrap::handoff_plan_for_typed(target, reason.as_deref())
-                        .map_err(SetupRefusal::operation)
-                }
-                other => Err(Reason::UnknownValue {
-                    key: "action",
-                    got: other.to_string(),
-                    allowed: "status / status-all / install / path / undo-path / handoff".into(),
-                }
-                .invalid()),
-            }
-        }
+        // エージェント CLI のゼロスタート導入。プロセス内で完結する（#868 / #989）。
+        // GUI では `prepare_offload` が background へ出す（#2956。認証の問い合わせ・ログインシェル・
+        // 公式インストーラを UI スレッドで待たない）
+        request @ Request::SetupBootstrap { .. } => setup_bootstrap_reply(&request),
 
-        Request::SetupDeps {
-            action,
-            dep,
-            dry_run,
-        } => {
-            // 依存の検出と brew / winget での導入。プロセス内で完結する（#88 / #1057）
-            let action = action.as_deref().unwrap_or("status");
-            match action {
-                "status" => Ok(serde_json::json!({
-                    "deps": crate::setup_deps::status_json(),
-                    "install_command": "tako setup deps install",
-                })),
-                "install" => crate::setup_deps::install_typed(
-                    dep.as_deref(),
-                    crate::setup_deps::DepInstallOptions {
-                        dry_run: dry_run.unwrap_or(false),
-                        // GUI 内 dispatch には端末が無いので出力は捕捉して応答へ載せる
-                        interactive: false,
-                    },
-                )
-                .map_err(SetupRefusal::operation),
-                other => Err(Reason::UnknownValue {
-                    key: "action",
-                    got: other.to_string(),
-                    allowed: "status / install".into(),
-                }
-                .invalid()),
-            }
-        }
+        // 依存の検出と brew / winget での導入。プロセス内で完結する（#88 / #1057）。
+        // GUI では `prepare_offload` が background へ出す（#2433。winget / brew の導入を UI スレッドで待たない）
+        request @ Request::SetupDeps { .. } => setup_deps_reply(&request),
 
-        Request::SetupModels { agent } => {
-            // 読み取り専用・プロセス内完結（アプリ状態に依存しない）。
-            // 実取得は各 CLI の一覧コマンドで、選んだ値の反映は
-            // `OrchestratorProfiles`（--model / --effort）が担当する（#1002）
-            use crate::agent_models;
-            let catalogs = match agent.as_deref() {
-                None | Some("") | Some("all") => agent_models::catalog_all(),
-                Some(name) => {
-                    let kind = crate::orchestrator::agent::WorkerAgent::parse_typed(name)
-                        .map_err(ConfigError::invalid)?;
-                    vec![agent_models::catalog(kind)]
-                }
-            };
-            Ok(serde_json::json!({
-                "agents": catalogs
-                    .iter()
-                    .map(agent_models::ModelCatalog::to_json)
-                    .collect::<Vec<_>>(),
-                "apply_command": ReplyNote::ModelsApplyCommand.to_string(),
-            }))
-        }
+        // モデル一覧の実取得（#1002）。GUI では `prepare_offload` が background へ出す
+        // （#2956。`codex debug models` / `agy models` を UI スレッドで待たない）
+        request @ Request::SetupModels { .. } => setup_models_reply(&request),
 
-        Request::SetupRun { answers } => {
-            let answers_value = answers.clone().unwrap_or_else(|| serde_json::json!({}));
-            let parsed: crate::setup::SetupAnswers = serde_json::from_value(answers_value)
-                .map_err(|e| SetupRefusal::AnswersMalformed(e.to_string()).invalid())?;
-            parsed.validate_typed().map_err(SetupRefusal::invalid)?;
-            let answers_json = serde_json::to_string(&parsed)
-                .map_err(|e| SetupRefusal::AnswersEncode(e.to_string()).operation())?;
-            let tako_bin = resolve_tako_binary();
-            run_setup_cli(&tako_bin, &answers_json)
+        // GUI では `prepare_offload` が background へ出す（#2961。子の `tako setup` を UI スレッドで待たない）
+        request @ Request::SetupRun { .. } => setup_run_reply(&request),
+
+        // #2788: tako が外へ書いた連携を外し、data dir は残す（CLI `tako setup undo` と同じ 1 実装）。
+        // ファイルの読み書きだけでプロセス内で完結し、GUI の状態には触らない
+        Request::SetupUndo { dry_run } => {
+            let targets =
+                crate::setup_undo::Targets::from_process().map_err(SetupRefusal::operation)?;
+            let report = crate::setup_undo::run(&targets, dry_run.unwrap_or(false));
+            Ok(report.to_json(tako_core::i18n::lang()))
         }
 
         Request::AgentsSyncRules {
@@ -13315,102 +14817,83 @@ fn dispatch_inner(
                     Ok(crate::sleep_guard::status(settings.sleep_guard_config()).to_json())
                 }
                 "set" => {
-                    let mut settings = crate::settings::load();
-                    if let Some(m) = mode.as_deref() {
-                        settings.sleep_guard_mode =
-                            crate::sleep_guard::SleepGuardMode::from_str_opt(m).ok_or_else(
-                                || {
-                                    Reason::UnknownValue {
-                                        key: "mode",
-                                        got: m.to_string(),
-                                        allowed: "off / on / while-agents-running".into(),
-                                    }
-                                    .invalid()
-                                },
-                            )?;
-                    }
-                    if let Some(pc) = power_condition.as_deref() {
-                        settings.sleep_guard_power =
-                            crate::sleep_guard::PowerCondition::from_str_opt(pc).ok_or_else(
-                                || {
-                                    Reason::UnknownValue {
-                                        key: "power_condition",
-                                        got: pc.to_string(),
-                                        allowed: "ac-only / always".into(),
-                                    }
-                                    .invalid()
-                                },
-                            )?;
-                    }
-                    if let Some(lsm) = lid_sleep_mode.as_deref() {
-                        settings.lid_sleep_mode = crate::sleep_guard::LidSleepMode::from_str_opt(
-                            lsm,
-                        )
-                        .ok_or_else(|| {
-                            Reason::UnknownValue {
-                                key: "lid_sleep_mode",
-                                got: lsm.to_string(),
-                                allowed: "off / while-agents-running".into(),
+                    // 錠の内側で読み・検証し・書く（#3046）。読めない値は書かずに断る
+                    let config =
+                        crate::settings::try_mutate(|settings| -> Result<_, DispatchError> {
+                            if let Some(m) = mode.as_deref() {
+                                settings.sleep_guard_mode =
+                                    crate::sleep_guard::SleepGuardMode::from_str_opt(m)
+                                        .ok_or_else(|| {
+                                            Reason::UnknownValue {
+                                                key: "mode",
+                                                got: m.to_string(),
+                                                allowed: "off / on / while-agents-running".into(),
+                                            }
+                                            .invalid()
+                                        })?;
                             }
-                            .invalid()
-                        })?;
-                    }
-                    // #1473: 蓋閉じ継続の電源条件と残量下限（アイドルスリープ側とは別の軸）
-                    if let Some(pc) = lid_power_condition.as_deref() {
-                        settings.lid_sleep_power =
-                            crate::sleep_guard::PowerCondition::from_str_opt(pc).ok_or_else(
-                                || Reason::UnknownLidPowerCondition(pc.to_string()).invalid(),
-                            )?;
-                    }
-                    if let Some(floor) = lid_battery_floor {
-                        settings.lid_battery_floor =
-                            crate::sleep_guard::parse_battery_floor_typed(floor)
-                                .map_err(OsRefusal::invalid)?;
-                    }
-                    crate::settings::save(&settings)
-                        .map_err(|e| Reason::settings_save_failed(&e).operation())?;
-                    Ok(crate::sleep_guard::status(settings.sleep_guard_config()).to_json())
+                            if let Some(pc) = power_condition.as_deref() {
+                                settings.sleep_guard_power =
+                                    crate::sleep_guard::PowerCondition::from_str_opt(pc)
+                                        .ok_or_else(|| {
+                                            Reason::UnknownValue {
+                                                key: "power_condition",
+                                                got: pc.to_string(),
+                                                allowed: "ac-only / always".into(),
+                                            }
+                                            .invalid()
+                                        })?;
+                            }
+                            if let Some(lsm) = lid_sleep_mode.as_deref() {
+                                settings.lid_sleep_mode =
+                                    crate::sleep_guard::LidSleepMode::from_str_opt(lsm)
+                                        .ok_or_else(|| {
+                                            Reason::UnknownValue {
+                                                key: "lid_sleep_mode",
+                                                got: lsm.to_string(),
+                                                allowed: "off / while-agents-running".into(),
+                                            }
+                                            .invalid()
+                                        })?;
+                            }
+                            // #1473: 蓋閉じ継続の電源条件と残量下限（アイドルスリープ側とは別の軸）
+                            if let Some(pc) = lid_power_condition.as_deref() {
+                                settings.lid_sleep_power =
+                                    crate::sleep_guard::PowerCondition::from_str_opt(pc)
+                                        .ok_or_else(|| {
+                                            Reason::UnknownLidPowerCondition(pc.to_string())
+                                                .invalid()
+                                        })?;
+                            }
+                            if let Some(floor) = lid_battery_floor {
+                                settings.lid_battery_floor =
+                                    crate::sleep_guard::parse_battery_floor_typed(floor)
+                                        .map_err(OsRefusal::invalid)?;
+                            }
+                            Ok(settings.sleep_guard_config())
+                        })
+                        .map_err(|e| Reason::settings_save_failed(&e).operation())??;
+                    Ok(crate::sleep_guard::status(config).to_json())
                 }
                 // 手段（macOS = sudoers 登録 / Windows = 権限不要）は `sleep_guard` 側に
                 // 閉じているので、ここは OS を意識しない単一経路にする（#697）。
                 // CLI（`tako sleep-guard install-lid-sleep`）と同じ関数を通るので
                 // 3 経路で挙動が食い違わない
-                "install-lid-sleep" => {
-                    let result = crate::sleep_guard::prepare_lid_control_typed()
-                        .map_err(OsRefusal::operation)?;
-                    let mut settings = crate::settings::load();
-                    settings.lid_sleep_mode = crate::sleep_guard::LidSleepMode::WhileAgentsRunning;
-                    crate::settings::save(&settings)
-                        .map_err(|e| Reason::settings_save_failed(&e).operation())?;
-                    Ok(serde_json::json!({
-                        "result": result,
-                        "lid_sleep_mode": "while-agents-running",
-                        // 手段が sudoers ではない OS もあるので、実態を読んで返す
-                        // （固定の true を返すと Windows で嘘になる）
-                        "sudoers_installed": crate::sleep_guard::is_sudoers_installed(),
-                        "lid_setup_required": crate::sleep_guard::lid_setup_pending(),
-                    }))
-                }
-                "remove-lid-sleep" => {
-                    let result = crate::sleep_guard::teardown_lid_control_typed()
-                        .map_err(OsRefusal::operation)?;
-                    let mut settings = crate::settings::load();
-                    settings.lid_sleep_mode = crate::sleep_guard::LidSleepMode::Off;
-                    crate::settings::save(&settings)
-                        .map_err(|e| Reason::settings_save_failed(&e).operation())?;
-                    Ok(serde_json::json!({
-                        "result": result,
-                        "lid_sleep_mode": "off",
-                        "sudoers_installed": crate::sleep_guard::is_sudoers_installed(),
-                    }))
-                }
-                "open-battery-settings" => {
-                    crate::sleep_guard::open_battery_settings_typed()
-                        .map_err(OsRefusal::operation)?;
-                    Ok(serde_json::json!({
-                        "result": ReplyNote::BatterySettingsOpened.to_string(),
-                    }))
-                }
+                // 外部プロセスを待つ 3 つ（sudoers の登録・削除 = 管理者の確認を待つ osascript、電池の設定を開く
+                // `open`）。GUI では `prepare_offload` が background へ出し、設定の書き込みと応答は着地（#2961）。
+                // ここ（テスト・直呼び・A/B）は同じ段を同じ順に通す
+                "install-lid-sleep" => sleep_guard_os_land(
+                    SleepGuardOs::InstallLid,
+                    sleep_guard_os_run(SleepGuardOs::InstallLid),
+                ),
+                "remove-lid-sleep" => sleep_guard_os_land(
+                    SleepGuardOs::RemoveLid,
+                    sleep_guard_os_run(SleepGuardOs::RemoveLid),
+                ),
+                "open-battery-settings" => sleep_guard_os_land(
+                    SleepGuardOs::OpenBattery,
+                    sleep_guard_os_run(SleepGuardOs::OpenBattery),
+                ),
                 other => Err(Reason::UnknownValue {
                     key: "action",
                     got: other.to_string(),
@@ -13469,9 +14952,7 @@ fn dispatch_inner(
                         },
                     };
                     if should_save {
-                        let mut settings = crate::settings::load();
-                        settings.theme = next_theme.clone();
-                        crate::settings::save(&settings)
+                        crate::settings::mutate(|s| s.theme = next_theme.clone())
                             .map_err(|e| Reason::settings_save_failed(&e).operation())?;
                     }
                     let mode = ThemeMode::parse(&next_theme).unwrap_or_default();
@@ -13557,28 +15038,31 @@ fn dispatch_inner(
                         return Err(Reason::PresetNameShape.invalid());
                     }
                     if should_save {
-                        let mut settings = crate::settings::load();
-                        let (resolved, _) = settings.resolve_theme();
-                        let base_mode = resolved.mode;
-                        let builtin = Theme::for_mode(base_mode);
-                        let mut diff = std::collections::BTreeMap::new();
-                        for &k in Theme::COLOR_KEYS {
-                            if let (Some(cur), Some(blt)) = (resolved.color(k), builtin.color(k)) {
-                                if cur != blt {
-                                    diff.insert(k.to_string(), cur.to_hex());
+                        // 今の色は錠の内側で読んだ設定から解く（#3046）
+                        crate::settings::mutate(|settings| {
+                            let (resolved, _) = settings.resolve_theme();
+                            let base_mode = resolved.mode;
+                            let builtin = Theme::for_mode(base_mode);
+                            let mut diff = std::collections::BTreeMap::new();
+                            for &k in Theme::COLOR_KEYS {
+                                if let (Some(cur), Some(blt)) =
+                                    (resolved.color(k), builtin.color(k))
+                                {
+                                    if cur != blt {
+                                        diff.insert(k.to_string(), cur.to_hex());
+                                    }
                                 }
                             }
-                        }
-                        settings.theme_presets.insert(
-                            n.to_string(),
-                            crate::settings::ThemePreset {
-                                base: base_mode.as_str().into(),
-                                colors: diff,
-                            },
-                        );
-                        settings.theme = n.to_string();
-                        crate::settings::save(&settings)
-                            .map_err(|e| Reason::settings_save_failed(&e).operation())?;
+                            settings.theme_presets.insert(
+                                n.to_string(),
+                                crate::settings::ThemePreset {
+                                    base: base_mode.as_str().into(),
+                                    colors: diff,
+                                },
+                            );
+                            settings.theme = n.to_string();
+                        })
+                        .map_err(|e| Reason::settings_save_failed(&e).operation())?;
                     }
                     host.reload_theme();
                     Ok(serde_json::json!({ "ok": true, "name": n }))
@@ -13592,29 +15076,29 @@ fn dispatch_inner(
                         .invalid()
                     })?;
                     if should_save {
-                        let mut settings = crate::settings::load();
-                        if let Some(p) = settings.theme_presets.remove(n) {
-                            if settings.theme == n {
-                                settings.theme = p.base;
+                        crate::settings::mutate(|settings| {
+                            if let Some(p) = settings.theme_presets.remove(n) {
+                                if settings.theme == n {
+                                    settings.theme = p.base;
+                                }
                             }
-                        }
-                        crate::settings::save(&settings)
-                            .map_err(|e| Reason::settings_save_failed(&e).operation())?;
+                        })
+                        .map_err(|e| Reason::settings_save_failed(&e).operation())?;
                     }
                     host.reload_theme();
                     Ok(serde_json::json!({ "ok": true }))
                 }
                 "set-font" => {
                     if should_save {
-                        let mut settings = crate::settings::load();
-                        if let Some(ref f) = font_family {
-                            settings.font_family = Some(f.clone());
-                        }
-                        if let Some(s) = font_size {
-                            settings.font_size = Some(s.clamp(8.0, 32.0));
-                        }
-                        crate::settings::save(&settings)
-                            .map_err(|e| Reason::settings_save_failed(&e).operation())?;
+                        crate::settings::mutate(|settings| {
+                            if let Some(ref f) = font_family {
+                                settings.font_family = Some(f.clone());
+                            }
+                            if let Some(s) = font_size {
+                                settings.font_size = Some(s.clamp(8.0, 32.0));
+                            }
+                        })
+                        .map_err(|e| Reason::settings_save_failed(&e).operation())?;
                     }
                     host.reload_theme();
                     Ok(serde_json::json!({ "ok": true }))
@@ -13683,16 +15167,9 @@ fn dispatch_inner(
 
         // テスト・検証プロセスの残骸の掃除（#1296）。判定・削除・JSON 化は
         // tako_core::test_residue の 1 実装で、CLI（tako test-residue）と同じ経路を通る。
-        // **既定は dry-run**（apply のときだけ消す）
-        Request::TestResidue { apply } => {
-            let (temp, items, outcome) = tako_core::test_residue::sweep_temp(apply);
-            if apply {
-                crate::diag::persist_log(&outcome.log_line());
-            }
-            Ok(tako_core::test_residue::report_json(
-                &temp, &items, &outcome,
-            ))
-        }
+        // **既定は dry-run**（apply のときだけ消す）。#3029: IPC / MCP の要求は `prepare_offload` が
+        // background へ出す。ここへ来るのは A/B（`TAKO_3029_LEGACY=1`）と、準備を通らない直の呼び手だけ
+        Request::TestResidue { apply } => test_residue_reply(apply),
 
         // 起動時ロードの予算（#1139）。判定は tako_core::context_budget の純粋関数、
         // 集めるのは crate::context_budget。CLI・MCP とも同じ 1 本を通る
@@ -13765,9 +15242,7 @@ fn dispatch_inner(
                     })?;
                     // 永続化（テスト・セルフテスト中はユーザー設定を汚さない。Theme と同方針）
                     if !cfg!(test) && std::env::var_os("TAKO_SELF_TEST").is_none() {
-                        let mut settings = crate::settings::load();
-                        settings.language = setting.as_str().into();
-                        crate::settings::save(&settings)
+                        crate::settings::mutate(|s| s.language = setting.as_str().into())
                             .map_err(|e| Reason::settings_save_failed(&e).operation())?;
                     }
                     let resolved = setting.resolve();
@@ -13835,9 +15310,7 @@ fn dispatch_inner(
                 |host: &mut dyn ControlHost, next: UiMode| -> Result<Value, DispatchError> {
                     // 永続化（テスト・セルフテスト中はユーザー設定を汚さない。Theme と同方針）
                     if !cfg!(test) && std::env::var_os("TAKO_SELF_TEST").is_none() {
-                        let mut settings = crate::settings::load();
-                        settings.ui_mode = next.as_str().into();
-                        crate::settings::save(&settings)
+                        crate::settings::mutate(|s| s.ui_mode = next.as_str().into())
                             .map_err(|e| Reason::settings_save_failed(&e).operation())?;
                     }
                     host.set_ui_mode(next);
@@ -13907,9 +15380,7 @@ fn dispatch_inner(
                     let enabled = action == "on";
                     crate::telemetry::set_enabled(enabled);
                     if !cfg!(test) && std::env::var_os("TAKO_SELF_TEST").is_none() {
-                        let mut settings = crate::settings::load();
-                        settings.telemetry = enabled;
-                        crate::settings::save(&settings)
+                        crate::settings::mutate(|s| s.telemetry = enabled)
                             .map_err(|e| Reason::settings_save_failed(&e).operation())?;
                     }
                     Ok(serde_json::json!({
@@ -13954,9 +15425,7 @@ fn dispatch_inner(
                         .invalid()
                     })?;
                     if !cfg!(test) && std::env::var_os("TAKO_SELF_TEST").is_none() {
-                        let mut settings = crate::settings::load();
-                        settings.limit_service = next.as_str().into();
-                        crate::settings::save(&settings)
+                        crate::settings::mutate(|s| s.limit_service = next.as_str().into())
                             .map_err(|e| Reason::settings_save_failed(&e).operation())?;
                     }
                     host.set_limit_service(next);
@@ -14064,57 +15533,51 @@ fn dispatch_inner(
             .invalid()),
         },
 
+        // ペインログの一覧と末尾の読み（#112）。ログの置き場の全件の走査（`list_files`）とファイルの読みは
+        // [`logs_scan_reply`] の 1 本。#3029: IPC / MCP の要求は `prepare_offload` が background へ出す
+        // （UI スレッドで写すのはライブのペインの現行ファイルの名前だけ = [`logs_scan_prepare`]）
         Request::Logs {
             action,
             pane,
             session_id,
             lines,
+            ..
+        } if logs_scan_action(&action) => {
+            let job = logs_scan_prepare(host, &action, pane, session_id, lines);
+            logs_scan_reply(&job)
+        }
+        Request::Logs {
+            action,
             enabled,
             max_mb,
             total_max_mb,
+            ..
         } => match action.as_str() {
-            "list" => {
-                let dir = tako_core::pane_log::log_dir()
-                    .ok_or_else(|| Reason::DataDirUnresolved.operation())?;
-                let files: Vec<Value> = tako_core::pane_log::list_files(&dir)
-                    .into_iter()
-                    .map(|f| {
-                        json!({
-                            "path": f.path,
-                            "pane": f.pane,
-                            "tab": f.tab,
-                            "size": f.size,
-                            "modified": f.modified,
-                        })
-                    })
-                    .collect();
-                Ok(json!({ "dir": dir, "files": files }))
-            }
-            "read" => dispatch_logs_read(host, pane, session_id.as_deref(), lines),
             "status" => {
                 let config = host.pane_log_config();
                 Ok(pane_log_status_json(&config))
             }
             "set" => {
-                let mut settings = crate::settings::load();
-                if let Some(e) = enabled {
-                    settings.pane_logs = e;
-                }
-                if let Some(m) = max_mb {
-                    if m == 0 {
-                        return Err(Reason::AtLeastOne("max_mb").invalid());
+                // 錠の内側で読み・検証し・書く（#3046）。0 の上限は書かずに断る
+                let config = crate::settings::try_mutate(|settings| -> Result<_, DispatchError> {
+                    if let Some(e) = enabled {
+                        settings.pane_logs = e;
                     }
-                    settings.pane_log_max_mb = m;
-                }
-                if let Some(t) = total_max_mb {
-                    if t == 0 {
-                        return Err(Reason::AtLeastOne("total_max_mb").invalid());
+                    if let Some(m) = max_mb {
+                        if m == 0 {
+                            return Err(Reason::AtLeastOne("max_mb").invalid());
+                        }
+                        settings.pane_log_max_mb = m;
                     }
-                    settings.pane_log_total_max_mb = t;
-                }
-                crate::settings::save(&settings)
-                    .map_err(|e| Reason::settings_save_failed(&e).operation())?;
-                let config = settings.pane_log_config();
+                    if let Some(t) = total_max_mb {
+                        if t == 0 {
+                            return Err(Reason::AtLeastOne("total_max_mb").invalid());
+                        }
+                        settings.pane_log_total_max_mb = t;
+                    }
+                    Ok(settings.pane_log_config())
+                })
+                .map_err(|e| Reason::settings_save_failed(&e).operation())??;
                 host.apply_pane_log_config(config);
                 Ok(pane_log_status_json(&config))
             }
@@ -14160,12 +15623,12 @@ fn dispatch_inner(
             }
             host.sync_filetree();
 
-            // Recent に記録
-            let mut recent = crate::data_files::load_recent();
-            recent.push(tako_core::recent::RecentEntry::Directory {
-                path: dir.to_string_lossy().to_string(),
+            // Recent に記録（錠の内側で読み・足し・書く。書けなくても開くのは止めない = 修正前と同じ。#3046）
+            let _ = crate::data_files::mutate_recent(|recent| {
+                recent.push(tako_core::recent::RecentEntry::Directory {
+                    path: dir.to_string_lossy().to_string(),
+                })
             });
-            recent.save();
 
             Ok(json!({ "tab": tab_id.as_u64(), "pane": pane_id.as_u64() }))
         }
@@ -14201,7 +15664,19 @@ fn dispatch_inner(
             if let Err(e) = tako_core::remote_fs::ensure_control_dir(&ssh_host) {
                 crate::diag::persist_log(&format!("ssh の ControlPath 置き場を作れない: {e}"));
             }
-            let argv = remote_ssh_argv(&ssh_host);
+            // #2855: 置き場がどこにも取れないときは ControlPath を渡さずに繋ぐ。
+            // 黙って縮退させない（パスは書かない = 長さの理由だけ）
+            if tako_core::platform::ssh_client::multiplexing_available()
+                && !tako_core::remote_fs::multiplexing_for(&ssh_host)
+            {
+                crate::diag::persist_log(&format!(
+                    "ssh の ControlPath を置ける場所が無い（data dir・$TMPDIR・/tmp のどれも \
+                     {} バイトに収まらないか書けない）ので多重化なしで繋ぐ（#2855）",
+                    tako_core::remote_fs::control_path_limit()
+                ));
+            }
+            // #2961: ssh の実体は先取りした答え（GUI の UI スレッドでログインシェルを待たない）
+            let argv = remote_ssh_argv_probed(&ssh_host);
             let dir = remote_dir
                 .as_deref()
                 .map(str::trim)
@@ -14210,11 +15685,11 @@ fn dispatch_inner(
 
             // Recent への記録は 3 経路で共通（どの開き方でも「最近つないだ相手」）
             let record_recent = |host_name: &str| {
-                let mut recent = crate::data_files::load_recent();
-                recent.push(tako_core::recent::RecentEntry::Ssh {
-                    host: host_name.to_string(),
+                let _ = crate::data_files::mutate_recent(|recent| {
+                    recent.push(tako_core::recent::RecentEntry::Ssh {
+                        host: host_name.to_string(),
+                    })
                 });
-                recent.save();
             };
 
             // 既存ペインをそのまま SSH にする（#1006）。
@@ -14417,9 +15892,7 @@ fn dispatch_inner(
                 Ok(json!({ "entries": entries }))
             }
             "clear" => {
-                let mut recent = crate::data_files::load_recent();
-                recent.clear();
-                recent.save();
+                let _ = crate::data_files::mutate_recent(|recent| recent.clear());
                 Ok(json!({ "cleared": true }))
             }
             other => Err(Reason::UnknownValue {
@@ -14751,37 +16224,8 @@ fn dispatch_inner(
                 return Err(Reason::AutoCloseValue(ac.to_string()).invalid());
             }
 
-            let (tab_id, target) = if let Some(tab_raw) = tab {
-                let tid = find_tab(host.workspace(), tab_raw)?;
-                let focused = host
-                    .workspace()
-                    .get_tab(tid)
-                    .expect("find_tab で存在確認済み")
-                    .tree()
-                    .focused();
-                (tid, focused)
-            } else {
-                resolve_pane(host.workspace(), pane)?
-            };
-
-            // パス解決（OpenFile と同一: 相対パスは対象ペインの cwd 基準 + canonicalize）
-            let mut resolved = PathBuf::from(&path);
-            if resolved.is_relative() {
-                if let Some(cwd) = host.session(target).and_then(|s| s.cwd()) {
-                    resolved = cwd.join(resolved);
-                }
-            }
-            // 解決は境界（B26）を通す（保存・応答・子プロセスへ渡る値。#970）
-            let resolved = tako_core::platform::path::canonicalize(&resolved).map_err(|e| {
-                Reason::CannotOpenFile {
-                    path: path.clone(),
-                    error: e.to_string(),
-                }
-                .operation()
-            })?;
-            if !resolved.is_file() {
-                return Err(Reason::NotAFile(resolved.display().to_string()).operation());
-            }
+            // 対象ペインとファイルの解決（#3026 の実行の前の保存の段と 1 実装）
+            let (tab_id, target, resolved) = run_target_file(host, &path, pane, tab)?;
 
             // #1662: 未保存の編集を先に保存する（再生ボタン / `tako run` / MCP `tako_run` の
             // 1 実装）。宣言（`tako:run:`）の書き換えも効くよう、先頭を読むより前に置く
@@ -15042,7 +16486,7 @@ fn dispatch_inner(
             {
                 return Err(Reason::RunConfigNeedsPath.invalid());
             }
-            let mut settings = crate::settings::load();
+            let settings = crate::settings::load();
             let builtins: std::collections::BTreeMap<String, String> =
                 tako_core::builtin_defaults()
                     .iter()
@@ -15052,10 +16496,10 @@ fn dispatch_inner(
             if let Some(ext_key) = ext {
                 let ext_lower = ext_key.to_ascii_lowercase();
                 if remove {
-                    settings.runner_defaults.remove(&ext_lower);
-                    crate::settings::save(&settings).map_err(|e| {
-                        DispatchError::Operation(crate::config_io::IoCause::of(&e).to_string())
-                    })?;
+                    // 書き換えは錠の内側で読み直した設定へ当てる（#3046。上の読みは参照の答えだけに使う）
+                    crate::settings::mutate(|s| s.runner_defaults.remove(&ext_lower)).map_err(
+                        |e| DispatchError::Operation(crate::config_io::IoCause::of(&e).to_string()),
+                    )?;
                     let effective = builtins.get(&ext_lower).cloned();
                     Ok(json!({
                         "ext": ext_lower,
@@ -15063,10 +16507,10 @@ fn dispatch_inner(
                         "effective_command": effective,
                     }))
                 } else if let Some(cmd) = command {
-                    settings
-                        .runner_defaults
-                        .insert(ext_lower.clone(), cmd.clone());
-                    crate::settings::save(&settings).map_err(|e| {
+                    crate::settings::mutate(|s| {
+                        s.runner_defaults.insert(ext_lower.clone(), cmd.clone())
+                    })
+                    .map_err(|e| {
                         DispatchError::Operation(crate::config_io::IoCause::of(&e).to_string())
                     })?;
                     Ok(json!({
@@ -15147,11 +16591,9 @@ fn dispatch_inner(
         }
 
         // 移行はファイル操作だけで完結する（GUI の状態に触らない）。
-        // GUI が壊れた設定で起動できない状況でも CLI から同じ経路が使えることが本質
-        Request::Migrate { action, schema } => {
-            crate::migrations::report_json(action.as_deref().unwrap_or("status"), schema.as_deref())
-                .map_err(DispatchError::InvalidParams)
-        }
+        // GUI が壊れた設定で起動できない状況でも CLI から同じ経路が使えることが本質。
+        // #3029: IPC / MCP の要求は `prepare_offload` が background へ出す（同じ関数で答える）
+        Request::Migrate { action, schema } => migrate_reply(action.as_deref(), schema.as_deref()),
         Request::Welcome { action } => {
             let action = action.as_deref().unwrap_or("status");
             match action {
@@ -15162,9 +16604,13 @@ fn dispatch_inner(
                 // #1510: 「次にやること」を押す。IPC / GUI のボタンは offload が確かめてから
                 // [`welcome_land`] へ来る。ここは直の呼び手（同じスレッドで確かめる）
                 "next" => {
-                    let step = crate::welcome::probe();
-                    let launch =
-                        crate::welcome::launch_for(&step, crate::welcome::default_dialect());
+                    let flow = crate::welcome::flow();
+                    let step = crate::welcome::probe_in(flow);
+                    let launch = crate::welcome::launch_for_flow(
+                        &step,
+                        crate::welcome::default_dialect(),
+                        flow,
+                    );
                     return welcome_next(host, step, launch);
                 }
                 // #1510: 自動の段（ネットワークの導入を含まない setup）をもう一度走らせる。
@@ -15206,16 +16652,22 @@ fn dispatch_inner(
 /// コマンドは #322 の最簡形で返す（AI がユーザーへそのまま提示できる）
 fn welcome_status(host: &dyn ControlHost) -> Value {
     let settings = crate::settings::load();
+    let flow = crate::welcome::flow();
     json!({
         "visible": host.welcome_banner_visible(),
         "dismissed": settings.welcome_dismissed,
         "first_launch": crate::welcome::is_first_launch(),
         "setup_command": crate::welcome::SETUP_COMMAND,
         "master_command": crate::welcome::MASTER_COMMAND,
-        // #1510: 導線（初回起動の自動の段・「次にやること」）。`enabled` が偽なら #549 の形のまま
+        // #1510 / #2879: 導線（「次にやること」）。`enabled` が偽なら #549 の形のまま。`flow` は形の名前
+        // （guided = ボタン → setup → 対話 / auto = #1510 の自動の段）、`active` はその形の続いている印
         "onboarding": {
             "enabled": crate::welcome::onboarding_enabled(),
-            "active": settings.welcome_onboarding,
+            "flow": flow.as_str(),
+            "active": match flow {
+                crate::welcome::Flow::Guided => settings.welcome_guided,
+                _ => settings.welcome_onboarding,
+            },
             "state": host
                 .welcome_onboarding()
                 .map(|o| o.to_json(std::time::Instant::now())),
@@ -16110,6 +17562,66 @@ pub fn auto_close_run_panes(host: &mut dyn ControlHost) -> Vec<PaneId> {
         .collect()
 }
 
+/// `Run` の対象ペインとファイルの解決（`Run` の腕と #3026 の実行の前の保存の段の 1 実装）。
+///
+/// ペインは `tab` 指定ならそのタブのフォーカス、無ければ `pane`（省略は呼び出し元）。パスは OpenFile と同一
+/// （相対パスは対象ペインの cwd 基準 + canonicalize）で、通常のファイルでなければ断る
+fn run_target_file(
+    host: &dyn ControlHost,
+    path: &str,
+    pane: Option<u64>,
+    tab: Option<u64>,
+) -> Result<(TabId, PaneId, PathBuf), DispatchError> {
+    let (tab_id, target) = if let Some(tab_raw) = tab {
+        let tid = find_tab(host.workspace(), tab_raw)?;
+        let focused = host
+            .workspace()
+            .get_tab(tid)
+            .expect("find_tab で存在確認済み")
+            .tree()
+            .focused();
+        (tid, focused)
+    } else {
+        resolve_pane(host.workspace(), pane)?
+    };
+    let mut resolved = PathBuf::from(path);
+    if resolved.is_relative() {
+        if let Some(cwd) = host.session(target).and_then(|s| s.cwd()) {
+            resolved = cwd.join(resolved);
+        }
+    }
+    // 解決は境界（B26）を通す（保存・応答・子プロセスへ渡る値。#970）
+    let resolved = tako_core::platform::path::canonicalize(&resolved).map_err(|e| {
+        Reason::CannotOpenFile {
+            path: path.to_string(),
+            error: e.to_string(),
+        }
+        .operation()
+    })?;
+    if !resolved.is_file() {
+        return Err(Reason::NotAFile(resolved.display().to_string()).operation());
+    }
+    Ok((tab_id, target, resolved))
+}
+
+/// そのファイルを表示している**未保存の**プレビュー（起点のペインが先・残りはペイン ID 順）。
+/// [`save_previews_before_run`] と #3026 の実行の前の保存の段の 1 実装
+fn dirty_previews_of(host: &dyn ControlHost, file: &Path, first: PaneId) -> Vec<PaneId> {
+    let mut panes: Vec<PaneId> = host.workspace().all_pane_ids().into_iter().collect();
+    panes.sort_by_key(|p| (*p != first, p.as_u64()));
+    panes
+        .into_iter()
+        .filter(|&pane| {
+            host.preview_edit_state(pane)
+                .is_some_and(|(_, dirty)| dirty)
+                && host.preview_state(pane).is_some_and(|(path, _)| {
+                    tako_core::platform::path::canonicalize(Path::new(&path))
+                        .is_ok_and(|p| p == file)
+                })
+        })
+        .collect()
+}
+
 /// 実行の前に、そのファイルを表示している**未保存の**プレビューを保存する（#1662）。
 ///
 /// 再生ボタン・`tako run`・MCP `tako_run` はすべて dispatch `Run` のここを通る
@@ -16122,19 +17634,7 @@ fn save_previews_before_run(
     file: &Path,
     first: PaneId,
 ) -> Result<Vec<PaneId>, DispatchError> {
-    let mut panes: Vec<PaneId> = host.workspace().all_pane_ids().into_iter().collect();
-    panes.sort_by_key(|p| (*p != first, p.as_u64()));
-    let dirty: Vec<PaneId> = panes
-        .into_iter()
-        .filter(|&pane| {
-            host.preview_edit_state(pane)
-                .is_some_and(|(_, dirty)| dirty)
-                && host.preview_state(pane).is_some_and(|(path, _)| {
-                    tako_core::platform::path::canonicalize(Path::new(&path))
-                        .is_ok_and(|p| p == file)
-                })
-        })
-        .collect();
+    let dirty = dirty_previews_of(host, file, first);
     for &pane in &dirty {
         host.save_preview(pane, false).map_err(|e| {
             Reason::SaveBeforeRunFailed {
@@ -16144,7 +17644,14 @@ fn save_previews_before_run(
             .operation()
         })?;
     }
-    Ok(dirty)
+    // #3026: 段（SSH 先のプレビューを背景で押し出す巡）で保存済みのペインを先に並べる（巡の順 = 保存した順）
+    let mut saved = RUN_PRESAVED.with(|cell| cell.borrow().clone());
+    for pane in dirty {
+        if !saved.contains(&pane) {
+            saved.push(pane);
+        }
+    }
+    Ok(saved)
 }
 
 /// `list` の `run` 欄（#1657。実行ペインでなければ null）。GUI のバッジと同じ値
@@ -16189,6 +17696,22 @@ fn read_file_head(path: &Path) -> Result<String, DispatchError> {
 /// プレビュー画像キャッシュの状態ペイロード（#258 → #2009。取得 / 上限変更で共通）。
 /// 既存の 3 キー（max_mb / used_bytes / entries）はそのままに、実効上限と
 /// 見えている / 見えていないぶん・ペインごとの持ち分を足す
+/// #3016: 監視できていない表示中ファイルの並び（`{"path", "reason"}`。パスの昇順）
+fn preview_unwatched_json(watch: &tako_core::PreviewWatchStatus) -> Value {
+    Value::Array(
+        watch
+            .unwatched
+            .iter()
+            .map(|(path, reason)| {
+                json!({
+                    "path": path.to_string_lossy(),
+                    "reason": reason.tag(),
+                })
+            })
+            .collect(),
+    )
+}
+
 fn preview_cache_json(stats: &tako_core::PreviewCacheStats) -> Value {
     let panes: Vec<Value> = stats
         .panes
@@ -16233,11 +17756,88 @@ fn pane_log_status_json(config: &tako_core::pane_log::PaneLogConfig) -> Value {
     })
 }
 
+/// `tako logs list` / `read` の仕事（#3029）。[`logs_scan_prepare`] が UI スレッドでメモリだけを写して作り、
+/// [`logs_scan_reply`] が置き場の走査（`list_files` = 全件の `read_dir` + `metadata`）とファイルの読みを行う。
+/// IPC / MCP の要求は background（[`OffloadJob::LogsScan`]）、A/B と直の呼び手は同期の腕で同じ関数を通る
+#[derive(Debug)]
+pub enum LogsScanJob {
+    /// ログファイルの一覧
+    List,
+    /// 末尾の読み（引数は要求のまま）
+    Read {
+        pane: Option<u64>,
+        session_id: Option<String>,
+        lines: Option<usize>,
+        /// ライブのペインの現行ファイル（GUI のペインログの書き手が持つ名前。メモリの写し。
+        /// 会話 ID で引くときは読まない = 修正前と同じ）
+        live_file: Option<PathBuf>,
+    },
+}
+
+/// ペインログの要求のうち、置き場を走査・読み取りするもの（#3029。`status` / `set` は UI スレッドのまま）
+fn logs_scan_action(action: &str) -> bool {
+    matches!(action, "list" | "read")
+}
+
+/// [`LogsScanJob`] を作る（UI スレッドの段。ディスクに触らない = ライブのペインの現行ファイルの名前を
+/// GUI のペインログの書き手から写すだけ。存在の確かめ（`is_file`）は background の [`dispatch_logs_read`]）
+fn logs_scan_prepare(
+    host: &dyn ControlHost,
+    action: &str,
+    pane: Option<u64>,
+    session_id: Option<String>,
+    lines: Option<usize>,
+) -> LogsScanJob {
+    if action == "list" {
+        return LogsScanJob::List;
+    }
+    let live_file = match (&session_id, pane) {
+        (None, Some(p)) => host.pane_log_file(PaneId::from_raw(p)),
+        _ => None,
+    };
+    LogsScanJob::Read {
+        pane,
+        session_id,
+        lines,
+        live_file,
+    }
+}
+
+/// `tako logs list` / `read` の応答（同期の腕と background の腕 = [`OffloadJob::LogsScan`] が通る 1 実装。#3029）
+fn logs_scan_reply(job: &LogsScanJob) -> Result<Value, DispatchError> {
+    match job {
+        LogsScanJob::List => {
+            let dir = tako_core::pane_log::log_dir()
+                .ok_or_else(|| Reason::DataDirUnresolved.operation())?;
+            let files: Vec<Value> = tako_core::pane_log::list_files(&dir)
+                .into_iter()
+                .map(|f| {
+                    json!({
+                        "path": f.path,
+                        "pane": f.pane,
+                        "tab": f.tab,
+                        "size": f.size,
+                        "modified": f.modified,
+                    })
+                })
+                .collect();
+            Ok(json!({ "dir": dir, "files": files }))
+        }
+        LogsScanJob::Read {
+            pane,
+            session_id,
+            lines,
+            live_file,
+        } => dispatch_logs_read(live_file.clone(), *pane, session_id.as_deref(), *lines),
+    }
+}
+
 /// `tako logs read` の対象ログファイルを解決して末尾を返す。
 /// 対象解決: `session_id`（カタログの log_file → 記録ペインの最新ファイル）→
-/// `pane`（ライブペインの現行ファイル → クローズ済みでもファイル名から検索）
+/// `pane`（ライブペインの現行ファイル → クローズ済みでもファイル名から検索）。
+/// ライブペインの現行ファイルの名前は [`logs_scan_prepare`] が UI スレッドで写した `live_file`（#3029）
 fn dispatch_logs_read(
-    host: &dyn ControlHost,
+    live_file: Option<PathBuf>,
     pane: Option<u64>,
     session_id: Option<&str>,
     lines: Option<usize>,
@@ -16267,8 +17867,7 @@ fn dispatch_logs_read(
         (path, entry.pane)
     } else if let Some(p) = pane {
         // ライブペインなら現行ファイル、無ければファイル名から検索（クローズ済み対応）
-        let path = host
-            .pane_log_file(PaneId::from_raw(p))
+        let path = live_file
             .filter(|f| f.is_file())
             .or_else(|| tako_core::pane_log::latest_for_pane(&dir, p))
             .ok_or_else(|| Reason::PaneLogNotFound(p).operation())?;
@@ -16725,6 +18324,7 @@ pub fn dispatch_orchestrator_projects_mcp(
         &orchestrator::EMPTY_ENV_PLAN,
         &keep,
         &[],
+        None,
     );
     // 警告は表示言語（#2365。文は `ReplyNote` の 1 か所）
     let mut warnings: Vec<String> = plan.warnings.iter().map(ToString::to_string).collect();
@@ -16746,6 +18346,7 @@ pub fn dispatch_orchestrator_projects_mcp(
                 &codex_env,
                 &keep,
                 &[],
+                None,
             )
         });
     if let Some(c) = &codex {
@@ -17072,6 +18673,17 @@ pub struct ProfilesParams {
     pub remote_control: Option<bool>,
 }
 
+/// worker の起動値（model / effort とその出どころ）。`profiles` の `resolved_workers.<系統>` の形で、
+/// 欄の名前と出どころの語は spawn の応答（`model` / `model_source` / `effort` / `effort_source`）と同じ（#2891）
+fn resolved_launch_json(launch: &crate::orchestrator::ResolvedWorkerLaunch) -> Value {
+    json!({
+        "model": launch.model,
+        "model_source": launch.model_source.as_str(),
+        "effort": launch.effort,
+        "effort_source": launch.effort_source.as_str(),
+    })
+}
+
 /// プロファイルを JSON 化する（list / show / set の共通形）。
 /// model が null のときは claude CLI の既定モデルで起動することを表す。
 /// `kind` は保存先ディレクトリ（master = profiles/ / solo = solo-profiles/。#721）
@@ -17081,6 +18693,20 @@ fn profile_to_json(
     profile: &crate::orchestrator::Profile,
 ) -> Value {
     use crate::orchestrator;
+    // #2891: worker の「resolved」は spawn が agent / model / effort / account を省いて立てたときに
+    // 実際に付く値。spawn と同じ 1 実装（`plan_worker_launch_typed`）で解決する（ポリシーの段だけの
+    // `resolve_worker_effort()` を載せていたので、`worker_agents.<agent>.effort` が効いていても
+    // 「resolved」だけ古い値を名乗っていた）。spawn が断る状態（未登録のアカウント・不正な系統名）は
+    // null と `resolved_worker_error`（spawn と同じ断りの文）
+    let default_plan = profile.plan_worker_launch_typed(None, None, None, None);
+    let (resolved_model, resolved_effort, resolved_agent) = match &default_plan {
+        Ok(plan) => (
+            json!(plan.launch.model),
+            json!(plan.launch.effort),
+            json!(plan.launch.agent.as_str()),
+        ),
+        Err(_) => (Value::Null, Value::Null, Value::Null),
+    };
     let mut v = json!({
         "name": name,
         "kind": kind.as_str(),
@@ -17089,17 +18715,55 @@ fn profile_to_json(
         "worker_model_policy": profile.worker_model_policy,
         "worker_model": profile.worker_model,
         "worker_effort": profile.worker_effort,
-        "resolved_worker_model": profile.resolve_worker_model(),
-        "resolved_worker_effort": profile.resolve_worker_effort(),
+        "resolved_worker_model": resolved_model,
+        "resolved_worker_effort": resolved_effort,
+        "resolved_worker_agent": resolved_agent,
         "path": kind.dir()
             .map(|d| d.join(format!("{name}.yaml")).display().to_string()),
     });
+    if let Err(e) = &default_plan {
+        v["resolved_worker_error"] = json!(e.config_error().to_string());
+    }
+    // 系統ごと（`spawn --agent <系統>` で立てたときの値と出どころ。#1013 の model_source / effort_source と同じ語）
+    let resolved_workers: serde_json::Map<String, Value> = orchestrator::WorkerAgent::ALL
+        .iter()
+        .filter_map(|agent| {
+            let plan = profile
+                .plan_worker_launch_typed(Some(agent.as_str()), None, None, None)
+                .ok()?;
+            Some((
+                agent.as_str().to_string(),
+                resolved_launch_json(&plan.launch),
+            ))
+        })
+        .collect();
+    if !resolved_workers.is_empty() {
+        v["resolved_workers"] = Value::Object(resolved_workers);
+    }
     // 参照整合性の警告（未登録 project / アカウント / [1m] モデル）は list / show /
     // set のすべてに載せる。GUI は保存前の確認に、CLI / MCP は起動前の気づきに使う（#721）
-    let warnings: Vec<String> = orchestrator::profile_warnings(profile)
+    let mut warnings: Vec<String> = orchestrator::profile_warnings(profile, name, kind)
         .into_iter()
         .map(String::from)
         .collect();
+    // #2891: 既定の worker の起動に使われない worker_model / worker_effort を黙って抱えさせない
+    // （setup の既定のプロファイルは inherit + worker_agents.claude.effort なので、`--worker-effort` は
+    // ポリシーでも上の段でも効かない）。solo は worker を spawn しないので言わない
+    if kind == orchestrator::ProfileKind::Master {
+        if let Ok(plan) = &default_plan {
+            warnings.extend(
+                profile
+                    .unused_worker_settings(plan)
+                    .into_iter()
+                    .map(|setting| {
+                        String::from(ReplyNote::WorkerSettingUnused {
+                            profile: name.to_string(),
+                            setting,
+                        })
+                    }),
+            );
+        }
+    }
     if !warnings.is_empty() {
         v["warnings"] = json!(warnings);
     }
@@ -17796,6 +19460,20 @@ fn queued_json(pane: Option<PaneId>, predecessor: Option<Value>) -> Value {
     })
 }
 
+/// 作りたてのペインへの送信を送達フローへ寄せた応答（#2826）。
+///
+/// `shell_wait` = 寄せた理由（`first_prompt` = まだ最初のプロンプトを出していない /
+/// `previous_flow` = 先に積んだ送達フローの後ろに並ぶ）。本文はシェルの準備を待ってから
+/// 送るので、呼び手は待ちを重ねなくてよい。`delivery` は積んだ時点の `queued` だけで、この経路の
+/// 顛末は `tako_read_pane` の `delivery` には出ない（TUI 向けの送達フローとは別の経路 = 結果は画面で見る）
+fn shell_wait_json(pane: PaneId, wait: tako_core::shell_send::ShellWait) -> Value {
+    // 積んだ応答の組み立ては `queued_json` の 1 箇所（#1292）。TUI 向けの送達フローの前任は
+    // この経路の前に並ばない（そちらが送達フローの決着を待つ = `hold_for_command_flow`）ので None
+    let mut out = queued_json(Some(pane), None);
+    out["shell_wait"] = Value::from(wait.as_str());
+    out
+}
+
 fn spawn_tmux_delivery(session: String, text: String, wait_ready: bool) {
     std::thread::spawn(move || {
         // #1259: 顛末の行に載せる経過（`経過=0s` と書くと嘘になる）
@@ -17910,6 +19588,14 @@ pub fn dispatch_config_share(
 /// （`remote_fs::ssh_pane_argv`）。ここで対話ログインした接続がそのまま共有されるので、
 /// パスワード認証しか無い相手でも一度入れば以後ツリーが追加認証なしで開く（#65）
 pub fn remote_ssh_argv(ssh_host: &str) -> Vec<String> {
+    remote_ssh_argv_with(ssh_host, tako_core::remote_fs::ssh_bin())
+}
+
+/// [`remote_ssh_argv`] の本体。ssh の実体を引数で受ける（#2961。GUI の UI スレッドの dispatch は
+/// background で引いた答え = [`UiProbes::ssh_bin`] で組む。ログインシェルを待たない）。
+/// tako-app の ssh の検知の着地（`adopt_ssh_connect`）も、走査（background）が引いた実体でここを呼ぶ（#2969）。
+/// `None` は素の `ssh`（起こすシェルが PATH で引く = 待たない側。見つからなかったときと同じ形）
+pub fn remote_ssh_argv_with(ssh_host: &str, ssh_bin: Option<String>) -> Vec<String> {
     let hosts = match tako_core::ssh_config::default_ssh_config_path() {
         Some(p) => tako_core::ssh_config::parse_ssh_config(&p),
         None => Vec::new(),
@@ -17924,7 +19610,7 @@ pub fn remote_ssh_argv(ssh_host: &str) -> Vec<String> {
         }
         None => Vec::new(),
     };
-    let mut argv = tako_core::remote_fs::ssh_pane_argv(ssh_host, &extra);
+    let mut argv = tako_core::remote_fs::ssh_pane_argv_using(ssh_bin, ssh_host, &extra);
     // 宛先は config の `User` を反映した形へ差し替える（`ssh_command()` と同じ規則）
     if let Some(h) = hosts.iter().find(|h| h.name == ssh_host) {
         if let Some(user) = &h.user {
@@ -18004,14 +19690,15 @@ pub fn remote_open_file_fetched(
 /// `tako_remote_folder` が**すべてここを通る**（開発不変条件: UI でできることは
 /// AI からもできる）。
 ///
-/// # UI スレッドを止めない約束
+/// # UI スレッドを止めない約束（#2961）
 ///
-/// ネットワーク I/O（接続・一覧・取得）のうち、**dispatch の中で待つのは
-/// `open` / `ls` / `open-file` の 1 回だけ**にしてある。`ssh` には
-/// `ConnectTimeout` / `BatchMode` / `ServerAliveInterval` が付いているので上限は
-/// 十数秒で、しかも 2 回目以降は ControlMaster に相乗りするので即返る。
-/// ツリーの展開（未知のディレクトリを何枚も読む方）は `request_remote_dir` で
-/// 背景へ投げ、ここでは待たない
+/// 外部プロセス（ssh / sftp・ログインシェルの `command -v ssh`）を待つ action は、GUI では
+/// `prepare_offload` が段に分ける（[`remote_folder_prepare`]）: 準備（UI = 引数の検査・一覧の材料の写し）→
+/// background（接続・一覧・取得・押し出し・接続の生死・ControlMaster の後始末）→ 着地（UI = ツリーへ載せる・
+/// プレビューへ流す・フォルダを外す）。この関数は**同じ段を同じ順に同じスレッドで**通す（テスト・直呼び・
+/// A/B の `TAKO_2961_LEGACY=1`）。`ssh` には `ConnectTimeout` / `BatchMode` / `ServerAliveInterval` が
+/// 付いているので 1 回の待ちの上限は十数秒で、2 回目以降は ControlMaster に相乗りするので即返る。
+/// ツリーの展開（未知のディレクトリを何枚も読む方）は `request_remote_dir` で背景へ投げ、ここでは待たない
 #[allow(clippy::too_many_arguments)]
 fn dispatch_remote_folder(
     host: &mut dyn ControlHost,
@@ -18026,290 +19713,741 @@ fn dispatch_remote_folder(
     enabled: Option<bool>,
     terminal: Option<bool>,
 ) -> Result<Value, DispatchError> {
-    use tako_core::remote_fs::{self, RemoteRef};
-
-    /// `RemoteError` を dispatch のエラーへ。**理由と次の一手を落とさない**
-    fn to_err(e: remote_fs::RemoteError) -> DispatchError {
-        DispatchError::Operation(format!(
-            "{} / {} / {}",
-            e.summary(),
-            e.next_step(),
-            e.detail.replace('\n', " ")
-        ))
-    }
-
-    fn need_host(ssh_host: &Option<String>) -> Result<String, DispatchError> {
-        ssh_host
-            .as_deref()
-            .map(str::trim)
-            .filter(|h| !h.is_empty())
-            .map(str::to_string)
-            .ok_or_else(|| Reason::KeyNeeded("host").invalid())
-    }
-
-    fn need_path(path: &Option<String>) -> Result<String, DispatchError> {
-        path.as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(str::to_string)
-            .ok_or_else(|| Reason::KeyNeeded("path").invalid())
-    }
-
-    /// 対象タブ（省略時はアクティブタブ）
-    fn target_tab(host: &dyn ControlHost, tab: Option<u64>) -> Result<TabId, DispatchError> {
-        match tab {
-            Some(id) => host
-                .workspace()
-                .tabs()
-                .iter()
-                .find(|t| t.id().as_u64() == id)
-                .map(|t| t.id())
-                .ok_or_else(|| Reason::TabNotFound(id).operation()),
-            None => Ok(host.workspace().active_tab_id()),
+    let args = RemoteFolderArgs {
+        action: action.to_string(),
+        ssh_host,
+        path,
+        tab,
+        focus,
+        all,
+        force,
+        enabled,
+        terminal,
+    };
+    match remote_folder_plan(host, &args)? {
+        RemoteFolderPlan::Inline | RemoteFolderPlan::SshPane => {
+            remote_folder_inline(host, origin, &args)
         }
+        RemoteFolderPlan::Work(work) => match remote_folder_run(RemoteFolderJob { args, work }) {
+            RemoteFolderStep::Reply(reply) => reply,
+            RemoteFolderStep::Opened(landing) => remote_folder_open_land(host, origin, *landing),
+            RemoteFolderStep::Fetched(landing) => remote_file_fetched_land(host, origin, *landing),
+            RemoteFolderStep::Close(args) => {
+                let closed = remote_folder_close_place(host, &args)?;
+                Ok(remote_folder_close_masters(closed))
+            }
+        },
     }
+}
 
-    match action {
-        // 接続してからルートを開く。**失敗したら開かない**（開いてから失敗すると
-        // #919 の「タブだけできて中身が無い」に戻る）
-        "open" => {
-            let ssh_host = need_host(&ssh_host)?;
-            // path 省略時はリモートのホーム（sftp の初期 cwd）
-            let home = remote_fs::connect(&ssh_host).map_err(to_err)?;
-            let dir = match path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-                Some(p) => p.to_string(),
-                None => home.clone(),
-            };
-            // 開く前に「本当にディレクトリとして読めるか」を確かめる。
-            // ここで弾くと、ツリーに開けないルートが並ぶのを防げる
-            let entries = remote_fs::list_dir(&ssh_host, &dir).map_err(to_err)?;
-            let tab_id = target_tab(host, tab)?;
-            let remote = RemoteRef::new(ssh_host.clone(), dir.clone());
-            // #1041: この経路（メニュー / パレット / CLI / MCP の `open`）は
-            // **明示 open** = ユーザーの主作業対象なのでツリーの先頭へ出す。
-            // `ssh` 検知の自動追加（#976）は `Auto` のまま後ろに並ぶ
-            let added = attach_remote_root(
-                host,
-                tako_core::remote_fs::RemoteFolder::explicit(remote.clone()),
-                tab_id,
-            );
+/// `tako_remote_folder` の引数（同期の腕と段が通る 1 つの形。#2961）
+#[derive(Debug, Clone)]
+pub struct RemoteFolderArgs {
+    action: String,
+    ssh_host: Option<String>,
+    path: Option<String>,
+    tab: Option<u64>,
+    focus: Option<bool>,
+    all: bool,
+    force: bool,
+    enabled: Option<bool>,
+    terminal: Option<bool>,
+}
 
-            // #1041: フォルダを開いたらターミナルも繋ぐ（VSCode Remote 相当）
-            let terminal_json = auto_connect_terminal(
+impl RemoteFolderArgs {
+    fn of(request: &Request) -> Option<Self> {
+        match request {
+            Request::RemoteFolder {
+                action,
                 host,
-                origin,
-                &ssh_host,
-                &dir,
-                tab_id,
+                path,
+                tab,
                 focus,
-                terminal.unwrap_or(true),
-            );
-
-            Ok(json!({
-                "opened": added,
-                "host": ssh_host,
-                "path": dir,
-                "home": home,
-                "entries": entries.len(),
-                "tab": tab_id.as_u64(),
-                "label": remote.label(),
-                // #1041: この経路は常に明示 open。前後どちらに出るかは
-                // 並び規則（`remote_root_placement`）から出すので A/B の env でも
-                // 応答と画面が食い違わない
-                "origin": tako_core::remote_fs::RemoteOrigin::Explicit.as_str(),
-                "placement": tako_core::sidebar::remote_root_order(
-                    &[tako_core::remote_fs::RemoteFolder::explicit(remote.clone())],
-                    host.remote_root_placement(),
-                )
-                .placement_of(&remote),
-                "terminal": terminal_json,
-            }))
+                all,
+                force,
+                enabled,
+                terminal,
+            } => Some(Self {
+                action: action.clone(),
+                ssh_host: host.clone(),
+                path: path.clone(),
+                tab: *tab,
+                focus: *focus,
+                all: *all,
+                force: *force,
+                enabled: *enabled,
+                terminal: *terminal,
+            }),
+            _ => None,
         }
+    }
+}
 
-        // 閉じるのは**全タブ横断が既定**。`--tab` で 1 タブへ絞る。
-        //
-        // タブ単位に閉じ込めると「開いたのに閉じられない」（開いたあと別タブへ
-        // 移っていると空振りする）ので、host / path という**グローバルな指定**へ
-        // 素直な意味を持たせる（実測でこの取り違えを踏んだ）
-        "close" => {
-            let scope: Vec<TabId> = match tab {
-                Some(_) => vec![target_tab(host, tab)?],
-                None => host.workspace().tabs().iter().map(|t| t.id()).collect(),
-            };
-            let want_host = if all {
-                None
-            } else {
-                Some(need_host(&ssh_host)?)
-            };
-            let want_path = path
+/// `RemoteError` を dispatch のエラーへ。**理由と次の一手を落とさない**
+fn remote_folder_err(e: tako_core::remote_fs::RemoteError) -> DispatchError {
+    DispatchError::Operation(format!(
+        "{} / {} / {}",
+        e.summary(),
+        e.next_step(),
+        e.detail.replace('\n', " ")
+    ))
+}
+
+fn remote_folder_need_host(ssh_host: &Option<String>) -> Result<String, DispatchError> {
+    ssh_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| Reason::KeyNeeded("host").invalid())
+}
+
+fn remote_folder_need_path(path: &Option<String>) -> Result<String, DispatchError> {
+    path.as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| Reason::KeyNeeded("path").invalid())
+}
+
+/// 対象タブ（省略時はアクティブタブ）
+fn remote_folder_target_tab(
+    host: &dyn ControlHost,
+    tab: Option<u64>,
+) -> Result<TabId, DispatchError> {
+    match tab {
+        Some(id) => host
+            .workspace()
+            .tabs()
+            .iter()
+            .find(|t| t.id().as_u64() == id)
+            .map(|t| t.id())
+            .ok_or_else(|| Reason::TabNotFound(id).operation()),
+        None => Ok(host.workspace().active_tab_id()),
+    }
+}
+
+/// action ごとの段の分け方（#2961。[`remote_folder_plan`]）
+enum RemoteFolderPlan {
+    /// その場で答える（`auto`・`pending`・知らない action。外部プロセスを待たない）
+    Inline,
+    /// SSH ペイン（`ssh-pane`）。入れ子の `OpenRemote` が ssh の実体を引くので、GUI では先取りしてから答える
+    SshPane,
+    /// background で外部プロセスを待つ仕事
+    Work(RemoteFolderWork),
+}
+
+/// background の仕事（#2961。[`RemoteFolderJob::run`]）
+enum RemoteFolderWork {
+    /// 接続して一覧を読む（`open` / `ls`。`open` は着地でツリーへ載せ、ターミナルを繋ぐ）
+    Listing { host: String, open: bool },
+    /// SFTP で取る（`open-file`。着地でプレビューへ流す）
+    Fetch { host: String, file: String },
+    /// 退避した保存を押し出す（`push`。workspace に触らない）
+    Push,
+    /// 一覧（`list`）。準備で写した材料に、ホストごとの接続の生死を background で足す
+    List(Box<RemoteFolderList>),
+    /// 閉じる（`close`）。着地でフォルダを外し、ControlMaster を畳むのは background
+    Close,
+}
+
+/// 段の分け方を決める（UI スレッド。#2961）。引数の検査は同期の腕と同じ順・同じ断り。
+/// workspace は読むだけ（`list` の材料の写し）で、外部プロセスは起こさない
+fn remote_folder_plan(
+    host: &dyn ControlHost,
+    args: &RemoteFolderArgs,
+) -> Result<RemoteFolderPlan, DispatchError> {
+    Ok(match args.action.as_str() {
+        "open" => RemoteFolderPlan::Work(RemoteFolderWork::Listing {
+            host: remote_folder_need_host(&args.ssh_host)?,
+            open: true,
+        }),
+        "ls" => RemoteFolderPlan::Work(RemoteFolderWork::Listing {
+            host: remote_folder_need_host(&args.ssh_host)?,
+            open: false,
+        }),
+        "open-file" => {
+            let host = remote_folder_need_host(&args.ssh_host)?;
+            let file = remote_folder_need_path(&args.path)?;
+            RemoteFolderPlan::Work(RemoteFolderWork::Fetch { host, file })
+        }
+        "push" => RemoteFolderPlan::Work(RemoteFolderWork::Push),
+        "list" => RemoteFolderPlan::Work(RemoteFolderWork::List(Box::new(
+            remote_folder_list_snapshot(host),
+        ))),
+        "close" => RemoteFolderPlan::Work(RemoteFolderWork::Close),
+        "ssh-pane" => {
+            remote_folder_need_host(&args.ssh_host)?;
+            RemoteFolderPlan::SshPane
+        }
+        _ => RemoteFolderPlan::Inline,
+    })
+}
+
+/// `tako_remote_folder` の準備（`prepare_offload` の腕。#2961）。外部プロセスを待たない action は `None`
+/// （同期の腕で答える）、`ssh-pane` は ssh の実体の先取り（#1984 の `ProbeJob`）、それ以外は
+/// [`OffloadJob::RemoteFolder`]。引数の断りは同期の腕と同じ形でここから返す
+fn remote_folder_prepare(
+    host: &dyn ControlHost,
+    request: &Request,
+) -> Option<Result<OffloadJob, DispatchError>> {
+    let args = RemoteFolderArgs::of(request)?;
+    let plan = match remote_folder_plan(host, &args) {
+        Ok(plan) => plan,
+        Err(e) => return Some(Err(e)),
+    };
+    match plan {
+        RemoteFolderPlan::Inline => None,
+        RemoteFolderPlan::SshPane => Some(Ok(OffloadJob::Probe(Box::new(ProbeJob {
+            request: request.clone(),
+            probes: UiProbes::default(),
+            needs: ProbeNeeds {
+                ssh_bin: true,
+                ..ProbeNeeds::default()
+            },
+            round: 1,
+        })))),
+        RemoteFolderPlan::Work(work) => {
+            Some(Ok(OffloadJob::RemoteFolder(Box::new(RemoteFolderJob {
+                args,
+                work,
+            }))))
+        }
+    }
+}
+
+/// `tako_remote_folder` の background の仕事（#2961。[`remote_folder_prepare`] が作る）
+pub struct RemoteFolderJob {
+    args: RemoteFolderArgs,
+    work: RemoteFolderWork,
+}
+
+/// background の仕事の結末（#2961）
+enum RemoteFolderStep {
+    /// そのまま応答する（`ls` / `push` / `list` と、接続・取得の失敗）
+    Reply(Result<Value, DispatchError>),
+    /// ツリーへ載せる（`open` の着地）
+    Opened(Box<RemoteFolderOpenLanding>),
+    /// プレビューへ流す（`open-file` の着地）
+    Fetched(Box<RemoteFileFetchedLanding>),
+    /// フォルダを外す（`close` の着地。background では何も待たない）
+    Close(Box<RemoteFolderArgs>),
+}
+
+/// `open` の着地へ運ぶもの（#2961）
+pub struct RemoteFolderOpenLanding {
+    args: RemoteFolderArgs,
+    ssh_host: String,
+    home: String,
+    dir: String,
+    entries: usize,
+    /// 着地で繋ぐターミナル（入れ子の `OpenRemote`）が使う ssh の実体。`None` = ターミナルを繋がない
+    ssh_bin: Option<Option<String>>,
+}
+
+/// `open-file` の着地へ運ぶもの（#2961）
+pub struct RemoteFileFetchedLanding {
+    ssh_host: String,
+    file: String,
+    focus: Option<bool>,
+    fetched: (std::path::PathBuf, Option<tako_core::remote_fs::RemoteStat>),
+}
+
+/// 外部プロセスを待つ本体（UI スレッドで呼ぶのは同期の腕 = テスト・直呼び・A/B だけ）。
+/// メソッドではなく関数にしてあるのは、番犬（`issue2956_*`）の呼び出しのグラフが同期の腕から辿れるようにするため
+/// （メソッド呼び出しの先は名前で引けない）
+fn remote_folder_run(job: RemoteFolderJob) -> RemoteFolderStep {
+    use tako_core::remote_fs;
+    let RemoteFolderJob { args, work } = job;
+    match work {
+        RemoteFolderWork::Listing { host, open } => {
+            let given = args
+                .path
                 .as_deref()
                 .map(str::trim)
                 .filter(|p| !p.is_empty())
                 .map(str::to_string);
-            let mut closed: Vec<String> = Vec::new();
-            let mut touched_hosts: Vec<String> = Vec::new();
-            for tab_id in scope {
-                let Some(t) = host.workspace_mut().get_tab_mut(tab_id) else {
-                    continue;
-                };
-                let targets: Vec<RemoteRef> = t
-                    .remote_folders()
-                    .iter()
-                    .map(|f| &f.remote)
-                    .filter(|r| want_host.as_deref().map(|h| r.host == h).unwrap_or(true))
-                    .filter(|r| want_path.as_deref().map(|p| r.path == p).unwrap_or(true))
-                    .cloned()
-                    .collect();
-                for remote in targets {
-                    if t.remove_remote_folder(&remote) {
-                        if !touched_hosts.contains(&remote.host) {
-                            touched_hosts.push(remote.host.clone());
-                        }
-                        closed.push(remote.label());
-                    }
+            // `open` はホームを応答に載せるので必ず繋ぐ（path 省略時はリモートのホーム = sftp の初期 cwd）。
+            // `ls` は path 省略時だけ
+            let home = if open || given.is_none() {
+                match remote_fs::connect(&host) {
+                    Ok(home) => Some(home),
+                    Err(e) => return RemoteFolderStep::Reply(Err(remote_folder_err(e))),
                 }
-            }
-            if closed.is_empty() {
-                // 何も指定が無ければ「リモートフォルダ」（表示言語の語）を当てる
-                let what = match (want_host.as_deref(), want_path.as_deref()) {
-                    (Some(h), Some(p)) => Some(format!("{h}:{p}")),
-                    (Some(h), None) => Some(h.to_string()),
-                    (None, _) => None,
-                };
-                return Err(Reason::RemoteFolderNotOpen(what).operation());
-            }
-            // どのタブからも参照されなくなったホストは接続（ControlMaster）も畳む。
-            // 開いたままにすると `ControlPersist` の間ずっと ssh が居座る
-            let still_open: Vec<String> = host
-                .workspace()
-                .tabs()
-                .iter()
-                .flat_map(|t| t.remote_folders().iter().map(|f| f.remote.host.clone()))
-                .collect();
-            for h in touched_hosts {
-                if !still_open.contains(&h) {
-                    remote_fs::close_master(&h);
-                }
-            }
-            host.sync_filetree();
-            Ok(json!({ "closed": closed }))
-        }
-
-        "list" => {
-            let states = host.remote_folder_states();
-            let placement = host.remote_root_placement();
-            let tabs: Vec<Value> = host
-                .workspace()
-                .tabs()
-                .iter()
-                .map(|t| {
-                    // #1041: **ツリーに出ている並び**で返す（設計メモ「CLI
-                    // `remote-folder list` にも並び順が反映されること」）。
-                    // タブは新しく開いたものを先頭に持つので、表示順（開いた順）へ
-                    // 直してから `remote_root_order`（並び規則の正本）へ渡す
-                    let opened_order: Vec<tako_core::remote_fs::RemoteFolder> =
-                        t.remote_folders().iter().rev().cloned().collect();
-                    let order = tako_core::sidebar::remote_root_order(&opened_order, placement);
-                    let origin_of = |remote: &RemoteRef| {
-                        opened_order
-                            .iter()
-                            .find(|f| &f.remote == remote)
-                            .map(|f| f.origin)
-                            .unwrap_or_default()
-                    };
-                    let folders: Vec<Value> = order
-                        .display_order()
-                        .into_iter()
-                        .map(|r| {
-                            let found = states.iter().find(|(sr, _, _)| sr == r);
-                            json!({
-                                "host": r.host,
-                                "path": r.path,
-                                "label": r.label(),
-                                // loaded / loading / pending / not_displayed / error: <理由>
-                                // （not_displayed = 裏タブなのでまだ読んでいない。異常ではない）
-                                "state": found.map(|(_, s, _)| s.clone()),
-                                "entries": found.map(|(_, _, n)| *n),
-                                // #1090: 多重化が無いプラットフォームでは
-                                // 「繋がっているか」を安く判定できないので null
-                                "connected": remote_fs::liveness(&r.host).as_bool(),
-                                // #1041: どの経路で載ったか / ローカルルートの前か後ろか
-                                "origin": origin_of(r).as_str(),
-                                "placement": order.placement_of(r),
-                            })
-                        })
-                        .collect();
-                    json!({
-                        "tab": t.id().as_u64(),
-                        "title": t.title(),
-                        "remote_folders": folders,
-                    })
-                })
-                .filter(|t| {
-                    !t["remote_folders"]
-                        .as_array()
-                        .map(|a| a.is_empty())
-                        .unwrap_or(true)
-                })
-                .collect();
-            // #1010: いま読み込み中のリモートファイル（ツリーがスピナーを出しているもの）。
-            // **GUI で回っているものが応答からも読める**ので、AI は「まだ来ていない」と
-            // 「開けなかった」を取り違えない
-            let loading: Vec<Value> = host
-                .remote_files_loading()
-                .iter()
-                .map(|r| json!({ "host": r.host, "path": r.path, "label": r.label() }))
-                .collect();
-            Ok(json!({ "tabs": tabs, "loading_files": loading }))
-        }
-
-        // ツリーを開かずに覗く（#65 要件 5: AI がリモートの構造を把握する経路）
-        "ls" => {
-            let ssh_host = need_host(&ssh_host)?;
-            let dir = match path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-                Some(p) => p.to_string(),
-                None => remote_fs::connect(&ssh_host).map_err(to_err)?,
+            } else {
+                None
             };
-            let entries = remote_fs::list_dir(&ssh_host, &dir).map_err(to_err)?;
-            let list: Vec<Value> = entries
-                .iter()
-                .map(|e| {
-                    json!({
-                        "name": e.name,
-                        "path": e.path,
-                        "kind": match e.kind {
-                            remote_fs::RemoteKind::Dir => "dir",
-                            remote_fs::RemoteKind::File => "file",
-                            remote_fs::RemoteKind::Symlink => "symlink",
-                            remote_fs::RemoteKind::Unknown => "unknown",
-                        },
-                        "size": e.size,
-                    })
-                })
-                .collect();
-            Ok(json!({ "host": ssh_host, "path": dir, "entries": list }))
+            let dir = given.unwrap_or_else(|| home.clone().unwrap_or_default());
+            // 開く前に「本当にディレクトリとして読めるか」を確かめる。
+            // ここで弾くと、ツリーに開けないルートが並ぶのを防げる
+            let entries = match remote_fs::list_dir(&host, &dir) {
+                Ok(entries) => entries,
+                Err(e) => return RemoteFolderStep::Reply(Err(remote_folder_err(e))),
+            };
+            if !open {
+                return RemoteFolderStep::Reply(Ok(remote_folder_ls_reply(&host, &dir, &entries)));
+            }
+            // 着地で繋ぐターミナル（#1041）の ssh の実体もここで引く（UI スレッドでログインシェルを待たない）
+            let ssh_bin = args.terminal.unwrap_or(true).then(remote_fs::ssh_bin);
+            RemoteFolderStep::Opened(Box::new(RemoteFolderOpenLanding {
+                home: home.unwrap_or_default(),
+                args,
+                ssh_host: host,
+                dir,
+                entries: entries.len(),
+                ssh_bin,
+            }))
         }
-
         // SFTP で取得 → 既存のプレビュー経路（OpenFile）へ流す。
         // 構文色・md・画像・PDF・目次・リンクの実装を二重に持たない
-        "open-file" => {
-            let ssh_host = need_host(&ssh_host)?;
-            let file = need_path(&path)?;
-            // CLI / MCP は**同期**（#966 の切り分けと同じ。AI が応答だけで
-            // 「読めたのか」を判断できることのほうが重要）。GUI は取得だけを背景へ出し、
-            // 取れたところで下の `remote_open_file_fetched` を呼ぶ（#1010）
-            let fetched = remote_fs::fetch_file(&ssh_host, &file, remote_fs::MAX_PREVIEW_BYTES)
-                .map_err(to_err)?;
-            remote_open_file_fetched(host, origin, &ssh_host, &file, fetched, focus)
+        RemoteFolderWork::Fetch { host, file } => {
+            match remote_fs::fetch_file(&host, &file, remote_fs::MAX_PREVIEW_BYTES) {
+                Ok(fetched) => RemoteFolderStep::Fetched(Box::new(RemoteFileFetchedLanding {
+                    ssh_host: host,
+                    file,
+                    focus: args.focus,
+                    fetched,
+                })),
+                Err(e) => RemoteFolderStep::Reply(Err(remote_folder_err(e))),
+            }
         }
+        RemoteFolderWork::Push => RemoteFolderStep::Reply(remote_folder_push_reply(&args)),
+        RemoteFolderWork::List(list) => {
+            RemoteFolderStep::Reply(Ok(remote_folder_list_finish(*list)))
+        }
+        RemoteFolderWork::Close => RemoteFolderStep::Close(Box::new(args)),
+    }
+}
 
+/// `ls` の応答（ツリーを開かずに覗く = #65 要件 5: AI がリモートの構造を把握する経路）
+fn remote_folder_ls_reply(
+    ssh_host: &str,
+    dir: &str,
+    entries: &[tako_core::remote_fs::RemoteEntry],
+) -> Value {
+    use tako_core::remote_fs;
+    let list: Vec<Value> = entries
+        .iter()
+        .map(|e| {
+            json!({
+                "name": e.name,
+                "path": e.path,
+                "kind": match e.kind {
+                    remote_fs::RemoteKind::Dir => "dir",
+                    remote_fs::RemoteKind::File => "file",
+                    remote_fs::RemoteKind::Symlink => "symlink",
+                    remote_fs::RemoteKind::Unknown => "unknown",
+                },
+                "size": e.size,
+            })
+        })
+        .collect();
+    json!({ "host": ssh_host, "path": dir, "entries": list })
+}
+
+/// `open` の着地（UI スレッド。#2961）。接続と一覧は background で済んでいる。**失敗したら開かない**
+/// （開いてから失敗すると #919 の「タブだけできて中身が無い」に戻る）ので、ここへ来るのは読めたときだけ
+fn remote_folder_open_land(
+    host: &mut dyn ControlHost,
+    origin: PaneOrigin,
+    landing: RemoteFolderOpenLanding,
+) -> Result<Value, DispatchError> {
+    use tako_core::remote_fs::RemoteRef;
+    let RemoteFolderOpenLanding {
+        args,
+        ssh_host,
+        home,
+        dir,
+        entries,
+        ssh_bin,
+    } = landing;
+    let tab_id = remote_folder_target_tab(host, args.tab)?;
+    let remote = RemoteRef::new(ssh_host.clone(), dir.clone());
+    // #1041: この経路（メニュー / パレット / CLI / MCP の `open`）は
+    // **明示 open** = ユーザーの主作業対象なのでツリーの先頭へ出す。
+    // `ssh` 検知の自動追加（#976）は `Auto` のまま後ろに並ぶ
+    let added = attach_remote_root(
+        host,
+        tako_core::remote_fs::RemoteFolder::explicit(remote.clone()),
+        tab_id,
+    );
+
+    // #1041: フォルダを開いたらターミナルも繋ぐ（VSCode Remote 相当）。
+    // #2961: 入れ子の `OpenRemote` は background で引いた ssh の実体で argv を組む（UI スレッドで待たない）
+    let connect = |host: &mut dyn ControlHost| {
+        auto_connect_terminal(
+            host,
+            origin,
+            &ssh_host,
+            &dir,
+            tab_id,
+            args.focus,
+            args.terminal.unwrap_or(true),
+        )
+    };
+    let terminal_json = match ssh_bin {
+        Some(ssh_bin) => with_ui_probes(
+            &UiProbes {
+                ssh_bin: Some(ssh_bin),
+                ..UiProbes::default()
+            },
+            || connect(host),
+        ),
+        None => connect(host),
+    };
+
+    Ok(json!({
+        "opened": added,
+        "host": ssh_host,
+        "path": dir,
+        "home": home,
+        "entries": entries,
+        "tab": tab_id.as_u64(),
+        "label": remote.label(),
+        // #1041: この経路は常に明示 open。前後どちらに出るかは
+        // 並び規則（`remote_root_placement`）から出すので A/B の env でも
+        // 応答と画面が食い違わない
+        "origin": tako_core::remote_fs::RemoteOrigin::Explicit.as_str(),
+        "placement": tako_core::sidebar::remote_root_order(
+            &[tako_core::remote_fs::RemoteFolder::explicit(remote.clone())],
+            host.remote_root_placement(),
+        )
+        .placement_of(&remote),
+        "terminal": terminal_json,
+    }))
+}
+
+/// `open-file` の着地（UI スレッド。#2961）。CLI / MCP は応答だけで「読めたのか」を判断できる
+/// （#966 の切り分け）。GUI のツリーからのダブルクリックも取得だけを背景へ出してここと同じ経路へ入る（#1010）
+fn remote_file_fetched_land(
+    host: &mut dyn ControlHost,
+    origin: PaneOrigin,
+    landing: RemoteFileFetchedLanding,
+) -> Result<Value, DispatchError> {
+    remote_open_file_fetched(
+        host,
+        origin,
+        &landing.ssh_host,
+        &landing.file,
+        landing.fetched,
+        landing.focus,
+    )
+}
+
+/// `list` の材料（準備 = UI スレッドで写す。#2961）。接続の生死（`connected`）だけ空けておき、
+/// [`remote_folder_list_finish`]（background）が埋める
+pub struct RemoteFolderList {
+    tabs: Vec<Value>,
+    loading: Vec<Value>,
+}
+
+/// `list` の材料を写す（UI スレッド。外部プロセスを起こさない）
+fn remote_folder_list_snapshot(host: &dyn ControlHost) -> RemoteFolderList {
+    use tako_core::remote_fs::RemoteRef;
+    let states = host.remote_folder_states();
+    let placement = host.remote_root_placement();
+    let tabs: Vec<Value> = host
+        .workspace()
+        .tabs()
+        .iter()
+        .map(|t| {
+            // #1041: **ツリーに出ている並び**で返す（設計メモ「CLI
+            // `remote-folder list` にも並び順が反映されること」）。
+            // タブは新しく開いたものを先頭に持つので、表示順（開いた順）へ
+            // 直してから `remote_root_order`（並び規則の正本）へ渡す
+            let opened_order: Vec<tako_core::remote_fs::RemoteFolder> =
+                t.remote_folders().iter().rev().cloned().collect();
+            let order = tako_core::sidebar::remote_root_order(&opened_order, placement);
+            let origin_of = |remote: &RemoteRef| {
+                opened_order
+                    .iter()
+                    .find(|f| &f.remote == remote)
+                    .map(|f| f.origin)
+                    .unwrap_or_default()
+            };
+            let folders: Vec<Value> = order
+                .display_order()
+                .into_iter()
+                .map(|r| {
+                    let found = states.iter().find(|(sr, _, _)| sr == r);
+                    json!({
+                        "host": r.host,
+                        "path": r.path,
+                        "label": r.label(),
+                        // loaded / loading / pending / not_displayed / error: <理由>
+                        // （not_displayed = 裏タブなのでまだ読んでいない。異常ではない）
+                        "state": found.map(|(_, s, _)| s.clone()),
+                        "entries": found.map(|(_, _, n)| *n),
+                        // #1090: 多重化が無いプラットフォームでは
+                        // 「繋がっているか」を安く判定できないので null。
+                        // #2961: 判定（`ssh -O check`）は background の [`remote_folder_list_finish`] が埋める
+                        "connected": Value::Null,
+                        // #1041: どの経路で載ったか / ローカルルートの前か後ろか
+                        "origin": origin_of(r).as_str(),
+                        "placement": order.placement_of(r),
+                    })
+                })
+                .collect();
+            json!({
+                "tab": t.id().as_u64(),
+                "title": t.title(),
+                "remote_folders": folders,
+            })
+        })
+        .filter(|t| {
+            !t["remote_folders"]
+                .as_array()
+                .map(|a| a.is_empty())
+                .unwrap_or(true)
+        })
+        .collect();
+    // #1010: いま読み込み中のリモートファイル（ツリーがスピナーを出しているもの）。
+    // **GUI で回っているものが応答からも読める**ので、AI は「まだ来ていない」と
+    // 「開けなかった」を取り違えない
+    let loading: Vec<Value> = host
+        .remote_files_loading()
+        .iter()
+        .map(|r| json!({ "host": r.host, "path": r.path, "label": r.label() }))
+        .collect();
+    RemoteFolderList { tabs, loading }
+}
+
+/// 接続の生死を埋めて `list` の応答を組む（background。ホストごとに 1 回 = `ssh -O check`）。
+///
+/// `ssh -O check` が上限で返らなかったホスト（#2973）は `connected: false` に加えて `connection_error`
+/// （種別・理由・次の一手・詳細 = `push` の `failed` と同じ形）を載せる。返ったホストの応答は #2973 の前と同じ
+fn remote_folder_list_finish(list: RemoteFolderList) -> Value {
+    let RemoteFolderList { mut tabs, loading } = list;
+    let mut seen: Vec<(String, Option<bool>, Option<Value>)> = Vec::new();
+    for tab in &mut tabs {
+        let Some(folders) = tab["remote_folders"].as_array_mut() else {
+            continue;
+        };
+        for folder in folders {
+            let host = folder["host"].as_str().unwrap_or_default().to_string();
+            let (connected, error) = match seen.iter().find(|(h, _, _)| *h == host) {
+                Some((_, c, e)) => (*c, e.clone()),
+                None => {
+                    let (c, e) = match tako_core::remote_fs::liveness_checked(&host) {
+                        Ok(live) => (live.as_bool(), None),
+                        Err(e) => (Some(false), Some(remote_error_json(&e))),
+                    };
+                    seen.push((host, c, e.clone()));
+                    (c, e)
+                }
+            };
+            folder["connected"] = json!(connected);
+            if let Some(error) = error {
+                folder["connection_error"] = error;
+            }
+        }
+    }
+    json!({ "tabs": tabs, "loading_files": loading })
+}
+
+/// リモートの失敗を応答へ載せる形（`push` の `failed` の行と同じ欄 = `kind` / `error` / `next_step` / `detail`）
+fn remote_error_json(e: &tako_core::remote_fs::RemoteError) -> Value {
+    json!({
+        "kind": e.kind.as_str(),
+        "error": e.summary(),
+        "next_step": e.next_step(),
+        "detail": e.detail.replace('\n', " "),
+    })
+}
+
+/// `push` の書き込み（リモートへの書き戻し）を 1 本ずつにする錠（#2961）。UI スレッドで答えていた間は
+/// 届いた順に 1 本ずつ走っていた。同じファイルへの押し出しが重ならないよう順序を保つ
+static REMOTE_PUSH_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 押し出せていない保存を再試行する（#966 受け入れ条件 3）。host / path 省略で全件。
+/// `force` は競合を承知で上書きする（background。workspace に触らない）
+fn remote_folder_push_reply(args: &RemoteFolderArgs) -> Result<Value, DispatchError> {
+    use tako_core::remote_fs;
+    let _serial = REMOTE_PUSH_SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let want_host = args
+        .ssh_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty());
+    let want_path = args
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    let targets: Vec<(String, String)> = remote_fs::list_pending()
+        .iter()
+        .filter(|e| want_host.map(|h| e.host == h).unwrap_or(true))
+        .filter(|e| want_path.map(|p| e.path == p).unwrap_or(true))
+        .filter(|e| !e.host.is_empty())
+        .map(|e| (e.host.clone(), e.path.clone()))
+        .collect();
+    if targets.is_empty() {
+        return Err(Reason::NoPendingPush.operation());
+    }
+    let mut pushed: Vec<Value> = Vec::new();
+    let mut failed: Vec<Value> = Vec::new();
+    for (h, pth) in targets {
+        match remote_fs::push_pending(&h, &pth, args.force) {
+            Ok(report) => pushed.push(json!({
+                "host": h,
+                "path": pth,
+                "bytes": report.bytes,
+                "atomic": report.atomic,
+                "verified": report.verified,
+                "mode_restored": report.mode_restored,
+            })),
+            Err(e) => failed.push(json!({
+                "host": h,
+                "path": pth,
+                "kind": e.kind.as_str(),
+                "error": e.summary(),
+                "next_step": e.next_step(),
+                "detail": e.detail.replace('\n', " "),
+            })),
+        }
+    }
+    // **失敗を成功に混ぜて 200 で返さない**（無言で失われるのと同じになる）
+    if pushed.is_empty() {
+        let first = failed
+            .first()
+            .map(|f| {
+                format!(
+                    "{} / {} / {}",
+                    f["error"].as_str().unwrap_or_default(),
+                    f["next_step"].as_str().unwrap_or_default(),
+                    f["detail"].as_str().unwrap_or_default()
+                )
+            })
+            .unwrap_or_default();
+        return Err(DispatchError::Operation(first));
+    }
+    Ok(json!({ "pushed": pushed, "failed": failed }))
+}
+
+/// `close` の着地で外したフォルダと、どのタブからも参照されなくなったホスト（#2961）
+pub struct RemoteFolderClosed {
+    closed: Vec<String>,
+    /// ControlMaster を畳むホスト（background の [`remote_folder_close_masters`]）
+    hosts: Vec<String>,
+}
+
+/// どのタブからも参照されなくなったホストの接続（ControlMaster）を畳んでから `close` に応答する（background）。
+/// 開いたままにすると `ControlPersist` の間ずっと ssh が居座る
+///
+/// `ssh -O exit` が上限で返らなかったホスト（#2973）は `master_errors`（ホストと種別・理由・次の一手・詳細）に
+/// 載せる。フォルダは外れている（着地で外した）ので `closed` は変わらない。畳めなかった master は
+/// `ControlPersist` の後に自分で消える。全部畳めたときの応答は #2973 の前と同じ
+fn remote_folder_close_masters(closed: RemoteFolderClosed) -> Value {
+    let mut master_errors: Vec<Value> = Vec::new();
+    for h in &closed.hosts {
+        if let Err(e) = tako_core::remote_fs::close_master(h) {
+            let mut row = remote_error_json(&e);
+            row["host"] = json!(h);
+            master_errors.push(row);
+        }
+    }
+    let mut reply = json!({ "closed": closed.closed });
+    if !master_errors.is_empty() {
+        reply["master_errors"] = json!(master_errors);
+    }
+    reply
+}
+
+/// `close` の着地（UI スレッド。#2961）。閉じるのは**全タブ横断が既定**。`--tab` で 1 タブへ絞る。
+///
+/// タブ単位に閉じ込めると「開いたのに閉じられない」（開いたあと別タブへ
+/// 移っていると空振りする）ので、host / path という**グローバルな指定**へ
+/// 素直な意味を持たせる（実測でこの取り違えを踏んだ）
+fn remote_folder_close_place(
+    host: &mut dyn ControlHost,
+    args: &RemoteFolderArgs,
+) -> Result<RemoteFolderClosed, DispatchError> {
+    use tako_core::remote_fs::RemoteRef;
+    let scope: Vec<TabId> = match args.tab {
+        Some(_) => vec![remote_folder_target_tab(host, args.tab)?],
+        None => host.workspace().tabs().iter().map(|t| t.id()).collect(),
+    };
+    let want_host = if args.all {
+        None
+    } else {
+        Some(remote_folder_need_host(&args.ssh_host)?)
+    };
+    let want_path = args
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string);
+    let mut closed: Vec<String> = Vec::new();
+    let mut touched_hosts: Vec<String> = Vec::new();
+    for tab_id in scope {
+        let Some(t) = host.workspace_mut().get_tab_mut(tab_id) else {
+            continue;
+        };
+        let targets: Vec<RemoteRef> = t
+            .remote_folders()
+            .iter()
+            .map(|f| &f.remote)
+            .filter(|r| want_host.as_deref().map(|h| r.host == h).unwrap_or(true))
+            .filter(|r| want_path.as_deref().map(|p| r.path == p).unwrap_or(true))
+            .cloned()
+            .collect();
+        for remote in targets {
+            if t.remove_remote_folder(&remote) {
+                if !touched_hosts.contains(&remote.host) {
+                    touched_hosts.push(remote.host.clone());
+                }
+                closed.push(remote.label());
+            }
+        }
+    }
+    if closed.is_empty() {
+        // 何も指定が無ければ「リモートフォルダ」（表示言語の語）を当てる
+        let what = match (want_host.as_deref(), want_path.as_deref()) {
+            (Some(h), Some(p)) => Some(format!("{h}:{p}")),
+            (Some(h), None) => Some(h.to_string()),
+            (None, _) => None,
+        };
+        return Err(Reason::RemoteFolderNotOpen(what).operation());
+    }
+    // どのタブからも参照されなくなったホストは接続（ControlMaster）も畳む（[`remote_folder_close_masters`]）
+    let still_open: Vec<String> = host
+        .workspace()
+        .tabs()
+        .iter()
+        .flat_map(|t| t.remote_folders().iter().map(|f| f.remote.host.clone()))
+        .collect();
+    let hosts = touched_hosts
+        .into_iter()
+        .filter(|h| !still_open.contains(h))
+        .collect();
+    host.sync_filetree();
+    Ok(RemoteFolderClosed { closed, hosts })
+}
+
+/// 外部プロセスを待たない action（`auto` / `pending` / `ssh-pane` / 知らない action）をその場で答える（#2961）。
+/// `ssh-pane` の入れ子の `OpenRemote` は、GUI では先取りの内側（ssh の実体は background で引いた答え）で走る
+fn remote_folder_inline(
+    host: &mut dyn ControlHost,
+    origin: PaneOrigin,
+    args: &RemoteFolderArgs,
+) -> Result<Value, DispatchError> {
+    use tako_core::remote_fs;
+    match args.action.as_str() {
         // 押し出せていない保存の一覧（#966 受け入れ条件 3）。
         // **切断中の保存が無言で消えない**ことを見せる窓口
         "pending" => {
             let entries: Vec<Value> = remote_fs::list_pending()
                 .iter()
-                .filter(|e| ssh_host.as_deref().map(|h| e.host == h).unwrap_or(true))
-                .filter(|e| path.as_deref().map(|p| e.path == p).unwrap_or(true))
+                .filter(|e| {
+                    args.ssh_host
+                        .as_deref()
+                        .map(|h| e.host == h)
+                        .unwrap_or(true)
+                })
+                .filter(|e| args.path.as_deref().map(|p| e.path == p).unwrap_or(true))
                 .map(|e| {
                     json!({
                         "host": e.host,
@@ -18326,76 +20464,25 @@ fn dispatch_remote_folder(
             Ok(json!({ "pending": entries }))
         }
 
-        // 押し出せていない保存を再試行する（#966 受け入れ条件 3）。
-        // host / path 省略で全件。`force` は競合を承知で上書きする
-        "push" => {
-            let want_host = ssh_host.as_deref().map(str::trim).filter(|h| !h.is_empty());
-            let want_path = path.as_deref().map(str::trim).filter(|p| !p.is_empty());
-            let targets: Vec<(String, String)> = remote_fs::list_pending()
-                .iter()
-                .filter(|e| want_host.map(|h| e.host == h).unwrap_or(true))
-                .filter(|e| want_path.map(|p| e.path == p).unwrap_or(true))
-                .filter(|e| !e.host.is_empty())
-                .map(|e| (e.host.clone(), e.path.clone()))
-                .collect();
-            if targets.is_empty() {
-                return Err(Reason::NoPendingPush.operation());
-            }
-            let mut pushed: Vec<Value> = Vec::new();
-            let mut failed: Vec<Value> = Vec::new();
-            for (h, pth) in targets {
-                match remote_fs::push_pending(&h, &pth, force) {
-                    Ok(report) => pushed.push(json!({
-                        "host": h,
-                        "path": pth,
-                        "bytes": report.bytes,
-                        "atomic": report.atomic,
-                        "verified": report.verified,
-                        "mode_restored": report.mode_restored,
-                    })),
-                    Err(e) => failed.push(json!({
-                        "host": h,
-                        "path": pth,
-                        "kind": e.kind.as_str(),
-                        "error": e.summary(),
-                        "next_step": e.next_step(),
-                        "detail": e.detail.replace('\n', " "),
-                    })),
-                }
-            }
-            // **失敗を成功に混ぜて 200 で返さない**（無言で失われるのと同じになる）
-            if pushed.is_empty() {
-                let first = failed
-                    .first()
-                    .map(|f| {
-                        format!(
-                            "{} / {} / {}",
-                            f["error"].as_str().unwrap_or_default(),
-                            f["next_step"].as_str().unwrap_or_default(),
-                            f["detail"].as_str().unwrap_or_default()
-                        )
-                    })
-                    .unwrap_or_default();
-                return Err(DispatchError::Operation(first));
-            }
-            Ok(json!({ "pushed": pushed, "failed": failed }))
-        }
-
         // そのフォルダを cwd にした SSH ペイン（#919 要件 4）
         "ssh-pane" => {
-            let ssh_host = need_host(&ssh_host)?;
-            let dir = path.as_deref().map(str::trim).filter(|p| !p.is_empty());
+            let ssh_host = remote_folder_need_host(&args.ssh_host)?;
+            let dir = args
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty());
             dispatch(
                 host,
                 Request::OpenRemote {
                     host: ssh_host,
-                    focus,
+                    focus: args.focus,
                     remote_dir: dir.map(str::to_string),
                     // #1006: 開き先は既定（現在タブへ新ペイン）に従う。
                     // ツリーの「このフォルダで SSH ペイン」も同じ体験になる
                     target: None,
                     pane: None,
-                    tab,
+                    tab: args.tab,
                     direction: None,
                 },
                 origin,
@@ -18406,7 +20493,7 @@ fn dispatch_remote_folder(
         // **状態は GUI（tako-app）側が持つ**ので ControlHost 経由で読む
         // （検知はプロセス表の走査を伴うため CLI プロセス側では再現できない）
         "auto" => {
-            if let Some(enabled) = enabled {
+            if let Some(enabled) = args.enabled {
                 host.set_ssh_auto_folders(enabled);
             }
             let mut payload = host.ssh_auto_folder_status();
@@ -18740,15 +20827,59 @@ pub fn dispatch_orchestrator_layout(
     }))
 }
 
-/// OrchestratorSelf — master が自身の pane/tab/ctx% を取得する（#123 / #193 / #210）
+/// OrchestratorSelf — master が自身の pane/tab/ctx% を取得する（#123 / #193 / #210）。
+///
+/// 写す段（[`self_seed`] = メモリだけ）と組む段（[`SelfSeed::finish`] = ファイルの読みと画面の採取）の
+/// 1 実装（#3017）。同期の腕（テスト・直呼び・A/B の `TAKO_3017_LEGACY=1`）は 2 つの段を同じスレッドで
+/// 順に通し、IPC / MCP の受け口は写す段を先取りの着地（[`land_probed`]）か準備（[`self_prepare_unprobed`]）の
+/// UI スレッドで、組む段を background（[`OffloadJob::OrchestratorSelf`]）で行う
 fn dispatch_orchestrator_self(
     host: &dyn ControlHost,
     pane: Option<u64>,
     caller_role: Option<&str>,
     caller_pid: Option<u32>,
 ) -> Result<Value, DispatchError> {
-    use crate::orchestrator;
+    self_seed(host, pane, caller_role, caller_pid).and_then(SelfSeed::finish)
+}
 
+/// `orchestrator self` で UI スレッドが写す材料（#3017）。**メモリだけを読む**: 呼び出し元のペイン・
+/// role・mod の報告の写し（[`crate::claude_mod::ModSnapshot`]）・先取りした走査の答え・画面を読む手
+/// （[`tako_core::PaneAccess`]）・タブのペインの一覧。workers.yaml・transcript・プロファイルの YAML・
+/// 引き継ぎファイルの読みと画面の採取は [`SelfSeed::finish`]（IPC / MCP の受け口では background）。
+/// 本番の perf.log（12/05 の約 9.3 時間）で `dispatch:OrchestratorSelf` が 866 回・中央値 67ms・
+/// 最大 646ms メインスレッドを専有し、その記録が perf.log の 95% を占めていた
+pub struct SelfSeed {
+    tab_id: TabId,
+    pane_id: PaneId,
+    /// 名指し（`--pane N`）か（#1516）
+    named: bool,
+    caller_role: Option<String>,
+    /// 対象ペインの role ラベル（#854）
+    pane_role: Option<String>,
+    profile_name: String,
+    profile_source: tako_core::handoff::ProfileSource,
+    /// tako mod の報告（#1880）。写した時刻が ctx・ターン・使用制限の「いま」
+    mod_state: crate::claude_mod::ModSnapshot,
+    /// 会話 ID と状態をどこから採るか（#2017）
+    monitor: tako_core::claude_mod::MonitorPlan,
+    /// 走査の答え（会話 ID と状態）。mod の報告が答えたときは `None`（状態は組む段が画面の忙しさで決める）
+    scanned: Option<(Option<String>, String)>,
+    /// ペインの画面を読む手（ペインが GUI に無ければ None）
+    screen: Option<tako_core::PaneAccess>,
+    /// #749 の自動ハンドオフの tick が最後に見た ctx%（#1880。GUI 稼働時のみ）
+    auto_handoff_tick: Value,
+    /// このタブに実在するペイン（#915 の管轄推定の材料。タブが無ければ None）
+    tab_panes: Option<Vec<u64>>,
+}
+
+/// `orchestrator self` の材料を写す（#3017。UI スレッド）。先取り（#1984）の内側で呼ぶ
+/// （呼び出し元の pid の解決と会話 ID の走査は background が採った答えを読む）
+fn self_seed(
+    host: &dyn ControlHost,
+    pane: Option<u64>,
+    caller_role: Option<&str>,
+    caller_pid: Option<u32>,
+) -> Result<SelfSeed, DispatchError> {
     // #288: pid 祖先辿り → pane env → stale map → role（複数時エラー）
     let (tab_id, pane_id) = resolve_caller_pane(host, pane, caller_role, caller_pid)?;
     // #1516: 名指し（`--pane N`）なら、答えるのは**そのペインについて**。呼び出し元が
@@ -18767,189 +20898,255 @@ fn dispatch_orchestrator_self(
     let solo_suffix = caller_role
         .and_then(|r| r.strip_prefix("solo:"))
         .filter(|s| !s.is_empty());
-    let (profile_owned, profile_source) = match solo_suffix {
+    let (profile_name, profile_source) = match solo_suffix {
         Some(s) => (s.to_string(), tako_core::handoff::ProfileSource::CallerRole),
         None => tako_core::handoff::resolve_master_profile(caller_role, pane_role.as_deref()),
     };
-    let profile_name = profile_owned.as_str();
 
-    // #1880: tako mod の報告（新鮮なら ctx%・ターン状態・使用制限の一次ソース）
-    let now = std::time::Instant::now();
-    let mod_lookup = crate::claude_mod::lookup_pane(host, pane_id, now);
-    let lines = host.session(pane_id).map(|s| s.visible_lines());
-
+    // #1880: tako mod の報告（新鮮なら ctx%・ターン状態・使用制限の一次ソース）。
+    // 引き当て・使用制限・ターンの経過は写した 1 つの時刻で揃える（修正前の `now` と同じ）
+    let mod_state = crate::claude_mod::ModSnapshot::capture(host, pane_id);
     // 会話 ID と状態。#2017: mod の報告（会話 ID つき・新しい）があればそこから採り、
     // `claude agents --json` を起こさない（判断は worker_status と同じ `claude_mod::monitor_plan`）。
     // 無ければ従来どおり器 → pid 祖先辿りの走査（UI スレッドでは走査しない = 先取りの答えを読む）
     let monitor = tako_core::claude_mod::monitor_plan(
-        &mod_lookup,
-        now,
+        &mod_state.view(),
+        mod_state.at(),
         None,
         tako_core::claude_mod::monitor_legacy(),
     );
-    let (session_id, status) = match (&monitor, &mod_lookup) {
-        (tako_core::claude_mod::MonitorPlan::Mod { session_id }, Ok(stored)) => {
-            let screen_busy = lines.as_ref().is_some_and(|l| {
-                crate::orchestrator::wait::screen_looks_busy(&tail_join(l.clone()))
-            });
-            (
-                Some(session_id.clone()),
-                stored.report.turn.status_word(screen_busy).to_string(),
-            )
-        }
-        _ => self_agent_scan(host, pane_id),
+    let scanned = match (&monitor, mod_state.view()) {
+        (tako_core::claude_mod::MonitorPlan::Mod { .. }, Ok(_)) => None,
+        _ => Some(self_agent_scan(host, pane_id)),
     };
+    Ok(SelfSeed {
+        tab_id,
+        pane_id,
+        named,
+        caller_role: caller_role.map(str::to_string),
+        pane_role,
+        profile_name,
+        profile_source,
+        mod_state,
+        monitor,
+        scanned,
+        screen: host.session(pane_id).map(|session| session.access()),
+        auto_handoff_tick: host.handoff_tick_ctx(pane_id),
+        tab_panes: tab_pane_ids(host, tab_id),
+    })
+}
 
-    // #1021: ctx% は `agents --json` からは採れなくなった（2.1.258 で
-    // `contextPercentUsed` が消えた）ので、画面 → transcript の順で解決する。
-    // ペインが GUI に居れば画面（= claude 自身の答え）を、居なければ transcript を使う。
-    // #1880: tako mod の報告が新鮮ならそれが先頭（statusLine が無くても取れる・窓も claude の答え）
-    let screen_ctx = lines
-        .as_deref()
-        .and_then(crate::claude_ctx::screen_ctx_from_lines);
-    let ctx = crate::claude_ctx::resolve(
-        session_id.as_deref(),
-        screen_ctx.as_ref(),
-        &tako_core::claude_mod::ctx_input(&mod_lookup),
-    );
-    let ctx_percent = ctx.percent;
-    let mod_limits = crate::claude_mod::account_rate_limits(host, pane_id, now);
+impl SelfSeed {
+    /// 材料から応答を組む（#3017。UI スレッドに縛られない = IPC / MCP の受け口では background）。
+    ///
+    /// 区間 `self:*` は内訳を見るためのもの（`TAKO_PERF_VERBOSE=1` の span 統計に出る。background では
+    /// `bg:self:*`、A/B の UI スレッドでは `self:*`）
+    fn finish(self) -> Result<Value, DispatchError> {
+        use crate::orchestrator;
 
-    // #749: 閾値はプロファイル → config.yaml → 既定 60 の順で解決し 50〜60 へ丸める。
-    // #2233: 読めなければ既定値で答えるが、その理由を warnings へ出す（読むだけ・退避しない）
-    let (profile, profile_note) =
-        orchestrator::load_for_display(orchestrator::ProfileKind::Master, profile_name);
-    let threshold = profile.resolved_ctx_threshold();
-    let ctx_threshold = threshold.value;
+        let SelfSeed {
+            tab_id,
+            pane_id,
+            named,
+            caller_role,
+            pane_role,
+            profile_name,
+            profile_source,
+            mod_state,
+            monitor,
+            scanned,
+            screen,
+            auto_handoff_tick,
+            tab_panes,
+        } = self;
+        let profile_name = profile_name.as_str();
+        let caller_role = caller_role.as_deref();
+        let now = mod_state.at();
+        let mod_lookup = mod_state.view();
+        let lines = {
+            let _span = crate::diag::perf_span("self:screen");
+            screen.as_ref().map(tako_core::PaneAccess::visible_lines)
+        };
 
-    // #915 / #916: 読む前に旧形式を自動移行する（実行時の差分検出。冪等）
-    let migration = orchestrator::handoff_store::ensure_migrated(profile_name);
+        let (session_id, status) = match (&monitor, &mod_lookup) {
+            (tako_core::claude_mod::MonitorPlan::Mod { session_id }, Ok(stored)) => {
+                let screen_busy = lines.as_ref().is_some_and(|l| {
+                    crate::orchestrator::wait::screen_looks_busy(&tail_join(l.clone()))
+                });
+                (
+                    Some(session_id.clone()),
+                    stored.report.turn.status_word(screen_busy).to_string(),
+                )
+            }
+            // 写す段は mod の報告が答えなかったとき必ず走査の答え（無ければ unknown）を持たせる
+            _ => scanned.unwrap_or_else(|| (None, "unknown".to_string())),
+        };
 
-    // #915: 管轄プロジェクトと、その引き継ぎファイルのパス群
-    let jurisdiction =
-        tako_core::handoff::resolve_jurisdiction(&tako_core::handoff::JurisdictionInput {
-            explicit: None,
-            profile_projects: profile.projects.clone().unwrap_or_default(),
-            worker_projects: worker_projects_in_tab(host, tab_id),
-        });
-    let project_handoffs: Vec<Value> = jurisdiction
-        .projects
-        .iter()
-        .map(|key| {
-            let path = orchestrator::handoff_store::project_handoff_path(key);
-            let body = orchestrator::handoff_store::read_project_handoff(key);
-            let doc = body.as_deref().map(tako_core::handoff::split_handoff);
-            json!({
-                "project": key,
-                "path": path.map(|p| p.display().to_string()),
-                "exists": body.is_some(),
-                "format": doc.as_ref().map(|d| d.format().as_str()),
-                "sections": doc.as_ref().map(|d| d.section_labels()),
-            })
-        })
-        .collect();
-
-    let handoff_path = orchestrator::handoff_path(profile_name);
-    let handoff_exists = handoff_path.as_ref().is_some_and(|p| p.is_file());
-    // #792: 自分の引き継ぎファイルが新書式（知識 / 実行状態の 2 節）かどうかを master 自身が
-    // 確認できるようにする。不在なら null（「まだ書いていない」と「旧書式」を混ぜない）
-    let memo_content = orchestrator::read_handoff(profile_name);
-    let handoff_doc = memo_content
-        .as_deref()
-        .map(tako_core::handoff::split_handoff);
-
-    let mut result = json!({
-        "pane_id": pane_id.as_u64(),
-        "tab_id": tab_id.as_u64(),
-        "profile": profile_name,
-        // #854: プロファイルの出どころ。pane_role なら呼び出し元の env が失われている
-        "profile_source": profile_source.as_str(),
-        // #1516: 名指しでは呼び出し元の名乗りが無いので、対象ペインの role ラベルを返す
-        // （語彙が 2 つあることに注意 = #761。env 用は `master:<profile>`、
-        // ペインのラベルは `orchestrator-master:<profile>`。ここへ出るのは後者）
-        "role": caller_role.or(pane_role.as_deref()),
-        "session_id": session_id,
-        "status": status,
-        "ctx_percent": ctx_percent,
-        "ctx_threshold": ctx_threshold,
-        "ctx_threshold_source": threshold.source.as_str(),
-        "ctx_over_threshold": ctx_percent.map(|c| c >= ctx_threshold),
-        // #1021: ctx% の取得元（screen / transcript / none）。null のときは
-        // `ctx_reason` に理由が入る。`ctx_model` / `ctx_window` も同じ解決から
-        "ctx_source": ctx.source.as_str(),
-        "ctx_reason": ctx.reason.map(|x| x.as_str()),
-        "ctx_model": ctx.model,
-        "ctx_window": ctx.window,
-        "ctx_screen_delta": ctx.screen_delta,
-        // #1880: mod を使わなかった理由（null = mod の値を採った）
-        "ctx_mod_reason": ctx.mod_reason,
-        // #1880: tako mod の報告（ターン状態・モデル・effort。使えなければ null + mod_reason）
-        "mod_turn": crate::claude_mod::turn_json(&mod_lookup, now),
-        "mod_reason": crate::claude_mod::reason_code(&mod_lookup),
-        // #2017: `claude agents --json` の走査を省いたか（worker_status の `agents_scan` と同じ形）
-        "agents_scan": monitor.to_json(),
-        // #1880: 使用制限（5h / 7d の % と解除時刻。アカウント単位で束ねた mod の値）
-        "rate_limits": crate::claude_mod::rate_limits_json(&mod_limits),
-        "auto_handoff": orchestrator::auto_handoff_enabled(&profile),
-        // #1880: #749 の自動ハンドオフの tick が最後に見た ctx%（取得元つき。GUI 稼働時のみ）
-        "auto_handoff_tick": host.handoff_tick_ctx(pane_id),
-        // #915: `handoff_path` は**プロファイル運用メモ**（共通置き場）のパス。
-        // プロジェクト固有の引き継ぎは `project_handoffs` の各 path へ書く
-        "handoff_path": handoff_path,
-        "handoff_exists": handoff_exists,
-        "handoff_format": handoff_doc.as_ref().map(|d| d.format().as_str()),
-        "handoff_sections": handoff_doc.as_ref().map(|d| d.section_labels()),
-        "handoff_projects_dir": orchestrator::handoff_store::projects_handoff_dir()
-            .map(|p| p.display().to_string()),
-        "project_handoffs": project_handoffs,
-        "jurisdiction_source": jurisdiction.source.as_str(),
-        // #915: 旧形式からの自動移行の実施（可視化。migrated=false なら何もしていない）
-        "handoff_migration": migration,
-    });
-    // 運用メモが膨らんでいたら肥大の再発なので警告する（#915 要件 3）
-    let mut warnings: Vec<String> = migration.warnings.iter().map(ToString::to_string).collect();
-    warnings.extend(profile_note.map(|note| note.to_string()));
-    warnings.extend(
-        memo_content
+        // #1021: ctx% は `agents --json` からは採れなくなった（2.1.258 で
+        // `contextPercentUsed` が消えた）ので、画面 → transcript の順で解決する。
+        // ペインが GUI に居れば画面（= claude 自身の答え）を、居なければ transcript を使う。
+        // #1880: tako mod の報告が新鮮ならそれが先頭（statusLine が無くても取れる・窓も claude の答え）
+        let screen_ctx = lines
             .as_deref()
-            .and_then(|m| orchestrator::handoff_store::memo_warning(profile_name, m))
-            .map(String::from),
-    );
-    // #1021 の自己検証: 画面と transcript がずれていたら窓の宣言が実態と食い違っている
-    warnings.extend(crate::claude_ctx::window_warning(&ctx).map(String::from));
-    // #1516: 名指しされたペインが master / solo でなければ、profile が既定へ落ちたことを
-    // 黙らせない（pane_id は名指しどおり返るので、読み手が取り違えないよう理由を出す。#1466）
-    if named && profile_source == tako_core::handoff::ProfileSource::Default {
-        let label = pane_role.as_deref().unwrap_or("null");
-        // solo のペインを名指しされたときに「solo ではない」と言わない（役割ラベルの
-        // 語彙は `orchestrator-solo:<名前>` で、profile は env 側にしか無い）
-        warnings.push(
-            ReplyNote::SelfProfileDefaulted {
-                pane: pane_id.as_u64(),
-                role: label.to_string(),
-                profile: profile_name.to_string(),
-                solo_pane: label.starts_with("orchestrator-solo"),
-            }
-            .to_string(),
+            .and_then(crate::claude_ctx::screen_ctx_from_lines);
+        let ctx = {
+            let _span = crate::diag::perf_span("self:transcript");
+            crate::claude_ctx::resolve(
+                session_id.as_deref(),
+                screen_ctx.as_ref(),
+                &tako_core::claude_mod::ctx_input(&mod_lookup),
+            )
+        };
+        let ctx_percent = ctx.percent;
+
+        // #749: 閾値はプロファイル → config.yaml → 既定 60 の順で解決し 50〜60 へ丸める。
+        // #2233: 読めなければ既定値で答えるが、その理由を warnings へ出す（読むだけ・退避しない）
+        let (profile, profile_note) = {
+            let _span = crate::diag::perf_span("self:profile");
+            orchestrator::load_for_display(orchestrator::ProfileKind::Master, profile_name)
+        };
+        let threshold = profile.resolved_ctx_threshold();
+        let ctx_threshold = threshold.value;
+
+        // #915 / #916: 読む前に旧形式を自動移行する（実行時の差分検出。冪等。並ぶ self は 1 本ずつ）
+        let migration = {
+            let _span = crate::diag::perf_span("self:handoff_migrate");
+            orchestrator::handoff_store::ensure_migrated(profile_name)
+        };
+
+        // #915: 管轄プロジェクトと、その引き継ぎファイルのパス群
+        let worker_projects = {
+            let _span = crate::diag::perf_span("self:registry");
+            worker_projects_among(tab_panes.as_deref())
+        };
+        let jurisdiction =
+            tako_core::handoff::resolve_jurisdiction(&tako_core::handoff::JurisdictionInput {
+                explicit: None,
+                profile_projects: profile.projects.clone().unwrap_or_default(),
+                worker_projects,
+            });
+        let handoff_span = crate::diag::perf_span("self:handoff");
+        let project_handoffs: Vec<Value> = jurisdiction
+            .projects
+            .iter()
+            .map(|key| {
+                let path = orchestrator::handoff_store::project_handoff_path(key);
+                let body = orchestrator::handoff_store::read_project_handoff(key);
+                let doc = body.as_deref().map(tako_core::handoff::split_handoff);
+                json!({
+                    "project": key,
+                    "path": path.map(|p| p.display().to_string()),
+                    "exists": body.is_some(),
+                    "format": doc.as_ref().map(|d| d.format().as_str()),
+                    "sections": doc.as_ref().map(|d| d.section_labels()),
+                })
+            })
+            .collect();
+
+        let handoff_path = orchestrator::handoff_path(profile_name);
+        let handoff_exists = handoff_path.as_ref().is_some_and(|p| p.is_file());
+        // #792: 自分の引き継ぎファイルが新書式（知識 / 実行状態の 2 節）かどうかを master 自身が
+        // 確認できるようにする。不在なら null（「まだ書いていない」と「旧書式」を混ぜない）
+        let memo_content = orchestrator::read_handoff(profile_name);
+        drop(handoff_span);
+        let handoff_doc = memo_content
+            .as_deref()
+            .map(tako_core::handoff::split_handoff);
+
+        let mut result = json!({
+            "pane_id": pane_id.as_u64(),
+            "tab_id": tab_id.as_u64(),
+            "profile": profile_name,
+            // #854: プロファイルの出どころ。pane_role なら呼び出し元の env が失われている
+            "profile_source": profile_source.as_str(),
+            // #1516: 名指しでは呼び出し元の名乗りが無いので、対象ペインの role ラベルを返す
+            // （語彙が 2 つあることに注意 = #761。env 用は `master:<profile>`、
+            // ペインのラベルは `orchestrator-master:<profile>`。ここへ出るのは後者）
+            "role": caller_role.or(pane_role.as_deref()),
+            "session_id": session_id,
+            "status": status,
+            "ctx_percent": ctx_percent,
+            "ctx_threshold": ctx_threshold,
+            "ctx_threshold_source": threshold.source.as_str(),
+            "ctx_over_threshold": ctx_percent.map(|c| c >= ctx_threshold),
+            // #1021: ctx% の取得元（screen / transcript / none）。null のときは
+            // `ctx_reason` に理由が入る。`ctx_model` / `ctx_window` も同じ解決から
+            "ctx_source": ctx.source.as_str(),
+            "ctx_reason": ctx.reason.map(|x| x.as_str()),
+            "ctx_model": ctx.model,
+            "ctx_window": ctx.window,
+            "ctx_screen_delta": ctx.screen_delta,
+            // #1880: mod を使わなかった理由（null = mod の値を採った）
+            "ctx_mod_reason": ctx.mod_reason,
+            // #1880: tako mod の報告（ターン状態・モデル・effort。使えなければ null + mod_reason）
+            "mod_turn": crate::claude_mod::turn_json(&mod_lookup, now),
+            "mod_reason": crate::claude_mod::reason_code(&mod_lookup),
+            // #2017: `claude agents --json` の走査を省いたか（worker_status の `agents_scan` と同じ形）
+            "agents_scan": monitor.to_json(),
+            // #1880: 使用制限（5h / 7d の % と解除時刻。アカウント単位で束ねた mod の値）
+            "rate_limits": crate::claude_mod::rate_limits_json(mod_state.rate_limits()),
+            "auto_handoff": orchestrator::auto_handoff_enabled(&profile),
+            // #1880: #749 の自動ハンドオフの tick が最後に見た ctx%（取得元つき。GUI 稼働時のみ）
+            "auto_handoff_tick": auto_handoff_tick,
+            // #915: `handoff_path` は**プロファイル運用メモ**（共通置き場）のパス。
+            // プロジェクト固有の引き継ぎは `project_handoffs` の各 path へ書く
+            "handoff_path": handoff_path,
+            "handoff_exists": handoff_exists,
+            "handoff_format": handoff_doc.as_ref().map(|d| d.format().as_str()),
+            "handoff_sections": handoff_doc.as_ref().map(|d| d.section_labels()),
+            "handoff_projects_dir": orchestrator::handoff_store::projects_handoff_dir()
+                .map(|p| p.display().to_string()),
+            "project_handoffs": project_handoffs,
+            "jurisdiction_source": jurisdiction.source.as_str(),
+            // #915: 旧形式からの自動移行の実施（可視化。migrated=false なら何もしていない）
+            "handoff_migration": migration,
+        });
+        // 運用メモが膨らんでいたら肥大の再発なので警告する（#915 要件 3）
+        let mut warnings: Vec<String> =
+            migration.warnings.iter().map(ToString::to_string).collect();
+        warnings.extend(profile_note.map(|note| note.to_string()));
+        warnings.extend(
+            memo_content
+                .as_deref()
+                .and_then(|m| orchestrator::handoff_store::memo_warning(profile_name, m))
+                .map(String::from),
         );
+        // #1021 の自己検証: 画面と transcript がずれていたら窓の宣言が実態と食い違っている
+        warnings.extend(crate::claude_ctx::window_warning(&ctx).map(String::from));
+        // #1516: 名指しされたペインが master / solo でなければ、profile が既定へ落ちたことを
+        // 黙らせない（pane_id は名指しどおり返るので、読み手が取り違えないよう理由を出す。#1466）
+        if named && profile_source == tako_core::handoff::ProfileSource::Default {
+            let label = pane_role.as_deref().unwrap_or("null");
+            // solo のペインを名指しされたときに「solo ではない」と言わない（役割ラベルの
+            // 語彙は `orchestrator-solo:<名前>` で、profile は env 側にしか無い）
+            warnings.push(
+                ReplyNote::SelfProfileDefaulted {
+                    pane: pane_id.as_u64(),
+                    role: label.to_string(),
+                    profile: profile_name.to_string(),
+                    solo_pane: label.starts_with("orchestrator-solo"),
+                }
+                .to_string(),
+            );
+        }
+        // 範囲外の手書き設定は黙って丸めず、丸めたことを応答に出す（#749）
+        if threshold.clamped() {
+            result["ctx_threshold_raw"] = json!(threshold.raw);
+            warnings.push(
+                ReplyNote::CtxThresholdClamped {
+                    raw: threshold.raw,
+                    value: ctx_threshold,
+                    min: tako_core::handoff::CTX_THRESHOLD_MIN,
+                    max: tako_core::handoff::CTX_THRESHOLD_MAX,
+                }
+                .to_string(),
+            );
+        }
+        if !warnings.is_empty() {
+            result["warnings"] = json!(warnings);
+        }
+        Ok(result)
     }
-    // 範囲外の手書き設定は黙って丸めず、丸めたことを応答に出す（#749）
-    if threshold.clamped() {
-        result["ctx_threshold_raw"] = json!(threshold.raw);
-        warnings.push(
-            ReplyNote::CtxThresholdClamped {
-                raw: threshold.raw,
-                value: ctx_threshold,
-                min: tako_core::handoff::CTX_THRESHOLD_MIN,
-                max: tako_core::handoff::CTX_THRESHOLD_MAX,
-            }
-            .to_string(),
-        );
-    }
-    if !warnings.is_empty() {
-        result["warnings"] = json!(warnings);
-    }
-    Ok(result)
 }
 
 /// 名指しされた対象ペイン（Issue #1516）。**名指しでなければ `None`**。
@@ -19132,6 +21329,9 @@ pub struct ReportCtx {
     pane_id: u64,
     /// 同一性を確かめた後のペインの器（期待する器と食い違えば `None` = 別ペイン。#390）
     backend: Option<String>,
+    /// 器を持たないペインの PTY 直下の子 pid（#2805。codex / agy の会話 ID を器なしで辿る根）。
+    /// 期待する器がある（= 器の worker）のに器が無いペインは別ペインなので None
+    pty_pid: Option<u32>,
     /// レジストリ由来の期待する器（ペイン消失後の追跡に使う。#390）
     tmux_session: Option<String>,
     /// レジストリ由来の session_id（ペインから解決できないときの継続。#390）
@@ -19144,14 +21344,19 @@ pub struct ReportCtx {
 fn collect_report_ctx(host: &dyn ControlHost, query: WorkerQuery) -> ReportCtx {
     // pane ID 再利用の誤マッチ検証: 期待 tmux_session と現ペインの backend が
     // 食い違えば別ペインなので、backend ではなく期待セッション側を読む
-    let backend = host
-        .backend_session(PaneId::from_raw(query.pane_id))
-        .filter(|b| {
-            query
-                .tmux_session
-                .as_deref()
-                .is_none_or(|expect| expect == b)
-        });
+    let target = PaneId::from_raw(query.pane_id);
+    // #2805: 器なしの worker（期待する器が無い）だけ、器を持たないペインの PTY から辿る
+    let pty_pid = query
+        .tmux_session
+        .is_none()
+        .then(|| bare_pty_pid(host, target))
+        .flatten();
+    let backend = host.backend_session(target).filter(|b| {
+        query
+            .tmux_session
+            .as_deref()
+            .is_none_or(|expect| expect == b)
+    });
     // #2017: 同一性を確かめたペインの mod の報告だけを使う（別ペインの報告は別の worker のもの）
     let now = std::time::Instant::now();
     let mod_session = backend.as_ref().and_then(|_| {
@@ -19168,6 +21373,7 @@ fn collect_report_ctx(host: &dyn ControlHost, query: WorkerQuery) -> ReportCtx {
     ReportCtx {
         pane_id: query.pane_id,
         backend,
+        pty_pid,
         tmux_session: query.tmux_session,
         session_id: query.session_id,
         mod_session,
@@ -19186,6 +21392,7 @@ fn finish_orchestrator_report(
     let ReportCtx {
         pane_id,
         backend,
+        pty_pid,
         tmux_session,
         session_id,
         mod_session,
@@ -19237,10 +21444,10 @@ fn finish_orchestrator_report(
     });
     // #984: claude の会話ログが無ければ codex の実況を読む（`$CODEX_HOME/sessions/` の
     // rollout JSONL。`response_item` の `role == "assistant"` が発話本文）。
-    // これで `report --messages N` が codex worker でも実データを返す
+    // これで `report --messages N` が codex worker でも実データを返す。
+    // #2805: 器なしのペインは PTY 直下の子 pid から辿る（器なしでは第 1 層が無いのでここが唯一の出口）
     let transcript = transcript.or_else(|| {
-        let backend = backend.as_deref()?;
-        let tid = crate::codex_session::resolve_thread_id_for_backend(backend)?;
+        let tid = codex_thread_for_pane(pane_id, backend.as_deref(), pty_pid)?;
         let texts = crate::codex_session::last_assistant_texts(&tid, msg_count).ok()?;
         if texts.is_empty() {
             return None;
@@ -19254,8 +21461,7 @@ fn finish_orchestrator_report(
     // これで `report --messages N` が agy worker でも実データを返す
     // （北極星実測では agy だけ `messages` が 0 件だった）
     let transcript = transcript.or_else(|| {
-        let backend = backend.as_deref()?;
-        let cid = crate::agy_session::resolve_conversation_id_for_backend(backend)?;
+        let cid = agy_conversation_for_pane(pane_id, backend.as_deref(), pty_pid)?;
         let texts = crate::agy_session::last_agent_texts(&cid, msg_count).ok()?;
         if texts.is_empty() {
             return None;
@@ -19460,12 +21666,28 @@ pub fn dispatch_orchestrator_handoff_files(
 ///
 /// レジストリの active エントリのうち、**このタブに実在するペイン**のものだけを拾う
 /// （tako の運用は「1 グループ = 1 タブ」で、master が spawn した worker は同じタブに
-/// 並ぶ。番号再利用で他タブのペインを拾わないよう、タブの実在で絞る）
+/// 並ぶ。番号再利用で他タブのペインを拾わないよう、タブの実在で絞る）。
+/// タブのペインを写す段（[`tab_pane_ids`]）とレジストリを読む段（[`worker_projects_among`]）の合成（#3017）
 fn worker_projects_in_tab(host: &dyn ControlHost, tab_id: TabId) -> Vec<String> {
-    let Ok(registry) = crate::orchestrator::registry::WorkerRegistry::load() else {
+    worker_projects_among(tab_pane_ids(host, tab_id).as_deref())
+}
+
+/// このタブに実在するペインの ID（#3017。UI スレッドで写す = メモリだけ）。タブが無ければ `None`
+fn tab_pane_ids(host: &dyn ControlHost, tab_id: TabId) -> Option<Vec<u64>> {
+    host.workspace()
+        .get_tab(tab_id)
+        .map(|tab| tab.tree().panes().iter().map(|p| p.id().as_u64()).collect())
+}
+
+/// レジストリの active エントリのうち、`tab_panes`（[`tab_pane_ids`] で写したタブのペイン）に実在する
+/// ペインのもののプロジェクト集合（#3017）。workers.yaml を読んで解釈するので、`orchestrator self` の
+/// IPC / MCP の受け口では background（[`SelfSeed::finish`]）から呼ぶ。タブが無い・レジストリが読めない
+/// （無い・壊れている）なら空
+fn worker_projects_among(tab_panes: Option<&[u64]>) -> Vec<String> {
+    let Some(tab_panes) = tab_panes else {
         return Vec::new();
     };
-    let Some(tab) = host.workspace().get_tab(tab_id) else {
+    let Ok(registry) = crate::orchestrator::registry::WorkerRegistry::load() else {
         return Vec::new();
     };
     let mut out: Vec<String> = Vec::new();
@@ -19473,7 +21695,7 @@ fn worker_projects_in_tab(host: &dyn ControlHost, tab_id: TabId) -> Vec<String> 
         if entry.project.is_empty() {
             continue;
         }
-        if tab.tree().get(PaneId::from_raw(entry.pane)).is_none() {
+        if !tab_panes.contains(&entry.pane) {
             continue;
         }
         if !out.contains(&entry.project) {
@@ -19673,9 +21895,16 @@ fn dispatch_orchestrator_handoff(
         .map_err(|e| Reason::SystemPromptWriteFailed(e.to_string()).operation())?;
     let tako_bin = tako_binary();
     // ペインを分割する**前**に組み立てる（失敗したときに空ペインだけ残さない）
-    let master_cmd =
-        orchestrator::build_master_cmd_typed(&role_env, &profile, &prompt_path, &tako_bin)
-            .map_err(ConfigError::operation)?;
+    // tako の MCP を起動の行で渡す（#2912。後任も前任と同じ形で立てる。書けなければ付けない）
+    let mcp_config = crate::worker_mcp::ready_tako_launch_config(&tako_bin, "handoff");
+    let master_cmd = orchestrator::build_master_cmd_typed(
+        &role_env,
+        &profile,
+        &prompt_path,
+        &tako_bin,
+        mcp_config.as_deref(),
+    )
+    .map_err(ConfigError::operation)?;
 
     // #1055: 起動フォルダは **プロファイルの cwd → 前任 master の cwd → ホーム** の順。
     // 以前はホーム決め打ちで、プロファイルの `cwd` すら読んでいなかった。master の動作環境は
@@ -19743,19 +21972,17 @@ fn dispatch_orchestrator_handoff(
     host.attach_session(new_id, options);
 
     // 事前信頼。claude は config dir 配下の .claude.json を読むので、アカウント指定で
-    // CLAUDE_CONFIG_DIR を注入する場合はその config dir へ書く（#558）
-    let _ = orchestrator::agent::ensure_trusted_in(
-        master_agent,
-        profile_env.claude_config_dir().as_deref(),
-        &cwd.to_string_lossy(),
-    )
-    .unwrap_or_else(|e| {
-        eprintln!(
-            "warning: handoff 事前信頼失敗（ダイアログ検出で継続）: {}",
-            e.text_in(Lang::Ja)
-        );
-        false
-    });
+    // CLAUDE_CONFIG_DIR を注入する場合はその config dir へ書く（#558）。codex は
+    // プロファイルの env の CODEX_HOME の config.toml（#2816）
+    let _ =
+        orchestrator::agent::ensure_trusted_in(master_agent, &profile_env, &cwd.to_string_lossy())
+            .unwrap_or_else(|e| {
+                eprintln!(
+                    "warning: handoff 事前信頼失敗（ダイアログ検出で継続）: {}",
+                    e.text_in(Lang::Ja)
+                );
+                false
+            });
 
     // コマンド送信（送達確認つき。#640）
     host.queue_command_flow(new_id, master_cmd);
@@ -19941,6 +22168,7 @@ fn dispatch_git_resolve_agent(
             .map(|c| crate::worker_mcp::keep_for_cwd(&c, &repo))
             .unwrap_or_default(),
         &launch.extra_args,
+        Some(&tako_bin),
     )
     .materialized();
     for w in &worker_mcp.warnings {
@@ -19963,25 +22191,25 @@ fn dispatch_git_resolve_agent(
         extra_args: &launch.extra_args,
         tako_bin: Some(&tako_bin),
         mcp_settings: worker_mcp.settings_file.as_deref(),
+        mcp_config: worker_mcp.tako_config_file(),
         mcp_codex_off: &worker_mcp.codex_off,
         env: &profile_env,
         resume: None,
     });
 
     // 事前信頼（未信頼フォルダの確認ダイアログにプロンプトが食われるのを防ぐ。Issue #32）。
-    // 書き先は起動する claude の config dir 配下（#558）
+    // 書き先は起動する CLI が読む置き場（claude の config dir = #558・codex の CODEX_HOME = #2816）
     let claude_config_dir = profile_env.claude_config_dir();
-    let pre_trusted =
-        orchestrator::agent::ensure_trusted_in(worker_agent, claude_config_dir.as_deref(), &cwd)
-            .unwrap_or_else(|e| {
-                // #983: 分類済みの理由 + 次の一手で残す（無言の劣化を作らない）
-                let _ = launch_warning(
-                    worker_agent,
-                    crate::orchestrator::agent_cli::AgentCliProblem::TrustWriteFailed,
-                    &e,
-                );
-                false
-            });
+    let pre_trusted = orchestrator::agent::ensure_trusted_in(worker_agent, &profile_env, &cwd)
+        .unwrap_or_else(|e| {
+            // #983: 分類済みの理由 + 次の一手で残す（無言の劣化を作らない）
+            let _ = launch_warning(
+                worker_agent,
+                crate::orchestrator::agent_cli::AgentCliProblem::TrustWriteFailed,
+                &e,
+            );
+            false
+        });
     if launch.skip_permissions && worker_agent == orchestrator::agent::WorkerAgent::Claude {
         let _ = crate::claude_tui::ensure_bypass_accepted_in(claude_config_dir.as_deref()).map_err(
             |e| {
@@ -20548,44 +22776,29 @@ fn spawn_place(
         .validate_env_typed()
         .map_err(ConfigError::operation)?;
 
-    // #504: アカウント解決（spawn 指定 > worker_account > master_account）
-    let account_name = profile.resolve_worker_account_name(account);
-    let resolved_account = if let Some(acct_name) = account_name {
-        let accounts =
-            orchestrator::AccountsConfig::load_typed().map_err(ConfigError::operation)?;
-        Some(
-            accounts
-                .resolve_typed(acct_name)
-                .map_err(ConfigError::operation)?,
-        )
-    } else {
-        None
-    };
+    // アカウント（spawn 指定 > worker_account > master_account。#504）→ 系統（#120）→
+    // model / effort（明示 → アカウントの既定 → worker_agents.<agent> → ポリシー。#1013）。
+    // **`profiles show` / `set` の resolved_worker_* と同じ 1 実装**（#2891。順を書き写さない）。
+    // アカウントの断りは操作の断り、系統名の断りは引数の断り（修正前と同じ分け方）。
+    // 検証はペイン分割の**前**（不正 agent でペインだけ生える事故を防ぐ）
+    let orchestrator::WorkerLaunchPlan {
+        account_name,
+        account: resolved_account,
+        launch,
+    } = profile
+        .plan_worker_launch_typed(agent, account, model, effort)
+        .map_err(|e| match e {
+            orchestrator::WorkerLaunchPlanError::Account(e) => e.operation(),
+            orchestrator::WorkerLaunchPlanError::Agent(e) => e.invalid(),
+        })?;
     let profile_env = profile.resolved_env_plan_with_account(resolved_account.as_ref());
-
-    let worker_agent = profile
-        .resolve_worker_agent_typed(agent)
-        .map_err(ConfigError::invalid)?;
+    let worker_agent = launch.agent;
     // #983: agent CLI の実在検査。**ペイン分割・レジストリ登録より前**に落とすので、
     // 失敗しても空ペインも active エントリも残らない（不正 agent の検証と同じ位置）。
     // 無ければ「理由 + 次の一手」を返す（無言死を作らない）
     // #1984: 所在の確認（unix はログインシェル）は UI スレッドの dispatch では background が
     // 先取りした答えを読む
     let agent_cli_path = agent_preflight(worker_agent)?;
-    // アカウントの default_model / default_effort をフォールバックに使う（#504）。
-    // **claude 語彙なので明示指定と同じ段に混ぜない**（#1013: 混ぜていたため
-    // `codex --model claude-opus-5` が組み立てられていた）。継承の可否は
-    // resolve_agent_launch_with_account が能力マトリクスへ問う
-    let account_defaults = orchestrator::AccountDefaults {
-        model: resolved_account
-            .as_ref()
-            .and_then(|a| a.default_model.as_deref()),
-        effort: resolved_account
-            .as_ref()
-            .and_then(|a| a.default_effort.as_deref()),
-    };
-    let launch =
-        profile.resolve_agent_launch_with_account(worker_agent, model, effort, account_defaults);
     // Remote Control（#1068）。opt-in が無ければ何も起きない。
     // opt-in なのに不適格なら、フラグは付けずに理由を spawn 応答の warnings へ載せる
     // （無言で「繋がっているはず」にしない）
@@ -20721,7 +22934,7 @@ fn spawn_place(
         profile_env,
         launch,
         remote_control,
-        account_name: account_name.map(str::to_string),
+        account_name,
         profile_warning,
         caller_profile,
         window_title,
@@ -20794,6 +23007,7 @@ impl SpawnPlaced {
             &profile_env,
             &mcp_keep,
             &launch.extra_args,
+            Some(&tako_bin),
         )
         .materialized();
         let worker_cmd =
@@ -20810,6 +23024,7 @@ impl SpawnPlaced {
                 extra_args: &launch.extra_args,
                 tako_bin: Some(&tako_bin),
                 mcp_settings: worker_mcp.settings_file.as_deref(),
+                mcp_config: worker_mcp.tako_config_file(),
                 mcp_codex_off: &worker_mcp.codex_off,
                 env: &profile_env,
                 // 新しい会話（再開は resume_launch::worker_resume_launch が同じ関数へ会話 ID を渡す = #2473）
@@ -20819,9 +23034,10 @@ impl SpawnPlaced {
         // 事前信頼: 未信頼フォルダでエージェント CLI を起動すると信頼ダイアログが出て、
         // 送信したプロンプトがダイアログへの応答として消費される（Issue #32 問題 1）。
         // 起動前に各 CLI の設定ファイル（claude: <config dir>/.claude.json /
-        // codex: ~/.codex/config.toml / agy: ~/.gemini/antigravity-cli/settings.json）へ
-        // 信頼済みを書き込んでダイアログ自体を出さない。claude の書き先は起動する
-        // config dir 配下でなければ効かない（#558。アカウント指定で変わる）。
+        // codex: $CODEX_HOME/config.toml / agy: ~/.gemini/antigravity-cli/settings.json）へ
+        // 信頼済みを書き込んでダイアログ自体を出さない。書き先は起動する CLI が読む置き場で
+        // なければ効かないので、worker に渡る env 計画から決める（claude の config dir は
+        // アカウント指定で変わる = #558・codex の CODEX_HOME はプロファイルの env で変わる = #2816）。
         // 失敗しても PromptFlow のダイアログ検出 → 承諾がフォールバックするため継続する。
         // **起動を積むのはこの段の後**（[`spawn_launch`]）なので、書き込みは起動より前に済む
         let claude_config_dir = profile_env.claude_config_dir();
@@ -20854,19 +23070,15 @@ impl SpawnPlaced {
                 "message": w.to_string(),
             }));
         }
-        let pre_trusted = orchestrator::agent::ensure_trusted_in(
-            worker_agent,
-            claude_config_dir.as_deref(),
-            &cwd,
-        )
-        .unwrap_or_else(|e| {
-            launch_warnings.push(launch_warning(
-                worker_agent,
-                crate::orchestrator::agent_cli::AgentCliProblem::TrustWriteFailed,
-                &e,
-            ));
-            false
-        });
+        let pre_trusted = orchestrator::agent::ensure_trusted_in(worker_agent, &profile_env, &cwd)
+            .unwrap_or_else(|e| {
+                launch_warnings.push(launch_warning(
+                    worker_agent,
+                    crate::orchestrator::agent_cli::AgentCliProblem::TrustWriteFailed,
+                    &e,
+                ));
+                false
+            });
 
         // Bypass Permissions 事前承認（#407）: skip_permissions=true の claude worker は
         // --dangerously-skip-permissions で起動する。初回は確認ダイアログが出て既定選択
@@ -21142,6 +23354,9 @@ pub struct WorkerStatusCtx {
     pane_id: u64,
     pane_exists: bool,
     backend_session: Option<String>,
+    /// 器を持たないペインの PTY 直下の子 pid（#2805。codex / agy の会話 ID を器なしで辿る根。
+    /// 器のあるペイン・同一性の確かめで別ペインと分かったときは None）
+    pty_pid: Option<u32>,
     /// ライブ画面の末尾（空行除去 + 最大 30 行に整形済み）。ペインが GUI に無ければ None
     live_tail: Option<String>,
     /// ライブ画面全体のテキスト（折りたたみ検出用。ペインが GUI に無ければ None）
@@ -21149,7 +23364,8 @@ pub struct WorkerStatusCtx {
     /// 入力欄のテキスト属性（#1297。`tako_read_pane` の `input_status.style` と同じ 1 実装）。
     /// **None = 属性が取れない**（ペインが GUI に無く素の tmux capture へ落ちた等）
     input_style: Option<tako_core::InputStyle>,
-    /// tmux セッション配下に実行中の子プロセスがあるか（#224）。
+    /// ペインのシェルの配下に実行中の子プロセスがあるか（#224。器ありは器のセッション・
+    /// 器なしは PTY 直下の子 pid を根に数える = #2804）。
     /// UI スレッドの収集では埋めず、background の [`probe_running_children`] が埋める（#1968）
     has_running_children: bool,
     /// 利用上限後の自動復帰の状態（#813。UI スレッドで写し取る）
@@ -21183,12 +23399,53 @@ pub struct WorkerStatusSeed {
     pane_id: u64,
     pane_exists: bool,
     backend_session: Option<String>,
+    /// 器を持たないペインの PTY 直下の子 pid（#2805。[`bare_pty_pid`]）
+    pty_pid: Option<u32>,
     /// ペインの画面を読む手（ペインが GUI に無ければ None）
     screen: Option<tako_core::PaneAccess>,
     /// 利用上限後の自動復帰の状態（#813）
     limit_resume: Value,
     /// tako mod の報告（#1880）
     mod_state: crate::claude_mod::ModSnapshot,
+}
+
+/// 器を持たないペインの PTY 直下の子 pid（#2805。UI スレッドでメモリだけを読む）。
+///
+/// codex / agy の会話 ID は器のセッション名からペインの pid を引いて辿る（#984 / #1033）ので、
+/// 器の無い構成（tmux 不在 / persist OFF）では report の第 2 層も status の一次シグナルも素通りしていた。
+/// #728 の claude と同じ二段構えで、器なしのペインはこの pid を根にする。器のあるペインでは None
+/// （PTY の子は器への attach クライアントで、agent の祖先ではない）
+fn bare_pty_pid(host: &dyn ControlHost, target: PaneId) -> Option<u32> {
+    if host.backend_session(target).is_some() {
+        return None;
+    }
+    host.session(target)?.child_pid()
+}
+
+/// ペインの codex の thread_id（#984）。器があれば器のセッションから、器なしは PTY 直下の子 pid から（#2805）
+fn codex_thread_for_pane(
+    pane_id: u64,
+    backend: Option<&str>,
+    pty_pid: Option<u32>,
+) -> Option<String> {
+    match (backend, pty_pid) {
+        (Some(backend), _) => crate::codex_session::resolve_thread_id_for_backend(backend),
+        (None, Some(pid)) => crate::codex_session::resolve_thread_id_for_pty(pane_id, pid),
+        (None, None) => None,
+    }
+}
+
+/// ペインの agy の会話 ID（#1033）。器があれば器のセッションから、器なしは PTY 直下の子 pid から（#2805）
+fn agy_conversation_for_pane(
+    pane_id: u64,
+    backend: Option<&str>,
+    pty_pid: Option<u32>,
+) -> Option<String> {
+    match (backend, pty_pid) {
+        (Some(backend), _) => crate::agy_session::resolve_conversation_id_for_backend(backend),
+        (None, Some(pid)) => crate::agy_session::resolve_conversation_id_for_pty(pane_id, pid),
+        (None, None) => None,
+    }
 }
 
 /// ペインの材料を写す（#2646。UI スレッド）
@@ -21205,6 +23462,7 @@ fn worker_status_seed(host: &dyn ControlHost, pane_id: u64) -> WorkerStatusSeed 
         pane_id,
         pane_exists: in_tree || host.workspace().is_shelved(target),
         backend_session: host.backend_session(target),
+        pty_pid: bare_pty_pid(host, target),
         screen: host.session(target).map(|session| session.access()),
         limit_resume: limit_resume_entry(host, target),
         mod_state: crate::claude_mod::ModSnapshot::capture(host, target),
@@ -21232,6 +23490,7 @@ impl WorkerStatusSeed {
             pane_id: self.pane_id,
             pane_exists: self.pane_exists,
             backend_session: self.backend_session,
+            pty_pid: self.pty_pid,
             // 子プロセスの有無は `tmux list-panes` + `ps` の 2 プロセスを起こすので、ここでは
             // 数えない。後段の [`probe_running_children`] が background で埋める（#1968）
             has_running_children: false,
@@ -21335,12 +23594,19 @@ fn worker_status_from_seed(seed: WorkerStatusSeed, q: WorkerQuery) -> Result<Val
 /// master の watch が worker の状態を引くたびに UI スレッドが子プロセスの出力待ち（`poll`）で
 /// 止まっていた。しかも `prepare_offload` は計測区間の外なので perf.log にも出なかった
 /// （本番と同じ構成の隔離 GUI の修正前の形で、メインスレッドの 10 秒 `sample` の約 11% がここ）。
-/// 同一性の検証（[`verify_ctx_pane_identity`]）の**後**に呼ぶ = 別ペインの器は数えない
+/// 同一性の検証（[`verify_ctx_pane_identity`]）の**後**に呼ぶ = 別ペインの器は数えない。
+///
+/// #2804: 器なしのペインは UI スレッドで写した PTY 直下の子 pid（[`bare_pty_pid`]）を根に数える
+/// （#2805 の会話 ID と同じ二段構え・規則は GUI の走査 #1367 と同じ 1 実装）。旧実装は器のセッション名が
+/// ある場合だけ数えていたので、器なしの worker は agent が動いていても常に false で、#1297 の倒し
+/// （入力待ち + 背景作業 → idle）・unknown の子の有無の補助が効かず、busy の worker が #224 の stalled へ
+/// 倒れていた。器ありの腕は修正前と同じ
 fn probe_running_children(mut ctx: WorkerStatusCtx) -> WorkerStatusCtx {
-    ctx.has_running_children = ctx
-        .backend_session
-        .as_deref()
-        .is_some_and(crate::agents::has_running_children);
+    ctx.has_running_children = match (ctx.backend_session.as_deref(), ctx.pty_pid) {
+        (Some(session), _) => crate::agents::has_running_children(session),
+        (None, Some(pid)) => crate::agents::bare_pane_has_running_children(pid),
+        (None, None) => false,
+    };
     ctx
 }
 
@@ -21475,6 +23741,7 @@ fn finish_worker_status(
         pane_id,
         pane_exists,
         backend_session,
+        pty_pid,
         live_tail,
         full_screen,
         input_style,
@@ -21552,25 +23819,21 @@ fn finish_worker_status(
         resolved_sid = Some(sid.to_string());
         status_source = "agents";
     } else if pane_exists {
-        // pane→session 自動解決: backend_session から pid 祖先辿り
-        if let Some(ref backend) = backend_session {
-            if let Some(sid) = crate::agents::resolve_session_id_for_backend(backend) {
-                resolved_sid = Some(sid);
-                status_source = "agents-auto";
-            } else if let Some(tid) = crate::codex_session::resolve_thread_id_for_backend(backend) {
-                codex_thread = Some(tid);
-                resolved_sid = None;
-                status_source = "codex-session";
-            } else if let Some(cid) =
-                crate::agy_session::resolve_conversation_id_for_backend(backend)
-            {
-                agy_conversation = Some(cid);
-                resolved_sid = None;
-                status_source = "agy-session";
-            } else {
-                resolved_sid = None;
-                status_source = "screen";
-            }
+        // pane→session 自動解決: backend_session から pid 祖先辿り。
+        // #2805: codex / agy は器なしのペインでも PTY 直下の子 pid から辿る
+        // （claude の器なしは #728 でレジストリの会話 ID = 上の `session_id` の腕が答える）
+        let backend = backend_session.as_deref();
+        if let Some(sid) = backend.and_then(crate::agents::resolve_session_id_for_backend) {
+            resolved_sid = Some(sid);
+            status_source = "agents-auto";
+        } else if let Some(tid) = codex_thread_for_pane(pane_id, backend, pty_pid) {
+            codex_thread = Some(tid);
+            resolved_sid = None;
+            status_source = "codex-session";
+        } else if let Some(cid) = agy_conversation_for_pane(pane_id, backend, pty_pid) {
+            agy_conversation = Some(cid);
+            resolved_sid = None;
+            status_source = "agy-session";
         } else {
             resolved_sid = None;
             status_source = "screen";
@@ -22348,8 +24611,9 @@ fn apply_worker_status_corrections(resolved: ResolvedWorkerStatus) -> Result<Val
 
     // #224 停滞検知: busy だが実行中子プロセスなし → stalled（停滞）。
     // #1880: mod の busy は対象外。45 秒以内の heartbeat が「claude は生きていてターンが
-    // 終わっていない」を claude 自身の口で言っている（器なしの直接ペインは子プロセスを
-    // 数えられず has_children が常に false なので、入れると画面の busy 表示が無い瞬間に倒れる）
+    // 終わっていない」を claude 自身の口で言っている（#2804 までは器なしの直接ペインの has_children が
+    // 常に false で、入れると画面の busy 表示が無い瞬間に倒れていた。器なしも数える今も、
+    // 生きている claude の申告を子プロセスの有無で覆さない）
     let mut stalled_info: Option<Value> = None;
     if status == "busy" && !has_children && status_source != "mod" {
         let screen_busy = recent_output
@@ -22718,7 +24982,29 @@ pub fn respond_via(
             .operation()
         })
     };
-    if dialog.numbered {
+    if let Some(keys) = dialog.answer_keys.as_ref() {
+        // #2841: キーの案内で答えるダイアログ（auto mode の確認）。選択肢ごとに決まったキーを
+        // 1 つだけ送る（番号キーは無反応・カーソルも無いので矢印での着地の検証はできない）。
+        // 案内の綴りを語彙へ落とせない選択肢は推測で送らない
+        let key = keys
+            .get(index)
+            .cloned()
+            .flatten()
+            .ok_or_else(|| Reason::ChoiceKeyUnreadable(chosen.label.clone()).operation())?;
+        // claude 2.1.322 はこの確認を描いた直後に届いた Enter / shift+Tab を捨てる（実測: 検出の直後に送ると
+        // 確認が残り、0.5 秒置けば通る。Esc だけは直後でも効く）。いつ描かれたかは 1 回の採取では分からないので、
+        // 最初の採取から [`KEY_DIALOG_SETTLE`] 置き、同じ確認がまだ出ていることを確かめてから送る
+        // （送り直しはしない: 遅れて効いたキーと重なると次の画面 = 操作ごとの承認へ Enter が抜けて No になる）
+        std::thread::sleep(KEY_DIALOG_SETTLE);
+        let still = crate::claude_tui::detect_choice_dialog(&capture()?)
+            .is_some_and(|now| now.kind == dialog.kind && now.labels() == dialog.labels());
+        if !still {
+            return Err(Reason::NoChoiceDialog.operation());
+        }
+        send(&key)?;
+        keys_sent.push(key);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    } else if dialog.numbered {
         let number = chosen.number.unwrap_or((index + 1) as u32).to_string();
         send(&number)?;
         keys_sent.push(number);
@@ -22820,6 +25106,11 @@ pub fn respond_via(
 
 /// 番号なしダイアログでカーソル移動を試みる回数（キーを飲まれたときの再試行込み）
 const NAV_ATTEMPTS: u32 = 3;
+
+/// キーの案内で答えるダイアログ（#2841）へキーを送る前に置く時間。claude 2.1.322 は確認を描いた直後の
+/// キーを捨てる（隔離 GUI の実測: 検出の直後 = 0 秒は Enter も shift+Tab も残り、0.5 秒・1 秒は通る。
+/// Claude Code のクリックの mount 後 300 ms の捨て方と同じ型）。0.5 秒の実測に余裕を取る
+const KEY_DIALOG_SETTLE: std::time::Duration = std::time::Duration::from_millis(800);
 
 /// `choice` 文字列を選択肢の添字（0-based）へ解決する（#748）。
 ///
@@ -22943,6 +25234,15 @@ fn dialog_blocks_send(
     if text.contains('\u{1b}') {
         return None;
     }
+    dialog_blocks_input(host, pane, tmux_session)
+}
+
+/// 選択肢ダイアログの表示中なら断る（`Send` と `SendKeys` = #2743 の共通部。例外なし）
+fn dialog_blocks_input(
+    host: &dyn ControlHost,
+    pane: Option<u64>,
+    tmux_session: Option<&str>,
+) -> Option<DispatchError> {
     let (pane_id, lines) = send_target_screen(host, pane, tmux_session)?;
     let dialog = crate::claude_tui::detect_choice_dialog(&lines)?;
     dialog_send_refusal(&dialog, pane_id).map(Reason::operation)
@@ -23195,11 +25495,24 @@ pub struct SetupMcpResult {
     pub target_path: std::path::PathBuf,
     /// 旧 settings.json の誤設定を掃除した
     pub legacy_cleaned: bool,
+    /// 旧 settings.json の誤設定を掃除できなかった理由（#3061。登録そのものは済んでいる。
+    /// 修正前は書き込みの失敗を `let _ =` で捨て、書けなくても `legacy_cleaned = true` と言っていた）
+    pub legacy_clean_error: Option<SetupRefusal>,
+}
+
+impl SetupMcpResult {
+    /// [`clean_legacy_settings_json`] の結果を `legacy_cleaned` / `legacy_clean_error` へ分ける
+    fn legacy_clean_fields(r: Result<bool, SetupRefusal>) -> (bool, Option<SetupRefusal>) {
+        match r {
+            Ok(cleaned) => (cleaned, None),
+            Err(e) => (false, Some(e)),
+        }
+    }
 }
 
 /// MCP 設定のスコープ
 pub enum McpScope {
-    /// ユーザーグローバル（~/.claude.json 相当）
+    /// ユーザーグローバル（`$CLAUDE_CONFIG_DIR/.claude.json`・未設定なら `~/.claude.json`。#2906）
     User,
     /// プロジェクト単位（cwd/.mcp.json）
     Project(std::path::PathBuf),
@@ -23208,8 +25521,12 @@ pub enum McpScope {
 /// Claude Code に tako MCP サーバーの接続設定を登録する。
 ///
 /// 1. `claude` CLI があれば `claude mcp add` を使う（公式経路）
-/// 2. なければ設定ファイルを直接マージ編集（user → ~/.claude.json、project → cwd/.mcp.json）
+/// 2. なければ設定ファイルを直接マージ編集（user → [`mcp_target_path`] = claude CLI が書くのと
+///    同じ `$CLAUDE_CONFIG_DIR/.claude.json`・未設定なら `~/.claude.json`、project → cwd/.mcp.json）
 /// 3. 旧バージョンが残した ~/.claude/settings.json の mcpServers.tako を検出・掃除
+///
+/// 登録済みの判定（`read_mcp_registration`）も同じ書き先を読む（#2906。修正前は `~/.claude.json`
+/// 決め打ちで、`CLAUDE_CONFIG_DIR` を向けた環境では毎回 remove → add の「追加しました」になっていた）
 ///
 /// 断りの文は**日本語のまま**（呼び手は CLI の `tako setup` = 枠が日本語の手元の処理）。
 /// 断りを表示言語で返す dispatch は [`setup_mcp_typed`] を通す（#2365）
@@ -23225,7 +25542,8 @@ pub fn setup_mcp_typed(
     let existing = read_mcp_registration(scope);
     if let Some(ref cmd) = existing {
         if !cmd.is_empty() && std::path::Path::new(cmd).is_file() {
-            let legacy_cleaned = clean_legacy_settings_json();
+            let (legacy_cleaned, legacy_clean_error) =
+                SetupMcpResult::legacy_clean_fields(clean_legacy_settings_json());
             return Ok(SetupMcpResult {
                 configured: false,
                 already_existed: true,
@@ -23233,6 +25551,7 @@ pub fn setup_mcp_typed(
                 old_command: None,
                 target_path: mcp_target_path(scope),
                 legacy_cleaned,
+                legacy_clean_error,
             });
         }
     }
@@ -23247,7 +25566,8 @@ pub fn setup_mcp_typed(
         setup_mcp_direct(tako_binary, scope)?;
     }
 
-    let legacy_cleaned = clean_legacy_settings_json();
+    let (legacy_cleaned, legacy_clean_error) =
+        SetupMcpResult::legacy_clean_fields(clean_legacy_settings_json());
 
     Ok(SetupMcpResult {
         configured: true,
@@ -23256,6 +25576,7 @@ pub fn setup_mcp_typed(
         old_command,
         target_path: mcp_target_path(scope),
         legacy_cleaned,
+        legacy_clean_error,
     })
 }
 
@@ -23309,6 +25630,10 @@ pub fn setup_mcp_agents(
             }
             if result.legacy_cleaned {
                 entry["legacy_cleaned"] = json!(true);
+            }
+            // #3061: 掃除できなかった理由（表示言語）。登録は済んでいるので断りにはしない
+            if let Some(e) = &result.legacy_clean_error {
+                entry["legacy_clean_error"] = json!(e.to_string());
             }
             claude_flat = Some(entry.clone());
             entries.push(entry);
@@ -23382,24 +25707,30 @@ pub fn setup_mcp_agents(
 /// **`~/.claude/settings.json` は旧経路**（`clean_legacy_settings_json` が掃除する側）。
 /// CLI の `--help` / 案内文はこの定数から文言を組むので、書き先を変えたら help も一緒に動く
 /// （#1248: 実装が `.claude.json` へ移ったあとも help だけ `settings.json` と言い続けていた）。
-pub const MCP_TARGET_FILE_USER: &str = ".claude.json";
+/// 置く dir の規則は `tako_core::claude_config`（#2906）
+pub const MCP_TARGET_FILE_USER: &str = tako_core::claude_config::GLOBAL_JSON;
 
 /// claude の MCP 設定の書き先ファイル名（project スコープ = `<cwd>/.mcp.json`）
 pub const MCP_TARGET_FILE_PROJECT: &str = ".mcp.json";
 
-/// claude の MCP 設定の書き先（**文言の正本**。`MCP_TARGET_FILE_*` と対で 1 実装）
+/// claude の MCP 設定の書き先（**文言の正本**。`MCP_TARGET_FILE_*` と対で 1 実装）。
+///
+/// user スコープは claude CLI が実際に書く場所（`agent_mcp::claude_user_config_json` =
+/// `$CLAUDE_CONFIG_DIR/.claude.json`・未設定なら `~/.claude.json`。#2906）。登録・登録済みの判定・
+/// 健全性の判定・直書き・表示はすべてここを読む
 pub fn mcp_target_path(scope: &McpScope) -> std::path::PathBuf {
     match scope {
         // ホームが引けないときの表示用フォールバック。`~` を join で繋ぐのは
         // `format!("~/{…}")` が `~` 短縮の番犬（#893）に引っかかるため
-        McpScope::User => home_dir()
-            .map(|h| h.join(MCP_TARGET_FILE_USER))
+        McpScope::User => crate::agent_mcp::claude_user_config_json()
             .unwrap_or_else(|| std::path::PathBuf::from("~").join(MCP_TARGET_FILE_USER)),
         McpScope::Project(cwd) => cwd.join(MCP_TARGET_FILE_PROJECT),
     }
 }
 
-fn read_mcp_registration(scope: &McpScope) -> Option<String> {
+/// 登録済みの tako の command（[`mcp_target_path`] の `mcpServers.tako.command`）。
+/// 読めない・無いときは `None`（`agent_mcp::claude_registered_command` もここを通る）
+pub(crate) fn read_mcp_registration(scope: &McpScope) -> Option<String> {
     let path = mcp_target_path(scope);
     let content = std::fs::read_to_string(&path).ok()?;
     let data: serde_json::Value = serde_json::from_str(&content).ok()?;
@@ -23433,7 +25764,11 @@ fn setup_mcp_via_cli(
     if let McpScope::Project(cwd) = scope {
         rm.current_dir(cwd);
     }
-    let _ = rm.output(); // 未登録なら失敗するが無視
+    // 未登録なら失敗するが無視。**返らないときだけは止める**（#2967。同じ CLI の `mcp add` をもう一度
+    // 上限まで待たない = setup の書き込みの錠 `SETUP_WRITE_SERIAL` を早く手放す）
+    if let Err(e @ SetupRefusal::ClaudeMcpTimedOut { .. }) = claude_mcp_output(&mut rm, "remove") {
+        return Err(e);
+    }
 
     let mut cmd = std::process::Command::new(claude_bin);
     tako_core::platform::process::no_console_window(&mut cmd);
@@ -23452,9 +25787,7 @@ fn setup_mcp_via_cli(
     if let McpScope::Project(cwd) = scope {
         cmd.current_dir(cwd);
     }
-    let output = cmd
-        .output()
-        .map_err(|e| SetupRefusal::ClaudeMcpAddSpawn(e.to_string()))?;
+    let output = claude_mcp_output(&mut cmd, "add")?;
     if !output.status.success() {
         return Err(SetupRefusal::ClaudeMcpAddFailed {
             status: output.status.to_string(),
@@ -23464,95 +25797,153 @@ fn setup_mcp_via_cli(
     Ok(())
 }
 
-fn setup_mcp_direct(tako_binary: &str, scope: &McpScope) -> Result<(), SetupRefusal> {
-    let path = mcp_target_path(scope);
-    let mut data: serde_json::Map<String, Value> = if path.is_file() {
-        let content = std::fs::read_to_string(&path).map_err(|e| SetupRefusal::McpConfigRead {
-            path: path.display().to_string(),
-            error: e.to_string(),
-        })?;
-        // **既定値へ落として書き戻してはいけない**（#916）: ここは claude 自身の
-        // 設定ファイル（`~/.claude.json` / `.mcp.json`）で、空 map から書き直すと
-        // 利用者の MCP 登録・信頼済みフォルダ・履歴がまとめて消える。
-        // 読めないなら手を出さず理由を返す（旧実装は unwrap_or_default で全消しだった）。
-        // 中身が空（`touch` しただけ）のときだけは失うものが無いので新規扱いにする
-        if content.trim().is_empty() {
-            serde_json::Map::new()
-        } else {
-            serde_json::from_str(&content).map_err(|e| SetupRefusal::McpConfigNotJson {
-                path: path.display().to_string(),
-                reason: tako_core::load_issue::JsonReason::of(&e),
-            })?
-        }
-    } else {
-        serde_json::Map::new()
-    };
-
-    let servers = data.entry("mcpServers").or_insert_with(|| json!({}));
-    let servers_obj = servers
-        .as_object_mut()
-        .ok_or(SetupRefusal::McpServersNotObject)?;
-    servers_obj.insert(
-        "tako".to_string(),
-        json!({
-            "type": "stdio",
-            "command": tako_binary,
-            "args": ["mcp", "serve"],
-            "env": {},
+/// claude の `mcp remove` / `mcp add` を起こして待つ（**上限つき**。#2967）。
+///
+/// 上限は門番 [`crate::agent_probe::command_with_timeout`]（`probe::probe_timeout()` = 既定 15 秒）。打ち切ったら
+/// 子と孫を止め（#2942）、[`SetupRefusal::ClaudeMcpTimedOut`]（登録は確かめられなかった）を返す。名札は
+/// `claude mcp <step>` だけ（`add` の後ろの tako の実体のパスを知らせ・応答へ載せない = #927）。
+/// #2967 より前は `Command::output()` で待ち、返らない claude で `tako setup-mcp`・MCP `tako_setup_mcp`
+/// （setup の書き込みの錠を持ったまま）が返らなかった。A/B（`TAKO_2967_LEGACY=1`）は修正前の上限なしの待ち
+fn claude_mcp_output(
+    cmd: &mut std::process::Command,
+    step: &str,
+) -> Result<std::process::Output, SetupRefusal> {
+    if crate::agent_probe::issue2967_legacy() {
+        return cmd
+            .output()
+            .map_err(|e| SetupRefusal::ClaudeMcpAddSpawn(e.to_string()));
+    }
+    match crate::agent_probe::command_with_timeout(cmd, &format!("claude mcp {step}")) {
+        tako_core::probe::Outcome::Done {
+            status,
+            stdout,
+            stderr,
+        } => Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
         }),
-    );
+        tako_core::probe::Outcome::TimedOut { waited, .. } => {
+            Err(SetupRefusal::ClaudeMcpTimedOut {
+                step: step.to_string(),
+                waited_secs: waited.as_secs(),
+            })
+        }
+        tako_core::probe::Outcome::Failed { reason, .. } => {
+            Err(SetupRefusal::ClaudeMcpAddSpawn(reason))
+        }
+    }
+}
 
+fn setup_mcp_direct(tako_binary: &str, scope: &McpScope) -> Result<(), SetupRefusal> {
+    setup_mcp_direct_with(
+        tako_binary,
+        scope,
+        &crate::config_io::AgentConfigWrite::from_env(),
+        crate::config_io::mcp_write_legacy(),
+    )
+}
+
+/// [`setup_mcp_direct`] の書き方を引数で受ける版（テストが A/B の腕と注入を渡す口）。
+///
+/// `.claude.json` は claude 本体と事前信頼（`claude_tui::write_claude_json`）も書くので、共通の書き手
+/// （書き込みごとに固有の tmp 名・`sync_all`・mode の引き継ぎ・パスごとの錠・置き換える直前の読み直し）を通す
+/// （#3061。修正前は `std::fs::write` の直書きで、読んでから書くまでに claude 本体が書いた変更を消しえた）
+fn setup_mcp_direct_with(
+    tako_binary: &str,
+    scope: &McpScope,
+    w: &crate::config_io::AgentConfigWrite<'_>,
+    legacy: bool,
+) -> Result<(), SetupRefusal> {
+    let path = mcp_target_path(scope);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| SetupRefusal::McpConfigDirCreate {
             path: parent.display().to_string(),
             error: e.to_string(),
         })?;
     }
-    let json = serde_json::to_string_pretty(&data)
-        .map_err(|e| SetupRefusal::McpConfigSerialize(e.to_string()))?;
-    std::fs::write(&path, json).map_err(|e| SetupRefusal::McpConfigWrite {
-        path: path.display().to_string(),
-        error: e.to_string(),
-    })?;
-    Ok(())
+    let entry = json!({
+        "type": "stdio",
+        "command": tako_binary,
+        "args": ["mcp", "serve"],
+        "env": {},
+    });
+    crate::config_io::update_mcp_config_with(&path, w, legacy, |text| {
+        // **既定値へ落として書き戻してはいけない**（#916）: ここは claude 自身の
+        // 設定ファイル（`~/.claude.json` / `.mcp.json`）で、空 map から書き直すと
+        // 利用者の MCP 登録・信頼済みフォルダ・履歴がまとめて消える。
+        // 読めないなら手を出さず理由を返す（旧実装は unwrap_or_default で全消しだった）。
+        // 中身が空（`touch` しただけ）のときだけは失うものが無いので新規扱いにする
+        let mut data: serde_json::Map<String, Value> = match text {
+            Some(content) if !content.trim().is_empty() => {
+                serde_json::from_str(content).map_err(|e| SetupRefusal::McpConfigNotJson {
+                    path: path.display().to_string(),
+                    reason: tako_core::load_issue::JsonReason::of(&e),
+                })?
+            }
+            _ => serde_json::Map::new(),
+        };
+        let servers = data.entry("mcpServers").or_insert_with(|| json!({}));
+        let servers_obj = servers
+            .as_object_mut()
+            .ok_or(SetupRefusal::McpServersNotObject)?;
+        servers_obj.insert("tako".to_string(), entry.clone());
+        serde_json::to_string_pretty(&data)
+            .map(Some)
+            .map_err(|e| SetupRefusal::McpConfigSerialize(e.to_string()))
+    })
+    .map(|_| ())
+    .map_err(|e| SetupRefusal::from_config_write(&path, e))
 }
 
 /// 旧バージョンが ~/.claude/settings.json の mcpServers.tako に残した誤設定を掃除する。
-/// 掃除した場合 true を返す。
-pub fn clean_legacy_settings_json() -> bool {
+///
+/// 掃除した（書いた）とき `Ok(true)`。ファイルが無い・tako の登録が無い・JSON として読めない
+/// （利用者のファイルなので触らない）ときは `Ok(false)`。読めない・書けない・本体と競合したときは
+/// `Err`（#3061。修正前は書き込みの失敗を `let _ =` で捨て、書けなくても `true` を返していた）
+pub fn clean_legacy_settings_json() -> Result<bool, SetupRefusal> {
     let Some(home) = home_dir() else {
-        return false;
+        return Ok(false);
     };
-    let path = home.join(".claude").join("settings.json");
-    let content = match std::fs::read_to_string(&path) {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    let mut settings: serde_json::Map<String, Value> = match serde_json::from_str(&content) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    let removed = if let Some(servers) = settings.get_mut("mcpServers") {
-        if let Some(obj) = servers.as_object_mut() {
-            obj.remove("tako").is_some()
-        } else {
-            false
+    clean_legacy_settings_json_at(
+        &home.join(".claude").join("settings.json"),
+        &crate::config_io::AgentConfigWrite::from_env(),
+        crate::config_io::mcp_write_legacy(),
+    )
+}
+
+/// [`clean_legacy_settings_json`] の書き先と書き方を引数で受ける版（テストが A/B の腕と注入を渡す口）。
+/// `~/.claude/settings.json` は claude 本体も書くので、共通の書き手を通す（#3061）
+fn clean_legacy_settings_json_at(
+    path: &std::path::Path,
+    w: &crate::config_io::AgentConfigWrite<'_>,
+    legacy: bool,
+) -> Result<bool, SetupRefusal> {
+    crate::config_io::update_mcp_config_with(path, w, legacy, |text| {
+        let Some(Ok(mut settings)) =
+            text.map(serde_json::from_str::<serde_json::Map<String, Value>>)
+        else {
+            return Ok(None);
+        };
+        let removed = settings
+            .get_mut("mcpServers")
+            .and_then(Value::as_object_mut)
+            .is_some_and(|servers| servers.remove("tako").is_some());
+        if !removed {
+            return Ok(None);
         }
-    } else {
-        false
-    };
-    if !removed {
-        return false;
-    }
-    if let Some(servers) = settings.get("mcpServers") {
-        if servers.as_object().is_some_and(|o| o.is_empty()) {
+        if settings
+            .get("mcpServers")
+            .and_then(Value::as_object)
+            .is_some_and(|servers| servers.is_empty())
+        {
             settings.remove("mcpServers");
         }
-    }
-    if let Ok(json) = serde_json::to_string_pretty(&settings) {
-        let _ = std::fs::write(&path, json);
-    }
-    true
+        serde_json::to_string_pretty(&settings)
+            .map(Some)
+            .map_err(|e| SetupRefusal::McpConfigSerialize(e.to_string()))
+    })
+    .map_err(|e| SetupRefusal::from_config_write(path, e))
 }
 
 /// MCP 登録に使う安定パス。/Applications/tako.app がある場合に最優先
@@ -23564,43 +25955,108 @@ pub(crate) fn tako_cli_file_name() -> String {
     format!("tako{}", std::env::consts::EXE_SUFFIX)
 }
 
-/// tako CLI バイナリのパスを解決する。
-/// ① /Applications/tako.app（安定パス）
-/// ② 境界 B16 のコマンド解決（`which tako` 相当）
-/// ③ 実行中バイナリの隣（.app バンドル / zip 展開想定）
-/// ④ フォールバック "tako"
+/// A/B（`TAKO_2931_LEGACY=1`）: #2931 より前の判定順へ戻す = インストーラーの記録を見ない
+/// （入れた本体から走っていても PATH の別の `tako` が隣より先に勝つ）
+pub const LEGACY_2931_ENV: &str = "TAKO_2931_LEGACY";
+
+/// tako CLI バイナリのパスを解決する（MCP の登録先・起動コマンドに埋める実体パス）。
+///
+/// | 段 | 見るもの | 当たる形 |
+/// |---|---|---|
+/// | ① | `/Applications/tako.app`（[`STABLE_APP_BINARY`]） | macOS の入れた本体（cask / zip を /Applications へ置いた形） |
+/// | ② | 実行中の本体の隣。ただし**実行中の本体がインストーラーで入れた先に居るときだけ**（境界 B20 の記録と比べる = `install_info::runs_from_install_dir`。#2931） | Windows のインストーラーで入れた本体（`…\Programs\tako\`）。macOS は記録が無いので当たらない |
+/// | ③ | 境界 B16 のコマンド解決（`which tako` 相当） | 開発ビルド・ポータブル zip・`cargo install`・/Applications に無い macOS |
+/// | ④ | 実行中の本体の隣（入れた先かどうかを問わない） | PATH に無い zip 展開・開発ビルド（#898） |
+/// | ⑤ | 素の `tako` | どれも無い |
+///
+/// ② が無かった #2931 より前は、Windows に ① に当たる安定パスが無いので ③ の PATH が勝ち、
+/// PATH に残った古い開発ビルドの `tako.exe` が MCP に登録された。開発ビルド（`target\debug` /
+/// `target\release`）・ポータブル zip はインストーラーの入れた先の外に居るので ② に当たらず、
+/// 修正前と同じく ③ の PATH を使う（アプリ内更新の「インストーラーで入れた本体か」= #2434 と同じ答え）。
+/// A/B は [`LEGACY_2931_ENV`]
 pub fn resolve_tako_binary() -> String {
     resolve_tako_binary_with(
         &|p| std::path::Path::new(p).is_file(),
         &|| which("tako"),
         std::env::current_exe().ok().as_deref(),
         &tako_cli_file_name(),
+        tako_install_location().as_deref(),
     )
+}
+
+/// [`resolve_tako_binary_with`] の ② が比べる「インストーラーで入れた先」（境界 B20 の記録。#2931）。
+///
+/// macOS・記録の無い Windows（ポータブル zip・開発ビルドだけの機械）は `None` = ② に当たらない。
+/// A/B（[`LEGACY_2931_ENV`]）は記録を見ない = 修正前の判定順。**本番の呼び手はすべてここを通す**
+/// （番犬 `issue2931_installed_sibling_first_watchdog` が `resolve_tako_binary_with` の呼び出しを名指す）
+fn tako_install_location() -> Option<PathBuf> {
+    install_location_for_resolve(
+        legacy_2931(),
+        tako_core::platform::install_info::install_location,
+    )
+}
+
+/// [`LEGACY_2931_ENV`] が立っているか。要求のたびに読む（テストが `run_alone!` の子で切り替えられるよう、値を覚えない）
+fn legacy_2931() -> bool {
+    std::env::var_os(LEGACY_2931_ENV).is_some()
+}
+
+/// [`tako_install_location`] の判断（A/B の腕を env を触らずに検査できるよう、記録の読み取りを引数で受ける）
+fn install_location_for_resolve(
+    legacy: bool,
+    recorded: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if legacy {
+        return None;
+    }
+    recorded()
 }
 
 /// [`resolve_tako_binary`] の判定順（純粋関数。**macOS 上から Windows の形も検査できる**）。
 ///
-/// ③ を `cfg` ではなく `file_name` の引数で表すのが要点。旧実装は `dir.join("tako")`
-/// 決め打ちで、Windows の隣は `tako.exe` なので**常に空振り**していた（#898）
+/// 隣を `cfg` ではなく `file_name` の引数で表すのが要点。旧実装は `dir.join("tako")`
+/// 決め打ちで、Windows の隣は `tako.exe` なので**常に空振り**していた（#898）。
+/// 「入れた本体か」も `cfg` ではなく `install_location`（境界 B20 の記録）の引数で表す（#2931）
 fn resolve_tako_binary_with(
     is_file: &dyn Fn(&str) -> bool,
     resolve_in_path: &dyn Fn() -> Option<String>,
     current_exe: Option<&std::path::Path>,
     file_name: &str,
+    install_location: Option<&std::path::Path>,
 ) -> String {
+    // ① macOS の安定パス
     if is_file(STABLE_APP_BINARY) {
         return STABLE_APP_BINARY.to_string();
     }
-    if let Some(path) = resolve_in_path() {
-        return path;
-    }
-    if let Some(dir) = current_exe.and_then(std::path::Path::parent) {
-        let sibling = dir.join(file_name).display().to_string();
-        if is_file(&sibling) {
+    // ② 入れた本体の隣（#2931）: PATH に残った別の tako より、いま走っている入れた本体と同じ版を使う
+    let installed = current_exe.is_some_and(|exe| {
+        tako_core::platform::install_info::runs_from_install_dir(install_location, exe)
+    });
+    if installed {
+        if let Some(sibling) = existing_sibling(is_file, current_exe, file_name) {
             return sibling;
         }
     }
+    // ③ PATH
+    if let Some(path) = resolve_in_path() {
+        return path;
+    }
+    // ④ 隣（入れた先かどうかを問わない）
+    if let Some(sibling) = existing_sibling(is_file, current_exe, file_name) {
+        return sibling;
+    }
     "tako".to_string()
+}
+
+/// 実行中の本体の隣の `file_name`（在れば）
+fn existing_sibling(
+    is_file: &dyn Fn(&str) -> bool,
+    current_exe: Option<&std::path::Path>,
+    file_name: &str,
+) -> Option<String> {
+    let dir = current_exe.and_then(std::path::Path::parent)?;
+    let sibling = dir.join(file_name).display().to_string();
+    is_file(&sibling).then_some(sibling)
 }
 
 /// dispatch / MCP の回答 JSON を CLI の非対話 stdin 経路へ渡す。
@@ -25066,6 +27522,7 @@ fn limit_resume_list(host: &dyn ControlHost) -> Value {
         v["summary"] = limit_resume_summary(host).to_json();
     }
     v["network"] = network_resume_json(host);
+    v["patrol"] = json!(host.limit_resume_patrol());
     v
 }
 
@@ -25136,27 +27593,28 @@ pub fn dispatch_remote_shortcuts(
         "list" => Ok(listing(&crate::data_files::load_remote_shortcuts())),
         "add" => {
             let target = path.ok_or_else(|| Reason::ShortcutAddNeedsPath.invalid())?;
-            let mut file = crate::data_files::load_remote_shortcuts();
-            let added = file
-                .add(std::path::Path::new(target), name, now)
-                .map_err(|e| Reason::Shortcut(e).operation())?;
-            file.save()
-                .map_err(|e| Reason::SaveFailed(e.to_string()).operation())?;
-            let mut out = listing(&file);
-            out["added"] = added.to_json();
-            Ok(out)
+            // remote daemon（PWA）と同じファイルを別プロセスから書くので、錠の内側で読み・足し・書く（#3046）
+            crate::data_files::try_mutate_remote_shortcuts(|file| -> Result<_, DispatchError> {
+                let added = file
+                    .add(std::path::Path::new(target), name, now)
+                    .map_err(|e| Reason::Shortcut(e).operation())?;
+                let mut out = listing(file);
+                out["added"] = added.to_json();
+                Ok(out)
+            })
+            .map_err(|e| Reason::SaveFailed(e.to_string()).operation())?
         }
         "remove" => {
             let key = path.ok_or_else(|| Reason::ShortcutRemoveNeedsPath.invalid())?;
-            let mut file = crate::data_files::load_remote_shortcuts();
-            let removed = file
-                .remove(key, home.as_deref())
-                .map_err(|e| Reason::Shortcut(e).operation())?;
-            file.save()
-                .map_err(|e| Reason::SaveFailed(e.to_string()).operation())?;
-            let mut out = listing(&file);
-            out["removed"] = json!(removed.id);
-            Ok(out)
+            crate::data_files::try_mutate_remote_shortcuts(|file| -> Result<_, DispatchError> {
+                let removed = file
+                    .remove(key, home.as_deref())
+                    .map_err(|e| Reason::Shortcut(e).operation())?;
+                let mut out = listing(file);
+                out["removed"] = json!(removed.id);
+                Ok(out)
+            })
+            .map_err(|e| Reason::SaveFailed(e.to_string()).operation())?
         }
         other => Err(Reason::UnknownActionPlain {
             got: other.to_string(),
@@ -26960,6 +29418,224 @@ fn with_paste_guard(out: Value, warning: Value) -> Value {
     }
 }
 
+/// `Send` の添付以外の欄（#2743。同期の腕と添付の着地が [`send_reply`] へ渡す）
+pub struct SendParts {
+    pane: Option<u64>,
+    text: String,
+    newline: bool,
+    tmux_session: Option<String>,
+    await_prompt: bool,
+    paste_guard: Option<String>,
+}
+
+/// `Send` の本体（同期の腕と添付の着地 [`OffloadContinuation::SendAttached`] の 1 実装。#2743）。
+///
+/// `staged` は写し終えた添付（空 = 添付なし）。そのパスを本文の後ろへ足して送り、応答の
+/// `attachments` に載せる。送らずに終わったとき（貼り付けの確認で止めた・送れなかった）は
+/// この送信のために写したファイルを消す（送っていない添付を置き場に残さない）
+fn send_reply(
+    host: &mut dyn ControlHost,
+    origin: PaneOrigin,
+    parts: SendParts,
+    staged: Vec<tako_core::uploads::Staged>,
+) -> Result<Value, DispatchError> {
+    let SendParts {
+        pane,
+        text,
+        newline,
+        tmux_session,
+        await_prompt,
+        paste_guard,
+    } = parts;
+    let text = tako_core::uploads::compose_text(&text, &staged);
+    let discard = |staged: &[tako_core::uploads::Staged]| {
+        for s in staged {
+            let _ = std::fs::remove_file(&s.path);
+        }
+    };
+    // #2050: 鍵らしき文字の判定（AI の送信は警告だけ・人の中継は段に従う）。
+    // 送る前に止めるときは送達の経路へ入らない
+    let gate = match send_paste_gate(host, pane, &text, paste_guard.as_deref(), origin) {
+        Ok(gate) => gate,
+        Err(e) => {
+            discard(&staged);
+            return Err(e);
+        }
+    };
+    let (warning, ack) = match gate {
+        SendGate::Blocked(reply) => {
+            discard(&staged);
+            return Ok(reply);
+        }
+        SendGate::Pass => (None, None),
+        SendGate::Deliver { warning, ack } => (warning, ack),
+    };
+    let acked = ack.map(|pane| (pane, text.clone()));
+    let out = match send_to_pane(host, pane, text, newline, tmux_session, await_prompt) {
+        Ok(out) => out,
+        Err(e) => {
+            discard(&staged);
+            return Err(e);
+        }
+    };
+    // 届けた値はそのペインの確認済み（mod の送信時の確認で二度確かめない）
+    if let Some((pane, text)) = acked {
+        crate::paste_guard::note_delivered(pane, &text);
+    }
+    let out = match warning {
+        Some(warning) => with_paste_guard(out, warning),
+        None => out,
+    };
+    Ok(if staged.is_empty() {
+        out
+    } else {
+        with_attachments(out, &staged)
+    })
+}
+
+/// 応答へ写した添付を載せる（#2743。形は [`with_paste_guard`] と同じ流儀）
+fn with_attachments(out: Value, staged: &[tako_core::uploads::Staged]) -> Value {
+    let list = Value::Array(
+        staged
+            .iter()
+            .map(tako_core::uploads::Staged::to_json)
+            .collect(),
+    );
+    match out {
+        Value::Object(mut map) => {
+            map.insert("attachments".into(), list);
+            Value::Object(map)
+        }
+        Value::Null => json!({ "attachments": list }),
+        other => json!({ "result": other, "attachments": list }),
+    }
+}
+
+/// 添付（#2743）を写す前の段（UI スレッド。メモリだけを読む）: 送れる状態か（選択肢ダイアログ）を
+/// 先に確かめ、写す先 = ペインの作業ディレクトリ（シェル統合の cwd・無ければ起動時の cwd）を決める。
+/// 送れないと分かっている送信のためにファイルを写さない。`await_prompt` は送る直前まで
+/// 待つ（ダイアログは送達フローが面倒を見る）ので、ここではダイアログを見ない
+fn attach_plan(
+    host: &dyn ControlHost,
+    pane: Option<u64>,
+    tmux_session: Option<&str>,
+    text: &str,
+    await_prompt: bool,
+) -> Result<PathBuf, DispatchError> {
+    if !await_prompt {
+        if let Some(err) = dialog_blocks_send(host, pane, tmux_session, text) {
+            return Err(err);
+        }
+    }
+    let (_, target) = resolve_pane(host.workspace(), pane)?;
+    host.session(target)
+        .and_then(|s| s.cwd())
+        .map(Path::to_path_buf)
+        .ok_or_else(|| Reason::AttachCwdUnknown.operation())
+}
+
+/// 添付を置き場へ写す（#2743。同期の腕と background の 1 実装 = `tako_core::uploads::stage_all`）
+fn stage_attachments(
+    cwd: &Path,
+    attachments: &[String],
+) -> Result<Vec<tako_core::uploads::Staged>, DispatchError> {
+    let sources: Vec<PathBuf> = attachments.iter().map(PathBuf::from).collect();
+    tako_core::uploads::stage_all(cwd, &sources)
+        .map_err(|refusal| DispatchError::Operation(refusal.to_string()))
+}
+
+/// 添付を写す background の段（#2743。[`OffloadJob::SendAttach`]）
+pub struct SendAttachJob {
+    parts: SendParts,
+    cwd: PathBuf,
+    attachments: Vec<String>,
+}
+
+/// 写した結果を UI スレッドへ運ぶもの（#2743。[`OffloadContinuation::SendAttached`]）
+pub struct SendAttachLanding {
+    parts: SendParts,
+    staged: Result<Vec<tako_core::uploads::Staged>, DispatchError>,
+}
+
+impl SendAttachJob {
+    fn run(self) -> SendAttachLanding {
+        SendAttachLanding {
+            staged: stage_attachments(&self.cwd, &self.attachments),
+            parts: self.parts,
+        }
+    }
+}
+
+/// 添付の着地（#2743）: 写せていれば送る（本体は同期の腕と同じ [`send_reply`]）
+fn send_attached_land(
+    host: &mut dyn ControlHost,
+    landing: SendAttachLanding,
+    origin: PaneOrigin,
+) -> Result<Value, DispatchError> {
+    let SendAttachLanding { parts, staged } = landing;
+    send_reply(host, origin, parts, staged?)
+}
+
+/// 生のキーを名前で送る（#2743。`Request::SendKeys`）。
+///
+/// 名前は全部を先にバイト列へ直す（1 つでも知らない名前なら何も送らない）。選択肢ダイアログの
+/// 表示中は `Send` と同じく断る: 数字・Enter は選択の確定になり、矢印・Escape もダイアログの
+/// 操作になる（応答は `tako_orchestrator_respond` の 1 本 = 実在の再検証つき）。
+/// `Send` の生の ESC を含む文字列の素通し（#748）とは違い、ここに例外は無い。
+/// 1 キーずつ書く（続けて送ったキーは端末側で 1 回に読まれることがある）。
+/// 修飾付き Enter（`S-Enter` 等）の形は送り先のペインの器で選ぶ（#729。GUI の打鍵と同じ
+/// `TmuxHost::pane_extended_keys` → `tako_core::backend::modified_enter_bytes`）
+fn send_keys_to_pane(
+    host: &mut dyn ControlHost,
+    pane: Option<u64>,
+    keys: &[String],
+    tmux_session: Option<&str>,
+) -> Result<Value, DispatchError> {
+    let encode = |extended_keys: bool| {
+        tako_core::backend::keys_to_bytes(keys, extended_keys)
+            .map_err(|refusal| DispatchError::InvalidParams(refusal.to_string()))
+    };
+    // 名前の検証は送り先を引く前（知らない名前は器に依らず断る）
+    encode(true)?;
+    if let Some(err) = dialog_blocks_input(host, pane, tmux_session) {
+        return Err(err);
+    }
+    let reply = json!({ "keys": keys });
+    match resolve_pane(host.workspace(), pane) {
+        Ok((_, target)) => {
+            let bytes = encode(host.pane_extended_keys(target))?;
+            let session = host
+                .session(target)
+                .ok_or(DispatchError::NoSession(target.as_u64()))?;
+            for chunk in bytes {
+                session.write(chunk);
+            }
+            Ok(reply)
+        }
+        Err(e) => {
+            // ペインが解決できなければ tmux session へ名前のまま渡す（`send-keys` が同じ語彙を解釈する）
+            let Some(ts) = tmux_session else {
+                return Err(e);
+            };
+            let (session, access) = crate::reach::detached_session(ts).ok_or_else(|| {
+                DispatchError::Operation(
+                    crate::reach::UnreachableReason::NoDetachedAccess {
+                        session: ts.to_string(),
+                        note: crate::reach::no_detached_access_note(),
+                    }
+                    .note(),
+                )
+            })?;
+            for key in keys {
+                access
+                    .send_key(&session, key)
+                    .map_err(|e| DispatchError::Operation(e.to_string()))?;
+            }
+            Ok(reply)
+        }
+    }
+}
+
 /// ペインへのテキスト送信の本体（FR-2.2.2。`Request::Send` の腕から #2050 で関数へ出した。
 /// 中身は変えていない = 送達の経路・応答の形は #2050 前と同じ）
 fn send_to_pane(
@@ -27012,6 +29688,37 @@ fn send_to_pane(
             let session = host
                 .session(target)
                 .ok_or(DispatchError::NoSession(target.as_u64()))?;
+            // #2826: 作りたての素のシェル（まだ最初のプロンプトを出していない）への改行つきの
+            // 1 行は、worker の spawn と同じ送達フロー（シェル準備待ち → エコー確認 → 分離 Enter）
+            // へ寄せる。即時に書くと器（psmux）が入力を読み始める前のバイトを落とす（Windows CI の
+            // 実測で全損）。器のペインは器のクライアント自身が代替画面に入るので、下の代替画面の
+            // 分岐より先に判断する（判断は `shell_send::shell_wait` の 1 実装。A/B は `TAKO_2826_LEGACY=1`）
+            if !tako_core::shell_send::legacy_2826() {
+                let backend = host.backend_session(target);
+                let facts = tako_core::shell_send::SendTarget {
+                    fresh_shell_age: host.fresh_shell_age(target),
+                    prompts: session.shell_marks().prompts,
+                    alt_screen: session.is_alt_screen(),
+                    container: backend.is_some(),
+                    flow_pending: host.command_flow_pending(target),
+                    exited: session.exit_status().is_some(),
+                    injects: crate::delivery::injection_target(
+                        backend.as_deref(),
+                        &normalize_newlines_for_keys(&text),
+                    )
+                    .is_some(),
+                };
+                if let Some(wait) = tako_core::shell_send::shell_wait(&text, newline, &facts) {
+                    crate::diag::flow_log(&format!(
+                        "送信を送達フローへ寄せた: pane={} 理由={} 長さ={}",
+                        target.as_u64(),
+                        wait.as_str(),
+                        text.len()
+                    ));
+                    host.queue_command_flow(target, text);
+                    return Ok(shell_wait_json(target, wait));
+                }
+            }
             if session.is_alt_screen() {
                 // Enter 単独送信（text が空 / 改行のみ）は送達確認つき Enter フローへ
                 // （Issue #95: 素の CR 1 発は claude TUI に取りこぼされることがあり、
@@ -28897,6 +31604,7 @@ fn deliver_user_task_response(
                     tmux_session: None,
                     await_prompt: true,
                     paste_guard: None,
+                    attachments: Vec::new(),
                 },
                 PaneOrigin::User,
             ) {
@@ -28977,7 +31685,14 @@ fn launch_master_for_response(
                 .filter(|n| n.is_manual())
                 .map(|n| n.title.clone()),
             focus: Some(false),
-            cwd: plan.cwd.as_ref().map(|p| p.display().to_string()),
+            // 新しいタブを開くフォルダは CLI の `tako master --tab` と同じ 1 実装（#2989。
+            // 呼び出し元のフォルダは無いので、cwd の無いプロファイルはアプリの既定）
+            cwd: crate::orchestrator::master_launch::new_tab_cwd(
+                crate::orchestrator::ProfileKind::Master,
+                plan.cwd.as_deref(),
+                None,
+            )
+            .map(|p| p.display().to_string()),
         },
         PaneOrigin::User,
     ) {
@@ -29683,6 +32398,7 @@ fn dispatch_orchestrator_supervisor(
     auto_resume_dead: Option<bool>,
     max_retries: Option<u32>,
     lines: Option<usize>,
+    patrol: Option<Value>,
 ) -> Result<Value, DispatchError> {
     use crate::orchestrator::supervisor;
 
@@ -29704,6 +32420,7 @@ fn dispatch_orchestrator_supervisor(
                 "auto_resume_dead": auto_dead,
                 "max_retries": retries,
                 "audit_log": log,
+                "limit_resume_patrol": patrol,
             });
             if let Some(note) = profile_note {
                 v["warnings"] = json!([note.to_string()]);
@@ -30369,16 +33086,29 @@ fn finish_stale_status(ctx: &StaleStatusCtx) -> Value {
 
     // 起動時バイナリパス: PID が取れたら pidpath で取得
     let spawned = pid.and_then(crate::stale_binary::pidpath);
-    let current = crate::stale_binary::resolve_current_claude_binary();
 
-    let spawned_version = spawned
-        .as_ref()
-        .map(|p| crate::stale_binary::extract_version_from_path(p))
-        .unwrap_or_default();
-    let current_version = current
-        .as_ref()
-        .map(|p| crate::stale_binary::extract_version_from_path(p))
-        .unwrap_or_default();
+    // #2966: 今の claude の版は解決のときに読んだ覚えの版を使う（パスからもう一度読むと、版を持たない
+    // claude では `claude --version` を 2 回起こし、返らない claude で上限の 2 倍待つ）。A/B は修正前と同じ読み方
+    let (current, spawned_version, current_version) = if crate::stale_binary::issue2966_legacy() {
+        let current = crate::stale_binary::resolve_current_claude_binary();
+        let spawned_version = spawned
+            .as_ref()
+            .map(|p| crate::stale_binary::extract_version_from_path(p))
+            .unwrap_or_default();
+        let current_version = current
+            .as_ref()
+            .map(|p| crate::stale_binary::extract_version_from_path(p))
+            .unwrap_or_default();
+        (current, spawned_version, current_version)
+    } else {
+        let resolved = crate::stale_binary::resolve_current_claude_binary_with_version();
+        let (spawned_version, current_version) = crate::stale_binary::stale_status_versions(
+            spawned.as_deref(),
+            resolved.as_ref().map(|(p, v)| (p.as_path(), v.as_str())),
+            &crate::stale_binary::extract_version_from_path,
+        );
+        (resolved.map(|(p, _)| p), spawned_version, current_version)
+    };
 
     let stale = match (&spawned, &current) {
         (Some(s), Some(c)) => s != c,
@@ -30608,6 +33338,12 @@ mod tests {
         preview_changelog_diffs: std::collections::HashMap<(u64, String), Vec<tako_core::DiffHunk>>,
         /// #1659: 外部変更の競合（GUI の `EditState::conflict` の代役）
         preview_conflicts: std::collections::HashMap<u64, crate::host::PreviewConflict>,
+        /// #3026: SSH 先のファイルのプレビュー（GUI の `preview_remote_origins` の代役）
+        preview_remotes: std::collections::HashMap<u64, tako_core::remote_fs::RemoteRef>,
+        /// #3026: 書き戻しの状態（GUI の `preview_remote_push` の代役 = `preview_remote_state` の `state` ほか）
+        remote_push_states: std::collections::HashMap<u64, Value>,
+        /// #3026: 同期の押し出し（`save_preview`）が当てる結果（ssh / sftp の代わり。`None` は書けた）
+        remote_push_canned: Option<Issue3026PushResult>,
         /// #1681: `show_lsp_hover` が出したカード（ペイン・位置・本文）。GUI の `LspHoverUi::card` の代役
         hover_cards: Vec<(u64, tako_core::lsp::completion::At, String)>,
         collapsed: std::collections::HashSet<u64>,
@@ -30633,6 +33369,7 @@ mod tests {
         /// #1945: 手起動のエージェントを検出済みのペイン（GUI の会話検出の代役）
         agents_detected: std::collections::HashSet<u64>,
         preview_reload: tako_core::PreviewReloadState,
+        preview_watch: tako_core::PreviewWatchStatus,
         preview_cache: tako_core::PreviewCacheStats,
         /// #818: スクロールバック上限（適用先のペインは `scrollback_applied` が数える）
         scrollback: tako_core::scrollback::ScrollbackStatus,
@@ -30659,6 +33396,9 @@ mod tests {
         menu_ops: Vec<crate::protocol::MenuOp>,
         /// ペイン → バックエンド tmux セッション名（#571 の e2e で実セッションを差す）
         backend_sessions: std::collections::HashMap<u64, String>,
+        /// #729: 器の能力の差し替え（None = プロセスの backend）。psmux の無い機で
+        /// CSI u を運べない器のペインを作る
+        backend_caps: Option<tako_core::backend::BackendCapabilities>,
         /// #1185: ペイン → 取り込みビュー（`tako tmux open` の登録先）。
         /// `track_tmux_view` が入れるので、製品と同じ経路で埋まる
         tmux_views: std::collections::HashMap<u64, tako_core::TmuxView>,
@@ -30689,6 +33429,8 @@ mod tests {
         writes: Vec<(PaneId, String)>,
         /// #640: 送達確認つきで積まれた起動コマンド（pane, 本文）
         command_flows: Vec<(PaneId, String)>,
+        /// #2826: 素のシェルとして新しく起こしてからの経過（GUI の `fresh_shell_spawns` の代役）
+        fresh_shell_ages: std::collections::HashMap<u64, std::time::Duration>,
         /// #1006: 実 PTY のセッション（既存ペインの SSH 化は「素のシェルか」を
         /// セッションから判定するので、モックでは実物を持たせる）
         sessions: std::collections::HashMap<u64, TerminalSession>,
@@ -30749,6 +33491,32 @@ mod tests {
         remote_status_reply: Option<Value>,
         /// #2630: 同期の腕（`remote_status`）が呼ばれた回数
         remote_status_sync_calls: std::cell::Cell<usize>,
+        /// #3018: `update_status_job` / `update_check_job` が渡す仕事の答え（既定 None = 仕事を渡さない host =
+        /// 同期の腕）。同期の腕（`update_status` / `update_check`）も同じ答えを返す（check は `channel` を足す）
+        update_reply: Option<Value>,
+        /// #3018: 同期の腕（`update_status` / `update_check`）が呼ばれた回数
+        update_sync_calls: std::cell::Cell<usize>,
+        /// #3018: 更新画面が開いているか（`window_open`）
+        update_window_open: bool,
+        /// #3023: `update_apply_job` が渡す仕事（既定 None = 仕事を渡さない host = 同期の腕）。`Some(true)` なら
+        /// `apply` は着地の要る答え（Windows のインストーラーへの引き渡し）を返す
+        update_apply_hand_over: Option<bool>,
+        /// #3023: 同期の腕（`update_apply` / `update_apply_zip` / `update_repair`）が呼ばれた回数
+        update_apply_sync_calls: usize,
+        /// #3023: 着地（`update_hand_over`）が呼ばれた回数
+        update_hand_over_calls: usize,
+        /// #3027: 器のペインのスクロールの代役。器が答える履歴行数（問い合わせの答え）
+        mirror_scroll_history: usize,
+        /// #3027: 段（`backend_scroll_prepare` / `backend_scroll_land`）を渡すか（偽 = 段を持たない host）
+        mirror_scroll_staged: bool,
+        /// #3027: ペインごとの表示位置
+        mirror_scroll_pos: std::collections::HashMap<u64, usize>,
+        /// #3027: 同期の口（`backend_scroll_view`）が呼ばれた回数
+        mirror_scroll_view_calls: usize,
+        /// #3027: 器への問い合わせ（background の仕事）が走った回数。仕事の中で数える = 準備では増えない
+        mirror_scroll_queries: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// #3027: 次の受付の札
+        mirror_scroll_next_ticket: u64,
     }
 
     /// #1908: ファイルツリーの代役（見えている行・選択・開閉の記録）
@@ -30789,6 +33557,9 @@ mod tests {
                 preview_changelogs: std::collections::HashMap::new(),
                 preview_changelog_diffs: std::collections::HashMap::new(),
                 preview_conflicts: std::collections::HashMap::new(),
+                preview_remotes: std::collections::HashMap::new(),
+                remote_push_states: std::collections::HashMap::new(),
+                remote_push_canned: None,
                 hover_cards: Vec::new(),
                 collapsed: std::collections::HashSet::new(),
                 pins: Vec::new(),
@@ -30804,6 +33575,7 @@ mod tests {
                 network_resume: tako_core::net_resume::DEFAULT_ENABLED,
                 agents_detected: std::collections::HashSet::new(),
                 preview_reload: tako_core::PreviewReloadState::default(),
+                preview_watch: tako_core::PreviewWatchStatus::default(),
                 preview_cache: tako_core::PreviewCacheStats {
                     used_bytes: 32 * 1024 * 1024,
                     entries: 2,
@@ -30826,6 +33598,7 @@ mod tests {
                 menu_bar: sample_menu_bar(),
                 menu_ops: Vec::new(),
                 backend_sessions: std::collections::HashMap::new(),
+                backend_caps: None,
                 tmux_views: std::collections::HashMap::new(),
                 sessions: std::collections::HashMap::new(),
                 tab_cols: None,
@@ -30850,6 +33623,7 @@ mod tests {
                 prompt_delivery_states: std::collections::HashMap::new(),
                 writes: Vec::new(),
                 command_flows: Vec::new(),
+                fresh_shell_ages: std::collections::HashMap::new(),
                 tmux_windows: std::collections::HashMap::new(),
                 backend_windows: std::collections::HashMap::new(),
                 backend_windows_refreshes: std::cell::Cell::new(0),
@@ -30868,7 +33642,70 @@ mod tests {
                 remote_stop_sync_calls: 0,
                 remote_status_reply: None,
                 remote_status_sync_calls: std::cell::Cell::new(0),
+                update_reply: None,
+                update_sync_calls: std::cell::Cell::new(0),
+                update_window_open: false,
+                update_apply_hand_over: None,
+                update_apply_sync_calls: 0,
+                update_hand_over_calls: 0,
+                mirror_scroll_history: 0,
+                mirror_scroll_staged: false,
+                mirror_scroll_pos: std::collections::HashMap::new(),
+                mirror_scroll_view_calls: 0,
+                mirror_scroll_queries: Default::default(),
+                mirror_scroll_next_ticket: 0,
             }
+        }
+
+        /// #3027: 準備（製品の `mirror_scroll_prepare_ipc` の代役）。器のペインでなければ None
+        fn mock_scroll_prepare(
+            &mut self,
+            pane: PaneId,
+        ) -> Option<crate::host::MirrorScrollPrepared> {
+            self.backend_sessions.get(&pane.as_u64())?;
+            let ticket = self.mirror_scroll_next_ticket;
+            self.mirror_scroll_next_ticket += 1;
+            let history = self.mirror_scroll_history;
+            let runs = self.mirror_scroll_queries.clone();
+            Some(crate::host::MirrorScrollPrepared {
+                ticket,
+                query: Box::new(move || {
+                    runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    crate::host::MirrorScrollProbe {
+                        target: tako_core::scroll::ScrollTarget::Backend {
+                            socket: "tako-mock".into(),
+                            session: "tako-3027".into(),
+                        },
+                        state: Some(tako_core::scroll_mirror::HistoryState {
+                            history,
+                            mouse: false,
+                            sgr: true,
+                        }),
+                    }
+                }),
+            })
+        }
+
+        /// #3027: 着地（製品の `land_ipc_scroll` の位置の計算と同じクランプ）
+        fn mock_scroll_land(
+            &mut self,
+            pane: PaneId,
+            landed: crate::host::MirrorScrollLanded,
+        ) -> Option<(usize, usize)> {
+            let history = landed.probe.state.map(|s| s.history).unwrap_or(0);
+            let current = self
+                .mirror_scroll_pos
+                .get(&pane.as_u64())
+                .copied()
+                .unwrap_or(0) as i64;
+            let goal = match (landed.to, landed.delta) {
+                (Some(t), None) => t as i64,
+                (None, Some(d)) => current + i64::from(d),
+                _ => current,
+            }
+            .clamp(0, history as i64) as usize;
+            self.mirror_scroll_pos.insert(pane.as_u64(), goal);
+            Some((goal, history))
         }
 
         fn toggle_pin(&mut self, group: bool, id: u64, pinned: Option<bool>) {
@@ -30967,6 +33804,12 @@ mod tests {
         fn queue_command_flow(&mut self, pane: PaneId, command: String) {
             self.command_flows.push((pane, command));
         }
+        fn fresh_shell_age(&self, pane: PaneId) -> Option<std::time::Duration> {
+            self.fresh_shell_ages.get(&pane.as_u64()).copied()
+        }
+        fn command_flow_pending(&self, pane: PaneId) -> bool {
+            self.command_flows.iter().any(|(p, _)| *p == pane)
+        }
         fn detach_session(&mut self, pane: PaneId, origin: CloseOrigin, caller: Option<&str>) {
             self.detached.push(pane.as_u64());
             self.detached_markers
@@ -30981,6 +33824,49 @@ mod tests {
     impl TmuxHost for MockHost {
         fn backend_session(&self, pane: PaneId) -> Option<String> {
             self.backend_sessions.get(&pane.as_u64()).cloned()
+        }
+        /// #3027: 製品と同じく準備 → 問い合わせ → 着地をその場で通す（段を渡すかに関わらない）
+        fn backend_scroll_view(
+            &mut self,
+            pane: PaneId,
+            to: Option<usize>,
+            delta: Option<i32>,
+        ) -> Option<(usize, usize)> {
+            self.mirror_scroll_view_calls += 1;
+            let crate::host::MirrorScrollPrepared { ticket, query } =
+                self.mock_scroll_prepare(pane)?;
+            let probe = query();
+            self.mock_scroll_land(
+                pane,
+                crate::host::MirrorScrollLanded {
+                    ticket,
+                    to,
+                    delta,
+                    probe,
+                },
+            )
+        }
+        fn backend_scroll_prepare(
+            &mut self,
+            pane: PaneId,
+            _to: Option<usize>,
+            _delta: Option<i32>,
+        ) -> Option<crate::host::MirrorScrollPrepared> {
+            if !self.mirror_scroll_staged {
+                return None;
+            }
+            self.mock_scroll_prepare(pane)
+        }
+        fn backend_scroll_land(
+            &mut self,
+            pane: PaneId,
+            landed: crate::host::MirrorScrollLanded,
+        ) -> Option<(usize, usize)> {
+            self.mock_scroll_land(pane, landed)
+        }
+        fn backend_capabilities(&self) -> tako_core::backend::BackendCapabilities {
+            self.backend_caps
+                .unwrap_or_else(tako_core::backend::capabilities)
         }
         fn tmux_view(&self, pane: PaneId) -> Option<tako_core::TmuxView> {
             self.tmux_views.get(&pane.as_u64()).cloned()
@@ -31081,6 +33967,22 @@ mod tests {
     }
 
     impl UiStateHost for MockHost {
+        /// #3026: SSH 先のプレビューの代役（GUI の `preview_remote_state_json` の形の一部）
+        fn preview_remote_state(&self, pane: PaneId) -> Option<Value> {
+            let remote = self.preview_remotes.get(&pane.as_u64())?;
+            let mut out = json!({
+                "host": remote.host,
+                "path": remote.path,
+                "label": remote.label(),
+                "state": "idle",
+            });
+            if let Some(state) = self.remote_push_states.get(&pane.as_u64()) {
+                for (key, value) in state.as_object().into_iter().flatten() {
+                    out[key] = value.clone();
+                }
+            }
+            Some(out)
+        }
         fn limit_resume_default(&self) -> bool {
             self.limit_resume_all
         }
@@ -31335,6 +34237,96 @@ mod tests {
         }
     }
 
+    impl MockHost {
+        /// 保存のローカルの部分（#3026 で `save_preview` から切り出した。中身は前と同じ）
+        fn mock_save_local(&mut self, pane: PaneId, force: bool) -> Result<(), String> {
+            let real = self.preview_real_files;
+            let edit = self
+                .preview_edits
+                .get_mut(&pane.as_u64())
+                .ok_or_else(|| "編集セッションがない".to_string())?;
+            if real {
+                let result = if force {
+                    edit.2.save_overwrite()
+                } else {
+                    edit.2.save()
+                };
+                let state = match &result {
+                    Err(tako_core::TextEditError::ExternalChanged) => {
+                        Some(tako_core::DiskState::Changed)
+                    }
+                    Err(tako_core::TextEditError::ExternalDeleted) => {
+                        Some(tako_core::DiskState::Deleted)
+                    }
+                    _ => None,
+                };
+                edit.1 = edit.2.dirty();
+                match (result, state) {
+                    (Ok(()), _) => {
+                        self.preview_conflicts.remove(&pane.as_u64());
+                        return Ok(());
+                    }
+                    (Err(error), Some(state)) => {
+                        self.preview_conflicts.insert(
+                            pane.as_u64(),
+                            crate::host::PreviewConflict {
+                                state,
+                                notices: 1,
+                                autosave_paused: false,
+                                remote: false,
+                            },
+                        );
+                        return Err(error.to_string());
+                    }
+                    (Err(error), None) => return Err(error.to_string()),
+                }
+            }
+            edit.1 = false;
+            Ok(())
+        }
+
+        /// 同期の押し出しが当てる結果（#3026。決めていなければ書けた形）
+        fn mock_push_result(
+            &self,
+            _remote: &tako_core::remote_fs::RemoteRef,
+        ) -> Result<tako_core::remote_fs::SaveReport, tako_core::remote_fs::RemoteError> {
+            self.remote_push_canned
+                .clone()
+                .unwrap_or(Ok(tako_core::remote_fs::SaveReport {
+                    bytes: 0,
+                    atomic: true,
+                    mode_restored: None,
+                    stat: None,
+                    verified: true,
+                }))
+        }
+        /// 押し出しの結果を反映する（#3026。GUI の `apply_remote_push_result` の代役 = 状態と失敗の文）
+        fn mock_apply_push(
+            &mut self,
+            pane: PaneId,
+            _remote: &tako_core::remote_fs::RemoteRef,
+            result: Result<tako_core::remote_fs::SaveReport, tako_core::remote_fs::RemoteError>,
+        ) -> Result<(), String> {
+            match result {
+                Ok(report) => {
+                    self.remote_push_states.insert(
+                        pane.as_u64(),
+                        json!({ "state": "saved", "bytes": report.bytes, "conflict_checked": report.verified }),
+                    );
+                    Ok(())
+                }
+                Err(error) => {
+                    let message = crate::host::RemotePreviewPushed::failure_message(&error);
+                    self.remote_push_states.insert(
+                        pane.as_u64(),
+                        json!({ "state": "failed", "kind": error.kind.as_str(), "error": message }),
+                    );
+                    Err(message)
+                }
+            }
+        }
+    }
+
     impl PreviewHost for MockHost {
         fn lsp_xref(&self) -> Option<&tako_core::lsp::xref::XrefStore> {
             Some(&self.xref)
@@ -31361,6 +34353,9 @@ mod tests {
         }
         fn set_preview_reload(&mut self, enabled: bool) {
             self.preview_reload.set_enabled(enabled);
+        }
+        fn preview_watch_status(&self) -> tako_core::PreviewWatchStatus {
+            self.preview_watch.clone()
         }
         fn preview_cache_stats(&self) -> tako_core::PreviewCacheStats {
             self.preview_cache.clone()
@@ -31832,49 +34827,58 @@ mod tests {
             Ok(state.2.redo())
         }
         fn save_preview(&mut self, pane: PaneId, force: bool) -> Result<(), String> {
-            let real = self.preview_real_files;
-            let edit = self
-                .preview_edits
-                .get_mut(&pane.as_u64())
-                .ok_or_else(|| "編集セッションがない".to_string())?;
-            if real {
-                let result = if force {
-                    edit.2.save_overwrite()
-                } else {
-                    edit.2.save()
-                };
-                let state = match &result {
-                    Err(tako_core::TextEditError::ExternalChanged) => {
-                        Some(tako_core::DiskState::Changed)
-                    }
-                    Err(tako_core::TextEditError::ExternalDeleted) => {
-                        Some(tako_core::DiskState::Deleted)
-                    }
-                    _ => None,
-                };
-                edit.1 = edit.2.dirty();
-                match (result, state) {
-                    (Ok(()), _) => {
-                        self.preview_conflicts.remove(&pane.as_u64());
-                        return Ok(());
-                    }
-                    (Err(error), Some(state)) => {
-                        self.preview_conflicts.insert(
-                            pane.as_u64(),
-                            crate::host::PreviewConflict {
-                                state,
-                                notices: 1,
-                                autosave_paused: false,
-                                remote: false,
-                            },
-                        );
-                        return Err(error.to_string());
-                    }
-                    (Err(error), None) => return Err(error.to_string()),
+            self.mock_save_local(pane, force)?;
+            // #3026: SSH 先のプレビューの代役 = 同期の押し出し（GUI の `push_preview_remote_sync`）。決めておいた結果を当てる
+            match self.preview_remotes.get(&pane.as_u64()).cloned() {
+                Some(remote) => {
+                    let result = self.mock_push_result(&remote);
+                    self.mock_apply_push(pane, &remote, result)
                 }
+                None => Ok(()),
             }
-            edit.1 = false;
-            Ok(())
+        }
+        /// #3026: GUI と同じ形（ローカルへ保存してから、SSH 先なら本文と宛先を写して札を取る）
+        fn save_preview_place(
+            &mut self,
+            pane: PaneId,
+            force: bool,
+        ) -> Result<Option<crate::host::RemotePreviewPush>, String> {
+            self.mock_save_local(pane, force)?;
+            let Some(remote) = self.preview_remotes.get(&pane.as_u64()).cloned() else {
+                return Ok(None);
+            };
+            let bytes = self
+                .preview_edits
+                .get(&pane.as_u64())
+                .map(|edit| edit.2.text().as_bytes().to_vec())
+                .unwrap_or_default();
+            let ticket = tako_core::remote_fs::push_ticket(&remote.host, &remote.path);
+            self.remote_push_states
+                .insert(pane.as_u64(), json!({ "state": "uploading" }));
+            Ok(Some(crate::host::RemotePreviewPush {
+                pane,
+                remote,
+                bytes: std::sync::Arc::new(bytes),
+                force,
+                ticket,
+            }))
+        }
+        /// #3026: GUI と同じ形（同じペインが同じ SSH 先を映していれば反映・そうでなければ `Gone`）
+        fn land_preview_push(
+            &mut self,
+            pushed: &crate::host::RemotePreviewPushed,
+        ) -> crate::host::PreviewPushLanding {
+            let pane = pushed.pane;
+            if !self.previews.contains_key(&pane.as_u64())
+                || self.preview_remotes.get(&pane.as_u64()) != Some(&pushed.remote)
+            {
+                return crate::host::PreviewPushLanding::Gone;
+            }
+            crate::host::PreviewPushLanding::Applied(self.mock_apply_push(
+                pane,
+                &pushed.remote,
+                pushed.result.clone(),
+            ))
         }
         fn revert_preview(&mut self, pane: PaneId) -> Result<(), String> {
             let edit = self
@@ -32004,7 +35008,111 @@ mod tests {
             Some(Box::new(move || reply))
         }
     }
+    /// #3023: 適用の仕事の答え（仕事と同期の腕で同じ）。`channel` = "refuse" は断り、`hand_over` の apply は着地の要る答え
+    fn issue3023_applied(
+        kind: crate::host::UpdateApplyKind,
+        channel: Option<&str>,
+        hand_over: bool,
+    ) -> crate::host::UpdateApplied {
+        let reply = json!({ "kind": format!("{kind:?}"), "channel": channel });
+        if channel == Some("refuse") {
+            crate::host::UpdateApplied::Done(Err("適用の断り（テスト）".into()))
+        } else if hand_over && kind == crate::host::UpdateApplyKind::Apply {
+            crate::host::UpdateApplied::HandOver(crate::host::UpdateHandOver {
+                reply,
+                payload: Box::new(7u32),
+            })
+        } else {
+            crate::host::UpdateApplied::Done(Ok(reply))
+        }
+    }
+    impl MockHost {
+        /// #3023: 同期の腕の着地（GUI の `land_update_applied` の代役）
+        fn issue3023_land(&mut self, applied: crate::host::UpdateApplied) -> Result<Value, String> {
+            match applied {
+                crate::host::UpdateApplied::Done(result) => result,
+                crate::host::UpdateApplied::HandOver(hand_over) => {
+                    <Self as SystemHost>::update_hand_over(self, hand_over)
+                }
+            }
+        }
+    }
+    /// #3018: 確認の答え（チャンネルを足す = 仕事と同期の腕に同じチャンネルが渡ったかを見る）
+    fn issue3018_check_reply(reply: Value, channel: Option<&str>) -> Value {
+        let mut reply = reply;
+        reply["checked_channel"] = json!(channel);
+        reply
+    }
     impl SystemHost for MockHost {
+        fn update_status(&self) -> Value {
+            self.update_sync_calls.set(self.update_sync_calls.get() + 1);
+            self.update_reply
+                .clone()
+                .unwrap_or_else(|| json!({ "current_version": "unknown" }))
+        }
+        fn update_status_job(&self) -> Option<crate::host::UpdateQueryJob> {
+            let reply = self.update_reply.clone()?;
+            Some(Box::new(move || reply))
+        }
+        fn update_check(&self, channel: Option<&str>) -> Value {
+            self.update_sync_calls.set(self.update_sync_calls.get() + 1);
+            let reply = self
+                .update_reply
+                .clone()
+                .unwrap_or_else(|| json!({ "available": false }));
+            issue3018_check_reply(reply, channel)
+        }
+        fn update_check_job(&self, channel: Option<&str>) -> Option<crate::host::UpdateQueryJob> {
+            let reply = self.update_reply.clone()?;
+            let channel = channel.map(str::to_string);
+            Some(Box::new(move || {
+                issue3018_check_reply(reply, channel.as_deref())
+            }))
+        }
+        fn update_window_open(&self) -> bool {
+            self.update_window_open
+        }
+        fn update_apply(&mut self, channel: Option<&str>) -> Result<Value, String> {
+            self.update_apply_sync_calls += 1;
+            let hand_over = self.update_apply_hand_over.unwrap_or(false);
+            let applied =
+                issue3023_applied(crate::host::UpdateApplyKind::Apply, channel, hand_over);
+            self.issue3023_land(applied)
+        }
+        fn update_apply_zip(&mut self, channel: Option<&str>) -> Result<Value, String> {
+            self.update_apply_sync_calls += 1;
+            let applied = issue3023_applied(crate::host::UpdateApplyKind::ApplyZip, channel, false);
+            self.issue3023_land(applied)
+        }
+        fn update_repair(&mut self) -> Result<Value, String> {
+            self.update_apply_sync_calls += 1;
+            let applied = issue3023_applied(crate::host::UpdateApplyKind::Repair, None, false);
+            self.issue3023_land(applied)
+        }
+        fn update_apply_job(
+            &self,
+            kind: crate::host::UpdateApplyKind,
+            channel: Option<&str>,
+        ) -> Option<crate::host::UpdateApplyJob> {
+            let hand_over = self.update_apply_hand_over?;
+            let channel = channel.map(str::to_string);
+            Some(Box::new(move || {
+                issue3023_applied(kind, channel.as_deref(), hand_over)
+            }))
+        }
+        fn update_hand_over(
+            &mut self,
+            hand_over: crate::host::UpdateHandOver,
+        ) -> Result<Value, String> {
+            self.update_hand_over_calls += 1;
+            let crate::host::UpdateHandOver { mut reply, payload } = hand_over;
+            let landed = payload
+                .downcast::<u32>()
+                .map_err(|_| "着地の中身が違う（テスト）".to_string())?;
+            reply["installer_started"] = json!(true);
+            reply["payload"] = json!(*landed);
+            Ok(reply)
+        }
         fn resolve_stale_pane(&self, stale: PaneId) -> Option<PaneId> {
             self.stale_pane_map.get(&stale).copied()
         }
@@ -32130,6 +35238,7 @@ mod tests {
                 tmux_session: None,
                 await_prompt: true,
                 paste_guard: None,
+                attachments: Vec::new(),
             },
             PaneOrigin::Mcp,
         )
@@ -32175,6 +35284,7 @@ mod tests {
                 tmux_session: None,
                 await_prompt: true,
                 paste_guard: None,
+                attachments: Vec::new(),
             },
             PaneOrigin::Mcp,
         )
@@ -32186,6 +35296,365 @@ mod tests {
             out["delivery"]["transient"], true,
             "待てば解ける見込みかが応答から読めない"
         );
+    }
+
+    // --- #2826: 作りたてのペインへの送信は spawn と同じ送達フローへ寄る ---------------------
+
+    /// `Request::Send`（CLI `tako send` / MCP `tako_send_input` の 1 実装）を撃つ
+    fn i2826_send(host: &mut MockHost, pane: u64, text: &str, newline: bool) -> Value {
+        dispatch(
+            host,
+            Request::Send {
+                pane: Some(pane),
+                text: text.into(),
+                newline,
+                tmux_session: None,
+                await_prompt: false,
+                paste_guard: None,
+                attachments: Vec::new(),
+            },
+            PaneOrigin::Mcp,
+        )
+        .expect("送信が受け付けられる")
+    }
+
+    /// 作りたての素のシェルの代役: 起こしたばかりで印の無い端末（ログインシェルは起こさない =
+    /// #2415）と、GUI が控える「素のシェルとして起こしてからの経過」
+    fn i2826_fresh_pane(host: &mut MockHost, pane: u64) {
+        let (session, _rx) =
+            TerminalSession::spawn(80, 24, i2415_session_options()).expect("PTY を張れる");
+        host.sessions.insert(pane, session);
+        host.fresh_shell_ages
+            .insert(pane, std::time::Duration::from_millis(200));
+    }
+
+    #[test]
+    fn issue2826_作りたての素のシェルへの改行つき送信は送達フローへ寄る() {
+        let mut host = MockHost::new();
+        let pane = host.root_pane();
+        i2826_fresh_pane(&mut host, pane);
+        let out = i2826_send(&mut host, pane, "tako master", true);
+        assert_eq!(
+            out["shell_wait"], "first_prompt",
+            "作りたてのペインへの送信が送達フローへ寄っていない（即時に書くと器が落とす。#2826）: {out}"
+        );
+        assert_eq!(out["queued"], true, "{out}");
+        assert_eq!(out["pane"], pane, "{out}");
+        assert_eq!(
+            out["delivery"]["state"], "queued",
+            "積んだ応答は queued_json の 1 箇所で組む（#1292）: {out}"
+        );
+        assert_eq!(
+            host.command_flows,
+            vec![(PaneId::from_raw(pane), "tako master".to_string())],
+            "worker の spawn と同じ `queue_command_flow` へ本文がそのまま積まれる"
+        );
+    }
+
+    /// `tako master --tab` / `tako solo --tab` は TabNew → Title → Send の順に撃つ（CLI の
+    /// `new_tab_target` と `orchestrator_master` / `orchestrator_solo`）。作ったペインへの起動行は
+    /// dispatch の同じ判断を通って送達フローへ寄る（CLI 側は何も変えない）
+    #[test]
+    fn issue2826_master_tabの起動行も作りたてのペインの送達フローを通る() {
+        let mut host = MockHost::new();
+        let _root = host.root_pane();
+        let tab = dispatch(
+            &mut host,
+            Request::TabNew {
+                title: None,
+                focus: Some(true),
+                cwd: None,
+            },
+            PaneOrigin::Cli,
+        )
+        .unwrap();
+        let pane = tab["pane"].as_u64().expect("TabNew は作ったペインを返す");
+        assert!(
+            host.attached.contains(&pane),
+            "TabNew は素のシェルの端末を起こす"
+        );
+        // GUI は TabNew の応答を返す前に端末を起こし、素のシェルとして控える（`spawn_session`）
+        i2826_fresh_pane(&mut host, pane);
+        dispatch(
+            &mut host,
+            Request::Title {
+                pane: Some(pane),
+                title: None,
+                role: Some("orchestrator-master".into()),
+            },
+            PaneOrigin::Cli,
+        )
+        .unwrap();
+        let line = "claude --model x --append-system-prompt-file /tmp/p.md";
+        let out = i2826_send(&mut host, pane, line, true);
+        assert_eq!(out["shell_wait"], "first_prompt", "{out}");
+        assert_eq!(
+            host.command_flows,
+            vec![(PaneId::from_raw(pane), line.to_string())]
+        );
+    }
+
+    #[test]
+    fn issue2826_legacyは作りたてのペインへも即時に書く() {
+        if tako_core::run_alone!(issue2826_legacyは作りたてのペインへも即時に書く) {
+            return;
+        }
+        std::env::set_var("TAKO_2826_LEGACY", "1");
+        let mut host = MockHost::new();
+        let pane = host.root_pane();
+        i2826_fresh_pane(&mut host, pane);
+        let out = i2826_send(&mut host, pane, "tako master", true);
+        assert_eq!(out, Value::Null, "修正前の即時書き込みの応答");
+        assert!(
+            host.command_flows.is_empty(),
+            "A/B の旧アームで送達フローへ寄せた"
+        );
+    }
+
+    #[test]
+    fn issue2826_改行なし_複数行_古いペインは従来どおり即時に書く() {
+        let mut host = MockHost::new();
+        let pane = host.root_pane();
+        i2826_fresh_pane(&mut host, pane);
+        assert_eq!(i2826_send(&mut host, pane, "tako mas", false), Value::Null);
+        assert_eq!(
+            i2826_send(&mut host, pane, "cd /tmp\nls", true),
+            Value::Null
+        );
+        // 作りたてと見なす上限を過ぎた（統合の印を出さないシェル）
+        host.fresh_shell_ages
+            .insert(pane, tako_core::shell_send::FRESH_PANE_WINDOW);
+        assert_eq!(i2826_send(&mut host, pane, "ls", true), Value::Null);
+        // 素のシェルとして起こしたと GUI が言わないペイン（明示コマンド・器への繋ぎ直し・復元）
+        host.fresh_shell_ages.remove(&pane);
+        assert_eq!(i2826_send(&mut host, pane, "ls", true), Value::Null);
+        assert!(host.command_flows.is_empty(), "{:?}", host.command_flows);
+    }
+
+    /// 連続で送る: 1 本目を送達フローへ寄せた後、2 本目はその後ろに並ぶ（即時に書くと、まだ
+    /// Enter を待っている 1 本目の行に混ざる）
+    #[test]
+    fn issue2826_送達フローが残るペインへの2本目はその後ろに並ぶ() {
+        let mut host = MockHost::new();
+        let pane = host.root_pane();
+        i2826_fresh_pane(&mut host, pane);
+        assert_eq!(
+            i2826_send(&mut host, pane, "cd /tmp", true)["shell_wait"],
+            "first_prompt"
+        );
+        // 1 本目の途中でシェルがプロンプトを出した・作りたての上限を過ぎた、でも並ぶ
+        host.fresh_shell_ages.remove(&pane);
+        let out = i2826_send(&mut host, pane, "tako master", true);
+        assert_eq!(out["shell_wait"], "previous_flow", "{out}");
+        assert_eq!(out["pane"], pane, "{out}");
+        assert_eq!(
+            host.command_flows
+                .iter()
+                .map(|(_, t)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cd /tmp", "tako master"],
+            "送った順に並ぶ"
+        );
+    }
+
+    /// 本物のシェルの代役（`/bin/sh`）の端末を起こし、イベントを汲みながら `ready` を待つ
+    #[cfg(unix)]
+    fn i2826_shell_pane(
+        host: &mut MockHost,
+        pane: u64,
+        script: &str,
+        ready: impl Fn(&TerminalSession) -> bool,
+    ) {
+        let options = SpawnOptions {
+            command: Some(tako_core::SpawnCommand {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), script.to_string()],
+            }),
+            ..SpawnOptions::default()
+        };
+        let (session, mut rx) = TerminalSession::spawn(80, 24, options).expect("PTY を張れる");
+        host.sessions.insert(pane, session);
+        // 上限は混み具合で伸ばすだけの 1 実装（#1308。固定窓に戻さない）
+        let budget = tako_core::wait_budget::state_wait_budget(
+            std::time::Duration::from_secs(15),
+            tako_core::wait_budget::machine_busy(),
+        );
+        let deadline = std::time::Instant::now() + budget;
+        loop {
+            while let Ok(event) = rx.try_recv() {
+                let _ = host
+                    .sessions
+                    .get_mut(&pane)
+                    .expect("入れた端末")
+                    .process_event(event);
+            }
+            if ready(&host.sessions[&pane]) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "端末が前提の状態にならない: {:?}",
+                host.sessions[&pane].visible_lines()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// **最初のプロンプトを出したシェル**（OSC 133;A を受けた）への送信は、作りたての経過が
+    /// 上限の内でも修正前とバイト一致で即時に書く（待ちが入らない = 応答が `null`・送達フローを
+    /// 積まない）。書いたバイトは端末を raw にした `cat` がそのままファイルへ落とす。
+    ///
+    /// 印は `stty raw -echo` の**後**に出す（#2920）。先に出すと、印を待って抜けた送信が raw に
+    /// なる前の端末へ届く回に ICRNL が `\r` を `\n` に変え、製品の差ではなくテストの窓で比較が
+    /// 崩れる（CI の macOS で間欠的に落ちた）。raw にした後に届いた入力は `cat` が起きるまで
+    /// 端末の入力キューに raw のまま残るので、待ちの意味（プロンプトを出したシェル）は変わらない。
+    /// 番犬は `tests/issue2920_ready_mark_before_stty_watchdog.rs`
+    #[cfg(unix)]
+    #[test]
+    fn issue2826_プロンプトを出したシェルへは修正前とバイト一致で即時に書く() {
+        if tako_core::run_alone!(issue2826_プロンプトを出したシェルへは修正前とバイト一致で即時に書く)
+        {
+            return;
+        }
+        let dir = tako_core::test_residue::ScratchDir::new("2826-bytes");
+        let mut written = Vec::new();
+        for legacy in [false, true] {
+            if legacy {
+                std::env::set_var("TAKO_2826_LEGACY", "1");
+            }
+            let mut host = MockHost::new();
+            let pane = host.root_pane();
+            let file = dir.path().join(format!("got-{legacy}"));
+            let script = format!(
+                "stty raw -echo; printf '\\033]133;A\\007'; exec cat > '{}'",
+                file.display()
+            );
+            i2826_shell_pane(&mut host, pane, &script, |s| s.shell_marks().prompts >= 1);
+            host.fresh_shell_ages
+                .insert(pane, std::time::Duration::from_millis(200));
+            let out = i2826_send(&mut host, pane, "echo hi", true);
+            assert_eq!(out, Value::Null, "即時書き込みの応答（legacy={legacy}）");
+            assert!(host.command_flows.is_empty(), "送達フローを積んだ");
+            let budget = tako_core::wait_budget::state_wait_budget(
+                std::time::Duration::from_secs(10),
+                tako_core::wait_budget::machine_busy(),
+            );
+            let deadline = std::time::Instant::now() + budget;
+            let got = loop {
+                let got = std::fs::read(&file).unwrap_or_default();
+                if got.len() >= b"echo hi\r".len() || std::time::Instant::now() >= deadline {
+                    break got;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            eprintln!(
+                "[2826] legacy={legacy} 書いたバイト={:?}",
+                String::from_utf8_lossy(&got)
+            );
+            written.push(got);
+        }
+        assert_eq!(written[0], b"echo hi\r".to_vec(), "新の書いたバイト");
+        assert_eq!(written[0], written[1], "修正前（legacy）とバイト一致");
+    }
+
+    /// 器なしのペインの代替画面 = 本物の全画面 TUI。作りたての経過の内でも、従来どおり TUI 向けの
+    /// 送達フローへ（応答も修正前と同じ）
+    #[cfg(unix)]
+    #[test]
+    fn issue2826_全画面tuiへの送信は修正前と同じtui向けの送達フロー() {
+        if tako_core::run_alone!(issue2826_全画面tuiへの送信は修正前と同じtui向けの送達フロー)
+        {
+            return;
+        }
+        let mut replies = Vec::new();
+        for legacy in [false, true] {
+            if legacy {
+                std::env::set_var("TAKO_2826_LEGACY", "1");
+            }
+            let mut host = MockHost::new();
+            let pane = host.root_pane();
+            i2826_shell_pane(
+                &mut host,
+                pane,
+                "printf '\\033[?1049h'; exec sleep 600",
+                TerminalSession::is_alt_screen,
+            );
+            host.fresh_shell_ages
+                .insert(pane, std::time::Duration::from_millis(200));
+            let out = i2826_send(&mut host, pane, "やること", true);
+            assert_eq!(out["queued"], true, "{out}");
+            assert!(out.get("shell_wait").is_none(), "{out}");
+            // TUI 向けの送達フロー（`queue_send_flow`）の応答 = 積む前の顛末つき（`queued_json`）
+            assert_eq!(
+                out["delivery"]["state"], "queued",
+                "TUI 向けの送達フロー: {out}"
+            );
+            assert!(host.command_flows.is_empty());
+            assert_eq!(out["pane"], pane, "{out}");
+            // 腕ごとに別の host = ペイン ID だけは違う（それ以外を比べる）
+            let mut out = out;
+            out["pane"] = Value::Null;
+            replies.push(out);
+        }
+        assert_eq!(replies[0], replies[1], "応答が修正前と同じ");
+    }
+
+    /// 器のペインは器のクライアント自身が代替画面に入る（Windows CI の psmux で作ってから約 0.3 秒）。
+    /// 作りたての素のシェルなら外側の代替画面を全画面 TUI と読まずに送達フローへ寄せる。
+    /// プロンプトを出した後は従来どおり（TUI 向けの送達フロー）
+    #[cfg(unix)]
+    #[test]
+    fn issue2826_器のペインは外側の代替画面でも作りたてなら送達フローへ寄る() {
+        let mut host = MockHost::new();
+        let pane = host.root_pane();
+        host.backend_sessions.insert(pane, "tako-2826x".into());
+        i2826_shell_pane(
+            &mut host,
+            pane,
+            "printf '\\033[?1049h'; exec sleep 600",
+            TerminalSession::is_alt_screen,
+        );
+        host.fresh_shell_ages
+            .insert(pane, std::time::Duration::from_millis(200));
+        let out = i2826_send(&mut host, pane, "tako master", true);
+        assert_eq!(out["shell_wait"], "first_prompt", "{out}");
+        assert_eq!(host.command_flows.len(), 1, "送達フローへ積む");
+
+        // プロンプトの印を受けた器のペイン = 従来どおり
+        let mut host = MockHost::new();
+        let pane = host.root_pane();
+        host.backend_sessions.insert(pane, "tako-2826y".into());
+        i2826_shell_pane(
+            &mut host,
+            pane,
+            "printf '\\033]133;A\\007\\033[?1049h'; exec sleep 600",
+            |s| s.is_alt_screen() && s.shell_marks().prompts >= 1,
+        );
+        host.fresh_shell_ages
+            .insert(pane, std::time::Duration::from_millis(200));
+        let out = i2826_send(&mut host, pane, "ls", true);
+        assert!(out.get("shell_wait").is_none(), "{out}");
+        assert_eq!(
+            out["delivery"]["state"], "queued",
+            "TUI 向けの送達フロー: {out}"
+        );
+        assert!(host.command_flows.is_empty());
+    }
+
+    /// シェルがプロンプトを出す前に終わったペイン: 送達フローへ寄せず従来どおり（書いても誰も読まない）
+    #[cfg(unix)]
+    #[test]
+    fn issue2826_プロンプト前に終わったシェルへは寄せない() {
+        let mut host = MockHost::new();
+        let pane = host.root_pane();
+        i2826_shell_pane(&mut host, pane, "exit 3", |s| s.exit_status().is_some());
+        host.fresh_shell_ages
+            .insert(pane, std::time::Duration::from_millis(200));
+        assert_eq!(
+            i2826_send(&mut host, pane, "tako master", true),
+            Value::Null
+        );
+        assert!(host.command_flows.is_empty());
     }
 
     /// `read_pane` は画面と一緒に送達の顛末も返す（#1259）。
@@ -32267,6 +35736,7 @@ mod tests {
                 tmux_session: None,
                 await_prompt: true,
                 paste_guard: None,
+                attachments: Vec::new(),
             },
             PaneOrigin::Mcp,
         )
@@ -32306,6 +35776,7 @@ mod tests {
                 tmux_session: None,
                 await_prompt: true,
                 paste_guard: None,
+                attachments: Vec::new(),
             },
             PaneOrigin::Mcp,
         )
@@ -32328,6 +35799,7 @@ mod tests {
                 tmux_session: None,
                 await_prompt: true,
                 paste_guard: None,
+                attachments: Vec::new(),
             },
             PaneOrigin::Mcp,
         )
@@ -34534,6 +38006,7 @@ mod tests {
                 tmux_session: None,
                 await_prompt: false,
                 paste_guard: None,
+                attachments: Vec::new(),
             },
             PaneOrigin::Cli,
         )
@@ -37248,6 +40721,33 @@ mod tests {
         .unwrap();
         assert_eq!(changed["enabled"], false);
         assert!(!host.preview_reload.enabled());
+        // 監視の状態の欄は常にある（OS 監視を持たないホストは空）
+        assert_eq!(changed["watched"], 0);
+        assert_eq!(changed["unwatched"], json!([]));
+    }
+
+    /// #3016: 監視できないファイルはパスと理由の種類のタグで返す
+    #[test]
+    fn preview_reloadは監視できないファイルと理由を返す() {
+        let mut host = MockHost::new();
+        host.preview_watch = tako_core::PreviewWatchStatus {
+            watched: 2,
+            unwatched: vec![(
+                std::path::PathBuf::from("/work/gone/three.md"),
+                tako_core::PreviewWatchFailure::PathNotFound,
+            )],
+        };
+        let status = dispatch(
+            &mut host,
+            Request::PreviewReload { enabled: None },
+            PaneOrigin::Mcp,
+        )
+        .unwrap();
+        assert_eq!(status["watched"], 2);
+        assert_eq!(
+            status["unwatched"],
+            json!([{ "path": "/work/gone/three.md", "reason": "path_not_found" }])
+        );
     }
 
     /// #600: 入力予測は既定 ON で、取得と切替が往復する
@@ -40878,6 +44378,129 @@ mod tests {
         });
     }
 
+    /// #2731: UI スレッドの dispatch へ来た購読は決して待たず、待たなかった理由を欄で返す
+    /// （待つのは `ipc::submit` の接続のスレッドだけ）。該当の出ないペインで絞り、並走する
+    /// テストが積む出来事で「該当があったから待たなかった」にならないようにする
+    #[test]
+    fn issue2731_uiスレッドのdispatchは購読で待たない() {
+        let mut host = MockHost::new();
+        let out = dispatch(
+            &mut host,
+            Request::Events {
+                since: Some(tako_core::events::log().cursor()),
+                kinds: Vec::new(),
+                panes: vec![u64::MAX - 2731],
+                wait_ms: Some(tako_core::events::MAX_WAIT_MS),
+            },
+            PaneOrigin::Mcp,
+        )
+        .unwrap();
+        assert_eq!(out["wait_skipped"], "not_on_connection_thread", "{out}");
+        assert_eq!(out["events"], serde_json::json!([]), "{out}");
+        assert_eq!(out["wait_ms"], tako_core::events::MAX_WAIT_MS);
+        let unknown = dispatch(
+            &mut host,
+            Request::Events {
+                since: None,
+                kinds: vec!["launch_changed".into()],
+                panes: Vec::new(),
+                wait_ms: None,
+            },
+            PaneOrigin::Cli,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(unknown, DispatchError::InvalidParams(_)),
+            "{unknown:?}"
+        );
+    }
+
+    /// #2731: dispatch の書き込み系（split / title の role / tab rename / close）が、ドメインの
+    /// 書き換えの 1 か所を通って出来事を積む（dispatch 側に積む処理を散らさない）
+    #[test]
+    fn issue2731_dispatchの書き込みが出来事を積む() {
+        use tako_core::events::Detail;
+        let mut host = MockHost::new();
+        let root = host.root_pane();
+        let captured = tako_core::events::capture_on_this_thread();
+        let split = dispatch(
+            &mut host,
+            Request::Split {
+                pane: Some(root),
+                tab: None,
+                direction: None,
+                ratio: None,
+                command: None,
+                cwd: None,
+                focus: None,
+            },
+            PaneOrigin::Cli,
+        )
+        .unwrap();
+        let new_pane = split["pane"].as_u64().expect("新しいペイン");
+        dispatch(
+            &mut host,
+            Request::Title {
+                pane: Some(new_pane),
+                title: None,
+                role: Some("orchestrator-master:dev".into()),
+            },
+            PaneOrigin::Cli,
+        )
+        .unwrap();
+        dispatch(
+            &mut host,
+            Request::TabRename {
+                pane: Some(new_pane),
+                tab: None,
+                title: "レビュー".into(),
+                source: None,
+            },
+            PaneOrigin::Cli,
+        )
+        .unwrap();
+        let tab = host
+            .workspace()
+            .find_tab_of_pane(PaneId::from_raw(new_pane))
+            .expect("タブ")
+            .as_u64();
+        dispatch(
+            &mut host,
+            Request::Close {
+                pane: Some(new_pane),
+                force: true,
+                caller_role: None,
+                caller_pane: None,
+            },
+            PaneOrigin::Cli,
+        )
+        .unwrap();
+        let got = captured.take();
+        let kinds: Vec<&str> = got.iter().map(|d| d.kind().as_str()).collect();
+        assert_eq!(
+            kinds,
+            ["pane_added", "role_changed", "tab_renamed", "pane_closed"],
+            "{got:?}"
+        );
+        assert_eq!(got[0].pane(), Some(new_pane));
+        assert_eq!(
+            got[1],
+            Detail::RoleChanged {
+                pane: new_pane,
+                from: None,
+                to: Some("orchestrator-master:dev".into()),
+            }
+        );
+        assert_eq!(got[2].tab(), Some(tab));
+        assert_eq!(
+            got[3],
+            Detail::PaneClosed {
+                pane: new_pane,
+                role: Some("orchestrator-master:dev".into()),
+            }
+        );
+    }
+
     /// #2413: メモリ圧 warn / critical の間の spawn はペインとレジストリを作り、起動コマンドと依頼文を
     /// 起動待ちへ預けて `launch_gate`（理由・順番・上書きの案内）を返す。worker の状態は `launch_waiting`
     /// （素のシェルを完了と読ませない）。圧が戻ると tick が**待たずに起こすときと同じ 2 つのフロー**を積む
@@ -40891,6 +44514,7 @@ mod tests {
                 available_mb: Some(20 * 1024),
                 pressure: Some(p),
                 swap_used_mb: Some(0),
+                swap_growth: None,
             })
         };
         with_test_project(|| {
@@ -40982,6 +44606,7 @@ mod tests {
                 available_mb: Some(20 * 1024),
                 pressure: Some(p),
                 swap_used_mb: Some(0),
+                swap_growth: None,
             })
         };
         with_test_project(|| {
@@ -41139,6 +44764,7 @@ mod tests {
                 available_mb: Some(20 * 1024),
                 pressure: Some(p),
                 swap_used_mb: Some(0),
+                swap_growth: None,
             })
         };
         let mut host = MockHost::new();
@@ -41348,6 +44974,7 @@ mod tests {
                     available_mb: Some(20 * 1024),
                     pressure: Some(Pressure::Critical),
                     swap_used_mb: Some(0),
+                    swap_growth: None,
                 }),
                 std::time::Duration::from_secs(60),
             );
@@ -41415,6 +45042,7 @@ mod tests {
                 available_mb: Some(20 * 1024),
                 pressure: Some(p),
                 swap_used_mb: Some(0),
+                swap_growth: None,
             })
         };
         with_test_project(|| {
@@ -41546,6 +45174,7 @@ mod tests {
                 available_mb: Some(20 * 1024),
                 pressure: Some(Pressure::Normal),
                 swap_used_mb: Some(0),
+                swap_growth: None,
             }),
             std::time::Duration::ZERO,
         );
@@ -42437,6 +46066,7 @@ mod tests {
             pane_id: 0,
             pane_exists: true,
             backend_session: None,
+            pty_pid: None,
             live_tail: Some(live_tail.into()),
             full_screen: Some(live_tail.into()),
             input_style: None,
@@ -43067,6 +46697,7 @@ mod tests {
             pane_id: 0,
             pane_exists: false,
             backend_session: None,
+            pty_pid: None,
             live_tail: None,
             full_screen: None,
             input_style: None,
@@ -43088,6 +46719,7 @@ mod tests {
             pane_id: 0,
             pane_exists: true,
             backend_session: None,
+            pty_pid: None,
             full_screen: Some(lines.join("\n")),
             live_tail: Some(tail_join(lines)),
             input_style: None,
@@ -43161,6 +46793,7 @@ mod tests {
                 pane_id: 0,
                 pane_exists: true,
                 backend_session: None,
+                pty_pid: None,
                 live_tail: Some("done\n❯ ".into()),
                 full_screen: None,
                 input_style: None,
@@ -43180,6 +46813,7 @@ mod tests {
                 pane_id: 0,
                 pane_exists: true,
                 backend_session: None,
+                pty_pid: None,
                 live_tail: Some("Thinking…\nesc to interrupt".into()),
                 full_screen: None,
                 input_style: None,
@@ -43198,6 +46832,7 @@ mod tests {
                 pane_id: 0,
                 pane_exists: true,
                 backend_session: None,
+                pty_pid: None,
                 live_tail: None,
                 full_screen: None,
                 input_style: None,
@@ -43220,6 +46855,7 @@ mod tests {
                 pane_id: 0,
                 pane_exists: true,
                 backend_session: None,
+                pty_pid: None,
                 live_tail: Some(
                     "  ⎿  API Error: Connection closed mid-response. The response above may be incomplete.\n\n❯ ".into(),
                 ),
@@ -43247,6 +46883,7 @@ mod tests {
                 pane_id: 0,
                 pane_exists: true,
                 backend_session: None,
+                pty_pid: None,
                 live_tail: Some(
                     "■ You've hit your usage limit. Upgrade to Pro or try again at 4:24 AM.\n\n› 1. Switch to gpt-5.4-mini".into(),
                 ),
@@ -43270,6 +46907,7 @@ mod tests {
                 pane_id: 0,
                 pane_exists: true,
                 backend_session: None,
+                pty_pid: None,
                 live_tail: Some("done\n❯ ".into()),
                 full_screen: None,
                 input_style: None,
@@ -43290,6 +46928,7 @@ mod tests {
                 pane_id: 0,
                 pane_exists: true,
                 backend_session: None,
+                pty_pid: None,
                 live_tail: Some(
                     "  ⎿  API Error (Connection error.) · Retrying in 4 seconds… (attempt 3/10)\nesc to interrupt".into(),
                 ),
@@ -43315,6 +46954,7 @@ mod tests {
                 pane_id: 0,
                 pane_exists: true,
                 backend_session: None,
+                pty_pid: None,
                 live_tail: Some(
                     "テストを追加しますか？\n❯ 1. はい\n  2. いいえ\n❯ \n──────".into(),
                 ),
@@ -43341,6 +46981,7 @@ mod tests {
                 pane_id: 0,
                 pane_exists: true,
                 backend_session: None,
+                pty_pid: None,
                 live_tail: Some(
                     "⎿ Claude Opus 4.6 limit reached, now using Claude Sonnet 4.5\n\n❯ \n──────"
                         .into(),
@@ -43369,6 +47010,7 @@ mod tests {
                 pane_id: 0,
                 pane_exists: true,
                 backend_session: None,
+                pty_pid: None,
                 live_tail: Some("done\n❯ ".into()),
                 full_screen: None,
                 input_style: None,
@@ -45450,6 +49092,859 @@ tako | pane 2 [ compact ]       [-]
         assert!(!dialog_still_open(&next, &before));
     }
 
+    // --- #2743: tako_send_input の keys / attachments（実 PTY の子が受け取ったバイトを見る） ---
+    //
+    // #2824: 同じテストを Windows の ConPTY でも回す。unix の子は `/bin/sh` + `stty raw`、Windows の
+    // 子はこのテストバイナリ自身（記録係 `i2824_conpty_recorder_child`）。どちらも「入力を raw に
+    // してから画面を描き、受け取った入力を `out` へ書いて眠る」を同じ形で行うので、テストの本体は
+    // OS を問わない（Windows で形が変わる所だけ cfg で名指す）
+
+    /// 記録係の子が入力をどの形で読むか（#2824）
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum I2824View {
+        /// 受け取ったバイト列（unix の raw の端末・Windows の `ENABLE_VIRTUAL_TERMINAL_INPUT` = libuv の
+        /// raw モード = node / claude が読む形。#729 の実測）
+        Bytes,
+        /// Windows のキーイベント（`ReadConsoleInputW`。VT 入力を立てない raw = PSReadLine など Win32 の
+        /// コンソールアプリが読む形）。1 回の押下を `vk=.. ch=.... mods=..` の 1 行で書く
+        #[cfg(windows)]
+        KeyEvents,
+    }
+
+    /// 実 PTY の子: 端末を raw にしてから `screen` を描き、受け取ったバイトを `out` へ `count`
+    /// バイトだけ書いて眠る。画面の最後の行が見えるまで待ってから返す（raw にする前に送った
+    /// バイトは cooked の端末に食われうるので、描画 = raw の後を待つ）
+    fn i2743_recorder(
+        host: &mut MockHost,
+        screen: &str,
+        out: &Path,
+        count: usize,
+        cwd: Option<PathBuf>,
+    ) -> u64 {
+        i2824_recorder_as(host, screen, out, count, cwd, I2824View::Bytes)
+    }
+
+    /// [`i2743_recorder`] の読み方を選べる版（#2824。`count` はキーイベントなら押下の数）
+    fn i2824_recorder_as(
+        host: &mut MockHost,
+        screen: &str,
+        out: &Path,
+        count: usize,
+        cwd: Option<PathBuf>,
+        view: I2824View,
+    ) -> u64 {
+        use std::time::{Duration, Instant};
+        let pane = host.root_pane();
+        let (session, _rx) = TerminalSession::spawn(
+            120,
+            30,
+            SpawnOptions {
+                command: Some(i2824_recorder_command(count)),
+                cwd,
+                env: vec![
+                    ("I2743_SCREEN".into(), screen.replace('\n', "\r\n")),
+                    ("I2743_OUT".into(), out.display().to_string()),
+                    ("I2743_COUNT".into(), count.to_string()),
+                    ("I2824_VIEW".into(), format!("{view:?}")),
+                ],
+                ..SpawnOptions::default()
+            },
+        )
+        .expect("PTY を張れる");
+        host.sessions.insert(pane, session);
+        let last = screen.lines().last().unwrap_or_default().trim().to_string();
+        let budget = tako_core::wait_budget::state_wait_budget(
+            Duration::from_secs(20),
+            tako_core::wait_budget::machine_busy(),
+        );
+        let deadline = Instant::now() + budget;
+        loop {
+            let lines = host.sessions[&pane].visible_lines();
+            if lines.iter().any(|l| l.contains(&last)) {
+                return pane;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "子の画面が描かれない（budget={budget:?}）:\n{}",
+                lines.join("\n")
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// unix の記録係: `stty raw` の後で画面を描き、`dd` で `count` バイトだけ受け取る
+    #[cfg(unix)]
+    fn i2824_recorder_command(count: usize) -> tako_core::SpawnCommand {
+        let script = format!(
+            "stty raw -echo; printf '%s' \"$I2743_SCREEN\"; \
+             dd bs=1 count={count} of=\"$I2743_OUT\" 2>/dev/null; sleep 60"
+        );
+        tako_core::SpawnCommand {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), script],
+        }
+    }
+
+    /// Windows の記録係（#2824）: このテストバイナリ自身を、記録係の 1 本だけが走る形で起こす。
+    /// 走っているバイナリなので、新しい実行ファイルを時計の内側で初めて起こすこと（#2228）にならない
+    #[cfg(windows)]
+    fn i2824_recorder_command(_count: usize) -> tako_core::SpawnCommand {
+        let exe = std::env::current_exe().expect("テストバイナリのパス");
+        let child = tako_core::test_child::libtest_name(concat!(
+            module_path!(),
+            "::i2824_conpty_recorder_child"
+        ));
+        tako_core::SpawnCommand {
+            program: exe.display().to_string(),
+            args: [
+                "--ignored",
+                "--exact",
+                child,
+                "--nocapture",
+                "--test-threads=1",
+            ]
+            .map(String::from)
+            .to_vec(),
+        }
+    }
+
+    /// #2824: Windows の記録係の本体（ConPTY の子として起こされたときだけ働く）。
+    /// 親（[`i2824_recorder_as`]）が渡す env が無ければ何もしない（手で `--ignored` を回しただけ）
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "#2824: ConPTY の子として起こされたときだけ働く記録係（親は i2824_recorder_as）"]
+    fn i2824_conpty_recorder_child() {
+        let Some(out) = std::env::var_os("I2743_OUT") else {
+            return;
+        };
+        let screen = std::env::var("I2743_SCREEN").unwrap_or_default();
+        let count = std::env::var("I2743_COUNT")
+            .ok()
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let key_events = std::env::var("I2824_VIEW").as_deref() == Ok("KeyEvents");
+        i2824_conpty::record(&screen, Path::new(&out), count, key_events);
+    }
+
+    /// #2824: ConPTY の子の側（Win32 のコンソール API を直に呼ぶ。`windows-sys` は足さない方針 =
+    /// `platform::private_file` と同じ）
+    #[cfg(windows)]
+    mod i2824_conpty {
+        use std::ffi::c_void;
+        use std::io::Write as _;
+        use std::path::Path;
+
+        // 製品の `platform::named_pipe` と同じ `CreateFileW` を同じ型で宣言する
+        // （型が違うと `clashing_extern_declarations` の警告になる。#1537）
+        type Handle = *mut c_void;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
+        const OPEN_EXISTING: u32 = 3;
+        /// 入力: 簡易編集を外すために立てる（他の旗 = 行入力・エコー・Ctrl+C の処理は立てない）
+        const ENABLE_EXTENDED_FLAGS: u32 = 0x0080;
+        const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
+        const ENABLE_PROCESSED_OUTPUT: u32 = 0x0001;
+        const ENABLE_WRAP_AT_EOL_OUTPUT: u32 = 0x0002;
+        const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+        const KEY_EVENT: u16 = 0x0001;
+        /// `dwControlKeyState` のうち修飾（右 Alt / 左 Alt / 右 Ctrl / 左 Ctrl / Shift）だけ。
+        /// NumLock などの状態の旗はランナーの状態で変わるので書かない
+        const MODIFIERS: u32 = 0x001f;
+
+        /// `INPUT_RECORD`（`KEY_EVENT_RECORD` を開いた形。20 バイト）
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct InputRecord {
+            event_type: u16,
+            _pad: u16,
+            key_down: i32,
+            repeat: u16,
+            vk: u16,
+            _scan: u16,
+            ch: u16,
+            control: u32,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateFileW(
+                name: *const u16,
+                access: u32,
+                share: u32,
+                security: *mut c_void,
+                disposition: u32,
+                flags: u32,
+                template: Handle,
+            ) -> Handle;
+            fn SetConsoleMode(handle: Handle, mode: u32) -> i32;
+            fn WriteConsoleW(
+                handle: Handle,
+                buf: *const u16,
+                len: u32,
+                written: *mut u32,
+                reserved: *mut c_void,
+            ) -> i32;
+            fn ReadConsoleW(
+                handle: Handle,
+                buf: *mut u16,
+                len: u32,
+                read: *mut u32,
+                control: *mut c_void,
+            ) -> i32;
+            fn ReadConsoleInputW(
+                handle: Handle,
+                buf: *mut InputRecord,
+                len: u32,
+                read: *mut u32,
+            ) -> i32;
+        }
+
+        fn wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+
+        /// 疑似コンソールの入力 / 出力（std のハンドルは ConPTY では空のことがあるので名前で開く）
+        fn open(name: &str) -> Handle {
+            let name = wide(name);
+            // SAFETY: name は NUL 終端の生存するバッファ。セキュリティ属性とテンプレートは使わない
+            let handle = unsafe {
+                CreateFileW(
+                    name.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null_mut(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert!(
+                handle as isize != -1,
+                "{} を開けない: {}",
+                String::from_utf16_lossy(&name),
+                std::io::Error::last_os_error()
+            );
+            handle
+        }
+
+        /// 入力を raw にしてから `screen` を描き、受け取った入力を `out` へ足していく。
+        /// `count`（バイト列ならバイト数・キーイベントなら押下の数）に届いたら眠る
+        pub(super) fn record(screen: &str, out: &Path, count: usize, key_events: bool) {
+            let input = open("CONIN$");
+            let output = open("CONOUT$");
+            let in_mode = if key_events {
+                ENABLE_EXTENDED_FLAGS
+            } else {
+                ENABLE_EXTENDED_FLAGS | ENABLE_VIRTUAL_TERMINAL_INPUT
+            };
+            // SAFETY: どちらも上で開いたコンソールのハンドル
+            unsafe {
+                assert!(SetConsoleMode(input, in_mode) != 0, "入力を raw にできない");
+                SetConsoleMode(
+                    output,
+                    ENABLE_PROCESSED_OUTPUT
+                        | ENABLE_WRAP_AT_EOL_OUTPUT
+                        | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+                );
+            }
+            let mut file = std::fs::File::create(out).expect("記録の置き場を作れる");
+            // libtest の見出しの行を消してから描く（親は画面の最後の行で描画 = raw の後を待つ）
+            let text: Vec<u16> = format!("\x1b[2J\x1b[H{screen}").encode_utf16().collect();
+            let mut written = 0u32;
+            // SAFETY: text は生存するバッファで、長さはその要素数
+            unsafe {
+                WriteConsoleW(
+                    output,
+                    text.as_ptr(),
+                    text.len() as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                );
+            }
+            let mut got = 0usize;
+            while got < count {
+                let chunk = if key_events {
+                    read_key_events(input, &mut got)
+                } else {
+                    let s = read_text(input);
+                    got += s.len();
+                    s
+                };
+                file.write_all(chunk.as_bytes()).expect("記録を書ける");
+                file.flush().expect("記録を書ける");
+            }
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+
+        /// VT 入力のモードで読めた文字（UTF-16 を UTF-8 へ戻す = 親が送ったバイト列と比べられる）
+        fn read_text(input: Handle) -> String {
+            let mut buf = [0u16; 512];
+            let mut read = 0u32;
+            // SAFETY: buf は生存するバッファで、長さはその要素数
+            let ok = unsafe {
+                ReadConsoleW(
+                    input,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    &mut read,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert!(ok != 0, "ReadConsoleW: {}", std::io::Error::last_os_error());
+            String::from_utf16_lossy(&buf[..read as usize])
+        }
+
+        /// キーイベントで読めた押下（離す側は書かない）
+        fn read_key_events(input: Handle, got: &mut usize) -> String {
+            let mut buf = [InputRecord::default(); 64];
+            let mut read = 0u32;
+            // SAFETY: buf は生存する `INPUT_RECORD` の並びで、長さはその要素数
+            let ok =
+                unsafe { ReadConsoleInputW(input, buf.as_mut_ptr(), buf.len() as u32, &mut read) };
+            assert!(
+                ok != 0,
+                "ReadConsoleInputW: {}",
+                std::io::Error::last_os_error()
+            );
+            let mut lines = String::new();
+            for r in &buf[..read as usize] {
+                if r.event_type == KEY_EVENT && r.key_down != 0 {
+                    for _ in 0..r.repeat.max(1) {
+                        lines.push_str(&format!(
+                            "vk={:02x} ch={:04x} mods={:x}\n",
+                            r.vk,
+                            r.ch,
+                            r.control & MODIFIERS
+                        ));
+                        *got += 1;
+                    }
+                }
+            }
+            lines
+        }
+    }
+
+    /// `out` に `n` バイト溜まるまで待って中身を返す（状態で待つ）
+    fn i2743_received(out: &Path, n: usize) -> Vec<u8> {
+        use std::time::{Duration, Instant};
+        let budget = tako_core::wait_budget::state_wait_budget(
+            Duration::from_secs(20),
+            tako_core::wait_budget::machine_busy(),
+        );
+        let deadline = Instant::now() + budget;
+        loop {
+            let got = std::fs::read(out).unwrap_or_default();
+            if got.len() >= n {
+                return got;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "子が {n} バイト受け取らない（budget={budget:?}・受け取った分 {got:?}）"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn i2743_keys(pane: u64, keys: &[&str]) -> Request {
+        Request::SendKeys {
+            pane: Some(pane),
+            keys: keys.iter().map(|k| k.to_string()).collect(),
+            tmux_session: None,
+        }
+    }
+
+    fn i2743_send(pane: u64, text: &str, attachments: &[&Path]) -> Request {
+        Request::Send {
+            pane: Some(pane),
+            text: text.into(),
+            newline: true,
+            tmux_session: None,
+            await_prompt: false,
+            paste_guard: None,
+            attachments: attachments
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+        }
+    }
+
+    /// 受け入れ条件 2: 選択肢ダイアログの表示中の keys は断り、選択を確定させない。
+    /// Escape・矢印も含めて例外は無い（`Send` の生の ESC の素通し = #748 とは違う）
+    #[test]
+    fn issue2743_ダイアログ中のkeysは断り選択を確定させない() {
+        let tmp = tako_core::test_residue::ScratchDir::new("i2743-dialog");
+        let out = tmp.path().join("got");
+        let mut host = MockHost::new();
+        let pane = i2743_recorder(&mut host, LIMIT_DIALOG_748, &out, 1, None);
+        for keys in [&["1"][..], &["Enter"], &["Escape"], &["Down", "Enter"]] {
+            let err = dispatch(&mut host, i2743_keys(pane, keys), PaneOrigin::Mcp)
+                .expect_err("ダイアログ中は断る")
+                .to_string();
+            assert!(err.contains("usage_limit"), "{keys:?}: {err}");
+            assert!(
+                err.contains(&format!("respond --pane {pane}")),
+                "respond へ誘導する: {err}"
+            );
+        }
+        // 断った後に PTY へ直に目印を書く。子が最初に受け取ったのが目印なら、断った keys は
+        // 1 バイトも届いていない（PTY は順を保つ）
+        host.sessions[&pane].write(b"Z".to_vec());
+        assert_eq!(i2743_received(&out, 1), b"Z");
+    }
+
+    /// keys は名前の順にバイト列で届く。知らない名前・空の列は 1 バイトも送らずに断る
+    #[test]
+    fn issue2743_keysは名前の順に届き知らない名前は何も送らない() {
+        let tmp = tako_core::test_residue::ScratchDir::new("i2743-keys");
+        let out = tmp.path().join("got");
+        let mut host = MockHost::new();
+        let pane = i2743_recorder(&mut host, "$ ready-2743", &out, 5, None);
+        let err = dispatch(
+            &mut host,
+            i2743_keys(pane, &["Escape", "Esc"]),
+            PaneOrigin::Mcp,
+        )
+        .expect_err("知らない名前");
+        assert!(matches!(err, DispatchError::InvalidParams(_)), "{err:?}");
+        assert!(err.to_string().contains("\"Esc\""), "{err}");
+        let err = dispatch(&mut host, i2743_keys(pane, &[]), PaneOrigin::Mcp).expect_err("空");
+        assert!(matches!(err, DispatchError::InvalidParams(_)), "{err:?}");
+
+        let reply = dispatch(
+            &mut host,
+            i2743_keys(pane, &["Escape", "C-c", "Up"]),
+            PaneOrigin::Mcp,
+        )
+        .expect("送れる");
+        assert_eq!(reply, json!({ "keys": ["Escape", "C-c", "Up"] }));
+        assert_eq!(i2743_received(&out, 5), b"\x1b\x03\x1b[A");
+    }
+
+    /// #729: 本番の psmux の器の能力（CSI u を運べない）
+    fn i729_psmux_caps() -> tako_core::backend::BackendCapabilities {
+        use tako_core::backend::SessionBackend;
+        tako_core::backend::psmux::PsmuxBackend::with_parts(
+            "psmux".into(),
+            "3.3.7".into(),
+            "t729".into(),
+            PathBuf::from("unused-729"),
+        )
+        .capabilities()
+    }
+
+    /// #729: keys の修飾付き Enter の形を決めるのは**ペイン単位**の判定（そのペインの器）。
+    /// dispatch の `SendKeys` は `pane_extended_keys` → `keys_to_bytes` の順に引くので、その組を
+    /// 両 OS で見る（実 PTY の受信は下のテスト。#2824 から Windows の ConPTY でも回る）
+    #[test]
+    fn issue729_keysの修飾付きenterの形はそのペインの器で決まる() {
+        let mut host = MockHost::new();
+        let pane = PaneId::from_raw(host.root_pane());
+        let s_enter = vec!["S-Enter".to_string()];
+        let bytes = |host: &MockHost| {
+            tako_core::backend::keys_to_bytes(&s_enter, host.pane_extended_keys(pane)).unwrap()
+        };
+        // CSI u を運べない器（psmux）の環境でも、器に包まれていないペインは CSI u のまま
+        host.backend_caps = Some(i729_psmux_caps());
+        assert_eq!(bytes(&host), vec![b"\x1b[13;2u".to_vec()], "器なし");
+        // そのペインが psmux の器に包まれていれば ESC CR
+        host.backend_sessions
+            .insert(pane.as_u64(), "tako-729".into());
+        assert_eq!(bytes(&host), vec![b"\x1b\r".to_vec()], "psmux の器");
+        // tmux の器（CSI u を運べる）なら CSI u のまま = macOS の挙動は変わらない
+        host.backend_caps = Some(tako_core::backend::BackendCapabilities {
+            extended_keys: true,
+            ..i729_psmux_caps()
+        });
+        assert_eq!(bytes(&host), vec![b"\x1b[13;2u".to_vec()], "運べる器");
+    }
+
+    /// #729: 実 PTY の子が受け取るバイト列。器なしのペインへは CSI u、CSI u を運べない器
+    /// （psmux の能力）のペインへは ESC CR が届き、素の Enter はどちらも CR のまま
+    #[test]
+    fn issue729_keysの修飾付きenterは器がcsi_uを運べないペインへesc_crで届く() {
+        let tmp = tako_core::test_residue::ScratchDir::new("i729-keys");
+        let keys = &["S-Enter", "C-Enter", "Enter"];
+
+        let direct = tmp.path().join("direct");
+        let mut host = MockHost::new();
+        host.backend_caps = Some(i729_psmux_caps());
+        let pane = i2743_recorder(&mut host, "$ ready-729", &direct, 15, None);
+        dispatch(&mut host, i2743_keys(pane, keys), PaneOrigin::Mcp).expect("送れる");
+        assert_eq!(
+            i2743_received(&direct, 15),
+            b"\x1b[13;2u\x1b[13;5u\r",
+            "器なしのペインは CSI u のまま"
+        );
+
+        let wrapped = tmp.path().join("wrapped");
+        let mut host = MockHost::new();
+        host.backend_caps = Some(i729_psmux_caps());
+        let pane = i2743_recorder(&mut host, "$ ready-729", &wrapped, 5, None);
+        host.backend_sessions.insert(pane, "tako-729".into());
+        dispatch(&mut host, i2743_keys(pane, keys), PaneOrigin::Mcp).expect("送れる");
+        assert_eq!(
+            i2743_received(&wrapped, 5),
+            b"\x1b\r\x1b\r\r",
+            "psmux の器のペインは ESC CR"
+        );
+    }
+
+    /// #2841: auto mode の確認の画面（claude 2.1.322 の実採取を縮めたもの。罫線の直下の見出しと下端のキー案内）
+    const AUTO_MODE_2841: &str = "\
+────────────────────────────────────────\n\
+  Auto mode can't check actions in this session\n\
+\n\
+  Auto mode's safety check runs on the server.\n\
+\n\
+  Enter to stay in auto mode · shift+Tab to leave for accept edits mode and stop · Esc to cancel";
+
+    /// #2841: respond が auto mode の確認の「leave」で実 PTY の子へ書く shift+Tab の形は、そのペインの器で
+    /// 決まる（修飾付き Enter = #729 と同じ判定）。器なしのペインは GUI の打鍵と同じ CSI u（claude 2.1.322 は
+    /// 器なしのペインで `ESC [ Z` を読まなかった = 実測）、CSI u を運べない器（psmux）のペインは `ESC [ Z`。
+    /// Windows CI では ConPTY の子（VT 入力 = claude が読む形）で同じ本体が回る
+    #[test]
+    fn issue2841_respondのshift_tabはそのペインの器で形が決まり実ptyの子へ届く() {
+        let tmp = tako_core::test_residue::ScratchDir::new("i2841-btab");
+        let respond = |pane: u64, choice: &str| Request::OrchestratorRespond {
+            pane_id: pane,
+            choice: Some(choice.into()),
+            caller_role: Some("test-2841".into()),
+        };
+
+        let direct = tmp.path().join("direct");
+        let mut host = MockHost::new();
+        host.backend_caps = Some(i729_psmux_caps());
+        let pane = i2743_recorder(&mut host, AUTO_MODE_2841, &direct, 6, None);
+        let reply =
+            dispatch(&mut host, respond(pane, "leave"), PaneOrigin::Cli).expect("答えられる");
+        assert_eq!(reply["kind"], "auto_mode_unchecked", "{reply}");
+        assert_eq!(reply["keys_sent"], json!(["BTab"]), "{reply}");
+        assert_eq!(
+            i2743_received(&direct, 6),
+            b"\x1b[9;2u",
+            "器なしのペインは CSI u の shift+Tab"
+        );
+
+        let wrapped = tmp.path().join("wrapped");
+        let mut host = MockHost::new();
+        host.backend_caps = Some(i729_psmux_caps());
+        let pane = i2743_recorder(&mut host, AUTO_MODE_2841, &wrapped, 3, None);
+        host.backend_sessions.insert(pane, "tako-2841".into());
+        dispatch(&mut host, respond(pane, "2"), PaneOrigin::Cli).expect("答えられる");
+        assert_eq!(
+            i2743_received(&wrapped, 3),
+            b"\x1b[Z",
+            "psmux の器のペインは xterm の CBT"
+        );
+
+        // 既定の答え（stay = Enter）は器に依らず CR
+        let stay = tmp.path().join("stay");
+        let mut host = MockHost::new();
+        let pane = i2743_recorder(&mut host, AUTO_MODE_2841, &stay, 1, None);
+        dispatch(&mut host, respond(pane, "stay"), PaneOrigin::Cli).expect("答えられる");
+        assert_eq!(i2743_received(&stay, 1), b"\r");
+    }
+
+    /// 受け入れ条件 3: 添付は置き場へ写り、送った本文にそのパスが入る。同期の腕と、IPC / MCP の
+    /// 受け口と同じ offload の 3 段（準備 → 写す = background → 送る = 着地）の両方を通す
+    #[test]
+    fn issue2743_添付は置き場へ写し本文にパスを足して送る() {
+        let tmp = tako_core::test_residue::ScratchDir::new("i2743-attach");
+        let cwd = tmp.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let src = tmp.path().join("shot.png");
+        std::fs::write(&src, b"\x89PNG-2743").unwrap();
+        let out = tmp.path().join("got");
+        let dir = cwd.join(tako_core::uploads::DIR_NAME);
+        let first = format!("見て {}\r", dir.join("shot.png").display());
+        let second = format!("{}\r", dir.join("shot-2.png").display());
+        let mut host = MockHost::new();
+        let pane = i2743_recorder(
+            &mut host,
+            "$ ready-2743",
+            &out,
+            first.len() + second.len(),
+            Some(cwd.clone()),
+        );
+
+        // 無い添付は何も写さず何も送らない（置き場も作らない）
+        let missing = tmp.path().join("missing.png");
+        let err = dispatch(
+            &mut host,
+            i2743_send(pane, "見て", &[&src, &missing]),
+            PaneOrigin::Mcp,
+        )
+        .expect_err("無い添付");
+        assert!(err.to_string().contains("missing.png"), "{err}");
+        assert!(!dir.exists(), "断った送信のために置き場を作った");
+
+        // 同期の腕
+        let reply = dispatch(
+            &mut host,
+            i2743_send(pane, "見て", &[&src]),
+            PaneOrigin::Mcp,
+        )
+        .expect("送れる");
+        assert_eq!(
+            reply["attachments"][0]["path"],
+            dir.join("shot.png").display().to_string()
+        );
+        assert_eq!(reply["attachments"][0]["bytes"], 9);
+        assert_eq!(
+            std::fs::read(dir.join("shot.png")).unwrap(),
+            b"\x89PNG-2743"
+        );
+
+        // offload の腕（text なし = パスだけ。同じ名前は上書きせずにずらす）
+        let request = i2743_send(pane, "", &[&src]);
+        let job = match prepare_offload(&mut host, &request) {
+            Some(Ok(job)) => job,
+            Some(Err(e)) => panic!("準備で断った: {e}"),
+            None => panic!("添付つきの送信を background へ出していない"),
+        };
+        let OffloadOutcome::OnUi(next) = job.run_staged() else {
+            panic!("写した後の送る段を UI スレッドへ戻していない");
+        };
+        let reply = finish_offload(&mut host, next, PaneOrigin::Mcp).expect("送れる");
+        assert_eq!(
+            reply["attachments"][0]["path"],
+            dir.join("shot-2.png").display().to_string()
+        );
+
+        let got = i2743_received(&out, first.len() + second.len());
+        assert_eq!(String::from_utf8_lossy(&got), format!("{first}{second}"));
+    }
+
+    /// 選択肢ダイアログの表示中の添付つきの送信は、写す前（準備の段）で断る
+    #[test]
+    fn issue2743_ダイアログ中の添付は写す前に断る() {
+        let tmp = tako_core::test_residue::ScratchDir::new("i2743-attach-dialog");
+        let cwd = tmp.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let src = tmp.path().join("a.png");
+        std::fs::write(&src, b"x").unwrap();
+        let out = tmp.path().join("got");
+        let mut host = MockHost::new();
+        let pane = i2743_recorder(&mut host, LIMIT_DIALOG_748, &out, 1, Some(cwd.clone()));
+        let request = i2743_send(pane, "見て", &[&src]);
+        let err = match prepare_offload(&mut host, &request) {
+            Some(Err(e)) => e.to_string(),
+            Some(Ok(_)) => panic!("ダイアログ中なのに写す段へ進んだ"),
+            None => panic!("添付つきの送信を background へ出していない"),
+        };
+        assert!(err.contains("usage_limit"), "{err}");
+        let err = dispatch(&mut host, request, PaneOrigin::Mcp).expect_err("同期の腕も断る");
+        assert!(err.to_string().contains("usage_limit"), "{err}");
+        assert!(!cwd.join(tako_core::uploads::DIR_NAME).exists());
+    }
+
+    /// #2824: 日本語と空白を含む作業ディレクトリ・ファイル名でも添付は写り、送った本文に写した先の
+    /// パスがそのまま入る（空白を含むので `"…"` で囲む）。Windows ではドライブ文字から始まり `\` で
+    /// 区切った形のまま（verbatim の前置き `\\?\` を付けない）。境界の断り（相対パス・20 MB 超）は
+    /// 何も写さず何も送らない
+    #[test]
+    fn issue2824_添付は日本語と空白を含むパスでも写り本文にそのパスが入る() {
+        let tmp = tako_core::test_residue::ScratchDir::new("i2824-attach");
+        let cwd = tmp.path().join("作業 フォルダ");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let src = tmp.path().join("画面 写真.png");
+        std::fs::write(&src, b"\x89PNG-2824").unwrap();
+        let dir = cwd.join(tako_core::uploads::DIR_NAME);
+        let copied = dir.join("画面 写真.png");
+        let expected = format!("見て \"{}\"\r", copied.display());
+        let out = tmp.path().join("got");
+        let mut host = MockHost::new();
+        let pane = i2743_recorder(
+            &mut host,
+            "$ ready-2824",
+            &out,
+            expected.len(),
+            Some(cwd.clone()),
+        );
+
+        let err = dispatch(
+            &mut host,
+            i2743_send(pane, "見て", &[Path::new("rel.png")]),
+            PaneOrigin::Mcp,
+        )
+        .expect_err("相対パス");
+        assert!(err.to_string().contains("rel.png"), "{err}");
+        let big = tmp.path().join("big.bin");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(tako_core::uploads::MAX_BYTES + 1).unwrap();
+        drop(file);
+        let err = dispatch(
+            &mut host,
+            i2743_send(pane, "見て", &[&big]),
+            PaneOrigin::Mcp,
+        )
+        .expect_err("20 MB 超");
+        assert!(err.to_string().contains("big.bin"), "{err}");
+        assert!(!dir.exists(), "断った送信のために置き場を作った");
+
+        let reply = dispatch(
+            &mut host,
+            i2743_send(pane, "見て", &[&src]),
+            PaneOrigin::Mcp,
+        )
+        .expect("送れる");
+        let path = reply["attachments"][0]["path"].as_str().unwrap_or_default();
+        assert_eq!(path, copied.display().to_string());
+        #[cfg(windows)]
+        {
+            let b = path.as_bytes();
+            assert!(
+                b.len() > 3 && b[0].is_ascii_alphabetic() && &b[1..3] == br":\",
+                "ドライブ文字から始まる絶対パスではない: {path}"
+            );
+            assert!(
+                !path.starts_with(r"\\?\") && !path.contains('/'),
+                "本文に入るパスの形が Windows の素のパスではない: {path}"
+            );
+        }
+        assert_eq!(std::fs::read(&copied).unwrap(), b"\x89PNG-2824");
+        let got = i2743_received(&out, expected.len());
+        assert_eq!(String::from_utf8_lossy(&got), expected);
+    }
+
+    /// #2824: keys の語彙の各名前は、1 つずつ送ると tako が書いたのと同じバイト列で子に届く。
+    /// unix の raw の端末と、Windows の ConPTY の VT 入力（`ENABLE_VIRTUAL_TERMINAL_INPUT` = node / claude が
+    /// 読む形。#729 の実測と同じ条件）の両方で見る。Windows CI の実測では ConPTY はどの名前も変えない・落とさない
+    #[test]
+    fn issue2824_keysの語彙は名前ごとに同じバイト列で子に届く() {
+        const NAMES: &[&str] = &[
+            "Escape",
+            "Enter",
+            "C-m",
+            "Up",
+            "Down",
+            "Left",
+            "Right",
+            "Tab",
+            // #2841: shift+Tab（auto mode の確認の `shift+Tab to leave …` へ答える口。器なしは CSI u）
+            "BTab",
+            "Space",
+            "C-a",
+            "C-c",
+            "C-z",
+            "1",
+            "y",
+            "S-Enter",
+            "C-Enter",
+            "M-Enter",
+            "C-S-Enter",
+        ];
+        let expected: Vec<Vec<u8>> = NAMES
+            .iter()
+            .map(|k| tako_core::backend::key_name_bytes_in(k, true).expect("語彙の名前"))
+            .collect();
+        let total = expected.iter().map(Vec::len).sum();
+        let tmp = tako_core::test_residue::ScratchDir::new("i2824-vocab");
+        let out = tmp.path().join("got");
+        let mut host = MockHost::new();
+        let pane = i2743_recorder(&mut host, "$ ready-2824", &out, total, None);
+        let mut seen = 0;
+        for (name, want) in NAMES.iter().zip(&expected) {
+            eprintln!("TAKO2824_KEY {name} -> {want:02x?}");
+            dispatch(&mut host, i2743_keys(pane, &[name]), PaneOrigin::Mcp).expect("送れる");
+            let got = i2743_received(&out, seen + want.len());
+            assert_eq!(
+                &got[seen..],
+                &want[..],
+                "{name}: 子が受け取ったバイト列が tako の書いた形と違う（全体 {got:02x?}）"
+            );
+            seen += want.len();
+        }
+    }
+
+    /// `out` の行（キーイベントの記録）が `n` 行溜まるまで待って全行を返す（状態で待つ）
+    #[cfg(windows)]
+    fn i2824_event_lines(out: &Path, n: usize) -> Vec<String> {
+        use std::time::{Duration, Instant};
+        let budget = tako_core::wait_budget::state_wait_budget(
+            Duration::from_secs(20),
+            tako_core::wait_budget::machine_busy(),
+        );
+        let deadline = Instant::now() + budget;
+        loop {
+            let got = std::fs::read_to_string(out).unwrap_or_default();
+            let lines: Vec<String> = got.lines().map(str::to_string).collect();
+            if lines.len() >= n {
+                return lines;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "子が {n} 件の押下を受け取らない（budget={budget:?}・受け取った分 {lines:?}）"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// #2824: ConPTY のキーイベント（VT 入力を立てない raw = PSReadLine など Win32 のコンソールアプリが
+    /// 読む形）。keys の名前を 1 つずつ送ると、それぞれ正しい仮想キーの押下で届く。ConPTY が変える所を
+    /// 名指す（Windows CI の実測。VT 入力の子 = node / claude には上のテストのとおりバイト列のまま届く）:
+    ///
+    /// - 修飾付き Enter（CSI u の `S-Enter` / `C-Enter` / `M-Enter`）は 1 件も届かない
+    /// - `ESC` と次のキーが ConPTY の 1 回の読み取りに入ると Alt+そのキーへ畳む（Escape の押下は消える）。
+    ///   keys は 1 キーずつ書くが、続けて送ると 1 回に読まれうる（FR-2.2.2 追補 3 の `["Escape", "1"]`）
+    /// - `C-<英字>` は Ctrl の押下を伴う 2 件（`C-c` だけは 1 件）
+    #[cfg(windows)]
+    #[test]
+    fn issue2824_conptyのキーイベントは修飾付きenterを落としescと次のキーをaltへ畳む() {
+        // vk = 仮想キー・ch = 文字・mods = 左右の Alt / Ctrl / Shift（2 = 左 Alt・8 = 左 Ctrl）
+        let enter = "vk=0d ch=000d mods=0";
+        let steps: &[(&[&str], &[&str])] = &[
+            (&["Escape"], &["vk=1b ch=001b mods=0"]),
+            (&["Enter"], &[enter]),
+            (&["Up"], &["vk=26 ch=0000 mods=0"]),
+            (&["Down"], &["vk=28 ch=0000 mods=0"]),
+            (&["Left"], &["vk=25 ch=0000 mods=0"]),
+            (&["Right"], &["vk=27 ch=0000 mods=0"]),
+            (&["Tab"], &["vk=09 ch=0009 mods=0"]),
+            (&["Space"], &["vk=20 ch=0020 mods=0"]),
+            (&["C-c"], &["vk=43 ch=0003 mods=8"]),
+            (&["1"], &["vk=31 ch=0031 mods=0"]),
+            (&["C-a"], &["vk=11 ch=0000 mods=8", "vk=41 ch=0001 mods=8"]),
+            // 修飾付き Enter は 1 件も届かず、後ろの素の Enter だけが届く
+            (&["S-Enter", "C-Enter", "M-Enter", "Enter"], &[enter]),
+        ];
+        // 1 回の書き込みの `ESC 1` は Alt の押下 + Alt+1
+        let folded: &[&str] = &["vk=12 ch=0000 mods=2", "vk=31 ch=0031 mods=2"];
+        let total = steps.iter().map(|(_, want)| want.len()).sum::<usize>() + folded.len() + 1;
+        let tmp = tako_core::test_residue::ScratchDir::new("i2824-events");
+        let out = tmp.path().join("got");
+        let mut host = MockHost::new();
+        let pane = i2824_recorder_as(
+            &mut host,
+            "$ ready-2824",
+            &out,
+            total,
+            None,
+            I2824View::KeyEvents,
+        );
+        let mut seen = 0;
+        let check = |label: &str, want: &[&str], seen: &mut usize| {
+            let lines = i2824_event_lines(&out, *seen + want.len());
+            assert_eq!(
+                &lines[*seen..*seen + want.len()],
+                want,
+                "{label}: ConPTY が届けた押下が違う（全体 {lines:?}）"
+            );
+            *seen += want.len();
+        };
+        for (keys, want) in steps {
+            dispatch(&mut host, i2743_keys(pane, keys), PaneOrigin::Mcp).expect("送れる");
+            check(&format!("{keys:?}"), want, &mut seen);
+        }
+        host.sessions[&pane].write(b"\x1b1".to_vec());
+        check("1 回の書き込みの ESC 1", folded, &mut seen);
+        // 最後に素の Enter: 前の段の後ろに余計な押下が紛れていない（届いた順は保たれる）
+        dispatch(&mut host, i2743_keys(pane, &["Enter"]), PaneOrigin::Mcp).expect("送れる");
+        check("後ろの Enter", &[enter], &mut seen);
+    }
+
     #[test]
     fn issue571_agentsが状態を返せたらstatus_sourceは維持される() {
         for source in ["agents", "agents-auto"] {
@@ -46578,6 +51073,531 @@ tako | pane 2 [ compact ]       [-]
         assert_eq!(result["handoff_exists"].as_bool(), Some(false));
         assert!(result["handoff_format"].is_null(), "{result}");
         assert!(result["handoff_sections"].is_null(), "{result}");
+    }
+
+    // --- #3028: orchestrator の設定（projects / profiles / accounts）を UI スレッドで待たない ---
+
+    /// `tako_orchestrator_profiles` の要求（#3028 のテスト用。指定しない項目は MCP の既定と同じ）
+    fn issue3028_profiles(
+        action: &str,
+        name: Option<&str>,
+        model: Option<&str>,
+        env_set: Option<Vec<String>>,
+    ) -> Request {
+        Request::OrchestratorProfiles {
+            action: action.into(),
+            name: name.map(String::from),
+            kind: None,
+            from: None,
+            projects: None,
+            clear_projects: false,
+            cwd: None,
+            clear_cwd: false,
+            master_agent: None,
+            clear_master_agent: false,
+            model: model.map(String::from),
+            worker_model: None,
+            effort: None,
+            worker_effort: None,
+            clear_model: false,
+            clear_worker_model: false,
+            worker_agent: None,
+            clear_worker_agent: false,
+            agent: None,
+            agent_model: None,
+            clear_agent_model: false,
+            agent_effort: None,
+            clear_agent_effort: false,
+            agent_skip_permissions: None,
+            agent_args: None,
+            worker_model_policy: None,
+            tab_naming_convention: None,
+            env_set,
+            env_unset: None,
+            master_account: None,
+            clear_master_account: false,
+            worker_account: None,
+            clear_worker_account: false,
+            ctx_threshold: None,
+            clear_ctx_threshold: false,
+            auto_handoff: None,
+            clear_auto_handoff: false,
+            limit_resume: None,
+            clear_limit_resume: false,
+            bypass_sandbox: None,
+            remote_control: None,
+        }
+    }
+
+    fn issue3028_accounts(action: &str, name: Option<&str>, inherit: Option<bool>) -> Request {
+        Request::OrchestratorAccounts {
+            action: action.into(),
+            name: name.map(String::from),
+            config_dir: None,
+            inherit,
+            description: None,
+            default_model: None,
+            default_effort: None,
+        }
+    }
+
+    fn issue3028_projects(action: &str, key: Option<&str>, servers: &[&str]) -> Request {
+        Request::OrchestratorProjects {
+            action: action.into(),
+            key: key.map(String::from),
+            cwd: None,
+            description: None,
+            servers: servers.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// 読み取り・書き込み・断りの並び。書き込みは 2 回撃っても同じ応答になる形（set・add の上書き・mcp の足し引き）
+    fn issue3028_requests(profile: &str, account: &str) -> Vec<Request> {
+        vec![
+            issue3028_profiles("list", None, None, None),
+            issue3028_profiles("show", Some(profile), None, None),
+            issue3028_profiles("set", Some(profile), Some("m-3028"), None),
+            issue3028_profiles("show", Some("_tako_3028_nope_"), None, None),
+            issue3028_profiles("bogus", None, None, None),
+            issue3028_accounts("add", Some(account), Some(true)),
+            issue3028_accounts("list", None, None),
+            issue3028_accounts("show", Some(account), None),
+            issue3028_accounts("add", Some(account), None),
+            issue3028_accounts("remove", Some("_tako_3028_nope_"), None),
+            issue3028_projects("list", None, &[]),
+            issue3028_projects("mcp", Some(TEST_PROJECT), &[]),
+            issue3028_projects("mcp_add", Some(TEST_PROJECT), &["t3028srv"]),
+            issue3028_projects("mcp_remove", Some(TEST_PROJECT), &["t3028srv"]),
+            issue3028_projects("remove", Some("_tako_3028_nope_"), &[]),
+            issue3028_projects("add", Some("_tako_3028_nope_"), &[]),
+        ]
+    }
+
+    /// 後片付け（隔離先の置き場だけ）
+    fn issue3028_cleanup(profile: &str, account: &str) {
+        let _ = dispatch_orchestrator_profiles(ProfilesParams {
+            action: "delete".into(),
+            name: Some(profile.into()),
+            ..Default::default()
+        });
+        let _ =
+            dispatch_orchestrator_accounts("remove", Some(account), None, None, None, None, None);
+    }
+
+    /// 受け入れ条件 1 / 2 の核: 3 つの要求は読み取りも書き込みも断りも準備（UI スレッド）で要求を写すだけの
+    /// background のジョブになり、同じ状態から撃った並びの応答は同期の腕（修正前の形）とバイト一致する
+    #[test]
+    fn issue3028_設定の要求はbackgroundから同期の腕と同じ応答を返す() {
+        let profile = "_tako_3028_st_";
+        let account = "_tako_3028_acc_";
+        // 並びを撃つ前の状態を揃える（プロファイルは作り直し・アカウントは消す。mcp は並びの中で足して引く）
+        let reset = || {
+            issue3028_cleanup(profile, account);
+            dispatch_orchestrator_profiles(ProfilesParams {
+                action: "create".into(),
+                name: Some(profile.into()),
+                ..Default::default()
+            })
+            .expect("テスト用のプロファイルを作れる");
+        };
+        with_test_project(|| {
+            let mut host = MockHost::new();
+            reset();
+            let mut offloaded = Vec::new();
+            for request in issue3028_requests(profile, account) {
+                let job = match prepare_offload(&mut host, &request) {
+                    Some(Ok(job)) => job,
+                    Some(Err(e)) => panic!("{request:?} の準備が断った（断りは background の応答で返す）: {e:?}"),
+                    None => panic!("dispatch.rs の prepare_offload が {request:?} を UI スレッドの同期の腕で答えている（#3028）"),
+                };
+                assert!(
+                    matches!(job, OffloadJob::OrchestratorConfig(_)),
+                    "{request:?} が別のジョブになっている"
+                );
+                match job.run_staged() {
+                    OffloadOutcome::Reply(reply) => offloaded.push(format!("{reply:?}")),
+                    OffloadOutcome::OnUi(_) => {
+                        panic!("{request:?} の続きを UI スレッドへ戻している（#3028）")
+                    }
+                }
+            }
+            reset();
+            let synced: Vec<String> = issue3028_requests(profile, account)
+                .into_iter()
+                .map(|request| format!("{:?}", dispatch(&mut host, request, PaneOrigin::Mcp)))
+                .collect();
+            issue3028_cleanup(profile, account);
+            assert_eq!(offloaded.len(), synced.len());
+            for (i, (a, b)) in offloaded.iter().zip(&synced).enumerate() {
+                assert_eq!(a, b, "{i} 番目の要求の background の応答が同期の腕と違う");
+            }
+            // 断りも含めて並びが空振りしていない（成功と断りの両方がある）
+            assert!(synced.iter().any(|r| r.starts_with("Ok(")));
+            assert!(synced.iter().any(|r| r.starts_with("Err(")));
+        });
+    }
+
+    /// #3028 の A/B: `TAKO_3028_LEGACY=1` は 3 つの要求を修正前と同じく同期の腕（UI スレッド）で答える
+    #[test]
+    fn issue3028_legacyは設定の要求を同期の腕で答える() {
+        if tako_core::run_alone!(issue3028_legacyは設定の要求を同期の腕で答える) {
+            return;
+        }
+        let mut host = MockHost::new();
+        let requests = [
+            issue3028_profiles("list", None, None, None),
+            issue3028_accounts("list", None, None),
+            issue3028_projects("list", None, &[]),
+            issue3028_profiles("set", Some("_tako_3028_ab_"), Some("x"), None),
+        ];
+        std::env::set_var(CONFIG_OFFLOAD_LEGACY_ENV, "1");
+        for request in &requests {
+            assert!(
+                prepare_offload(&mut host, request).is_none(),
+                "A/B なのに {request:?} を background へ出している"
+            );
+        }
+        std::env::remove_var(CONFIG_OFFLOAD_LEGACY_ENV);
+        for request in &requests {
+            assert!(
+                matches!(
+                    prepare_offload(&mut host, request),
+                    Some(Ok(OffloadJob::OrchestratorConfig(_)))
+                ),
+                "門を閉じたのに {request:?} を background へ出していない"
+            );
+        }
+    }
+
+    /// 受け入れ条件 3 の境界: background で並んで走る書き込み（修正前は UI スレッドで直列だった）が 1 つも消えない。
+    /// 同じプロファイルへ別々の項目の set を 8 本・別々のアカウントの add を 8 本、同時に background のジョブで回す
+    #[test]
+    fn issue3028_並ぶ書き込みは1つも消えない() {
+        let profile = "_tako_3028_conc_";
+        with_test_project(|| {
+            let mut host = MockHost::new();
+            let _ = dispatch_orchestrator_profiles(ProfilesParams {
+                action: "create".into(),
+                name: Some(profile.into()),
+                ..Default::default()
+            });
+            let mut jobs = Vec::new();
+            for i in 0..8 {
+                for request in [
+                    issue3028_profiles(
+                        "set",
+                        Some(profile),
+                        None,
+                        Some(vec![format!("T3028_P{i}=v{i}")]),
+                    ),
+                    issue3028_accounts("add", Some(&format!("_tako_3028_c{i}_")), Some(true)),
+                ] {
+                    match prepare_offload(&mut host, &request) {
+                        Some(Ok(job)) => jobs.push(job),
+                        _ => panic!("{request:?} が background のジョブにならない"),
+                    }
+                }
+            }
+            let replies: Vec<Result<Value, DispatchError>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = jobs
+                    .into_iter()
+                    .map(|job| {
+                        scope.spawn(move || match job.run_staged() {
+                            OffloadOutcome::Reply(reply) => reply,
+                            OffloadOutcome::OnUi(_) => panic!("UI スレッドへ戻った"),
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let shown = dispatch_orchestrator_profiles(ProfilesParams {
+                action: "show".into(),
+                name: Some(profile.into()),
+                ..Default::default()
+            })
+            .expect("並んだ書き込みの後もプロファイルは読める");
+            let accounts =
+                dispatch_orchestrator_accounts("list", None, None, None, None, None, None)
+                    .expect("並んだ書き込みの後も accounts.yaml は読める");
+            let env_keys: Vec<String> = shown["env"]
+                .as_object()
+                .map(|m| {
+                    m.keys()
+                        .filter(|k| k.starts_with("T3028_P"))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let added: Vec<String> = accounts["accounts"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x["name"].as_str())
+                        .filter(|n| n.starts_with("_tako_3028_c"))
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for i in 0..8 {
+                let _ = dispatch_orchestrator_accounts(
+                    "remove",
+                    Some(&format!("_tako_3028_c{i}_")),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            issue3028_cleanup(profile, "_tako_3028_none_");
+            assert!(
+                replies.iter().all(Result::is_ok),
+                "並んだ書き込みが断った: {replies:?}"
+            );
+            assert_eq!(
+                env_keys.len(),
+                8,
+                "同じプロファイルへの set が消えた: {env_keys:?}"
+            );
+            assert_eq!(added.len(), 8, "accounts add が消えた: {added:?}");
+        });
+    }
+
+    // --- #3017: orchestrator self の読みを UI スレッドで待たない ---
+
+    /// 段を通した応答と同期の腕の応答を比べられる形へ（mod の報告の経過 ms は写した時刻で違う）
+    fn issue3017_norm(mut v: Value) -> Value {
+        if v["mod_turn"].is_object() {
+            v["mod_turn"]["age_ms"] = json!(0);
+        }
+        v
+    }
+
+    /// IPC / MCP の受け口と同じ順（準備 → 先取り → 着地 → background）で self を通す。
+    /// 読みを UI スレッドの段（準備の同期の腕・着地の `Done`）で済ませていたら名指して落とす
+    fn issue3017_staged(host: &mut MockHost, request: &Request) -> Result<Value, DispatchError> {
+        let mut job = match prepare_offload(host, request) {
+            Some(Ok(job)) => job,
+            Some(Err(e)) => return Err(e),
+            None => panic!("dispatch.rs の prepare_offload が self を同期の腕へ回した（UI スレッドで読む）: {request:?}"),
+        };
+        for _ in 0..4 {
+            match job.run_staged() {
+                OffloadOutcome::Reply(reply) => return reply,
+                OffloadOutcome::OnUi(next) => match land_offload(host, next, PaneOrigin::Mcp) {
+                    OffloadLanding::Again(again) => job = *again,
+                    OffloadLanding::Done(_) => {
+                        panic!("dispatch.rs の land_probed が self の読みを着地（UI スレッド）で済ませた")
+                    }
+                    OffloadLanding::Settled(_) => {
+                        panic!("self の着地が host を変えた扱いになっている")
+                    }
+                },
+            }
+        }
+        panic!("self の段が終わらない");
+    }
+
+    /// 受け入れ条件 1 / 2 の核: 先取りの要らない self（MCP は `caller_pid` を載せない・器の無いペイン）も
+    /// 準備で写して background で組み、応答は同期の腕と同じ。mod の報告がある形・名指しの断りも同じ
+    #[test]
+    fn issue3017_selfは写す段の後のbackgroundで組み同期の腕と同じ応答を返す() {
+        let profile = "_tako_3017_st_";
+        with_handoff_file(
+            profile,
+            "## 知識（マシン非依存）\n- 3017 の段の確かめ\n",
+            || {
+                let (mut host, pane) = master_host(&format!("orchestrator-master:{profile}"));
+                let request = Request::OrchestratorSelf {
+                    pane: Some(pane),
+                    caller_role: Some(format!("master:{profile}")),
+                    caller_pid: None,
+                };
+                // 準備は先取りへ出さず（要るものが無い）、写した材料の組む段を返す
+                assert!(matches!(
+                    prepare_offload(&mut host, &request),
+                    Some(Ok(OffloadJob::OrchestratorSelf(_)))
+                ));
+                let staged = issue3017_staged(&mut host, &request).unwrap();
+                let synced = dispatch(&mut host, request.clone(), PaneOrigin::Mcp).unwrap();
+                assert_eq!(issue3017_norm(staged.clone()), issue3017_norm(synced));
+                assert_eq!(staged["profile"].as_str(), Some(profile));
+                assert_eq!(staged["handoff_exists"].as_bool(), Some(true));
+
+                // mod の報告（会話 ID・ターン・ctx）が答える形も同じ
+                host.claude_mod.accept(
+                    pane,
+                    mod_report_2017(Some(SID_2017), "busy"),
+                    std::time::Instant::now(),
+                );
+                let staged = issue3017_staged(&mut host, &request).unwrap();
+                let synced = dispatch(&mut host, request.clone(), PaneOrigin::Mcp).unwrap();
+                assert_eq!(staged["session_id"], SID_2017);
+                assert_eq!(staged["ctx_source"], "mod");
+                assert_eq!(issue3017_norm(staged), issue3017_norm(synced));
+
+                // 名指しの断り（居ないペイン）も同じ断りを準備で返す
+                let missing = Request::OrchestratorSelf {
+                    pane: Some(tako_core::unused_id::pane().as_u64()),
+                    caller_role: None,
+                    caller_pid: None,
+                };
+                let staged = issue3017_staged(&mut host, &missing);
+                let synced = dispatch(&mut host, missing, PaneOrigin::Mcp);
+                assert!(staged.is_err());
+                assert_eq!(format!("{staged:?}"), format!("{synced:?}"));
+            },
+        );
+    }
+
+    /// 先取りの要る self（器のあるペイン）: 着地は写す段だけで組む段を background へ出し（`Again`）、
+    /// 先取りが採った走査の答えをそのまま使う。応答は先取りの内側の同期の腕と同じ
+    #[test]
+    fn issue3017_先取りの着地は写す段だけでbackgroundへ出す() {
+        let profile = "_tako_3017_pr_";
+        with_handoff_file(profile, "## 知識（マシン非依存）\n- x\n", || {
+            let (mut host, pane) = master_host(&format!("orchestrator-master:{profile}"));
+            host.backend_sessions.insert(pane, "tako-s3017".into());
+            let request = Request::OrchestratorSelf {
+                pane: Some(pane),
+                caller_role: Some(format!("master:{profile}")),
+                caller_pid: None,
+            };
+            let probes = UiProbes {
+                self_scan: Some(SelfScan {
+                    backend: "tako-s3017".into(),
+                    found: Some((Some(SID_2017.into()), "idle".into())),
+                }),
+                ..UiProbes::default()
+            };
+            let continuation = OffloadContinuation::Probed(Box::new(ProbedRequest {
+                request: request.clone(),
+                probes: probes.clone(),
+                round: 1,
+            }));
+            let job = match land_offload(&mut host, continuation, PaneOrigin::Mcp) {
+                OffloadLanding::Again(job) if matches!(*job, OffloadJob::OrchestratorSelf(_)) => {
+                    job
+                }
+                _ => panic!(
+                    "dispatch.rs の land_probed が self の組む段を background へ出していない"
+                ),
+            };
+            let staged = match job.run_staged() {
+                OffloadOutcome::Reply(reply) => reply.unwrap(),
+                OffloadOutcome::OnUi(_) => panic!("self の組む段が UI スレッドへ戻った"),
+            };
+            let synced = with_ui_probes(&probes, || {
+                dispatch(&mut host, request.clone(), PaneOrigin::Mcp).unwrap()
+            });
+            assert_eq!(
+                (staged["session_id"].as_str(), staged["status"].as_str()),
+                (Some(SID_2017), Some("idle"))
+            );
+            assert_eq!(issue3017_norm(staged), issue3017_norm(synced));
+        });
+    }
+
+    /// #3017 の A/B: `TAKO_3017_LEGACY=1` は修正前と同じ経路（先取りが要らなければ同期の腕・
+    /// 先取りの着地は UI スレッドで dispatch = `Done`）。応答は同じ
+    #[test]
+    fn issue3017_legacyはselfを修正前と同じくuiスレッドで答える() {
+        if tako_core::run_alone!(issue3017_legacyはselfを修正前と同じくuiスレッドで答える)
+        {
+            return;
+        }
+        let profile = "_tako_3017_ab_";
+        with_handoff_file(profile, "## 知識（マシン非依存）\n- x\n", || {
+            let (mut host, pane) = master_host(&format!("orchestrator-master:{profile}"));
+            let request = Request::OrchestratorSelf {
+                pane: Some(pane),
+                caller_role: Some(format!("master:{profile}")),
+                caller_pid: None,
+            };
+            std::env::remove_var(SELF_OFFLOAD_LEGACY_ENV);
+            let staged = issue3017_staged(&mut host, &request).unwrap();
+            std::env::set_var(SELF_OFFLOAD_LEGACY_ENV, "1");
+            assert!(
+                prepare_offload(&mut host, &request).is_none(),
+                "A/B なのに先取りの要らない self を background へ出している"
+            );
+            host.backend_sessions.insert(pane, "tako-s3017".into());
+            let probes = UiProbes {
+                self_scan: Some(SelfScan {
+                    backend: "tako-s3017".into(),
+                    found: Some((None, "unknown".into())),
+                }),
+                ..UiProbes::default()
+            };
+            let continuation = OffloadContinuation::Probed(Box::new(ProbedRequest {
+                request: request.clone(),
+                probes,
+                round: 1,
+            }));
+            let landed = match land_offload(&mut host, continuation, PaneOrigin::Mcp) {
+                OffloadLanding::Done(reply) => reply.unwrap(),
+                _ => panic!("A/B なのに self の着地を background へ出している"),
+            };
+            assert_eq!(issue3017_norm(landed), issue3017_norm(staged));
+        });
+    }
+
+    /// 並ぶ self（background で答える = 修正前は UI スレッドで直列だった）が旧形式の運用メモを同時に
+    /// 移しても、移すのは 1 本だけ・プロジェクトの引き継ぎへの追記は二重にならない
+    #[test]
+    fn issue3017_並ぶselfの移行は1回だけ追記する() {
+        use crate::orchestrator;
+        let profile = "_tako_3017_mig_";
+        let mut outcomes = Vec::new();
+        let mut archived: Vec<String> = Vec::new();
+        let mut moved = String::new();
+        // 移す先のプロジェクトは同じ錠の下で足して消す補助を使う（置き場の OnceLock の初期化も補助の 1 か所）
+        with_test_project(|| {
+            let key = TEST_PROJECT;
+            let memo = orchestrator::handoff_path(profile).expect("テストの隔離先");
+            let project_file =
+                orchestrator::handoff_store::project_handoff_path(key).expect("テストの隔離先");
+            let _ = std::fs::remove_file(&project_file);
+            std::fs::create_dir_all(memo.parent().unwrap()).unwrap();
+            std::fs::write(
+                &memo,
+                format!(
+                    "# 引き継ぎ\n\n## 検証の続き\n<!-- tako:project: {key} -->\n- 3017 の移す断片\n"
+                ),
+            )
+            .unwrap();
+
+            outcomes = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..8)
+                    .map(|_| scope.spawn(|| orchestrator::handoff_store::ensure_migrated(profile)))
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            moved = std::fs::read_to_string(&project_file).unwrap_or_default();
+            archived = outcomes
+                .iter()
+                .filter_map(|o| o.archived_to.clone())
+                .collect();
+
+            // 後始末（隔離先だけ）
+            for path in &archived {
+                let _ = std::fs::remove_file(path);
+            }
+            let _ = std::fs::remove_file(&memo);
+            let _ = std::fs::remove_file(&project_file);
+        });
+
+        assert_eq!(
+            outcomes.iter().filter(|o| o.migrated).count(),
+            1,
+            "移行を答えた本数が 1 でない: {outcomes:?}"
+        );
+        assert_eq!(archived.len(), 1, "原本の退避が 1 本でない: {archived:?}");
+        assert_eq!(
+            moved.matches("3017 の移す断片").count(),
+            1,
+            "プロジェクトの引き継ぎへの追記が二重: {moved}"
+        );
     }
 
     #[test]
@@ -49003,7 +54023,8 @@ tako | pane 2 [ compact ]       [-]
         .unwrap();
         assert!(v["claude"].is_object());
         assert!(v["codex"].is_object());
-        assert_eq!(v["agy"]["status"], "unsupported");
+        assert!(v["agy"].is_object());
+        assert!(v["agy"]["5h"].is_null());
     }
 
     // --- OpenDir / OpenRemote / SshHosts / RecentItems テスト (#20) ---
@@ -50127,6 +55148,43 @@ tako | pane 2 [ compact ]       [-]
         assert_eq!(content["mcpServers"]["tako"]["command"], "/new/stable/tako");
     }
 
+    /// #2906: user スコープの直書き（claude CLI が無いとき）は claude CLI と同じく
+    /// `$CLAUDE_CONFIG_DIR/.claude.json` へ書き、ホーム直下（その claude は読まない）を触らない。
+    /// OS を問わずここで見る（結合テストの番犬の直書きの節はログインシェルを外せる unix だけ）
+    #[test]
+    fn setup_mcp_direct_userはclaude_config_dirへ書く() {
+        // env を書き換えるので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(setup_mcp_direct_userはclaude_config_dirへ書く) {
+            return;
+        }
+        // 置き場は `ScratchDir`（`mcp_test_dir` の呼び手の数は #2561 の番犬が数えているので増やさない）
+        let dir = tako_core::test_residue::ScratchDir::new("mcp-test-direct-config-dir");
+        let home = dir.join("home");
+        let alt = home.join(".claude-alt");
+        std::fs::create_dir_all(&alt).unwrap();
+        std::env::set_var("HOME", &home);
+        std::env::set_var("USERPROFILE", &home);
+        std::env::set_var("CLAUDE_CONFIG_DIR", &alt);
+        let target = alt.join(".claude.json");
+        assert_eq!(mcp_target_path(&McpScope::User), target);
+        setup_mcp_direct("/usr/local/bin/tako", &McpScope::User).unwrap();
+        let content: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(
+            content["mcpServers"]["tako"]["command"],
+            "/usr/local/bin/tako"
+        );
+        assert_eq!(
+            read_mcp_registration(&McpScope::User).as_deref(),
+            Some("/usr/local/bin/tako"),
+            "登録済みの判定が書いた場所を読む"
+        );
+        assert!(
+            !home.join(".claude.json").exists(),
+            "ホーム直下へ書いた（CLAUDE_CONFIG_DIR を向けた claude からは見えない）"
+        );
+    }
+
     #[test]
     fn clean_legacy_settings_json_takoキーを掃除() {
         // env を書き換えるので、この 1 本だけの子で走らせる（#2400）
@@ -50154,7 +55212,7 @@ tako | pane 2 [ compact ]       [-]
         .unwrap();
 
         let cleaned = clean_legacy_settings_json();
-        assert!(cleaned, "tako キーがある場合は true を返す");
+        assert_eq!(cleaned, Ok(true), "tako キーがある場合は true を返す");
 
         let content: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(dir.join(".claude").join("settings.json")).unwrap(),
@@ -50175,7 +55233,211 @@ tako | pane 2 [ compact ]       [-]
 
         // 2 回目は false
         let cleaned2 = clean_legacy_settings_json();
-        assert!(!cleaned2, "既に掃除済みなら false");
+        assert_eq!(cleaned2, Ok(false), "既に掃除済みなら false");
+    }
+
+    // ------------------------------------------- #3061: MCP の登録の書き手（claude）
+
+    /// 窓に割り込む別の書き手が足す鍵（既にあれば書かない）
+    fn issue3061_add_other_key(text: Option<&str>) -> Option<String> {
+        let mut root: serde_json::Value = serde_json::from_str(text.unwrap_or("{}")).unwrap();
+        if root.get("otherWrote").is_some() {
+            return None;
+        }
+        root["otherWrote"] = json!(true);
+        Some(root.to_string())
+    }
+
+    /// #3061 の書き手（claude の直書きと旧 settings.json の掃除）
+    #[derive(Clone, Copy, Debug)]
+    enum Issue3061Writer {
+        Direct,
+        CleanLegacy,
+    }
+
+    /// `writer` が読んだ後・書く前に `other` が `otherWrote` を足したときの結果と最後の中身
+    fn issue3061_claude_race(
+        writer: Issue3061Writer,
+        legacy: bool,
+        other: crate::config_io::agent_config_testing::OtherWriter,
+    ) -> (Result<bool, SetupRefusal>, serde_json::Value) {
+        use crate::config_io::agent_config_testing::{assert_no_tmp, race_in_window};
+        let dir = tako_core::test_residue::ScratchDir::new("issue3061-claude-race");
+        let (path, before) = match writer {
+            Issue3061Writer::Direct => (
+                dir.join(MCP_TARGET_FILE_PROJECT),
+                json!({ "projects": { "/w": { "hasTrustDialogAccepted": true } } }),
+            ),
+            Issue3061Writer::CleanLegacy => (
+                dir.join("settings.json"),
+                json!({ "mcpServers": { "tako": { "command": "/old/tako" } }, "model": "opus" }),
+            ),
+        };
+        std::fs::write(&path, before.to_string()).unwrap();
+        let scope = McpScope::Project(dir.to_path_buf());
+        let r = race_in_window(&path, other, issue3061_add_other_key, |hook| {
+            let w = crate::config_io::AgentConfigWrite {
+                hook: Some(hook),
+                ..Default::default()
+            };
+            match writer {
+                Issue3061Writer::Direct => {
+                    setup_mcp_direct_with("/usr/local/bin/tako", &scope, &w, legacy).map(|()| true)
+                }
+                Issue3061Writer::CleanLegacy => clean_legacy_settings_json_at(&path, &w, legacy),
+            }
+        });
+        assert_no_tmp(&dir);
+        let now = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        (r, now)
+    }
+
+    /// 書き手ごとの「自分の書き込みが入った」
+    fn issue3061_own_write_done(writer: Issue3061Writer, now: &serde_json::Value) -> bool {
+        match writer {
+            Issue3061Writer::Direct => {
+                now["mcpServers"]["tako"]["command"] == "/usr/local/bin/tako"
+                    && now["projects"]["/w"]["hasTrustDialogAccepted"] == true
+            }
+            Issue3061Writer::CleanLegacy => {
+                now.get("mcpServers").is_none() && now["model"] == "opus"
+            }
+        }
+    }
+
+    /// 受け入れ条件 2（claude）: claude の CLI が無いときの直書きと旧 settings.json の掃除が、読んだ後に
+    /// 足された鍵（claude 本体 = 別のプロセス・事前信頼 = 同じプロセスの別スレッド）を消さない。
+    /// 腕は env（`TAKO_3061_LEGACY=1` で修正前の直書き = ここが落ちる）
+    #[test]
+    fn issue3061_claudeの設定を書く間に足された鍵を消さない() {
+        use crate::config_io::agent_config_testing::OtherWriter;
+        let legacy = crate::config_io::mcp_write_legacy();
+        for writer in [Issue3061Writer::Direct, Issue3061Writer::CleanLegacy] {
+            for other in [OtherWriter::Thread, OtherWriter::Process] {
+                let (r, now) = issue3061_claude_race(writer, legacy, other);
+                assert_eq!(r, Ok(true), "{writer:?} / {other:?}");
+                assert!(
+                    issue3061_own_write_done(writer, &now),
+                    "{writer:?} / {other:?}: 自分の書き込みが入っていない: {now}"
+                );
+                assert_eq!(
+                    now["otherWrote"], true,
+                    "{writer:?} / {other:?}: 読んだ後に足された鍵が消えた（lost update）: {now}"
+                );
+            }
+        }
+    }
+
+    /// 番犬自身の検査: 修正前の直書き（`TAKO_3061_LEGACY` の旧アーム）は同じ注入で足された鍵を消す
+    #[test]
+    fn issue3061_claudeの修正前の直書きは足された鍵を消す() {
+        use crate::config_io::agent_config_testing::OtherWriter;
+        for writer in [Issue3061Writer::Direct, Issue3061Writer::CleanLegacy] {
+            for other in [OtherWriter::Thread, OtherWriter::Process] {
+                let (r, now) = issue3061_claude_race(writer, true, other);
+                assert_eq!(r, Ok(true), "{writer:?} / {other:?}");
+                assert!(
+                    issue3061_own_write_done(writer, &now) && now.get("otherWrote").is_none(),
+                    "{writer:?} / {other:?}: 修正前の腕なのに足された鍵が残った（注入の窓が効いていない）: {now}"
+                );
+            }
+        }
+    }
+
+    /// 受け入れ条件 3: 旧 settings.json の掃除は、無い・tako の登録が無い・JSON でない（利用者のファイル）
+    /// なら書かずに `Ok(false)`
+    #[test]
+    fn issue3061_旧settings_jsonの掃除は無いときと読めないときは触らない() {
+        let dir = tako_core::test_residue::ScratchDir::new("issue3061-clean-untouched");
+        let w = crate::config_io::AgentConfigWrite::default();
+        let missing = dir.join("missing.json");
+        assert_eq!(
+            clean_legacy_settings_json_at(&missing, &w, false),
+            Ok(false)
+        );
+        assert!(!missing.exists(), "無いファイルを作った");
+        for (name, body) in [
+            ("broken.json", "{ \"mcpServers\": "),
+            ("no-tako.json", r#"{"mcpServers":{"other":{}}}"#),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            assert_eq!(
+                clean_legacy_settings_json_at(&path, &w, false),
+                Ok(false),
+                "{name}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), body, "{name}");
+        }
+        crate::config_io::agent_config_testing::assert_no_tmp(&dir);
+    }
+
+    /// 受け入れ条件 3（unix）: 旧 settings.json を掃除できなかったら、捨てずに理由を返す
+    /// （修正前は `let _ = std::fs::write` で捨て、書けなくても `true` = 「除去しました」と言っていた）。
+    /// 修正後も旧アームも `Err` で返り、元の中身は 1 バイトも変わらない。`SetupMcpResult` へは
+    /// `legacy_cleaned = false` + `legacy_clean_error` で載る
+    #[cfg(unix)]
+    #[test]
+    fn issue3061_旧settings_jsonの掃除の失敗を呼び手へ返す() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tako_core::test_residue::ScratchDir::new("issue3061-clean-fail");
+        let claude = dir.join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        let path = claude.join("settings.json");
+        let body = r#"{"mcpServers":{"tako":{"command":"/old/tako"}}}"#;
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let _restore = crate::config_io::agent_config_testing::readonly_dir(&claude);
+        if std::fs::File::create(claude.join("probe")).is_ok() {
+            eprintln!("skip: 読み取り専用の置き場へ書けてしまう（root で走っている）");
+            return;
+        }
+        let w = crate::config_io::AgentConfigWrite::default();
+        for legacy in [false, true] {
+            let r = clean_legacy_settings_json_at(&path, &w, legacy);
+            assert!(
+                matches!(r, Err(SetupRefusal::McpConfigWrite { .. })),
+                "legacy={legacy}: 掃除の失敗を返していない: {r:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+            let (cleaned, error) = SetupMcpResult::legacy_clean_fields(r);
+            assert!(!cleaned && error.is_some(), "legacy={legacy}");
+        }
+    }
+
+    /// #3061（unix）: dotfiles で張った symlink の settings.json は辿った先を掃除し、symlink を残す
+    /// （修正前の `fs::write` の直書きは symlink を辿っていた = 共通の書き手へ寄せても退行させない）
+    #[cfg(unix)]
+    #[test]
+    fn issue3061_旧settings_jsonがsymlinkなら辿った先を掃除する() {
+        let dir = tako_core::test_residue::ScratchDir::new("issue3061-clean-symlink");
+        let dotfiles = dir.join("dotfiles");
+        let claude = dir.join(".claude");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        std::fs::create_dir_all(&claude).unwrap();
+        let real = dotfiles.join("settings.json");
+        std::fs::write(
+            &real,
+            r#"{"mcpServers":{"tako":{"command":"/old/tako"}},"model":"opus"}"#,
+        )
+        .unwrap();
+        let link = claude.join("settings.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let w = crate::config_io::AgentConfigWrite::default();
+        assert_eq!(clean_legacy_settings_json_at(&link, &w, false), Ok(true));
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "dotfiles の symlink が実体のファイルで置き換わった"
+        );
+        let now: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&real).unwrap()).unwrap();
+        assert!(
+            now.get("mcpServers").is_none() && now["model"] == "opus",
+            "{now}"
+        );
     }
 
     #[test]
@@ -50201,6 +55463,7 @@ tako | pane 2 [ compact ]       [-]
             &|| Some("/usr/local/bin/tako".to_string()),
             Some(std::path::Path::new("/tmp/bundle/tako-app")),
             "tako",
+            None,
         );
         assert_eq!(got, STABLE_APP_BINARY);
     }
@@ -50212,6 +55475,7 @@ tako | pane 2 [ compact ]       [-]
             &|| Some("/opt/homebrew/bin/tako".to_string()),
             Some(std::path::Path::new("/tmp/bundle/tako-app")),
             "tako",
+            None,
         );
         assert_eq!(got, "/opt/homebrew/bin/tako");
     }
@@ -50229,6 +55493,7 @@ tako | pane 2 [ compact ]       [-]
             &|| None,
             Some(&exe),
             "tako",
+            None,
         );
         assert_eq!(got, sibling);
     }
@@ -50248,21 +55513,196 @@ tako | pane 2 [ compact ]       [-]
         let files = only_files(&[sibling.as_str()]);
         // 新: 名前に拡張子が付いているので隣が見つかる
         assert_eq!(
-            resolve_tako_binary_with(&files, &|| None, Some(&exe), "tako.exe"),
+            resolve_tako_binary_with(&files, &|| None, Some(&exe), "tako.exe", None),
             sibling
         );
         // 旧（拡張子なし決め打ち）は空振りして裸の `tako` に落ちる = 直った差分の実証。
         // Windows の隣は `tako.exe` なので、旧実装はこの枝を必ず通っていた
         assert_eq!(
-            resolve_tako_binary_with(&files, &|| None, Some(&exe), "tako"),
+            resolve_tako_binary_with(&files, &|| None, Some(&exe), "tako", None),
             "tako"
         );
     }
 
     #[test]
     fn どれも無ければ裸のtako() {
-        let got = resolve_tako_binary_with(&only_files(&[]), &|| None, None, "tako");
+        let got = resolve_tako_binary_with(&only_files(&[]), &|| None, None, "tako", None);
         assert_eq!(got, "tako");
+    }
+
+    // --- #2931: 入れた本体の隣を PATH より先に使う（Windows の ① に当たる段）---
+    //
+    // 入れた先は Windows の形の文字列で持つ（`runs_from_install_dir` は文字列のまま Windows の流儀で
+    // 比べるので macOS の単体でも同じ判定になる）。exe と隣は**同じ `join` から作る**（`Path::join` の
+    // 区切りは実行中 OS のもの = #898 のテストと同じ罠を避ける）。PATH の答えは 11/16 の実機で
+    // 登録された「PATH に残った古い開発ビルド」の形
+
+    /// インストーラーの入れた先（`{localappdata}\Programs\tako` = `installer/windows/tako.iss` の既定）
+    const I2931_INSTALL: &str = r"C:\Users\winuser\AppData\Local\Programs\tako";
+    /// PATH で先に来る別の `tako.exe`（開発用の木に残った古いビルド）
+    const I2931_STALE_IN_PATH: &str = r"C:\Users\winuser\dev\tako\target\debug\tako.exe";
+
+    #[test]
+    fn issue2931_入れた本体から走っていればpathの別のtakoより隣を選ぶ() {
+        let install = std::path::Path::new(I2931_INSTALL);
+        let sibling = install.join("tako.exe").display().to_string();
+        let files = only_files(&[sibling.as_str(), I2931_STALE_IN_PATH]);
+        let in_path = || Some(I2931_STALE_IN_PATH.to_string());
+        // GUI（tako-app.exe）から: 設定画面の登録・MCP の `tako_setup_mcp`・起動コマンド
+        let gui = install.join("tako-app.exe");
+        assert_eq!(
+            resolve_tako_binary_with(&files, &in_path, Some(&gui), "tako.exe", Some(install)),
+            sibling,
+            "入れた本体（GUI）の隣ではなく PATH の別の tako.exe を選んだ（#2931 の不具合の形）"
+        );
+        // CLI（tako.exe）から: `tako setup` / `tako setup-mcp` を打った本体 = 隣は自分自身
+        let cli = install.join("tako.exe");
+        assert_eq!(
+            resolve_tako_binary_with(&files, &in_path, Some(&cli), "tako.exe", Some(install)),
+            sibling,
+            "入れた本体（CLI 自身）ではなく PATH の別の tako.exe を選んだ（#2931 の不具合の形）"
+        );
+    }
+
+    #[test]
+    fn issue2931_開発ビルドから走らせた形は今どおりpathを選ぶ() {
+        let install = std::path::Path::new(I2931_INSTALL);
+        let dev = std::path::Path::new(r"C:\Users\winuser\dev\tako-wt\target\debug");
+        let dev_sibling = dev.join("tako.exe").display().to_string();
+        let files = only_files(&[dev_sibling.as_str(), I2931_STALE_IN_PATH]);
+        let in_path = || Some(I2931_STALE_IN_PATH.to_string());
+        let exe = dev.join("tako-app.exe");
+        // 同じ機械にインストーラーの記録があっても、開発ビルドは入れた先の外 = PATH（修正前と同じ）
+        assert_eq!(
+            resolve_tako_binary_with(&files, &in_path, Some(&exe), "tako.exe", Some(install)),
+            I2931_STALE_IN_PATH,
+            "開発ビルドから走らせた形で PATH より隣を選んだ（修正前の振る舞いを壊した）"
+        );
+        // インストーラーの記録が無い機械（開発ビルドだけ）も PATH
+        assert_eq!(
+            resolve_tako_binary_with(&files, &in_path, Some(&exe), "tako.exe", None),
+            I2931_STALE_IN_PATH
+        );
+        // ポータブル zip を展開した先も入れた先の外 = PATH（アプリ内更新の判定 #2434 と同じ答え）
+        let zip = std::path::Path::new(r"C:\Users\winuser\Downloads\tako-windows-x86_64");
+        let zip_sibling = zip.join("tako.exe").display().to_string();
+        assert_eq!(
+            resolve_tako_binary_with(
+                &only_files(&[zip_sibling.as_str()]),
+                &in_path,
+                Some(&zip.join("tako-app.exe")),
+                "tako.exe",
+                Some(install),
+            ),
+            I2931_STALE_IN_PATH
+        );
+        // PATH に何も無ければ、開発ビルドでも今どおり隣（④ = #898）
+        assert_eq!(
+            resolve_tako_binary_with(&files, &|| None, Some(&exe), "tako.exe", Some(install)),
+            dev_sibling
+        );
+    }
+
+    #[test]
+    fn issue2931_入れた本体の隣が無ければpathへ落ちる() {
+        let install = std::path::Path::new(I2931_INSTALL);
+        let gui = install.join("tako-app.exe");
+        assert_eq!(
+            resolve_tako_binary_with(
+                &only_files(&[I2931_STALE_IN_PATH]),
+                &|| Some(I2931_STALE_IN_PATH.to_string()),
+                Some(&gui),
+                "tako.exe",
+                Some(install),
+            ),
+            I2931_STALE_IN_PATH,
+            "隣の tako.exe が無いのに隣のパスを返した（在るものだけを返す）"
+        );
+    }
+
+    /// macOS の形は修正前と同じ: ① が在れば ①、無ければ PATH（macOS はインストーラーの記録が無い = `None`）
+    #[test]
+    fn issue2931_macosの判定順は変わらない() {
+        let bundle = std::path::Path::new("/Users/testuser/Applications/tako.app/Contents/MacOS");
+        let sibling = bundle.join("tako").display().to_string();
+        let exe = bundle.join("tako-app");
+        let in_path = || Some("/opt/homebrew/bin/tako".to_string());
+        // ① が在る
+        assert_eq!(
+            resolve_tako_binary_with(
+                &only_files(&[STABLE_APP_BINARY, sibling.as_str()]),
+                &in_path,
+                Some(&exe),
+                "tako",
+                None,
+            ),
+            STABLE_APP_BINARY
+        );
+        // ① が在れば、記録があっても ① が先（② は ① の後ろ）
+        assert_eq!(
+            resolve_tako_binary_with(
+                &only_files(&[STABLE_APP_BINARY, sibling.as_str()]),
+                &in_path,
+                Some(&exe),
+                "tako",
+                Some(bundle),
+            ),
+            STABLE_APP_BINARY
+        );
+        // ① が無い（/Applications の外の .app）: 記録が無いので修正前と同じく PATH
+        assert_eq!(
+            resolve_tako_binary_with(
+                &only_files(&[sibling.as_str()]),
+                &in_path,
+                Some(&exe),
+                "tako",
+                None,
+            ),
+            "/opt/homebrew/bin/tako"
+        );
+        // 本番の口が macOS で記録を返さないこと（= macOS は ② に当たりえない）
+        if cfg!(target_os = "macos") {
+            assert_eq!(tako_core::platform::install_info::install_location(), None);
+        }
+    }
+
+    /// A/B（`TAKO_2931_LEGACY=1`）は記録を見ない = 入れた本体から走っていても修正前の順（PATH が先）
+    #[test]
+    fn issue2931_legacyは記録を見ずに修正前の順へ戻る() {
+        let install = std::path::Path::new(I2931_INSTALL);
+        let sibling = install.join("tako.exe").display().to_string();
+        let files = only_files(&[sibling.as_str(), I2931_STALE_IN_PATH]);
+        let in_path = || Some(I2931_STALE_IN_PATH.to_string());
+        let gui = install.join("tako-app.exe");
+        // 新: 記録を引く → 隣
+        let new = install_location_for_resolve(false, || Some(install.to_path_buf()));
+        assert_eq!(new.as_deref(), Some(install));
+        assert_eq!(
+            resolve_tako_binary_with(&files, &in_path, Some(&gui), "tako.exe", new.as_deref()),
+            sibling
+        );
+        // 旧: 記録を読まない（呼びもしない）→ PATH
+        let old = install_location_for_resolve(true, || {
+            panic!("A/B の旧の腕でインストーラーの記録を読んだ")
+        });
+        assert_eq!(old, None);
+        assert_eq!(
+            resolve_tako_binary_with(&files, &in_path, Some(&gui), "tako.exe", old.as_deref()),
+            I2931_STALE_IN_PATH
+        );
+    }
+
+    #[test]
+    fn issue2931_legacyのenvを要求のたびに読む() {
+        if tako_core::run_alone!(issue2931_legacyのenvを要求のたびに読む) {
+            return;
+        }
+        std::env::remove_var(LEGACY_2931_ENV);
+        assert!(!legacy_2931());
+        std::env::set_var(LEGACY_2931_ENV, "1");
+        assert!(legacy_2931());
+        // 旧の腕では本番の口も記録を返さない
+        assert_eq!(tako_install_location(), None);
     }
 
     /// 実行中の OS に合った実行ファイル名を組み立てていること
@@ -52895,6 +58335,7 @@ tako | pane 2 [ compact ]       [-]
                 pane_id: pane,
                 pane_exists: true,
                 backend_session: None,
+                pty_pid: None,
                 live_tail: Some("Welcome to Claude Code\n❯ ".into()),
                 full_screen: None,
                 input_style: None,
@@ -52925,6 +58366,7 @@ tako | pane 2 [ compact ]       [-]
                 pane_id: pane,
                 pane_exists: true,
                 backend_session: None,
+                pty_pid: None,
                 live_tail: Some("Thinking…\nesc to interrupt".into()),
                 full_screen: None,
                 input_style: None,
@@ -52963,6 +58405,7 @@ tako | pane 2 [ compact ]       [-]
                 pane_id: pane,
                 pane_exists: true,
                 backend_session: None,
+                pty_pid: None,
                 live_tail: Some("done\n❯ ".into()),
                 full_screen: None,
                 input_style: None,
@@ -53021,6 +58464,7 @@ tako | pane 2 [ compact ]       [-]
                 pane_id: pane,
                 pane_exists: true,
                 backend_session: None,
+                pty_pid: None,
                 live_tail: Some("error: option invalid\n[test@host:work]$ ".into()),
                 full_screen: None,
                 input_style: None,
@@ -53110,6 +58554,7 @@ tako | pane 2 [ compact ]       [-]
                     pane_id: pane,
                     pane_exists: true,
                     backend_session: None,
+                    pty_pid: None,
                     live_tail: Some("Welcome to Claude Code\n❯ ".into()),
                     full_screen: None,
                     input_style: None,
@@ -53215,6 +58660,7 @@ tako | pane 2 [ compact ]       [-]
                 pane_id: pane,
                 pane_exists: true,
                 backend_session: None,
+                pty_pid: None,
                 live_tail: Some("agy\n> ".into()),
                 full_screen: None,
                 input_style: None,
@@ -53261,6 +58707,7 @@ tako | pane 2 [ compact ]       [-]
                 pane_id: pane,
                 pane_exists: true,
                 backend_session: None,
+                pty_pid: None,
                 live_tail: Some("Thinking…\nesc to interrupt".into()),
                 full_screen: None,
                 input_style: None,
@@ -53316,6 +58763,7 @@ tako | pane 2 [ compact ]       [-]
                 pane_id: pane,
                 pane_exists: true,
                 backend_session: None,
+                pty_pid: None,
                 live_tail: Some(CODEX_BG_WAIT_NARROW_1015.into()),
                 full_screen: Some(CODEX_BG_WAIT_NARROW_1015.into()),
                 input_style: None,
@@ -53375,6 +58823,7 @@ tako | pane 2 [ compact ]       [-]
                 pane_id: pane,
                 pane_exists: true,
                 backend_session: None,
+                pty_pid: None,
                 live_tail: Some("• You have 1 usage limit reset available.\n\n› Ask Codex to do anything\n\n  gpt-5.6-sol high · /private/tmp/probe".into()),
                 full_screen: None,
                 input_style: None,
@@ -53441,6 +58890,7 @@ tako | pane 2 [ compact ]       [-]
                 pane_id: pane,
                 pane_exists: true,
                 backend_session: None,
+                pty_pid: None,
                 live_tail: Some(
                     "testuser@host tmp % TAKO_ORCHESTRATOR_ROLE='worker:p983' codex\n\
                      zsh: command not found: codex\n\
@@ -53474,6 +58924,7 @@ tako | pane 2 [ compact ]       [-]
                 pane_id: pane,
                 pane_exists: true,
                 backend_session: None,
+                pty_pid: None,
                 live_tail: Some("Not logged in\n".into()),
                 full_screen: None,
                 input_style: None,
@@ -53504,6 +58955,7 @@ tako | pane 2 [ compact ]       [-]
                 pane_id: pane,
                 pane_exists: true,
                 backend_session: None,
+                pty_pid: None,
                 live_tail: Some("zsh: command not found: codex\n".into()),
                 full_screen: None,
                 input_style: None,
@@ -53549,6 +59001,7 @@ tako | pane 2 [ compact ]       [-]
                     pane_id: pane,
                     pane_exists: true,
                     backend_session: None,
+                    pty_pid: None,
                     live_tail: Some(screen.into()),
                     full_screen: None,
                     input_style: None,
@@ -53687,6 +59140,7 @@ tako | pane 2 [ compact ]       [-]
                     pane_id: pane,
                     pane_exists: true,
                     backend_session: None,
+                    pty_pid: None,
                     live_tail: Some(screen.clone()),
                     full_screen: None,
                     has_running_children: false,
@@ -53770,6 +59224,7 @@ tako | pane 2 [ compact ]       [-]
             pane_id: pane,
             pane_exists: true,
             backend_session: None,
+            pty_pid: None,
             // SIGSEGV 後のシェルプロンプト画面（claude TUI の ❯ ではない）
             live_tail: Some("zsh: segmentation fault  claude\n% ".into()),
             full_screen: None,
@@ -56372,6 +61827,98 @@ tako | pane 2 [ compact ]       [-]
         assert_eq!(value["delivery"]["pane"], pane.as_u64());
     }
 
+    /// #2989: 返答の配送で立てる master の新しいタブは、CLI の `tako master --tab` と同じ 1 実装
+    /// （`master_launch::new_tab_cwd`）を通ってプロファイルの cwd で開く（修正前から開いていた経路。
+    /// 1 実装へ寄せても変わらないことを見る）。cwd の無いプロファイルはアプリの既定（cwd なし）
+    #[test]
+    fn issue2989_返答の配送で立てるmasterはプロファイルのcwdで開く() {
+        // env を書き換えるので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(issue2989_返答の配送で立てるmasterはプロファイルのcwdで開く)
+        {
+            return;
+        }
+        let work = tako_core::test_residue::ScratchDir::new("t2989-work");
+        let canonical =
+            tako_core::platform::path::canonicalize(work.path()).expect("作業フォルダの実体");
+        for (tag, cwd, expected) in [
+            (
+                "t2989-cwd",
+                Some(work.path().to_path_buf()),
+                Some(canonical),
+            ),
+            ("t2989-nocwd", None, None),
+        ] {
+            let (dir, _guard) = t1479_env(tag);
+            let path = dir.path().join("user-tasks.yaml");
+            let (mut host, master, id) = t2086_master_task();
+            t2182_set_master_role(&mut host, master, None);
+            let mut p = t1479_params("respond", Some(&id));
+            p.decision = Some("approve".into());
+            p.comment = Some("プロファイルの cwd で起こす".into());
+            p.via = Some("pwa".into());
+            let stored = respond_store_at(path.clone(), &p, PaneOrigin::Cli).unwrap();
+            let UserTaskRespondStep::Launch(job) = user_task_respond_deliver(&mut host, stored)
+            else {
+                panic!("{tag}: master が居ないのに運び終えた");
+            };
+            let mut plan = t2182_plan(&job.profile);
+            plan.cwd = cwd;
+            let landing = UserTaskLaunchLanding {
+                plan: Ok(plan),
+                job: *job,
+            };
+            let (delivered, _) = user_task_launch_land(&mut host, landing);
+            let pane = delivered.delivery.pane.expect("起こしたペイン");
+            assert_eq!(
+                host.attached_options.get(&pane).map(|o| o.cwd.clone()),
+                Some(expected),
+                "{tag}: 新しいタブのフォルダがプロファイルの cwd と違う"
+            );
+            let value = user_task_respond_finish(delivered).unwrap();
+            assert_eq!(value["delivery"]["state"], "launched", "{tag}");
+        }
+    }
+
+    /// #2989: スマホの「+ master」（#1078 / #1449）は、PWA が一覧（`profile_to_json`）の `cwd` を
+    /// `POST /api/tabs` へ渡してタブを作り、そのタブへ master を流す。その値が CLI・返答の配送の
+    /// 1 実装（`resolve_cwd_typed` → `master_launch::new_tab_cwd`）と同じであることを見る
+    /// （`~/` の展開を含む。無いフォルダは `TabNew` が断るのでタブも master も立たない）
+    #[test]
+    fn issue2989_スマホが渡すcwdは新しいタブの1実装と同じ値() {
+        use crate::orchestrator::ProfileKind;
+        let work = tako_core::test_residue::ScratchDir::new("t2989-phone");
+        for raw in [work.path().display().to_string(), "~/".to_string()] {
+            let mut profile = ProfileKind::Master.default_profile();
+            profile.cwd = Some(raw.clone());
+            let listed = profile_to_json(ProfileKind::Master, "t2989", &profile);
+            let resolved = profile.resolve_cwd_typed().expect("在るフォルダ");
+            let opened = crate::orchestrator::master_launch::new_tab_cwd(
+                ProfileKind::Master,
+                resolved.as_deref(),
+                None,
+            )
+            .map(|p| p.display().to_string());
+            assert!(
+                opened.is_some(),
+                "{raw}: cwd のあるプロファイルで開く先が無い"
+            );
+            assert_eq!(
+                listed["cwd"].as_str(),
+                opened.as_deref(),
+                "{raw}: スマホが渡す cwd と CLI / 返答の配送が開く cwd がずれた"
+            );
+        }
+        // cwd の無いプロファイル: 一覧に cwd が無い（PWA は cwd なしでタブを作る）= アプリの既定
+        let profile = ProfileKind::Master.default_profile();
+        assert!(profile.cwd.is_none());
+        let listed = profile_to_json(ProfileKind::Master, "t2989", &profile);
+        assert!(listed.get("cwd").is_none(), "{listed}");
+        assert_eq!(
+            crate::orchestrator::master_launch::new_tab_cwd(ProfileKind::Master, None, None),
+            None
+        );
+    }
+
     /// もう一巡を出せない直の呼び手（`finish_offload`）は、起票 master が居なくても組み立てを
     /// UI スレッドで待たずに配送の失敗として記録する（返答は積めている・札は手放す）
     #[test]
@@ -57557,6 +63104,476 @@ tako | pane 2 [ compact ]       [-]
         );
     }
 
+    /// #3018: `tako update` の status / check は host が仕事を渡せば background へ出し、応答は同期の腕と同じ
+    /// （`window_open` は準備の段で写した UI の状態）。適用・画面の操作と、仕事を渡さない host は同期の腕のまま
+    #[test]
+    fn issue3018_updateのstatusとcheckは仕事を渡すhostだけbackgroundへ出る() {
+        let update = |action: Option<&str>, channel: Option<&str>| Request::Update {
+            action: action.map(str::to_string),
+            channel: channel.map(str::to_string),
+        };
+        let reply_of = |job: OffloadJob| match job.run_staged() {
+            OffloadOutcome::Reply(r) => r.unwrap(),
+            OffloadOutcome::OnUi(_) => panic!("Update の続きを UI スレッドへ戻している"),
+        };
+
+        // 仕事を渡さない host: ジョブにしない = 同期の腕
+        let mut host = MockHost::new();
+        for (action, channel) in [(None, None), (Some("status"), None), (Some("check"), None)] {
+            assert!(prepare_offload(&mut host, &update(action, channel)).is_none());
+        }
+
+        // 仕事を渡す host
+        host.update_reply = Some(json!({ "current_version": "0.8.43", "install_method": "zip" }));
+        host.update_window_open = true;
+        for action in [None, Some("status")] {
+            let job = match prepare_offload(&mut host, &update(action, None)) {
+                Some(Ok(job @ OffloadJob::UpdateStatus { .. })) => job,
+                _ => panic!("status（{action:?}）が background のジョブにならない"),
+            };
+            assert_eq!(host.update_sync_calls.get(), 0, "準備で照会しない");
+            let offloaded = reply_of(job);
+            assert_eq!(
+                offloaded,
+                json!({ "current_version": "0.8.43", "install_method": "zip", "window_open": true })
+            );
+            // 同期の腕と同じ応答
+            assert_eq!(
+                dispatch(&mut host, update(action, None), PaneOrigin::Cli).unwrap(),
+                offloaded
+            );
+            host.update_sync_calls.set(0);
+        }
+        for channel in [None, Some("stable"), Some("test")] {
+            let job = match prepare_offload(&mut host, &update(Some("check"), channel)) {
+                Some(Ok(job @ OffloadJob::UpdateCheck(_))) => job,
+                _ => panic!("check（{channel:?}）が background のジョブにならない"),
+            };
+            assert_eq!(host.update_sync_calls.get(), 0, "準備で確認しない");
+            let offloaded = reply_of(job);
+            assert_eq!(offloaded["checked_channel"], json!(channel));
+            assert_eq!(
+                dispatch(&mut host, update(Some("check"), channel), PaneOrigin::Cli).unwrap(),
+                offloaded
+            );
+            host.update_sync_calls.set(0);
+        }
+        // 適用・修復は仕事を渡さない host では同期の腕（渡す host は #3023 のテスト）・画面と通知カードの操作は出さない
+        for action in [
+            "apply",
+            "apply-zip",
+            "repair",
+            "open",
+            "card",
+            "card-dismiss",
+            "card-show",
+            "no-such",
+        ] {
+            assert!(
+                prepare_offload(&mut host, &update(Some(action), None)).is_none(),
+                "{action} を background へ出している"
+            );
+        }
+    }
+
+    /// #3023: `tako update apply` / `apply-zip` / `repair` は host が仕事を渡せば background へ出し、応答（断りを含む）は
+    /// 同期の腕と同じ。仕事を渡さない host は同期の腕のまま
+    #[test]
+    fn issue3023_updateの適用は仕事を渡すhostだけbackgroundへ出る() {
+        let update = |action: &str, channel: Option<&str>| Request::Update {
+            action: Some(action.to_string()),
+            channel: channel.map(str::to_string),
+        };
+        // 仕事を渡さない host: ジョブにしない = 同期の腕
+        let mut host = MockHost::new();
+        for action in ["apply", "apply-zip", "repair"] {
+            assert!(
+                prepare_offload(&mut host, &update(action, None)).is_none(),
+                "{action}"
+            );
+        }
+
+        // 仕事を渡す host
+        host.update_apply_hand_over = Some(false);
+        for (action, channel) in [
+            ("apply", None),
+            ("apply", Some("test")),
+            ("apply-zip", Some("stable")),
+            ("repair", None),
+            ("apply", Some("refuse")),
+            ("apply-zip", Some("refuse")),
+        ] {
+            let job = match prepare_offload(&mut host, &update(action, channel)) {
+                Some(Ok(job @ OffloadJob::UpdateApply(_))) => job,
+                _ => panic!("{action}（{channel:?}）が background のジョブにならない"),
+            };
+            assert_eq!(host.update_apply_sync_calls, 0, "準備で適用しない");
+            let offloaded = match job.run_staged() {
+                OffloadOutcome::Reply(r) => r,
+                OffloadOutcome::OnUi(_) => panic!("{action}: 済んだ適用を UI スレッドへ戻している"),
+            };
+            // 同期の腕と同じ応答（断りも同じ文）
+            let sync = dispatch(&mut host, update(action, channel), PaneOrigin::Cli);
+            assert_eq!(host.update_apply_sync_calls, 1, "{action}");
+            match (&offloaded, &sync) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b, "{action}（{channel:?}）"),
+                (Err(a), Err(b)) => {
+                    assert_eq!(a.to_string(), b.to_string(), "{action}（{channel:?}）")
+                }
+                _ => panic!("{action}（{channel:?}）: 成否が違う: {offloaded:?} / {sync:?}"),
+            }
+            if channel == Some("refuse") {
+                assert!(offloaded
+                    .unwrap_err()
+                    .to_string()
+                    .contains("適用の断り（テスト）"));
+            }
+            host.update_apply_sync_calls = 0;
+        }
+        assert_eq!(host.update_hand_over_calls, 0, "macOS の形は着地しない");
+        // 状態・確認は #3018 の腕のまま（適用の仕事を渡しても混ざらない）
+        assert!(prepare_offload(&mut host, &update("status", None)).is_none());
+        assert!(prepare_offload(&mut host, &update("open", None)).is_none());
+    }
+
+    /// #3023: Windows の `apply`（インストーラーへの引き渡し）だけ UI スレッドの着地へ戻し、`finish_offload` が host の
+    /// `update_hand_over` へ渡す。同期の腕も同じ着地を通る
+    #[test]
+    fn issue3023_windowsのapplyは着地をuiスレッドへ戻す() {
+        let mut host = MockHost::new();
+        host.update_apply_hand_over = Some(true);
+        let apply = || Request::Update {
+            action: Some("apply".into()),
+            channel: None,
+        };
+        let job = match prepare_offload(&mut host, &apply()) {
+            Some(Ok(job @ OffloadJob::UpdateApply(_))) => job,
+            _ => panic!("apply が background のジョブにならない"),
+        };
+        let next = match job.run_staged() {
+            OffloadOutcome::OnUi(next @ OffloadContinuation::UpdateHandOver(_)) => next,
+            OffloadOutcome::OnUi(_) => panic!("別の着地へ戻している"),
+            OffloadOutcome::Reply(r) => panic!("着地の要る適用を background から答えている: {r:?}"),
+        };
+        assert_eq!(host.update_hand_over_calls, 0, "background では着地しない");
+        let landed = finish_offload(&mut host, next, PaneOrigin::Cli).unwrap();
+        assert_eq!(host.update_hand_over_calls, 1);
+        assert_eq!(
+            landed,
+            json!({ "kind": "Apply", "channel": null, "installer_started": true, "payload": 7 })
+        );
+        // 同期の腕も同じ着地
+        assert_eq!(
+            dispatch(&mut host, apply(), PaneOrigin::Cli).unwrap(),
+            landed
+        );
+        assert_eq!(host.update_hand_over_calls, 2);
+        // apply-zip / repair は着地しない（Windows のインストーラーへ渡すのは apply だけ）
+        for action in ["apply-zip", "repair"] {
+            let request = Request::Update {
+                action: Some(action.into()),
+                channel: None,
+            };
+            let job = prepare_offload(&mut host, &request).unwrap().unwrap();
+            assert!(
+                matches!(job.run_staged(), OffloadOutcome::Reply(Ok(_))),
+                "{action}"
+            );
+        }
+        // 仕事を渡さない既定の host の着地は組んだ応答をそのまま返す
+        struct Plain;
+        impl SystemHost for Plain {}
+        let mut plain = Plain;
+        let reply = SystemHost::update_hand_over(
+            &mut plain,
+            crate::host::UpdateHandOver {
+                reply: json!({ "updated": true }),
+                payload: Box::new(()),
+            },
+        );
+        assert_eq!(reply.unwrap(), json!({ "updated": true }));
+    }
+
+    /// #3023 の A/B: `TAKO_3023_LEGACY=1` は修正前と同じく適用系を同期の腕（UI スレッドで待つ）。
+    /// status / check の門（#3018）とは別
+    #[test]
+    fn issue3023_legacyは適用を同期の腕で答える() {
+        // env を書き換えるので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(issue3023_legacyは適用を同期の腕で答える) {
+            return;
+        }
+        std::env::remove_var(ISSUE3018_LEGACY_ENV);
+        let mut host = MockHost::new();
+        host.update_apply_hand_over = Some(false);
+        host.update_reply = Some(json!({ "available": false }));
+        let update = |action: &str| Request::Update {
+            action: Some(action.to_string()),
+            channel: None,
+        };
+        assert!(prepare_offload(&mut host, &update("apply-zip")).is_some());
+        std::env::set_var(ISSUE3023_LEGACY_ENV, "1");
+        assert!(issue3023_legacy());
+        for action in ["apply", "apply-zip", "repair"] {
+            assert!(
+                prepare_offload(&mut host, &update(action)).is_none(),
+                "A/B なのに {action} を background へ出している"
+            );
+        }
+        // status / check は #3018 の門のまま background
+        assert!(prepare_offload(&mut host, &update("check")).is_some());
+        assert_eq!(
+            dispatch(&mut host, update("repair"), PaneOrigin::Cli).unwrap(),
+            json!({ "kind": "Repair", "channel": null })
+        );
+        assert_eq!(host.update_apply_sync_calls, 1);
+    }
+
+    /// #3018 の A/B: `TAKO_3018_LEGACY=1` は修正前と同じく同期の腕（UI スレッドで待つ）
+    #[test]
+    fn issue3018_legacyはupdateを同期の腕で答える() {
+        // env を書き換えるので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(issue3018_legacyはupdateを同期の腕で答える) {
+            return;
+        }
+        let mut host = MockHost::new();
+        host.update_reply = Some(json!({ "available": false }));
+        let check = Request::Update {
+            action: Some("check".into()),
+            channel: None,
+        };
+        let status = Request::Update {
+            action: None,
+            channel: None,
+        };
+        assert!(prepare_offload(&mut host, &check).is_some());
+        assert!(prepare_offload(&mut host, &status).is_some());
+        std::env::set_var(ISSUE3018_LEGACY_ENV, "1");
+        assert!(issue3018_legacy());
+        assert!(
+            prepare_offload(&mut host, &check).is_none(),
+            "A/B なのに check を background へ出している"
+        );
+        assert!(
+            prepare_offload(&mut host, &status).is_none(),
+            "A/B なのに status を background へ出している"
+        );
+        assert_eq!(
+            dispatch(&mut host, check, PaneOrigin::Cli).unwrap(),
+            json!({ "available": false, "checked_channel": null })
+        );
+        assert_eq!(
+            dispatch(&mut host, status, PaneOrigin::Cli).unwrap(),
+            json!({ "available": false, "window_open": false })
+        );
+        assert_eq!(host.update_sync_calls.get(), 2);
+    }
+
+    /// #3027: 器のペインを持つ代役（PTY は眠るだけ = ログインシェルを起こさない）
+    #[cfg(unix)]
+    fn i3027_mirror_host(staged: bool) -> (MockHost, u64) {
+        let mut host = MockHost::new();
+        let pane = host.root_pane();
+        let (session, _rx) =
+            TerminalSession::spawn(80, 24, i2415_session_options()).expect("PTY を張れる");
+        host.sessions.insert(pane, session);
+        host.backend_sessions.insert(pane, "tako-3027".into());
+        host.mirror_scroll_history = 100;
+        host.mirror_scroll_staged = staged;
+        (host, pane)
+    }
+
+    /// #3027: 準備 → background → 着地を受け口と同じ順に通す
+    #[cfg(unix)]
+    fn i3027_drive(host: &mut MockHost, job: OffloadJob) -> Result<Value, DispatchError> {
+        match job.run_staged() {
+            OffloadOutcome::OnUi(next) => {
+                assert!(
+                    !next.changes_layout(),
+                    "スクロールの着地で描き直している（#786）"
+                );
+                match land_offload(host, next, PaneOrigin::Cli) {
+                    OffloadLanding::Done(result) => result,
+                    _ => panic!("スクロールの着地がもう一巡を求めた"),
+                }
+            }
+            OffloadOutcome::Reply(_) => panic!("器のペインのスクロールを着地させずに答えている"),
+        }
+    }
+
+    /// #3027: 器のペインへの `Scroll` は段を渡す host なら background の仕事になり、準備では器に聞かない
+    /// （同期の口も呼ばない）。着地の応答は同期の腕と同じ（delta の正負・先頭 / 末尾を越える値・`to`）
+    #[cfg(unix)]
+    #[test]
+    fn issue3027_器のペインのscrollは準備で器に聞かずbackgroundから着地する() {
+        let scroll = |pane: u64, to: Option<u64>, delta: Option<i32>| Request::Scroll {
+            pane: Some(pane),
+            to,
+            delta,
+        };
+        let (mut staged, staged_pane) = i3027_mirror_host(true);
+        let (mut sync, sync_pane) = i3027_mirror_host(false);
+        let ops: &[(Option<u64>, Option<i32>)] = &[
+            (None, Some(3)),
+            (None, Some(-1)),
+            (None, Some(100_000)),
+            (None, Some(-100_000)),
+            (Some(50), None),
+            (Some(999_999), None),
+            (None, Some(7)),
+            (Some(0), None),
+        ];
+        let queries = |host: &MockHost| {
+            host.mirror_scroll_queries
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+        for (i, (to, delta)) in ops.iter().copied().enumerate() {
+            let before = queries(&staged);
+            let job = match prepare_offload(&mut staged, &scroll(staged_pane, to, delta)) {
+                Some(Ok(job @ OffloadJob::MirrorScroll(_))) => job,
+                _ => panic!("{i} 本目（to={to:?} delta={delta:?}）が background の仕事にならない"),
+            };
+            assert_eq!(
+                queries(&staged),
+                before,
+                "準備で器に聞いた（UI スレッドで待つ）"
+            );
+            assert_eq!(staged.mirror_scroll_view_calls, 0, "準備で同期の口を呼んだ");
+            let offloaded = i3027_drive(&mut staged, job).expect("着地が答える");
+            assert_eq!(
+                queries(&staged),
+                before + 1,
+                "問い合わせは background の仕事で 1 回"
+            );
+            // 段を持たない host = 同期の腕（同期の口を 1 回）
+            assert!(prepare_offload(&mut sync, &scroll(sync_pane, to, delta)).is_none());
+            let direct = dispatch(&mut sync, scroll(sync_pane, to, delta), PaneOrigin::Cli)
+                .expect("同期の腕が答える");
+            assert_eq!(sync.mirror_scroll_view_calls, i + 1);
+            assert_eq!(offloaded["pane"], json!(staged_pane));
+            assert_eq!(direct["pane"], json!(sync_pane));
+            for key in ["offset", "history"] {
+                assert_eq!(
+                    offloaded[key], direct[key],
+                    "{i} 本目（to={to:?} delta={delta:?}）の {key} が同期の腕と違う"
+                );
+            }
+            assert_eq!(
+                offloaded.as_object().map(|o| o.len()),
+                Some(3),
+                "欄が増減した: {offloaded}"
+            );
+        }
+        assert_eq!(staged.mirror_scroll_view_calls, 0);
+    }
+
+    /// #3027: 断りは同期の腕と同じ（準備の段がそのまま返す）。器なしのペインは同期の腕のまま。
+    /// 問い合わせの最中に閉じたペインの着地は理由つきで断る
+    #[cfg(unix)]
+    #[test]
+    fn issue3027_断りと器なしのペインと閉じたペインの着地() {
+        let scroll = |pane: u64, to: Option<u64>, delta: Option<i32>| Request::Scroll {
+            pane: Some(pane),
+            to,
+            delta,
+        };
+        let (mut staged, pane) = i3027_mirror_host(true);
+        let (mut sync, sync_pane) = i3027_mirror_host(false);
+        // to と delta の両方 / どちらも無い / 居ないペイン
+        for (case, (p_staged, p_sync), to, delta) in [
+            ("両方", (pane, sync_pane), Some(1), Some(1)),
+            ("どちらも無い", (pane, sync_pane), None, None),
+            ("居ないペイン", (987_654, 987_654), None, Some(1)),
+        ] {
+            let prepared = match prepare_offload(&mut staged, &scroll(p_staged, to, delta)) {
+                Some(Err(e)) => e.to_string(),
+                _ => panic!("{case}: 準備が断らない"),
+            };
+            let direct = dispatch(&mut sync, scroll(p_sync, to, delta), PaneOrigin::Cli)
+                .expect_err("同期の腕が断る")
+                .to_string();
+            assert_eq!(prepared, direct, "{case}: 断りが同期の腕と違う");
+        }
+        assert_eq!(
+            staged
+                .mirror_scroll_queries
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "断る要求で器に聞いた"
+        );
+
+        // 器なしのペイン（器のセッションを持たない）は同期の腕（tmux を待たない）
+        let (mut plain, plain_pane) = i3027_mirror_host(true);
+        plain.backend_sessions.clear();
+        assert!(prepare_offload(&mut plain, &scroll(plain_pane, None, Some(3))).is_none());
+
+        // 問い合わせの最中にペインを閉じる: 着地は panic せず理由つきで断る
+        let extra = split(&mut staged, pane);
+        let (session, _rx) =
+            TerminalSession::spawn(80, 24, i2415_session_options()).expect("PTY を張れる");
+        staged.sessions.insert(extra, session);
+        staged
+            .backend_sessions
+            .insert(extra, "tako-3027-extra".into());
+        let job = match prepare_offload(&mut staged, &scroll(extra, None, Some(3))) {
+            Some(Ok(job)) => job,
+            _ => panic!("分けた器のペインが background の仕事にならない"),
+        };
+        let OffloadOutcome::OnUi(next) = job.run_staged() else {
+            panic!("着地させずに答えている");
+        };
+        dispatch(
+            &mut staged,
+            Request::Close {
+                pane: Some(extra),
+                force: true,
+                caller_role: None,
+                caller_pane: None,
+            },
+            PaneOrigin::Cli,
+        )
+        .expect("close が通る");
+        match land_offload(&mut staged, next, PaneOrigin::Cli) {
+            OffloadLanding::Done(Err(DispatchError::PaneNotFound(id))) => assert_eq!(id, extra),
+            OffloadLanding::Done(other) => {
+                panic!("閉じたペインの着地が理由つきで断らない: {other:?}")
+            }
+            _ => panic!("閉じたペインの着地がもう一巡を求めた"),
+        }
+        assert!(
+            !staged.mirror_scroll_pos.contains_key(&extra),
+            "閉じたペインへ位置を当てた"
+        );
+    }
+
+    /// #3027 の A/B: `TAKO_3027_LEGACY=1` は修正前と同じく同期の腕（UI スレッドで器を待つ）
+    #[cfg(unix)]
+    #[test]
+    fn issue3027_legacyはscrollを同期の腕で答える() {
+        // env を書き換えるので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(issue3027_legacyはscrollを同期の腕で答える) {
+            return;
+        }
+        let (mut host, pane) = i3027_mirror_host(true);
+        let req = Request::Scroll {
+            pane: Some(pane),
+            to: None,
+            delta: Some(5),
+        };
+        assert!(matches!(
+            prepare_offload(&mut host, &req),
+            Some(Ok(OffloadJob::MirrorScroll(_)))
+        ));
+        std::env::set_var(tako_core::scroll::ISSUE3027_LEGACY_ENV, "1");
+        assert!(tako_core::scroll::issue3027_legacy());
+        assert!(
+            prepare_offload(&mut host, &req).is_none(),
+            "A/B なのに background へ出している"
+        );
+        let out = dispatch(&mut host, req, PaneOrigin::Cli).expect("同期の腕が答える");
+        assert_eq!(out, json!({ "pane": pane, "offset": 5, "history": 100 }));
+        assert_eq!(host.mirror_scroll_view_calls, 1, "同期の口で答えていない");
+    }
+
     /// #2630 の A/B: `TAKO_2630_LEGACY=1` は修正前と同じく同期の腕（UI スレッドで待つ）。
     /// `RemoteStart` の A/B（`TAKO_1555_LEGACY`）とは別の門
     #[test]
@@ -57695,6 +63712,1270 @@ tako | pane 2 [ compact ]       [-]
         assert!(dispatch(&mut host, respond, PaneOrigin::Cli).is_err());
     }
 
+    /// #2956 で突き合わせる要求（認証の問い合わせ・ログインシェル・CLI の一覧を起こさない形。
+    /// テストプロセスでは門番 `agent_probe` が問い合わせを起こさない = #1261）
+    fn issue2956_requests() -> Vec<Request> {
+        vec![
+            // 未知の系統は分類済みの断り（黙って claude にしない）
+            Request::SetupBootstrap {
+                action: Some("status".into()),
+                agent: Some("gemini".into()),
+                dry_run: None,
+                reason: None,
+            },
+            // 未知の action
+            Request::SetupBootstrap {
+                action: Some("nope".into()),
+                agent: None,
+                dry_run: None,
+                reason: None,
+            },
+            Request::SetupModels {
+                agent: Some("gemini".into()),
+            },
+            // claude は一覧コマンドを持たない（静的リスト + 取得不可の明示）
+            Request::SetupModels {
+                agent: Some("claude".into()),
+            },
+        ]
+    }
+
+    /// #2956: `SetupBootstrap` / `SetupModels` は準備（UI スレッド）で background のジョブになり、
+    /// UI スレッドへの続きを作らずに同期の腕と同じ応答を返す
+    #[test]
+    fn issue2956_setupのbootstrapとmodelsはbackgroundから同期の腕と同じ応答を返す() {
+        let mut host = MockHost::new();
+        for request in issue2956_requests() {
+            let job = match prepare_offload(&mut host, &request) {
+                Some(Ok(job)) => job,
+                Some(Err(e)) => {
+                    panic!("{request:?} の準備が断った（断りは background の応答で返す）: {e:?}")
+                }
+                None => panic!("{request:?} を UI スレッドの同期の腕で答えている（#2956）"),
+            };
+            let expected_job = match &request {
+                Request::SetupBootstrap { .. } => matches!(job, OffloadJob::SetupBootstrap(_)),
+                _ => matches!(job, OffloadJob::SetupModels(_)),
+            };
+            assert!(expected_job, "{request:?} が別のジョブになっている");
+            let offloaded = match job.run_staged() {
+                OffloadOutcome::Reply(reply) => reply,
+                OffloadOutcome::OnUi(_) => {
+                    panic!("{request:?} の続きを UI スレッドへ戻している（#2956）")
+                }
+            };
+            let synced = dispatch(&mut host, request.clone(), PaneOrigin::Mcp);
+            assert_eq!(
+                format!("{offloaded:?}"),
+                format!("{synced:?}"),
+                "{request:?} の background の応答が同期の腕と違う"
+            );
+        }
+    }
+
+    /// #2956 の A/B: `TAKO_2956_LEGACY=1` は修正前と同じく同期の腕（UI スレッドで待つ）
+    #[test]
+    fn issue2956_legacyはsetupのbootstrapとmodelsを同期の腕で答える() {
+        if tako_core::run_alone!(issue2956_legacyはsetupのbootstrapとmodelsを同期の腕で答える)
+        {
+            return;
+        }
+        let mut host = MockHost::new();
+        std::env::remove_var(SETUP_QUERY_OFFLOAD_LEGACY_ENV);
+        assert!(!setup_query_offload_legacy());
+        for request in issue2956_requests() {
+            assert!(
+                prepare_offload(&mut host, &request).is_some(),
+                "{request:?}"
+            );
+        }
+        std::env::set_var(SETUP_QUERY_OFFLOAD_LEGACY_ENV, "1");
+        assert!(setup_query_offload_legacy());
+        for request in issue2956_requests() {
+            assert!(
+                prepare_offload(&mut host, &request).is_none(),
+                "A/B なのに {request:?} を background へ出している"
+            );
+            // 同期の腕は今も答える（応答の形は変えていない）
+            let _ = dispatch(&mut host, request, PaneOrigin::Cli);
+        }
+    }
+
+    /// #2961 で突き合わせる setup 系の要求（外部プロセスを起こさない形 = 子・git・CLI を起こす前の断り）
+    fn issue2961_setup_requests() -> Vec<Request> {
+        let share = |action: &str| Request::ConfigShare {
+            action: Some(action.into()),
+            target: None,
+            path: None,
+            remote: None,
+            message: None,
+            no_push: false,
+        };
+        vec![
+            // 未知の系統は分類済みの断り（tako の実行ファイルの解決も `claude mcp add` も起こさない）
+            Request::SetupMcp {
+                scope: None,
+                pane: None,
+                agent: Some("gemini".into()),
+            },
+            // 答えの形が違う（子の `tako setup` を起こす前に断る）
+            Request::SetupRun {
+                answers: Some(json!("not-an-object")),
+            },
+            // 未知の action・link の対象が無い（git を起こさない）
+            share("nope"),
+            share("link"),
+        ]
+    }
+
+    /// #2961: `SetupMcp` / `SetupRun` / `ConfigShare` は準備（UI スレッド）で background のジョブになり、
+    /// UI スレッドへの続きを作らずに同期の腕と同じ応答を返す
+    #[test]
+    fn issue2961_setup系の同期の腕はbackgroundから同じ応答を返す() {
+        let mut host = MockHost::new();
+        for request in issue2961_setup_requests() {
+            let job = match prepare_offload(&mut host, &request) {
+                Some(Ok(job)) => job,
+                Some(Err(e)) => {
+                    panic!("{request:?} の準備が断った（断りは background の応答で返す）: {e:?}")
+                }
+                None => panic!("{request:?} を UI スレッドの同期の腕で答えている（#2961）"),
+            };
+            let expected_job = match &request {
+                Request::SetupMcp { .. } => matches!(job, OffloadJob::SetupMcp(_)),
+                Request::SetupRun { .. } => matches!(job, OffloadJob::SetupRun(_)),
+                _ => matches!(job, OffloadJob::ConfigShare(_)),
+            };
+            assert!(expected_job, "{request:?} が別のジョブになっている");
+            let offloaded = match job.run_staged() {
+                OffloadOutcome::Reply(reply) => reply,
+                OffloadOutcome::OnUi(_) => {
+                    panic!("{request:?} の続きを UI スレッドへ戻している（#2961）")
+                }
+            };
+            assert!(offloaded.is_err(), "{request:?} は断りで終わる形のはず");
+            let synced = dispatch(&mut host, request.clone(), PaneOrigin::Mcp);
+            assert_eq!(
+                format!("{offloaded:?}"),
+                format!("{synced:?}"),
+                "{request:?} の background の応答が同期の腕と違う"
+            );
+        }
+    }
+
+    /// #2961: project スコープの setup-mcp は、ペインの cwd を準備（UI スレッド）で写す。解けないペインは
+    /// 準備で同期の腕と同じ断りを返す（background へ出さない）
+    #[test]
+    fn issue2961_projectスコープのsetup_mcpは準備でペインを解く() {
+        let mut host = MockHost::new();
+        let request = Request::SetupMcp {
+            scope: Some("project".into()),
+            pane: Some(tako_core::unused_id::pane().as_u64()),
+            agent: None,
+        };
+        let prepared = match prepare_offload(&mut host, &request) {
+            Some(Err(e)) => e,
+            Some(Ok(_)) => panic!("解けないペインの setup-mcp をジョブにしている"),
+            None => panic!("SetupMcp が準備を通っていない"),
+        };
+        let synced = dispatch(&mut host, request, PaneOrigin::Mcp).unwrap_err();
+        assert_eq!(format!("{prepared:?}"), format!("{synced:?}"));
+    }
+
+    /// #2961 の A/B: `TAKO_2961_LEGACY=1` は修正前と同じく同期の腕（UI スレッドで待つ）
+    #[test]
+    fn issue2961_legacyはsetup系を同期の腕で答える() {
+        if tako_core::run_alone!(issue2961_legacyはsetup系を同期の腕で答える) {
+            return;
+        }
+        let mut host = MockHost::new();
+        std::env::remove_var(SYNC_ARM_OFFLOAD_LEGACY_ENV);
+        assert!(!sync_arm_offload_legacy());
+        for request in issue2961_setup_requests() {
+            assert!(
+                prepare_offload(&mut host, &request).is_some(),
+                "{request:?}"
+            );
+        }
+        std::env::set_var(SYNC_ARM_OFFLOAD_LEGACY_ENV, "1");
+        assert!(sync_arm_offload_legacy());
+        for request in issue2961_setup_requests() {
+            assert!(
+                prepare_offload(&mut host, &request).is_none(),
+                "A/B なのに {request:?} を background へ出している"
+            );
+            // 同期の腕は今も答える（応答の形は変えていない）
+            assert!(dispatch(&mut host, request, PaneOrigin::Cli).is_err());
+        }
+    }
+
+    /// #2961 で突き合わせる remote 系の要求（tailscale・器を起こさない形 = 起こす前の断り）
+    fn issue2961_remote_requests() -> Vec<Request> {
+        vec![
+            // 未知の action（tailscale を起こさない）
+            Request::RemoteSetup {
+                action: "nope".into(),
+                answers: None,
+            },
+            // 答えの形が違う（検出の前に断る）
+            Request::RemoteSetup {
+                action: "run".into(),
+                answers: Some(json!("not-an-object")),
+            },
+        ]
+    }
+
+    /// #2961: `RemoteSetup` は準備で background のジョブになり、UI スレッドへの続きを作らずに同期の腕と同じ応答を返す
+    #[test]
+    fn issue2961_remote_setupはbackgroundから同じ応答を返す() {
+        let mut host = MockHost::new();
+        for request in issue2961_remote_requests() {
+            let job = match prepare_offload(&mut host, &request) {
+                Some(Ok(job)) => job,
+                Some(Err(e)) => panic!("{request:?} の準備が断った: {e:?}"),
+                None => panic!("{request:?} を UI スレッドの同期の腕で答えている（#2961）"),
+            };
+            assert!(matches!(job, OffloadJob::RemoteSetup(_)), "{request:?}");
+            let offloaded = match job.run_staged() {
+                OffloadOutcome::Reply(reply) => reply,
+                OffloadOutcome::OnUi(_) => panic!("{request:?} の続きを UI スレッドへ戻している"),
+            };
+            assert!(offloaded.is_err(), "{request:?} は断りで終わる形のはず");
+            let synced = dispatch(&mut host, request.clone(), PaneOrigin::Mcp);
+            assert_eq!(
+                format!("{offloaded:?}"),
+                format!("{synced:?}"),
+                "{request:?}"
+            );
+        }
+    }
+
+    /// #2961: スクロールバックの採取は器のセッション名を準備（UI スレッド）で解く。解けないペインは準備で
+    /// 同期の腕と同じ断りを返し、解けたらセッション名と行数だけを持つジョブになる
+    #[test]
+    fn issue2961_remote_scrollbackは準備でセッションを解く() {
+        let mut host = MockHost::new();
+        let unresolved = Request::RemoteScrollback {
+            pane_id: tako_core::unused_id::pane().as_u64().to_string(),
+            lines: Some(10),
+        };
+        let prepared = match prepare_offload(&mut host, &unresolved) {
+            Some(Err(e)) => e,
+            Some(Ok(_)) => panic!("解けないペインの採取をジョブにしている"),
+            None => panic!("RemoteScrollback が準備を通っていない"),
+        };
+        let synced = dispatch(&mut host, unresolved, PaneOrigin::Mcp).unwrap_err();
+        assert_eq!(format!("{prepared:?}"), format!("{synced:?}"));
+        // 器のセッション名の指定はそのままジョブへ（採取 = 器を起こすのは background）
+        let named = Request::RemoteScrollback {
+            pane_id: "tako-2961-test".into(),
+            lines: Some(10),
+        };
+        match prepare_offload(&mut host, &named) {
+            Some(Ok(OffloadJob::RemoteScrollback { session, lines })) => {
+                assert_eq!(session, "tako-2961-test");
+                assert_eq!(lines, Some(10));
+            }
+            _ => panic!("器のセッション名の採取がジョブにならない"),
+        }
+    }
+
+    // ===== #3029: 残骸の掃除・移行・ペインログの一覧と読みを background で答える =====
+
+    /// #3029 の単体テストの砂場。一時 dir（unix は TMPDIR・Windows は TMP / TEMP）・data dir・オーケストレーターの
+    /// 置き場・ペインログの置き場・HOME を使い捨ての置き場へ向ける（`run_alone!` の子の中だけで作る）。
+    /// `ScratchDir` の後片付けは「元の一時 dir の配下」を確かめてから消すので、向けた env はこの値の `Drop` で
+    /// 先に戻す（構造体の `Drop` はフィールドより先に走る = panic で抜けても戻る）
+    struct Issue3029Sandbox {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        scratch: tako_core::test_residue::ScratchDir,
+    }
+
+    impl Issue3029Sandbox {
+        fn new(tag: &str) -> Self {
+            tako_core::test_child::assert_alone("Issue3029Sandbox::new");
+            let scratch = tako_core::test_residue::ScratchDir::new(tag);
+            let root = scratch.path().to_path_buf();
+            let mut saved = Vec::new();
+            for (key, leaf) in [
+                ("TMPDIR", "tmp"),
+                ("TMP", "tmp"),
+                ("TEMP", "tmp"),
+                ("TAKO_DATA_DIR", "data"),
+                ("TAKO_ORCHESTRATOR_DIR", "orch"),
+                ("TAKO_PANE_LOG_DIR", "logs"),
+                ("HOME", "home"),
+            ] {
+                let dir = root.join(leaf);
+                std::fs::create_dir_all(&dir).unwrap();
+                saved.push((key, std::env::var_os(key)));
+                std::env::set_var(key, &dir);
+            }
+            std::env::remove_var(DISK_SCAN_OFFLOAD_LEGACY_ENV);
+            let sandbox = Self { saved, scratch };
+            // 消す・書くテストの安全弁: 置き場がすべて砂場を向いていることを確かめてから使う
+            let inside = |what: &str, dir: Option<PathBuf>| {
+                let dir = dir.unwrap_or_else(|| panic!("{what} が解けない"));
+                assert!(
+                    dir.starts_with(sandbox.root()),
+                    "{what} が砂場の外: {dir:?}"
+                );
+            };
+            inside("一時 dir", Some(std::env::temp_dir()));
+            inside("data dir", tako_core::paths::data_dir());
+            inside("ペインログの置き場", tako_core::pane_log::log_dir());
+            inside(
+                "オーケストレーターの置き場",
+                crate::orchestrator::config_dir(),
+            );
+            sandbox
+        }
+
+        fn root(&self) -> &Path {
+            self.scratch.path()
+        }
+    }
+
+    impl Drop for Issue3029Sandbox {
+        fn drop(&mut self) {
+            tako_core::test_child::assert_alone("Issue3029Sandbox::drop");
+            for (key, value) in self.saved.drain(..) {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// 残骸の名前に使う pid（`pid_alive` が偽 = 掃除の対象）。macOS / Linux / Windows のどれでも使われない大きさ
+    const ISSUE3029_DEAD_PIDS: [u32; 6] = [
+        1_999_999_901,
+        1_999_999_902,
+        1_999_999_903,
+        1_999_999_904,
+        1_999_999_905,
+        1_999_999_906,
+    ];
+
+    /// 死んだ pid の残骸（`tako-test-scratch-<pid>` に `files` 本ずつ）を砂場の一時 dir へ置く
+    fn issue3029_residues(sandbox: &Issue3029Sandbox, files: usize) {
+        let temp = std::env::temp_dir();
+        assert!(
+            temp.starts_with(sandbox.root()),
+            "一時 dir が砂場の外: {temp:?}"
+        );
+        for pid in ISSUE3029_DEAD_PIDS {
+            assert!(
+                !tako_core::platform::process::pid_alive(pid),
+                "残骸の名前の pid {pid} が生きている"
+            );
+            let dir = temp.join(format!("tako-test-scratch-{pid}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for i in 0..files {
+                std::fs::write(dir.join(format!("f{i}")), "residue").unwrap();
+            }
+        }
+    }
+
+    /// 死んだ pid の残骸のうち、まだ在る数
+    fn issue3029_residues_left() -> usize {
+        ISSUE3029_DEAD_PIDS
+            .iter()
+            .filter(|pid| {
+                std::env::temp_dir()
+                    .join(format!("tako-test-scratch-{pid}"))
+                    .exists()
+            })
+            .count()
+    }
+
+    /// 準備で background のジョブになり、UI スレッドへ続きを戻さずに答える（#3029。ならなければ理由つきで落ちる）
+    fn issue3029_offloaded(host: &mut MockHost, request: &Request) -> Result<Value, DispatchError> {
+        let job = match prepare_offload(host, request) {
+            Some(Ok(job)) => job,
+            Some(Err(e)) => {
+                panic!("{request:?} の準備が断った（断りは background の応答で返す）: {e:?}")
+            }
+            None => panic!("{request:?} を UI スレッドの同期の腕で答えている（#3029）"),
+        };
+        match job.run_staged() {
+            OffloadOutcome::Reply(reply) => reply,
+            OffloadOutcome::OnUi(_) => {
+                panic!("{request:?} の続きを UI スレッドへ戻している（#3029）")
+            }
+        }
+    }
+
+    /// #3029: 残骸の掃除は準備（UI スレッド）で background のジョブになり、dry-run も apply も同期の腕と
+    /// 同じ応答を返す（apply は同じ残骸を置き直して突き合わせる）。消すのは砂場の死んだ pid の残骸だけ
+    #[test]
+    fn issue3029_残骸の掃除はbackgroundから同期の腕と同じ応答を返す() {
+        if tako_core::run_alone!(issue3029_残骸の掃除はbackgroundから同期の腕と同じ応答を返す)
+        {
+            return;
+        }
+        // host は砂場より先に作る（host が持つ `ScratchDir` は、砂場が一時 dir を戻した後に落ちる）
+        let mut host = MockHost::new();
+        let sandbox = Issue3029Sandbox::new("dispatch-3029-residue");
+        issue3029_residues(&sandbox, 5);
+        for apply in [false, true] {
+            let request = Request::TestResidue { apply };
+            let offloaded = issue3029_offloaded(&mut host, &request);
+            let removed = offloaded.as_ref().map(|v| v["summary"]["removed"].clone());
+            if apply {
+                assert_eq!(
+                    issue3029_residues_left(),
+                    0,
+                    "background の apply が残骸を消していない"
+                );
+                // 同期の腕も同じ状態から答える
+                issue3029_residues(&sandbox, 5);
+            } else {
+                assert_eq!(
+                    issue3029_residues_left(),
+                    ISSUE3029_DEAD_PIDS.len(),
+                    "dry-run が消した"
+                );
+            }
+            let synced = dispatch(&mut host, request, PaneOrigin::Mcp);
+            assert_eq!(
+                format!("{offloaded:?}"),
+                format!("{synced:?}"),
+                "apply={apply} の background の応答が同期の腕と違う"
+            );
+            let expected = if apply { ISSUE3029_DEAD_PIDS.len() } else { 0 };
+            assert_eq!(removed.ok(), Some(json!(expected)), "apply={apply}");
+        }
+        assert_eq!(
+            issue3029_residues_left(),
+            0,
+            "同期の腕の apply が残骸を消していない"
+        );
+    }
+
+    /// #3029: background の apply が 2 本同時に走っても、修正前（UI スレッドで直列）と同じく 1 本目が全部消し、
+    /// 2 本目は消した後を見る（両方が同じ残骸を列挙して消しにかからない = 錠 `TEST_RESIDUE_SERIAL`）
+    #[test]
+    fn issue3029_並ぶ掃除のapplyは1本ずつ消す() {
+        if tako_core::run_alone!(issue3029_並ぶ掃除のapplyは1本ずつ消す) {
+            return;
+        }
+        // host は砂場より先に作る（host が持つ `ScratchDir` は、砂場が一時 dir を戻した後に落ちる）
+        let mut host = MockHost::new();
+        let sandbox = Issue3029Sandbox::new("dispatch-3029-residue-race");
+        issue3029_residues(&sandbox, 200);
+        let request = Request::TestResidue { apply: true };
+        let jobs: Vec<OffloadJob> = (0..2)
+            .map(|_| match prepare_offload(&mut host, &request) {
+                Some(Ok(job)) => job,
+                _ => panic!("apply が background のジョブにならない"),
+            })
+            .collect();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(jobs.len()));
+        let replies: Vec<Value> = jobs
+            .into_iter()
+            .map(|job| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    match job.run_staged() {
+                        OffloadOutcome::Reply(reply) => reply.expect("apply が答える"),
+                        OffloadOutcome::OnUi(_) => panic!("UI スレッドへ戻している"),
+                    }
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().expect("apply のスレッドが panic した"))
+            .collect();
+        let mut removable: Vec<u64> = replies
+            .iter()
+            .map(|r| r["summary"]["removable"].as_u64().unwrap())
+            .collect();
+        removable.sort();
+        let n = ISSUE3029_DEAD_PIDS.len() as u64;
+        assert_eq!(
+            removable,
+            vec![0, n],
+            "2 本が同じ残骸を列挙した: {replies:#?}"
+        );
+        let removed: u64 = replies
+            .iter()
+            .map(|r| r["summary"]["removed"].as_u64().unwrap())
+            .sum();
+        let failed: u64 = replies
+            .iter()
+            .map(|r| r["summary"]["failed"].as_u64().unwrap())
+            .sum();
+        assert_eq!((removed, failed), (n, 0), "{replies:#?}");
+        assert_eq!(issue3029_residues_left(), 0);
+    }
+
+    /// 移行の材料（`bypass_sandbox` を持たない v2 のプロファイル）を砂場のオーケストレーターの置き場へ置く
+    fn issue3029_v2_profiles(sandbox: &Issue3029Sandbox, n: usize) -> PathBuf {
+        let profiles = crate::orchestrator::config_dir()
+            .expect("オーケストレーターの置き場")
+            .join("profiles");
+        assert!(profiles.starts_with(sandbox.root()), "{profiles:?}");
+        std::fs::create_dir_all(&profiles).unwrap();
+        for i in 0..n {
+            std::fs::write(
+                profiles.join(format!("m3029-{i}.yaml")),
+                "ctx_threshold: 55\nenv:\n  PATH: \"/usr/bin:/bin\"\n",
+            )
+            .unwrap();
+        }
+        profiles
+    }
+
+    /// 移行で退避した旧内容（`m3029-*` の `.bak`）の数
+    fn issue3029_backups(profiles: &Path) -> usize {
+        std::fs::read_dir(profiles)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                name.starts_with("m3029-") && name.ends_with(".bak")
+            })
+            .count()
+    }
+
+    /// #3029: 移行（status / run / 断り）は background から同期の腕と同じ応答を返し、run が 2 本同時に走っても
+    /// 移すのは 1 本だけ（退避も 1 件ずつ。修正前の UI スレッドの直列と同じ = 錠 `MIGRATE_SERIAL`）
+    #[test]
+    fn issue3029_移行はbackgroundから同期の腕と同じ応答を返し並ぶrunは1回だけ移す() {
+        if tako_core::run_alone!(issue3029_移行はbackgroundから同期の腕と同じ応答を返し並ぶrunは1回だけ移す)
+        {
+            return;
+        }
+        // host は砂場より先に作る（host が持つ `ScratchDir` は、砂場が一時 dir を戻した後に落ちる）
+        let mut host = MockHost::new();
+        let sandbox = Issue3029Sandbox::new("dispatch-3029-migrate");
+        // 件数は 2 本の読み → 書き換えが重なる窓を作れるだけ置く（8 件では錠を外しても重ならなかった）
+        let n = 200;
+        let profiles = issue3029_v2_profiles(&sandbox, n);
+        let migrate = |action: &str, schema: Option<&str>| Request::Migrate {
+            action: Some(action.to_string()),
+            schema: schema.map(str::to_string),
+        };
+        // 見るだけ・断り（未知の action / 種別）は background と同期の腕で同じ
+        for request in [
+            migrate("status", Some("profiles")),
+            migrate("status", None),
+            migrate("nope", None),
+            migrate("status", Some("nope")),
+        ] {
+            let offloaded = issue3029_offloaded(&mut host, &request);
+            let synced = dispatch(&mut host, request.clone(), PaneOrigin::Mcp);
+            assert_eq!(
+                format!("{offloaded:?}"),
+                format!("{synced:?}"),
+                "{request:?} の background の応答が同期の腕と違う"
+            );
+        }
+        assert_eq!(issue3029_backups(&profiles), 0, "status が書いた");
+        // run を 2 本同時に
+        let request = migrate("run", Some("profiles"));
+        let jobs: Vec<OffloadJob> = (0..2)
+            .map(|_| match prepare_offload(&mut host, &request) {
+                Some(Ok(job)) => job,
+                _ => panic!("run が background のジョブにならない"),
+            })
+            .collect();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(jobs.len()));
+        let replies: Vec<Value> = jobs
+            .into_iter()
+            .map(|job| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    match job.run_staged() {
+                        OffloadOutcome::Reply(reply) => reply.expect("run が答える"),
+                        OffloadOutcome::OnUi(_) => panic!("UI スレッドへ戻している"),
+                    }
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().expect("run のスレッドが panic した"))
+            .collect();
+        let mut migrated: Vec<u64> = replies
+            .iter()
+            .map(|r| r["migrated"].as_u64().unwrap())
+            .collect();
+        migrated.sort();
+        assert_eq!(
+            migrated,
+            vec![0, n as u64],
+            "2 本が同じ旧形式を移した: {replies:#?}"
+        );
+        assert_eq!(issue3029_backups(&profiles), n, "退避が二重 / 欠けている");
+        // 移した後の run は background と同期の腕で同じ（どちらも何もしない）
+        let offloaded = issue3029_offloaded(&mut host, &request);
+        let synced = dispatch(&mut host, request, PaneOrigin::Mcp);
+        assert_eq!(format!("{offloaded:?}"), format!("{synced:?}"));
+        assert_eq!(issue3029_backups(&profiles), n);
+    }
+
+    /// #3029: ペインログの一覧と読み（閉じたペイン・載っていないペイン・対象の指定なし・カタログに無い会話）は
+    /// background から同期の腕と同じ応答を返す。status / set と未知の action は同期の腕のまま
+    #[test]
+    fn issue3029_ペインログの一覧と読みはbackgroundから同期の腕と同じ応答を返す() {
+        if tako_core::run_alone!(issue3029_ペインログの一覧と読みはbackgroundから同期の腕と同じ応答を返す)
+        {
+            return;
+        }
+        // host は砂場より先に作る（host が持つ `ScratchDir` は、砂場が一時 dir を戻した後に落ちる）
+        let mut host = MockHost::new();
+        let _sandbox = Issue3029Sandbox::new("dispatch-3029-logs");
+        let dir = tako_core::pane_log::log_dir().expect("ペインログの置き場");
+        let base =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        let write = |name: &str, body: &str, secs: u64| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|f| f.set_modified(base + std::time::Duration::from_secs(secs)))
+                .unwrap();
+        };
+        for i in 0..20u64 {
+            write(
+                &format!("20200101-0000{i:02}_tab9_pane{}.log", 100 + i),
+                "synthetic\n",
+                i,
+            );
+        }
+        // 閉じたペイン（ログだけが残る）と載っていないペインの ID は採番器から取る（決め打ちの ID は実在しうる = #1868）
+        let closed = tako_core::unused_id::pane().as_u64();
+        let missing = tako_core::unused_id::pane().as_u64();
+        write(
+            &format!("20200101-000100_tab9_pane{closed}_old.log"),
+            "old 1\nold 2\n",
+            30,
+        );
+        write(
+            &format!("20200101-000200_tab9_pane{closed}_new.log"),
+            "new 1\nnew 2\nnew 3\n",
+            40,
+        );
+        let logs = |action: &str, pane: Option<u64>, session_id: Option<&str>| Request::Logs {
+            action: action.to_string(),
+            pane,
+            session_id: session_id.map(str::to_string),
+            lines: Some(2),
+            enabled: None,
+            max_mb: None,
+            total_max_mb: None,
+        };
+        for request in [
+            logs("list", None, None),
+            logs("read", Some(closed), None),
+            logs("read", Some(missing), None),
+            logs("read", None, None),
+            logs("read", None, Some("30290000-dead")),
+        ] {
+            let offloaded = issue3029_offloaded(&mut host, &request);
+            let synced = dispatch(&mut host, request.clone(), PaneOrigin::Mcp);
+            assert_eq!(
+                format!("{offloaded:?}"),
+                format!("{synced:?}"),
+                "{request:?} の background の応答が同期の腕と違う"
+            );
+        }
+        let list = issue3029_offloaded(&mut host, &logs("list", None, None)).unwrap();
+        assert_eq!(list["files"].as_array().map(Vec::len), Some(22));
+        let read = issue3029_offloaded(&mut host, &logs("read", Some(closed), None)).unwrap();
+        assert_eq!(
+            read["content"], "new 2\nnew 3",
+            "新しい方の末尾を読んでいない"
+        );
+        // status / set と未知の action は UI スレッドのまま（設定の読み書きと host の状態）
+        for action in ["status", "set", "nope"] {
+            assert!(
+                prepare_offload(&mut host, &logs(action, None, None)).is_none(),
+                "{action} を background へ出している"
+            );
+        }
+        let unknown = dispatch(&mut host, logs("nope", None, None), PaneOrigin::Mcp).unwrap_err();
+        assert!(
+            format!("{unknown:?}").contains("list / read / status / set"),
+            "{unknown:?}"
+        );
+    }
+
+    /// #3029 の A/B: `TAKO_3029_LEGACY=1` は修正前と同じく同期の腕（UI スレッドで走査・削除する）
+    #[test]
+    fn issue3029_legacyは残骸と移行とペインログを同期の腕で答える() {
+        if tako_core::run_alone!(issue3029_legacyは残骸と移行とペインログを同期の腕で答える)
+        {
+            return;
+        }
+        // host は砂場より先に作る（host が持つ `ScratchDir` は、砂場が一時 dir を戻した後に落ちる）
+        let mut host = MockHost::new();
+        let _sandbox = Issue3029Sandbox::new("dispatch-3029-legacy");
+        let requests = [
+            Request::TestResidue { apply: false },
+            Request::Migrate {
+                action: Some("status".into()),
+                schema: None,
+            },
+            Request::Logs {
+                action: "list".into(),
+                pane: None,
+                session_id: None,
+                lines: None,
+                enabled: None,
+                max_mb: None,
+                total_max_mb: None,
+            },
+            Request::Logs {
+                action: "read".into(),
+                pane: Some(tako_core::unused_id::pane().as_u64()),
+                session_id: None,
+                lines: None,
+                enabled: None,
+                max_mb: None,
+                total_max_mb: None,
+            },
+        ];
+        assert!(!disk_scan_offload_legacy());
+        for request in &requests {
+            assert!(prepare_offload(&mut host, request).is_some(), "{request:?}");
+        }
+        std::env::set_var(DISK_SCAN_OFFLOAD_LEGACY_ENV, "1");
+        assert!(disk_scan_offload_legacy());
+        for request in requests {
+            assert!(
+                prepare_offload(&mut host, &request).is_none(),
+                "A/B なのに {request:?} を background へ出している"
+            );
+            // 同期の腕は今も答える（応答の形は変えていない）
+            let _ = dispatch(&mut host, request, PaneOrigin::Cli);
+        }
+    }
+
+    /// #3032: 会話ログの末尾（`RemoteMessages`）は準備で background のジョブになり（写すのは要求の値だけ）、
+    /// UI スレッドへの続きを作らずに同期の腕と同じ応答を返す。tail の数通り・省略・0・無い会話・空・
+    /// 壊れた行だけ・不正な ID を、日英の表示で比べる。同じ会話を 2 本同時に読んでも同じ応答
+    #[test]
+    fn issue3032_remote_messagesはbackgroundから同じ応答を返す() {
+        if tako_core::run_alone!(issue3032_remote_messagesはbackgroundから同じ応答を返す)
+        {
+            return;
+        }
+        const SID: &str = "30320000-0000-4000-8000-000000000001";
+        const EMPTY: &str = "30320000-0000-4000-8000-0000000000e0";
+        const BROKEN: &str = "30320000-0000-4000-8000-0000000000b0";
+        const MISSING: &str = "30320000-0000-4000-8000-00000000dead";
+        let scratch = tako_core::test_residue::ScratchDir::new("remote-messages-3032");
+        let home = scratch.path().join("home");
+        let proj = home
+            .join(".claude")
+            .join("projects")
+            .join("-fictional-3032");
+        std::fs::create_dir_all(&proj).unwrap();
+        // 会話の所在は一時 HOME の既定の設定 dir だけを見る（本物の設定 dir を探さない）
+        std::env::remove_var(crate::orchestrator::CLAUDE_CONFIG_DIR_ENV);
+        let _home = crate::test_home::HomeGuard::set(&home);
+        // 架空の会話: 正規化の分岐（同じ requestId の統合・通知の集約・キュー・サイドチェーン・壊れた行・
+        // 書きかけの最後の行）を並べる
+        let mut lines: Vec<String> = Vec::new();
+        for i in 0..40 {
+            lines.push(
+                json!({"type": "user", "timestamp": format!("2026-12-06T00:00:{:02}Z", i % 60),
+                    "message": {"content": format!("架空の発話 {i}")}})
+                .to_string(),
+            );
+            lines.push(
+                json!({"type": "assistant", "requestId": format!("r{i}"),
+                    "message": {"content": [{"type": "text", "text": format!("架空の応答 {i}")}]}})
+                .to_string(),
+            );
+        }
+        lines.extend(
+            [
+                json!({"type": "assistant", "requestId": "rm", "message": {"content": [{"type": "text", "text": "統合の前半"}]}}),
+                json!({"type": "assistant", "requestId": "rm", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "/tmp/fictional.txt"}}]}}),
+                json!({"type": "user", "message": {"content": "<task-notification>架空の通知 a</task-notification>"}}),
+                json!({"type": "user", "message": {"content": "<task-notification>架空の通知 b</task-notification>"}}),
+                json!({"type": "queue-operation", "operation": "enqueue", "content": "キューの発話"}),
+                json!({"type": "queue-operation", "operation": "dequeue"}),
+                json!({"type": "user", "message": {"content": "キューの発話"}}),
+                json!({"type": "user", "isSidechain": true, "message": {"content": "サイドチェーン"}}),
+            ]
+            .iter()
+            .map(Value::to_string),
+        );
+        lines.push(r#"{"type":"user","message":"#.into());
+        let mut body = lines.join("\n");
+        body.push_str("\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"書きかけ");
+        std::fs::write(proj.join(format!("{SID}.jsonl")), body).unwrap();
+        std::fs::write(proj.join(format!("{EMPTY}.jsonl")), "").unwrap();
+        std::fs::write(
+            proj.join(format!("{BROKEN}.jsonl")),
+            "{\"type\":\"user\",\"message\":\nこれは JSON ではない\n{\"type\":\"assistant\"",
+        )
+        .unwrap();
+
+        let cases: Vec<(&str, Option<usize>)> = vec![
+            (SID, None),
+            (SID, Some(0)),
+            (SID, Some(1)),
+            (SID, Some(3)),
+            (SID, Some(30)),
+            (SID, Some(1000)),
+            (EMPTY, Some(30)),
+            (BROKEN, Some(30)),
+            (MISSING, Some(30)),
+            ("not/a-session", Some(30)),
+            ("", None),
+        ];
+        let mut host = MockHost::new();
+        for lang in [tako_core::i18n::Lang::Ja, tako_core::i18n::Lang::En] {
+            tako_core::i18n::set_lang(lang);
+            for (sid, tail) in &cases {
+                let request = Request::RemoteMessages {
+                    session_id: (*sid).into(),
+                    tail: *tail,
+                };
+                let job = match prepare_offload(&mut host, &request) {
+                    Some(Ok(job)) => job,
+                    Some(Err(e)) => panic!("{request:?} の準備が断った（準備では読まない）: {e:?}"),
+                    None => panic!("{request:?} を UI スレッドの同期の腕で読んでいる（#3032）"),
+                };
+                match &job {
+                    OffloadJob::RemoteMessages {
+                        session_id,
+                        tail: job_tail,
+                    } => {
+                        assert_eq!(session_id, sid, "要求の値をそのまま写す");
+                        assert_eq!(job_tail, tail, "要求の値をそのまま写す");
+                    }
+                    _ => panic!("{request:?} が RemoteMessages のジョブにならない"),
+                }
+                let offloaded = match job.run_staged() {
+                    OffloadOutcome::Reply(reply) => reply,
+                    OffloadOutcome::OnUi(_) => {
+                        panic!("{request:?} の続きを UI スレッドへ戻している")
+                    }
+                };
+                let synced = dispatch(&mut host, request.clone(), PaneOrigin::Mcp);
+                assert_eq!(
+                    format!("{offloaded:?}"),
+                    format!("{synced:?}"),
+                    "{lang:?} {request:?}"
+                );
+                if let (Ok(a), Ok(b)) = (&offloaded, &synced) {
+                    assert_eq!(a.to_string(), b.to_string(), "{lang:?} {request:?}");
+                }
+            }
+        }
+        tako_core::i18n::set_lang(tako_core::i18n::Lang::Ja);
+        // 中身の確かめ（同値だけでは「両方とも空」を見逃す）
+        let reply = |sid: &str, tail: Option<usize>| {
+            let request = Request::RemoteMessages {
+                session_id: sid.into(),
+                tail,
+            };
+            match prepare_offload(&mut MockHost::new(), &request) {
+                Some(Ok(job)) => match job.run_staged() {
+                    OffloadOutcome::Reply(reply) => reply,
+                    OffloadOutcome::OnUi(_) => panic!("続きを UI スレッドへ戻している"),
+                },
+                _ => panic!("ジョブにならない"),
+            }
+        };
+        let messages = |v: &Value| v["messages"].as_array().map(Vec::len);
+        assert_eq!(messages(&reply(SID, Some(3)).unwrap()), Some(3));
+        // 省略は 30 件・0 は 1 件（`normalize_lines` の下限）
+        assert_eq!(messages(&reply(SID, None).unwrap()), Some(30));
+        assert_eq!(messages(&reply(SID, Some(0)).unwrap()), Some(1));
+        assert_eq!(messages(&reply(EMPTY, Some(30)).unwrap()), Some(0));
+        assert_eq!(messages(&reply(BROKEN, Some(30)).unwrap()), Some(0));
+        let last = reply(SID, Some(1)).unwrap();
+        assert_eq!(
+            last["messages"][0]["text"], "キューの発話",
+            "末尾はキューから届いた発話（サイドチェーン・壊れた行・書きかけは数えない）: {last}"
+        );
+        match reply(MISSING, Some(30)) {
+            Err(DispatchError::Operation(text)) => assert!(text.contains(MISSING), "{text}"),
+            other => panic!("無い会話を断らない: {other:?}"),
+        }
+        // 同じ会話を 2 本同時に読む（background の 2 本が並ぶ形）
+        let expected = format!("{:?}", reply(SID, Some(30)));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let request = Request::RemoteMessages {
+                        session_id: SID.into(),
+                        tail: Some(30),
+                    };
+                    match prepare_offload(&mut MockHost::new(), &request) {
+                        Some(Ok(job)) => match job.run_staged() {
+                            OffloadOutcome::Reply(reply) => format!("{reply:?}"),
+                            OffloadOutcome::OnUi(_) => panic!("続きを UI スレッドへ戻している"),
+                        },
+                        _ => panic!("ジョブにならない"),
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert_eq!(handle.join().expect("読みのスレッドが落ちない"), expected);
+        }
+    }
+
+    /// #3032 の A/B: `TAKO_3032_LEGACY=1` は修正前と同じく準備がジョブを作らない（UI スレッドの同期の腕で読む）
+    #[test]
+    fn issue3032_legacyは同期の腕で読む() {
+        if tako_core::run_alone!(issue3032_legacyは同期の腕で読む) {
+            return;
+        }
+        let mut host = MockHost::new();
+        // 読みに届かない ID（準備は値を写すだけなので、ここでは会話の置き場に触れない）
+        let request = Request::RemoteMessages {
+            session_id: "not/a-session".into(),
+            tail: None,
+        };
+        assert!(
+            matches!(
+                prepare_offload(&mut host, &request),
+                Some(Ok(OffloadJob::RemoteMessages { .. }))
+            ),
+            "既定は background のジョブ"
+        );
+        std::env::set_var(REMOTE_MESSAGES_OFFLOAD_LEGACY_ENV, "1");
+        assert!(
+            prepare_offload(&mut host, &request).is_none(),
+            "A/B は修正前と同じく同期の腕（UI スレッド）"
+        );
+        assert!(dispatch(&mut host, request, PaneOrigin::Mcp).is_err());
+    }
+
+    /// #2961: `OpenRemote` は ssh の実体（unix はログインシェル）を先取りしてから UI スレッドで dispatch する。
+    /// 先取りの内側の argv は background の答えだけで組み、答えが無ければ素の `ssh`（待たない側）
+    #[test]
+    fn issue2961_open_remoteはsshの実体を先取りする() {
+        let mut host = MockHost::new();
+        let request = Request::OpenRemote {
+            host: "tako-2961-nohost.invalid".into(),
+            focus: None,
+            remote_dir: None,
+            target: None,
+            pane: None,
+            tab: None,
+            direction: None,
+        };
+        match prepare_offload(&mut host, &request) {
+            Some(Ok(OffloadJob::Probe(job))) => {
+                assert!(job.needs.ssh_bin, "ssh の実体を先取りしない")
+            }
+            _ => panic!("OpenRemote が先取りのジョブにならない（#2961）"),
+        }
+        let answered = UiProbes {
+            ssh_bin: Some(Some("/fake/bin/ssh".into())),
+            ..UiProbes::default()
+        };
+        let argv = with_ui_probes(&answered, || {
+            remote_ssh_argv_probed("tako-2961-nohost.invalid")
+        });
+        assert_eq!(argv.first().map(String::as_str), Some("/fake/bin/ssh"));
+        assert_eq!(
+            argv.last().map(String::as_str),
+            Some("tako-2961-nohost.invalid")
+        );
+        // 答えがある内側では先取りは要らない（もう一巡を出さない）
+        assert!(!with_ui_probes(&answered, ssh_bin_need));
+        // 内側だが答えが無い = 待たずに素の `ssh`
+        let argv = with_ui_probes(&UiProbes::default(), || {
+            remote_ssh_argv_probed("tako-2961-nohost.invalid")
+        });
+        assert_eq!(argv.first().map(String::as_str), Some("ssh"));
+    }
+
+    /// #2961 の A/B: `TAKO_2961_LEGACY=1` は remote 系も修正前と同じく同期の腕（UI スレッドで待つ）
+    #[test]
+    fn issue2961_legacyはremote系を同期の腕で答える() {
+        if tako_core::run_alone!(issue2961_legacyはremote系を同期の腕で答える) {
+            return;
+        }
+        let mut host = MockHost::new();
+        let open = Request::OpenRemote {
+            host: "tako-2961-nohost.invalid".into(),
+            focus: None,
+            remote_dir: None,
+            target: None,
+            pane: None,
+            tab: None,
+            direction: None,
+        };
+        std::env::remove_var(SYNC_ARM_OFFLOAD_LEGACY_ENV);
+        for request in issue2961_remote_requests() {
+            assert!(
+                prepare_offload(&mut host, &request).is_some(),
+                "{request:?}"
+            );
+        }
+        assert!(prepare_offload(&mut host, &open).is_some());
+        std::env::set_var(SYNC_ARM_OFFLOAD_LEGACY_ENV, "1");
+        for request in issue2961_remote_requests() {
+            assert!(
+                prepare_offload(&mut host, &request).is_none(),
+                "A/B なのに {request:?} を background へ出している"
+            );
+            assert!(dispatch(&mut host, request, PaneOrigin::Cli).is_err());
+        }
+        assert!(
+            prepare_offload(&mut host, &open).is_none(),
+            "A/B なのに OpenRemote の ssh の実体を先取りしている"
+        );
+    }
+
+    fn issue2961_folder(action: &str, host: Option<&str>, path: Option<&str>) -> Request {
+        Request::RemoteFolder {
+            action: action.into(),
+            host: host.map(str::to_string),
+            path: path.map(str::to_string),
+            tab: None,
+            focus: Some(false),
+            all: false,
+            force: false,
+            enabled: None,
+            terminal: None,
+        }
+    }
+
+    /// #2961: リモートフォルダは action ごとに段を分ける。引数の断りは準備（UI スレッド）で同期の腕と同じ形、
+    /// 外部プロセスを待たない action（auto / pending / 知らない action）は同期の腕のまま、待つ action はジョブになる
+    #[test]
+    fn issue2961_remote_folderはactionごとに段を分ける() {
+        let mut host = MockHost::new();
+        // 引数の断り（ssh / sftp を起こす前）
+        for request in [
+            issue2961_folder("open", None, None),
+            issue2961_folder("ls", Some("  "), None),
+            issue2961_folder("open-file", Some("h2961"), None),
+            issue2961_folder("ssh-pane", None, None),
+        ] {
+            let prepared = match prepare_offload(&mut host, &request) {
+                Some(Err(e)) => e,
+                Some(Ok(_)) => panic!("{request:?} の引数の断りをジョブにしている"),
+                None => panic!("{request:?} が準備を通っていない"),
+            };
+            let synced = dispatch(&mut host, request.clone(), PaneOrigin::Mcp).unwrap_err();
+            assert_eq!(
+                format!("{prepared:?}"),
+                format!("{synced:?}"),
+                "{request:?}"
+            );
+        }
+        // 待たない action は同期の腕
+        for request in [
+            issue2961_folder("auto", None, None),
+            issue2961_folder("pending", None, None),
+            issue2961_folder("nope", None, None),
+        ] {
+            assert!(
+                prepare_offload(&mut host, &request).is_none(),
+                "{request:?}"
+            );
+        }
+        // 待つ action はジョブ（ssh / sftp を起こすので走らせはしない）
+        for (request, work) in [
+            (issue2961_folder("open", Some("h2961"), None), "listing"),
+            (
+                issue2961_folder("ls", Some("h2961"), Some("/srv")),
+                "listing",
+            ),
+            (
+                issue2961_folder("open-file", Some("h2961"), Some("/a.txt")),
+                "fetch",
+            ),
+            (issue2961_folder("push", None, None), "push"),
+            (issue2961_folder("list", None, None), "list"),
+            (issue2961_folder("close", Some("h2961"), None), "close"),
+        ] {
+            let job = match prepare_offload(&mut host, &request) {
+                Some(Ok(OffloadJob::RemoteFolder(job))) => job,
+                _ => panic!("{request:?} がリモートフォルダの段のジョブにならない（#2961）"),
+            };
+            let got = match job.work {
+                RemoteFolderWork::Listing { .. } => "listing",
+                RemoteFolderWork::Fetch { .. } => "fetch",
+                RemoteFolderWork::Push => "push",
+                RemoteFolderWork::List(_) => "list",
+                RemoteFolderWork::Close => "close",
+            };
+            assert_eq!(got, work, "{request:?}");
+        }
+        // ssh-pane は ssh の実体の先取り（入れ子の OpenRemote が答えで argv を組む）
+        match prepare_offload(
+            &mut host,
+            &issue2961_folder("ssh-pane", Some("h2961"), None),
+        ) {
+            Some(Ok(OffloadJob::Probe(job))) => assert!(job.needs.ssh_bin),
+            _ => panic!("ssh-pane が ssh の実体の先取りにならない"),
+        }
+    }
+
+    /// #2961: 外部プロセスを起こさずに終わる形（開いていない list・開いていない close・退避の無い push）は、
+    /// 段を通しても同期の腕と同じ応答。close は着地（UI）で断り、後始末の background へ出さない
+    #[test]
+    fn issue2961_remote_folderの段は同期の腕と同じ応答を返す() {
+        let mut host = MockHost::new();
+        let list = issue2961_folder("list", None, None);
+        let job = prepare_offload(&mut host, &list).unwrap().unwrap();
+        let staged = match job.run_staged() {
+            OffloadOutcome::Reply(reply) => reply,
+            OffloadOutcome::OnUi(_) => panic!("list の続きを UI スレッドへ戻している"),
+        };
+        let synced = dispatch(&mut host, list, PaneOrigin::Mcp);
+        assert_eq!(format!("{staged:?}"), format!("{synced:?}"));
+
+        let push = issue2961_folder("push", Some("h2961-none"), None);
+        let job = prepare_offload(&mut host, &push).unwrap().unwrap();
+        let staged = match job.run_staged() {
+            OffloadOutcome::Reply(reply) => reply,
+            OffloadOutcome::OnUi(_) => panic!("push の続きを UI スレッドへ戻している"),
+        };
+        let synced = dispatch(&mut host, push, PaneOrigin::Mcp);
+        assert!(staged.is_err());
+        assert_eq!(format!("{staged:?}"), format!("{synced:?}"));
+
+        let close = issue2961_folder("close", Some("h2961-none"), None);
+        let job = prepare_offload(&mut host, &close).unwrap().unwrap();
+        let continuation = match job.run_staged() {
+            OffloadOutcome::OnUi(c @ OffloadContinuation::RemoteFolderClose(_)) => c,
+            _ => panic!("close が着地（UI）へ戻らない"),
+        };
+        let landed = match land_offload(&mut host, continuation, PaneOrigin::Mcp) {
+            OffloadLanding::Done(reply) => reply,
+            _ => panic!("開いていない close を後始末の background へ出している"),
+        };
+        let synced = dispatch(&mut host, close, PaneOrigin::Mcp);
+        assert!(landed.is_err());
+        assert_eq!(format!("{landed:?}"), format!("{synced:?}"));
+    }
+
+    /// #2961 の A/B: `TAKO_2961_LEGACY=1` はリモートフォルダも修正前と同じく同期の腕
+    #[test]
+    fn issue2961_legacyはremote_folderを同期の腕で答える() {
+        if tako_core::run_alone!(issue2961_legacyはremote_folderを同期の腕で答える) {
+            return;
+        }
+        let mut host = MockHost::new();
+        let requests = [
+            issue2961_folder("list", None, None),
+            issue2961_folder("close", Some("h2961"), None),
+            issue2961_folder("ssh-pane", Some("h2961"), None),
+        ];
+        std::env::remove_var(SYNC_ARM_OFFLOAD_LEGACY_ENV);
+        for request in &requests {
+            assert!(prepare_offload(&mut host, request).is_some(), "{request:?}");
+        }
+        std::env::set_var(SYNC_ARM_OFFLOAD_LEGACY_ENV, "1");
+        for request in &requests {
+            assert!(
+                prepare_offload(&mut host, request).is_none(),
+                "A/B なのに {request:?} を background へ出している"
+            );
+        }
+    }
+
+    fn issue2961_sleep(action: &str) -> Request {
+        Request::SleepGuard {
+            action: Some(action.into()),
+            mode: None,
+            power_condition: None,
+            lid_sleep_mode: None,
+            lid_power_condition: None,
+            lid_battery_floor: None,
+        }
+    }
+
+    /// #2961: スリープ防止は外部プロセスを待つ action（蓋閉じの準備・片付け・電池の設定）だけジョブにし、
+    /// status / set / 知らない action は同期の腕。A/B は全部同期の腕
+    #[test]
+    fn issue2961_sleep_guardは待つactionだけ段へ出す() {
+        if tako_core::run_alone!(issue2961_sleep_guardは待つactionだけ段へ出す) {
+            return;
+        }
+        let mut host = MockHost::new();
+        std::env::remove_var(SYNC_ARM_OFFLOAD_LEGACY_ENV);
+        for (action, os) in [
+            ("install-lid-sleep", SleepGuardOs::InstallLid),
+            ("remove-lid-sleep", SleepGuardOs::RemoveLid),
+            ("open-battery-settings", SleepGuardOs::OpenBattery),
+        ] {
+            match prepare_offload(&mut host, &issue2961_sleep(action)) {
+                Some(Ok(OffloadJob::SleepGuardOs(got))) => assert_eq!(got, os, "{action}"),
+                _ => panic!("{action} が background のジョブにならない（#2961）"),
+            }
+        }
+        for action in ["status", "set", "nope"] {
+            assert!(
+                prepare_offload(&mut host, &issue2961_sleep(action)).is_none(),
+                "{action} は外部プロセスを待たないので同期の腕"
+            );
+        }
+        std::env::set_var(SYNC_ARM_OFFLOAD_LEGACY_ENV, "1");
+        for action in [
+            "install-lid-sleep",
+            "remove-lid-sleep",
+            "open-battery-settings",
+        ] {
+            assert!(
+                prepare_offload(&mut host, &issue2961_sleep(action)).is_none(),
+                "A/B なのに {action} を background へ出している"
+            );
+        }
+    }
+
+    /// #2961: スリープ防止の着地は background の断りをそのまま返し（設定を書かない）、電池の設定は同期の腕と同じ応答
+    #[test]
+    fn issue2961_sleep_guardの着地は断りを設定に書かない() {
+        let refused = sleep_guard_os_land(
+            SleepGuardOs::InstallLid,
+            Err(OsRefusal::UserCanceled.operation()),
+        );
+        assert_eq!(
+            format!("{refused:?}"),
+            format!("{:?}", Err::<Value, _>(OsRefusal::UserCanceled.operation()))
+        );
+        let opened = sleep_guard_os_land(SleepGuardOs::OpenBattery, Ok(None)).unwrap();
+        assert_eq!(
+            opened,
+            json!({ "result": ReplyNote::BatterySettingsOpened.to_string() })
+        );
+    }
+
+    /// #2961: setup の実行ファイルの差し替え（`TAKO_2961_INJECT_SETUP_BIN`）は検証プロセスでだけ効き、
+    /// 本番では env を読みもしない。空は差し替えない
+    #[test]
+    fn issue2961_setupの実行ファイルの注入は検証プロセスだけ() {
+        let fake = || Some(std::ffi::OsString::from("/nonexistent/fake-tako"));
+        let resolved = || "/resolved/tako".to_string();
+        assert_eq!(
+            setup_run_binary_with(true, fake, resolved),
+            "/nonexistent/fake-tako"
+        );
+        assert_eq!(
+            setup_run_binary_with(false, || panic!("本番では注入の env を読まない"), resolved),
+            "/resolved/tako"
+        );
+        assert_eq!(
+            setup_run_binary_with(true, || Some(std::ffi::OsString::new()), resolved),
+            "/resolved/tako"
+        );
+        assert_eq!(
+            setup_run_binary_with(true, || None, resolved),
+            "/resolved/tako"
+        );
+    }
+
     /// #1984: UI スレッドの同期の dispatch で子プロセスを待っていた要求だけが background へ出る。
     /// 先取りが要らない形（pid の無い self・解けないペインの再起動）は同期の腕のまま
     #[test]
@@ -57729,16 +65010,19 @@ tako | pane 2 [ compact ]       [-]
             Some(4_242_424)
         );
         assert!(job.needs.agent.is_none() && !job.needs.tako_bin);
-        // pid が無ければ子プロセスを待たないので同期の腕
-        assert!(prepare_offload(
-            &mut host,
-            &Request::OrchestratorSelf {
-                pane: Some(pane),
-                caller_role: None,
-                caller_pid: None,
-            }
-        )
-        .is_none());
+        // pid が無ければ子プロセスを待たないので先取りはしない。ただし workers.yaml・transcript の
+        // 読みは UI スレッドで待たないので、写す段だけ済ませて background へ出す（#3017）
+        assert!(matches!(
+            prepare_offload(
+                &mut host,
+                &Request::OrchestratorSelf {
+                    pane: Some(pane),
+                    caller_role: None,
+                    caller_pid: None,
+                }
+            ),
+            Some(Ok(OffloadJob::OrchestratorSelf(_)))
+        ));
         // プロファイルを名指しした guide は呼び出し元を解かない
         assert!(prepare_offload(
             &mut host,
@@ -62179,6 +69463,941 @@ tako | pane 2 [ compact ]       [-]
             row(&legacy, "csi18t")["answers"],
             true,
             "CSI 18 t は端末が答える"
+        );
+    }
+
+    // ---- #2805: 器なしのペインの codex / agy の会話 ID ----
+
+    /// #2805 の偽 agent（perl を argv[0] = codex / agy で起こす。tako は実行ファイル名の位置で系統を見る）。
+    ///
+    /// 本物と同じく `T2805_HOLD` を開いたまま持つ（codex = 会話の書き手のロック・agy = 会話ディレクトリ）。
+    /// `T2805_GO` が現れるまでは開かない = 会話 ID がまだ決まっていない起動直後の形。
+    /// 起きたら `<T2805_READY>.started`、開いたら `T2805_READY` に自分の pid を書く。上限 120 秒で自分で終わる
+    #[cfg(target_os = "macos")]
+    const FAKE_AGENT_2805: &str = r#"
+        $SIG{HUP} = sub { exit 0 };
+        my $end = time + 120;
+        sub mark { my ($p) = @_; open(my $f, ">", "$p.tmp") or die "mark: $!"; print $f $$; close $f; rename("$p.tmp", $p) or die "rename: $!"; }
+        mark("$ENV{T2805_READY}.started");
+        until (-e $ENV{T2805_GO}) { exit 0 if time > $end; select(undef, undef, undef, 0.05); }
+        our $h;
+        if (-d $ENV{T2805_HOLD}) { opendir($h, $ENV{T2805_HOLD}) or die "opendir: $!"; }
+        else { open($h, ">>", $ENV{T2805_HOLD}) or die "open: $!"; }
+        mark($ENV{T2805_READY});
+        while (time < $end) { sleep 1; }
+    "#;
+
+    /// 器なしのペイン（MockHost に本物の PTY）の中の「bash → 偽 agent」の木（#2805）
+    #[cfg(target_os = "macos")]
+    struct FakeTree2805 {
+        go: std::path::PathBuf,
+        ready: std::path::PathBuf,
+        /// 片付ける pid（PTY 直下の bash と偽 agent。自分が起こしたものだけ）
+        pids: Vec<u32>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl FakeTree2805 {
+        /// `dir` に印を置き、`pane` に PTY を張って偽 agent を bash の子として起こす
+        fn spawn(
+            host: &mut MockHost,
+            pane: u64,
+            argv0: &str,
+            hold: &std::path::Path,
+            dir: &std::path::Path,
+        ) -> Self {
+            let go = dir.join(format!("{argv0}.go"));
+            let ready = dir.join(format!("{argv0}.ready"));
+            let env = |k: &str, v: &std::path::Path| (k.to_string(), v.display().to_string());
+            let (session, _rx) = TerminalSession::spawn(
+                80,
+                24,
+                SpawnOptions {
+                    command: Some(tako_core::SpawnCommand {
+                        program: "/bin/bash".to_string(),
+                        // ペインのシェル（PTY 直下の子）の子として agent が動く実物の形
+                        args: vec![
+                            "-c".to_string(),
+                            r#"(exec -a "$T2805_ARGV0" /usr/bin/perl -e "$T2805_PERL") & wait"#
+                                .to_string(),
+                        ],
+                    }),
+                    env: vec![
+                        ("T2805_ARGV0".to_string(), argv0.to_string()),
+                        ("T2805_PERL".to_string(), FAKE_AGENT_2805.to_string()),
+                        env("T2805_HOLD", hold),
+                        env("T2805_GO", &go),
+                        env("T2805_READY", &ready),
+                    ],
+                    ..SpawnOptions::default()
+                },
+            )
+            .expect("PTY を張れる");
+            let root = session.child_pid().expect("PTY 直下の子の pid");
+            host.sessions.insert(pane, session);
+            let mut tree = Self {
+                go,
+                ready,
+                pids: vec![root],
+            };
+            let started = tree.ready.with_extension("ready.started");
+            let agent = wait_pid_file_2805(&started, "偽 agent の起動");
+            tree.pids.push(agent);
+            tree
+        }
+
+        /// 会話 ID を決めさせる（偽 agent がロック / 会話ディレクトリを開いて持つまで待つ）
+        fn open_conversation(&self) {
+            std::fs::write(&self.go, b"go").expect("go の印を置ける");
+            wait_pid_file_2805(&self.ready, "偽 agent が会話を開く");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for FakeTree2805 {
+        fn drop(&mut self) {
+            for pid in &self.pids {
+                // SAFETY: 自分が起こした pid へ送るだけ（名前一致の一括 kill はしない）
+                unsafe {
+                    libc::kill(*pid as libc::pid_t, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    /// 偽 agent が書く pid の印を待つ（状態で待つ。上限は機の混み具合で伸ばすだけ）
+    #[cfg(target_os = "macos")]
+    fn wait_pid_file_2805(path: &std::path::Path, what: &str) -> u32 {
+        use std::time::{Duration, Instant};
+        let budget = tako_core::wait_budget::state_wait_budget(
+            Duration::from_secs(20),
+            tako_core::wait_budget::machine_busy(),
+        );
+        let deadline = Instant::now() + budget;
+        loop {
+            if let Some(pid) = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+            {
+                return pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{what} を待ちきれない（{budget:?}）"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// 器なしの worker の report（照会の入口と同じ: UI スレッドの写し → background の続き）
+    #[cfg(target_os = "macos")]
+    fn report_2805(host: &MockHost, pane: u64) -> Result<Value, DispatchError> {
+        let ctx = collect_report_ctx(
+            host,
+            WorkerQuery {
+                pane_id: pane,
+                session_id: None,
+                tmux_session: None,
+            },
+        );
+        crate::agents::with_shared_scan(|| finish_orchestrator_report(ctx, 200, 1))
+    }
+
+    /// 器なしの worker の status（同上）
+    #[cfg(target_os = "macos")]
+    fn status_2805(host: &MockHost, pane: u64) -> Value {
+        let ctx = collect_worker_status_ctx(host, pane);
+        crate::agents::with_shared_scan(|| finish_worker_status(ctx, None, None))
+            .expect("状態を返す")
+    }
+
+    /// #2805: 器なしの codex の worker は report が rollout（`transcript_agent: codex`）を返し、
+    /// status の一次シグナルも rollout（`codex-session`）になる。
+    /// 修正前は会話 ID を器のセッションからしか引かず、report は失敗・status は画面の推定だった。
+    /// 起動直後（ロックをまだ持たない）は修正前と同じ落ち方で、決まった後は引ける（空振りを覚えない）。
+    /// `TAKO_2805_LEGACY=1` で修正前へ戻る
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn issue2805_器なしのcodexのworkerはreportもstatusも会話の記録から読む() {
+        if tako_core::run_alone!(
+            issue2805_器なしのcodexのworkerはreportもstatusも会話の記録から読む
+        ) {
+            return;
+        }
+        const TID: &str = "2805c0de-0000-4000-8000-000000000001";
+        const REPLY: &str = "REPORT-2805 codex";
+        let scratch = tako_core::test_residue::ScratchDir::new("codex-2805");
+        let _home = crate::test_home::HomeGuard::set(&scratch.path().join("home"));
+        let codex_home = scratch.path().join("codex-home");
+        crate::test_home::set_codex_home(Some(codex_home.as_os_str()));
+        let locks = codex_home.join("thread-writer-locks");
+        let day = codex_home.join("sessions/2026/11/09");
+        std::fs::create_dir_all(&locks).unwrap();
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(
+            day.join(format!("rollout-2026-11-09T00-00-00-{TID}.jsonl")),
+            format!(
+                "{}\n{}\n{}\n",
+                r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}"#,
+                json!({"type":"response_item","payload":{"type":"message","role":"assistant",
+                    "content":[{"type":"output_text","text":REPLY}]}}),
+                json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1",
+                    "last_agent_message":REPLY}}),
+            ),
+        )
+        .unwrap();
+
+        let mut host = MockHost::new();
+        let pane = host.ws.active_tab().tree().focused().as_u64();
+        let tree = FakeTree2805::spawn(
+            &mut host,
+            pane,
+            "codex",
+            &locks.join(format!("{TID}.lock")),
+            scratch.path(),
+        );
+        // 前提: 器なしのペイン = 器の名前が無く、PTY 直下の子（bash）が根になる
+        assert_eq!(host.backend_session(PaneId::from_raw(pane)), None);
+
+        // 起動直後（codex は居るがロックをまだ持たない）: 会話 ID は決まらない
+        assert!(
+            report_2805(&host, pane).is_err(),
+            "会話 ID が無ければ器なしの report は読めるものが無い"
+        );
+        assert_eq!(status_2805(&host, pane)["status_source"], "screen");
+
+        tree.open_conversation();
+        let v = report_2805(&host, pane).expect("器なしでも会話の記録から報告を返す（#2805）");
+        assert_eq!(v["source"], "transcript", "{v}");
+        assert_eq!(v["transcript_agent"], "codex", "{v}");
+        assert_eq!(v["session_id"], TID, "{v}");
+        assert_eq!(v["text"], REPLY, "{v}");
+        let s = status_2805(&host, pane);
+        assert_eq!(s["status_source"], "codex-session", "{s}");
+        assert_eq!(s["status"], "idle", "{s}");
+
+        // A/B: 修正前（器なしでは引かない）へ戻す
+        std::env::set_var("TAKO_2805_LEGACY", "1");
+        assert!(
+            report_2805(&host, pane).is_err(),
+            "旧: 器なしの report は失敗"
+        );
+        assert_eq!(
+            status_2805(&host, pane)["status_source"],
+            "screen",
+            "旧: 画面の推定"
+        );
+        drop(tree);
+    }
+
+    /// #2805: agy も同じ形（偽 agy が会話ディレクトリを開いたまま持つ = 本物の形）。
+    /// report は実況 JSONL（`transcript_agent: agy`）、status は `agy-session`
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn issue2805_器なしのagyのworkerはreportもstatusも会話の記録から読む() {
+        if tako_core::run_alone!(issue2805_器なしのagyのworkerはreportもstatusも会話の記録から読む)
+        {
+            return;
+        }
+        const CID: &str = "2805a9a9-0000-4000-8000-000000000002";
+        const REPLY: &str = "REPORT-2805 agy";
+        let scratch = tako_core::test_residue::ScratchDir::new("agy-2805");
+        let home = scratch.path().join("home");
+        let _home = crate::test_home::HomeGuard::set(&home);
+        let brain = home.join(".gemini/antigravity-cli/brain").join(CID);
+        let logs = brain.join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(
+            logs.join("transcript.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",
+                    "content":"<USER_REQUEST>\nT2805\n</USER_REQUEST>"}),
+                json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE",
+                    "content":REPLY}),
+            ),
+        )
+        .unwrap();
+
+        let mut host = MockHost::new();
+        let pane = host.ws.active_tab().tree().focused().as_u64();
+        let tree = FakeTree2805::spawn(&mut host, pane, "agy", &brain, scratch.path());
+        assert_eq!(host.backend_session(PaneId::from_raw(pane)), None);
+        // agy は会話が生まれる最初のターンの後から開く（それまでは決まらない）
+        assert!(report_2805(&host, pane).is_err());
+        assert_eq!(status_2805(&host, pane)["status_source"], "screen");
+
+        tree.open_conversation();
+        let v = report_2805(&host, pane).expect("器なしでも agy の実況から報告を返す（#2805）");
+        assert_eq!(v["source"], "transcript", "{v}");
+        assert_eq!(v["transcript_agent"], "agy", "{v}");
+        assert_eq!(v["session_id"], CID, "{v}");
+        assert_eq!(v["text"], REPLY, "{v}");
+        let s = status_2805(&host, pane);
+        assert_eq!(s["status_source"], "agy-session", "{s}");
+        assert_eq!(s["status"], "idle", "{s}");
+
+        std::env::set_var("TAKO_2805_LEGACY", "1");
+        assert!(
+            report_2805(&host, pane).is_err(),
+            "旧: 器なしの report は失敗"
+        );
+        assert_eq!(
+            status_2805(&host, pane)["status_source"],
+            "screen",
+            "旧: 画面の推定"
+        );
+        drop(tree);
+    }
+
+    /// #2805: 器なしの根（PTY 直下の子 pid）を写すのは「器の無いペイン」で「器の worker ではない」ときだけ。
+    /// 器の worker（期待する器がある）のペイン ID を器の無いペインが使い回していたら別の worker なので辿らない
+    /// （#390 と同じ同一性の約束）。器のあるペインの PTY の子は attach クライアントなので根にしない
+    #[cfg(unix)]
+    #[test]
+    fn issue2805_器なしの根は器の無いペインで器のworkerでないときだけ写す() {
+        let mut host = MockHost::new();
+        let pane = host.ws.active_tab().tree().focused().as_u64();
+        let (session, _rx) =
+            TerminalSession::spawn(80, 24, i2415_session_options()).expect("PTY を張れる");
+        let child = session.child_pid().expect("PTY 直下の子の pid");
+        host.sessions.insert(pane, session);
+        let query = |tmux: Option<&str>| WorkerQuery {
+            pane_id: pane,
+            session_id: None,
+            tmux_session: tmux.map(str::to_string),
+        };
+        assert_eq!(collect_report_ctx(&host, query(None)).pty_pid, Some(child));
+        assert_eq!(collect_worker_status_ctx(&host, pane).pty_pid, Some(child));
+        // 器の worker の記録（期待する器）があるのに器の無いペイン = 別の worker
+        assert_eq!(
+            collect_report_ctx(&host, query(Some("tako-gone"))).pty_pid,
+            None
+        );
+        let ctx =
+            verify_ctx_pane_identity(collect_worker_status_ctx(&host, pane), Some("tako-gone"));
+        assert_eq!(ctx.pty_pid, None);
+        // 器のあるペインは器のセッションから辿る（PTY の子は根にしない）
+        host.backend_sessions.insert(pane, "tako-s2805".into());
+        assert_eq!(collect_report_ctx(&host, query(None)).pty_pid, None);
+        assert_eq!(collect_worker_status_ctx(&host, pane).pty_pid, None);
+    }
+
+    // ---- #2804: 器なしの worker の has_running_children ----
+
+    /// 器なしのペイン（MockHost に本物の PTY）の「シェル（PTY 直下の子）→ agent 役の子」の木（#2804）。
+    ///
+    /// agent 役（`sleep`）を終わらせると、シェルは子を持たないまま入力を待つ
+    /// （= agent が終わってシェルだけ残ったペインの形。`read` は組み込みなので子を起こさない）
+    #[cfg(unix)]
+    struct BareTree2804 {
+        /// PTY 直下の子（ペインのシェル）
+        root: u32,
+        /// agent 役の子
+        agent: u32,
+        /// シェルが agent 役の終わりを見届けた（刈り取った）印
+        gone: std::path::PathBuf,
+        _scratch: tako_core::test_residue::ScratchDir,
+    }
+
+    #[cfg(unix)]
+    impl BareTree2804 {
+        /// `pane` に PTY を張り、シェルの子として agent 役を起こす（起きるまで待つ）
+        fn spawn(host: &mut MockHost, pane: u64) -> Self {
+            let scratch = tako_core::test_residue::ScratchDir::new("bare-children-2804");
+            let agent_file = scratch.path().join("agent.pid");
+            let gone = scratch.path().join("agent.gone");
+            let (session, _rx) = TerminalSession::spawn(
+                80,
+                24,
+                SpawnOptions {
+                    command: Some(tako_core::SpawnCommand {
+                        program: "/bin/bash".to_string(),
+                        args: vec![
+                            "-c".to_string(),
+                            r#"sleep 120 & echo $! >"$T2804_AGENT"; wait; : >"$T2804_GONE"; read -r _"#
+                                .to_string(),
+                        ],
+                    }),
+                    env: vec![
+                        ("T2804_AGENT".to_string(), agent_file.display().to_string()),
+                        ("T2804_GONE".to_string(), gone.display().to_string()),
+                    ],
+                    ..SpawnOptions::default()
+                },
+            )
+            .expect("PTY を張れる");
+            let root = session.child_pid().expect("PTY 直下の子の pid");
+            host.sessions.insert(pane, session);
+            let agent = wait_state_2804("agent 役の起動", || {
+                std::fs::read_to_string(&agent_file)
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+            });
+            Self {
+                root,
+                agent,
+                gone,
+                _scratch: scratch,
+            }
+        }
+
+        /// agent 役を終わらせ、シェルが刈り取る（`wait` が返る）まで待つ
+        fn end_agent(&self) {
+            // SAFETY: 自分が起こした pid へ送るだけ（名前一致の一括 kill はしない）
+            unsafe {
+                libc::kill(self.agent as libc::pid_t, libc::SIGKILL);
+            }
+            wait_state_2804("シェルが agent 役の終わりを見届ける", || {
+                self.gone.exists().then_some(())
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for BareTree2804 {
+        fn drop(&mut self) {
+            for pid in [self.agent, self.root] {
+                // SAFETY: 自分が起こした pid へ送るだけ
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    /// 状態で待つ（上限は機の混み具合で伸ばすだけ）
+    #[cfg(unix)]
+    fn wait_state_2804<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
+        use std::time::{Duration, Instant};
+        let budget = tako_core::wait_budget::state_wait_budget(
+            Duration::from_secs(20),
+            tako_core::wait_budget::machine_busy(),
+        );
+        let deadline = Instant::now() + budget;
+        loop {
+            if let Some(v) = probe() {
+                return v;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{what} を待ちきれない（{budget:?}）"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// 状態の照会（CLI `tako orchestrator status` / MCP `tako_orchestrator_worker_status` の受け口と同じ:
+    /// UI スレッドの準備 → background のジョブ）
+    #[cfg(unix)]
+    fn status_2804(host: &MockHost, pane: u64) -> Value {
+        let job = match worker_status_prepare(host, Some(pane), None, None, None) {
+            Ok(OffloadJob::WorkerStatusQuery(job)) => job,
+            Ok(_) => panic!("状態の照会のジョブにならない"),
+            Err(e) => panic!("準備が断った: {e:?}"),
+        };
+        match job.run() {
+            OffloadOutcome::Reply(reply) => reply.expect("状態を返す"),
+            _ => panic!("ペイン指定の照会は background でそのまま答える"),
+        }
+    }
+
+    /// #2804: 器なしの worker でも、agent が生きている間の `has_running_children` は true。
+    /// 画面から決まらない（unknown）ときの子の有無の補助（busy へ倒す）も効く。
+    /// agent が終わってシェルだけ残ったペイン・別の worker と分かったペイン（#390 の同一性）は false。
+    /// `TAKO_2804_LEGACY=1` で修正前（器なしは常に false = 補助も効かず unknown のまま）
+    #[cfg(unix)]
+    #[test]
+    fn issue2804_器なしのworkerはagentが生きている間has_running_childrenがtrue() {
+        if tako_core::run_alone!(
+            issue2804_器なしのworkerはagentが生きている間has_running_childrenがtrue
+        ) {
+            return;
+        }
+        let mut host = MockHost::new();
+        let pane = host.ws.active_tab().tree().focused().as_u64();
+        let tree = BareTree2804::spawn(&mut host, pane);
+        // 前提: 器なしのペイン = 器の名前が無く、PTY 直下の子（シェル）が根になる
+        assert_eq!(host.backend_session(PaneId::from_raw(pane)), None);
+        // UI スレッドの写しは根を写すだけで数えない（#1968）
+        let seed = collect_worker_status_ctx(&host, pane);
+        assert_eq!(seed.pty_pid, Some(tree.root));
+        assert!(!seed.has_running_children);
+
+        let v = status_2804(&host, pane);
+        assert_eq!(
+            v["has_running_children"], true,
+            "#2804: 器なしでも agent（シェルの子）が生きている間は true: {v}"
+        );
+        assert_eq!(v["status_source"], "screen", "{v}");
+        assert_eq!(
+            v["status"], "busy",
+            "#2804: 画面から決まらないとき子の有無で busy へ倒す補助が効く: {v}"
+        );
+
+        // 別の worker と分かったペイン（期待する器があるのに器の無いペイン）は数えない
+        let other =
+            verify_ctx_pane_identity(collect_worker_status_ctx(&host, pane), Some("tako-gone"));
+        assert!(
+            !crate::agents::with_shared_scan(|| probe_running_children(other)).has_running_children
+        );
+
+        // agent が終わってシェルだけ残ったペイン
+        tree.end_agent();
+        let v = status_2804(&host, pane);
+        assert_eq!(
+            v["has_running_children"], false,
+            "シェルだけなら false: {v}"
+        );
+        assert_eq!(v["status"], "unknown", "{v}");
+        drop(tree);
+
+        // A/B: 修正前（器なしは数えない）。agent の生きている木を張り直して同じ照会
+        let tree = BareTree2804::spawn(&mut host, pane);
+        std::env::set_var("TAKO_2804_LEGACY", "1");
+        let legacy = status_2804(&host, pane);
+        assert_eq!(legacy["has_running_children"], false, "旧: {legacy}");
+        assert_eq!(
+            legacy["status"], "unknown",
+            "旧: 子の有無の補助が効かない: {legacy}"
+        );
+        drop(tree);
+    }
+
+    /// #2804: 器なしの worker でも #1297 の倒し（一次シグナルが busy + 入力待ち + 背景作業 → idle）が効く。
+    /// 倒しは `has_children` を要求する（子の無い busy は #224 の stalled が拾う）ので、修正前の器なしは
+    /// 同じ画面が stalled へ倒れていた。子の有無は実プロセスの木を照会の後段が数えた値をそのまま渡す
+    #[cfg(unix)]
+    #[test]
+    fn issue2804_器なしでも背景作業つきの入力待ちはidleへ倒れる() {
+        let mut host = MockHost::new();
+        let pane = host.ws.active_tab().tree().focused().as_u64();
+        let tree = BareTree2804::spawn(&mut host, pane);
+        let probed = crate::agents::with_shared_scan(|| {
+            probe_running_children(collect_worker_status_ctx(&host, pane))
+        });
+        assert!(
+            probed.has_running_children,
+            "#2804: 器なしでも agent の生きているペインは子あり"
+        );
+        let v = apply_worker_status_corrections(ResolvedWorkerStatus {
+            has_children: probed.has_running_children,
+            ..i1273_resolved(I1273_IDLE_WITH_BACKGROUND)
+        })
+        .unwrap();
+        assert_eq!(v["status"], "idle", "watch が WORKER_IDLE を出せる: {v}");
+        assert_eq!(v["idle_despite_primary_busy"], true, "{v}");
+        assert_eq!(v["has_running_children"], true, "{v}");
+
+        // 修正前の数え方（器なしは数えない）では同じ画面が #224 の stalled へ倒れる
+        let legacy_children = crate::agents::bare_pane_has_running_children_in(
+            tree.root,
+            &crate::agents::process_parent_map(),
+            true,
+        );
+        assert!(!legacy_children);
+        let legacy = apply_worker_status_corrections(ResolvedWorkerStatus {
+            has_children: legacy_children,
+            ..i1273_resolved(I1273_IDLE_WITH_BACKGROUND)
+        })
+        .unwrap();
+        assert_eq!(legacy["status"], "stalled", "旧: {legacy}");
+        assert_eq!(legacy["idle_despite_primary_busy"], false, "旧: {legacy}");
+        drop(tree);
+    }
+
+    // --- #3026: SSH 先のプレビューの保存の段 ----------------------------------------------
+
+    /// 押し出しの結果（ssh / sftp の代わりに当てる）
+    type Issue3026PushResult =
+        Result<tako_core::remote_fs::SaveReport, tako_core::remote_fs::RemoteError>;
+
+    /// 段を通した結果（応答・押し出した本文の列・押し出しの最中の書き戻しの状態）
+    type Issue3026Staged = (
+        Result<Value, DispatchError>,
+        Vec<Vec<u8>>,
+        Vec<Option<Value>>,
+    );
+
+    /// #3026 の見本: 実在するファイルを開いた SSH 先のプレビュー（編集中・未保存）。置き場はスコープで消える
+    fn issue3026_host(tag: &str) -> (MockHost, PaneId, tako_core::test_residue::ScratchDir) {
+        let dir = tako_core::test_residue::ScratchDir::new(&format!("dispatch-3026-{tag}"));
+        let file = dir.path().join("hello.sh");
+        std::fs::write(&file, "# tako:run: echo run-3026\n").unwrap();
+        let mut host = MockHost::new();
+        let pane = host.ws.active_tab().tree().focused();
+        host.previews.insert(
+            pane.as_u64(),
+            (file.display().to_string(), PreviewModeWire::Code),
+        );
+        host.preview_remotes.insert(
+            pane.as_u64(),
+            tako_core::remote_fs::RemoteRef::new("fakehost3026", "/home/testuser/hello.sh"),
+        );
+        host.apply_preview_text(pane, "# tako:run: echo edited-3026\n".into())
+            .unwrap();
+        (host, pane, dir)
+    }
+
+    fn issue3026_file(host: &MockHost, pane: PaneId) -> String {
+        host.previews[&pane.as_u64()].0.clone()
+    }
+
+    fn issue3026_run(path: &str, pane: PaneId) -> Request {
+        Request::Run {
+            path: path.to_string(),
+            pane: Some(pane.as_u64()),
+            tab: None,
+            profile: None,
+            command: None,
+            direction: None,
+            ratio: None,
+            auto_close: None,
+            focus: None,
+            new_pane: None,
+        }
+    }
+
+    fn issue3026_ok() -> Result<tako_core::remote_fs::SaveReport, tako_core::remote_fs::RemoteError>
+    {
+        Ok(tako_core::remote_fs::SaveReport {
+            bytes: 30,
+            atomic: true,
+            mode_restored: Some("644".into()),
+            stat: None,
+            verified: true,
+        })
+    }
+
+    fn issue3026_err(
+        kind: tako_core::remote_fs::RemoteErrorKind,
+    ) -> Result<tako_core::remote_fs::SaveReport, tako_core::remote_fs::RemoteError> {
+        Err(tako_core::remote_fs::RemoteError::new(
+            kind,
+            "fakehost3026:/home/testuser/hello.sh",
+            "detail-3026",
+        ))
+    }
+
+    /// 段を IPC の受け口と同じ順で通す（準備 → background（UI の段へ戻る）→ 着地 → 押し出し → 着地）。
+    /// 押し出しは ssh / sftp の代わりに札の番だけ通して `result` を当てる。`between` は押し出しの最中（UI の段の後・
+    /// 着地の前）に host へ起きること。返すのは応答・押し出した本文の列・押し出しの最中の書き戻しの状態
+    fn issue3026_staged(
+        host: &mut MockHost,
+        request: Request,
+        result: Issue3026PushResult,
+        mut between: impl FnMut(&mut MockHost, PaneId),
+    ) -> Issue3026Staged {
+        let job = match prepare_offload(host, &request) {
+            Some(Ok(job)) => job,
+            Some(Err(e)) => panic!("準備が断った: {e}"),
+            None => panic!("段へ回っていない: {request:?}"),
+        };
+        assert!(
+            matches!(job, OffloadJob::RemoteSavePlace(_)),
+            "準備は UI の段へ戻すだけ（host を変えない）"
+        );
+        let OffloadOutcome::OnUi(next) = job.run_staged() else {
+            panic!("UI の段へ戻っていない");
+        };
+        let mut landed = land_offload(host, next, PaneOrigin::Mcp);
+        let mut pushed_bodies = Vec::new();
+        let mut states = Vec::new();
+        loop {
+            match landed {
+                OffloadLanding::Done(reply) => return (reply, pushed_bodies, states),
+                OffloadLanding::Again(_) => panic!("もう一巡は出さない"),
+                OffloadLanding::Settled(job) => {
+                    let OffloadJob::RemoteSavePush(push) = *job else {
+                        panic!("押し出しの段でない");
+                    };
+                    let RemoteSavePushJob { job, push } = *push;
+                    pushed_bodies.push(push.bytes.to_vec());
+                    states.push(host.preview_remote_state(push.pane));
+                    push.ticket.wait_turn().expect("札の番が来る");
+                    let pushed = crate::host::RemotePreviewPushed {
+                        pane: push.pane,
+                        remote: push.remote.clone(),
+                        bytes: push.bytes.clone(),
+                        result: result.clone(),
+                    };
+                    let pane = push.pane;
+                    drop(push);
+                    between(host, pane);
+                    landed = land_offload(
+                        host,
+                        OffloadContinuation::RemoteSavePushed(Box::new(RemoteSavePushedLanding {
+                            job,
+                            pushed,
+                        })),
+                        PaneOrigin::Mcp,
+                    );
+                }
+            }
+        }
+    }
+
+    /// #3026: 準備は SSH 先のプレビューの保存（と、未保存の SSH 先のプレビューがある実行）だけを段へ回す。
+    /// A/B の `TAKO_3026_LEGACY=1` は修正前と同じく同期の腕（`None`）
+    #[test]
+    fn issue3026_準備はssh先のプレビューの保存だけを段へ回す() {
+        if tako_core::run_alone!(issue3026_準備はssh先のプレビューの保存だけを段へ回す)
+        {
+            return;
+        }
+        std::env::remove_var(REMOTE_SAVE_OFFLOAD_LEGACY_ENV);
+        let (mut host, pane, _dir) = issue3026_host("prepare");
+        let file = issue3026_file(&host, pane);
+        let save = Request::PreviewSave {
+            pane: Some(pane.as_u64()),
+            force: false,
+        };
+        let run = issue3026_run(&file, pane);
+        for request in [&save, &run] {
+            assert!(
+                matches!(
+                    prepare_offload(&mut host, request),
+                    Some(Ok(OffloadJob::RemoteSavePlace(_)))
+                ),
+                "{request:?} が段へ回っていない"
+            );
+        }
+        // 準備は host を変えない（まだ保存していない）
+        assert_eq!(host.preview_edit_state(pane), Some((true, true)));
+        // ローカルのファイルは従来どおり（保存時整形が OFF なら同期の腕）
+        host.preview_remotes.clear();
+        assert!(prepare_offload(&mut host, &save).is_none());
+        assert!(prepare_offload(&mut host, &run).is_none());
+        // 未保存の SSH 先のプレビューが無い実行は同期の腕（保存が要らない）
+        host.preview_remotes.insert(
+            pane.as_u64(),
+            tako_core::remote_fs::RemoteRef::new("fakehost3026", "/home/testuser/hello.sh"),
+        );
+        host.preview_edits.get_mut(&pane.as_u64()).unwrap().1 = false;
+        assert!(prepare_offload(&mut host, &run).is_none());
+        host.preview_edits.get_mut(&pane.as_u64()).unwrap().1 = true;
+        // 引数の誤りは同期の腕が今と同じ形で断る
+        let missing = Request::PreviewSave {
+            pane: Some(tako_core::unused_id::pane().as_u64()),
+            force: false,
+        };
+        assert!(prepare_offload(&mut host, &missing).is_none());
+
+        std::env::set_var(REMOTE_SAVE_OFFLOAD_LEGACY_ENV, "1");
+        assert!(remote_save_offload_legacy());
+        assert!(
+            prepare_offload(&mut host, &save).is_none(),
+            "A/B なのに段へ回した"
+        );
+        assert!(prepare_offload(&mut host, &run).is_none());
+    }
+
+    /// #3026: 段の応答（save / overwrite / 失敗 / 競合）は同期の腕（修正前の形）と JSON で一致し、押し出すのは
+    /// 保存した本文。押し出しの最中は書き戻しの状態が「押し出し中」になっている
+    #[test]
+    fn issue3026_段の応答は同期の腕と一致する() {
+        use tako_core::remote_fs::RemoteErrorKind;
+        let cases = [
+            (false, issue3026_ok()),
+            (true, issue3026_ok()),
+            (false, issue3026_err(RemoteErrorKind::NoResponse)),
+            (false, issue3026_err(RemoteErrorKind::Conflict)),
+            (true, issue3026_err(RemoteErrorKind::PermissionDenied)),
+        ];
+        for (force, result) in cases {
+            let request = |pane: PaneId| Request::PreviewSave {
+                pane: Some(pane.as_u64()),
+                force,
+            };
+            let (mut synced, sync_pane, _sync_dir) = issue3026_host("sync");
+            synced.remote_push_canned = Some(result.clone());
+            let want = dispatch(&mut synced, request(sync_pane), PaneOrigin::Mcp);
+
+            let (mut staged, pane, _dir) = issue3026_host("staged");
+            let (got, bodies, states) =
+                issue3026_staged(&mut staged, request(pane), result.clone(), |_, _| {});
+            let label = format!("force={force} result={:?}", result.as_ref().map(|_| ()));
+            // ペイン ID は全体の連番（host ごとに違う）なので伏せて突き合わせる
+            let norm = |reply: Result<Value, DispatchError>| match reply {
+                Ok(mut v) => {
+                    v["pane"] = Value::Null;
+                    format!("Ok({v})")
+                }
+                Err(e) => format!("Err({e:?})"),
+            };
+            assert_eq!(norm(got), norm(want), "{label}: 段の応答が同期の腕と違う");
+            assert_eq!(
+                bodies,
+                vec![b"# tako:run: echo edited-3026\n".to_vec()],
+                "{label}"
+            );
+            assert_eq!(states.len(), 1);
+            assert_eq!(states[0].as_ref().unwrap()["state"], "uploading", "{label}");
+            assert_eq!(
+                staged.preview_remote_state(pane),
+                synced.preview_remote_state(sync_pane),
+                "{label}: 書き戻しの状態が同期の腕と違う"
+            );
+            assert_eq!(
+                staged.preview_edit_state(pane),
+                synced.preview_edit_state(sync_pane),
+                "{label}"
+            );
+        }
+    }
+
+    /// #3026: 押し出しの最中にプレビューが閉じられても panic せず、理由つきで返す
+    /// （書けていれば `pane_closed` の注記つきで保存済み・書けなければ閉じられた理由と押し出しの失敗）
+    #[test]
+    fn issue3026_押し出しの最中に閉じられたら理由つきで返す() {
+        use tako_core::remote_fs::RemoteErrorKind;
+        let close = |host: &mut MockHost, pane: PaneId| {
+            host.previews.remove(&pane.as_u64());
+            host.preview_edits.remove(&pane.as_u64());
+        };
+        let (mut host, pane, _dir) = issue3026_host("closed-ok");
+        let save = Request::PreviewSave {
+            pane: Some(pane.as_u64()),
+            force: false,
+        };
+        let (got, _, _) = issue3026_staged(&mut host, save.clone(), issue3026_ok(), close);
+        let v = got.expect("書けたので保存済みで返る");
+        assert_eq!(v["saved"], true, "{v}");
+        assert_eq!(v["pane_closed"], true, "{v}");
+        assert_eq!(v["pane"], pane.as_u64(), "{v}");
+        assert_eq!(v["remote"]["state"], "saved", "{v}");
+        assert_eq!(v["remote"]["bytes"], 30, "{v}");
+        assert!(
+            v["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("fakehost3026:/home/testuser/hello.sh")),
+            "{v}"
+        );
+
+        let (mut host, pane, _dir) = issue3026_host("closed-err");
+        let save = Request::PreviewSave {
+            pane: Some(pane.as_u64()),
+            force: false,
+        };
+        let (got, _, _) = issue3026_staged(
+            &mut host,
+            save,
+            issue3026_err(RemoteErrorKind::NoResponse),
+            close,
+        );
+        let e = got.expect_err("書けなかったので断る");
+        let text = e.to_string();
+        assert!(
+            text.contains("fakehost3026:/home/testuser/hello.sh"),
+            "{text}"
+        );
+        assert!(text.contains("detail-3026"), "{text}");
+        assert!(
+            text.contains(
+                &Reason::PreviewClosedDuringSave {
+                    pane: pane.as_u64(),
+                    label: "fakehost3026:/home/testuser/hello.sh".into(),
+                    error: String::new(),
+                }
+                .to_string()
+            ),
+            "{text}"
+        );
+        // 閉じたペインの状態は作り直さない（着地は反映せずに抜ける）
+        assert_eq!(
+            host.preview_remote_state(pane).unwrap()["state"],
+            "uploading"
+        );
+    }
+
+    /// #3026: 実行の前の保存も段を通す。押し出してから走らせ、`saved_panes` は同期の腕と同じ。
+    /// 押し出しに失敗したら走らせない（古い内容を走らせない = #1662）
+    #[test]
+    fn issue3026_実行の前の保存も段を通して走らせる() {
+        use tako_core::remote_fs::RemoteErrorKind;
+        let (mut synced, sync_pane, _sync_dir) = issue3026_host("run-sync");
+        synced.remote_push_canned = Some(issue3026_ok());
+        let sync_file = issue3026_file(&synced, sync_pane);
+        let want = dispatch(
+            &mut synced,
+            issue3026_run(&sync_file, sync_pane),
+            PaneOrigin::Mcp,
+        )
+        .expect("同期の腕で走る");
+
+        let (mut host, pane, _dir) = issue3026_host("run");
+        let file = issue3026_file(&host, pane);
+        let panes_before = host.ws.all_pane_ids().len();
+        let (got, bodies, _) = issue3026_staged(
+            &mut host,
+            issue3026_run(&file, pane),
+            issue3026_ok(),
+            |_, _| {},
+        );
+        let v = got.expect("押し出してから走る");
+        assert_eq!(v["saved_panes"], json!([pane.as_u64()]), "{v}");
+        assert_eq!(want["saved_panes"], json!([sync_pane.as_u64()]), "{want}");
+        assert_eq!(v["command"], want["command"]);
+        assert_eq!(bodies, vec![b"# tako:run: echo edited-3026\n".to_vec()]);
+        assert_eq!(
+            host.ws.all_pane_ids().len(),
+            panes_before + 1,
+            "実行ペインが無い"
+        );
+        assert_eq!(host.preview_edit_state(pane), Some((true, false)));
+
+        let (mut host, pane, _dir) = issue3026_host("run-err");
+        let file = issue3026_file(&host, pane);
+        let panes_before = host.ws.all_pane_ids().len();
+        let (got, _, _) = issue3026_staged(
+            &mut host,
+            issue3026_run(&file, pane),
+            issue3026_err(RemoteErrorKind::NoResponse),
+            |_, _| {},
+        );
+        let text = got.expect_err("押し出せなかったので走らせない").to_string();
+        assert!(text.contains("detail-3026"), "{text}");
+        assert!(
+            text.contains(&format!("pane {}", pane.as_u64())),
+            "実行前の保存の断り（#1662 と同じ形）でない: {text}"
+        );
+        assert_eq!(
+            host.ws.all_pane_ids().len(),
+            panes_before,
+            "走らせてしまった"
+        );
+    }
+
+    /// #3026: 押し出しの最中に編集が続く実行は、巡の上限で走らせずに理由を返す（UI スレッドで待たない）
+    #[test]
+    fn issue3026_実行の前の保存は巡の上限で打ち切る() {
+        let (mut host, pane, _dir) = issue3026_host("rounds");
+        let file = issue3026_file(&host, pane);
+        let panes_before = host.ws.all_pane_ids().len();
+        let (got, bodies, _) = issue3026_staged(
+            &mut host,
+            issue3026_run(&file, pane),
+            issue3026_ok(),
+            |host, pane| {
+                host.apply_preview_text(pane, "# tako:run: echo again-3026\n".into())
+                    .unwrap();
+            },
+        );
+        let e = got.expect_err("編集が続くので打ち切る");
+        assert_eq!(
+            e.to_string(),
+            Reason::SaveBeforeRunRounds {
+                pane: pane.as_u64(),
+                rounds: MAX_RUN_SAVE_ROUNDS,
+            }
+            .operation()
+            .to_string()
+        );
+        assert_eq!(bodies.len(), usize::from(MAX_RUN_SAVE_ROUNDS));
+        assert_eq!(
+            host.ws.all_pane_ids().len(),
+            panes_before,
+            "走らせてしまった"
         );
     }
 }

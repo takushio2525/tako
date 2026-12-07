@@ -148,6 +148,20 @@ pub trait SessionHost {
     /// 届かなければ書き直す（状態遷移は `tako_core::shell_send`）。
     /// 既定実装は何もしない（テスト用モック等）
     fn queue_command_flow(&mut self, _pane: PaneId, _command: String) {}
+    /// ペインを**素のシェルとして新しく**起こしてからの経過（#2826）。
+    ///
+    /// 作りたてのシェル（まだ最初のプロンプトを出していない）への `Request::Send` を
+    /// [`Self::queue_command_flow`] へ寄せる判断（`tako_core::shell_send::shell_wait`）の材料。
+    /// 明示コマンドのペイン・器のセッションへの繋ぎ直し・復元したペインは None。
+    /// 既定は None（GUI が居ない host では作りたてと言えない = 従来どおり即時に書く）
+    fn fresh_shell_age(&self, _pane: PaneId) -> Option<std::time::Duration> {
+        None
+    }
+    /// そのペインへ積んだ [`Self::queue_command_flow`] がまだ終わっていないか（#2826）。
+    /// 終わる前に即時で書くと、Enter を待っている前の行に混ざる。既定は false
+    fn command_flow_pending(&self, _pane: PaneId) -> bool {
+        false
+    }
     /// エージェント CLI のプロセスを建て直す（Issue #1067 のハーネス更新）。
     ///
     /// 「終了要求を出す」までは dispatch が同期で行う（応答へ結果を載せるため）。
@@ -183,6 +197,41 @@ pub trait SessionHost {
 // TmuxHost — tmux バックエンド永続化 + ビュー + スクロール（10 メソッド）
 // ---------------------------------------------------------------------------
 
+/// 器のペインのスクロールの問い合わせ（#3027）。background で 1 回だけ走らせる仕事で、
+/// スクロール実体の解決（未解決のときだけ `tako_core::scroll::resolve_target`）と
+/// `tako_core::scroll_mirror::history_state` を回す
+pub type MirrorScrollQueryJob = Box<dyn FnOnce() -> MirrorScrollProbe + Send>;
+
+/// [`TmuxHost::backend_scroll_prepare`] の答え（#3027）
+pub struct MirrorScrollPrepared {
+    /// 受付の札（ペインの受付順。着地はこの順に位置を当てる）
+    pub ticket: u64,
+    /// background で走らせる問い合わせ
+    pub query: MirrorScrollQueryJob,
+}
+
+/// 問い合わせの答え（#3027。[`MirrorScrollQueryJob`] が返す）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirrorScrollProbe {
+    /// 解決したスクロール実体（準備の段で解決済みなら写しのまま）
+    pub target: tako_core::scroll::ScrollTarget,
+    /// 履歴行数とマウス要求の状態。器が答えない・セッションが消えた・上限で打ち切ったときは None
+    pub state: Option<tako_core::scroll_mirror::HistoryState>,
+}
+
+/// [`TmuxHost::backend_scroll_land`] へ渡す 1 本ぶん（#3027）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirrorScrollLanded {
+    /// 準備の段で配った札
+    pub ticket: u64,
+    /// 絶対位置（0 = 最下部）
+    pub to: Option<usize>,
+    /// 相対行数（正 = 遡る）
+    pub delta: Option<i32>,
+    /// 問い合わせの答え
+    pub probe: MirrorScrollProbe,
+}
+
 pub trait TmuxHost {
     /// tmux バックエンド永続化（Phase 5.5 / FR-5）の現在状態
     fn tmux_persist_enabled(&self) -> bool {
@@ -195,6 +244,20 @@ pub trait TmuxHost {
     fn backend_session(&self, _pane: PaneId) -> Option<String> {
         None
     }
+    /// 器の能力（#729。既定はプロセスの backend = `tako_core::backend::capabilities`）。
+    /// テストの実装は差し替えて、psmux の無い機でも CSI u を運べない器を見る
+    fn backend_capabilities(&self) -> tako_core::backend::BackendCapabilities {
+        tako_core::backend::capabilities()
+    }
+    /// このペインへ CSI u（拡張キー）が届くか（#729。**ペイン単位** = そのペインの器）。
+    /// GUI の打鍵（`keystroke_to_bytes`）と dispatch の `SendKeys` がこの 1 本で引き、
+    /// 修飾付き Enter の形（CSI u / `ESC CR`）を `tako_core::backend::modified_enter_bytes` で選ぶ
+    fn pane_extended_keys(&self, pane: PaneId) -> bool {
+        tako_core::backend::pane_extended_keys(
+            &self.backend_capabilities(),
+            self.backend_session(pane).is_some(),
+        )
+    }
     /// ペインのスクロール実体が tmux 側にあるか（バックエンドセッション、または
     /// `tako tmux open` の TmuxOpen ビュー。#181）。dispatch の `Scroll` をミラー経路
     /// （`backend_scroll_view`）へ回すかの判定。UI を持たない実装の既定は
@@ -205,12 +268,43 @@ pub trait TmuxHost {
     /// バックエンドペインの表示スクロール（ローカルミラー方式 #159）。
     /// `to` = 絶対位置（0 = 最下部）/ `delta` = 相対行数（正 = 遡る）のどちらか一方。
     /// 戻り値は (クランプ後の表示位置, 履歴行数)。UI を持たない実装では None
-    /// （= バックエンドのスクロール表示は不可）
+    /// （= バックエンドのスクロール表示は不可）。
+    ///
+    /// **器の問い合わせをその場で待つ同期の口**（#3027）。GUI の IPC の受け口は
+    /// [`Self::backend_scroll_prepare`] → background → [`Self::backend_scroll_land`] の段を通り、
+    /// ここへ来るのは段を持たない host・`TAKO_OFFLOAD=0`・A/B の `TAKO_3027_LEGACY=1`・直呼び（セルフテスト）
     fn backend_scroll_view(
         &mut self,
         _pane: PaneId,
         _to: Option<usize>,
         _delta: Option<i32>,
+    ) -> Option<(usize, usize)> {
+        None
+    }
+    /// 器のペインのスクロールの準備（#3027。**UI スレッド**の段）。
+    ///
+    /// 器への問い合わせは起こさない。受付の札を配って要求（`to` / `delta`）を受付順の列へ積み、
+    /// 問い合わせ（スクロール実体の解決 + `history_state`）の材料を写した 1 回きりの仕事を返す。
+    /// 仕事は background で走らせ、答えを [`Self::backend_scroll_land`] へ渡す。
+    /// 既定は None（段を持たない host = 同期の腕 [`Self::backend_scroll_view`] へ倒れる）
+    fn backend_scroll_prepare(
+        &mut self,
+        _pane: PaneId,
+        _to: Option<usize>,
+        _delta: Option<i32>,
+    ) -> Option<MirrorScrollPrepared> {
+        None
+    }
+    /// 器のペインのスクロールの着地（#3027。**UI スレッド**の段）。
+    ///
+    /// 問い合わせの答えを反映し、**受付順に**位置を当てる: 自分より前の札でまだ当てていない要求があれば
+    /// 受付順に先に当て（その答えは各自の着地まで覚える）、最後に自分を当てる（background の終わる順が
+    /// 受付と入れ替わっても、相対の `delta` が積まれる順は変わらない）。戻り値は
+    /// [`Self::backend_scroll_view`] と同じ (クランプ後の表示位置, 履歴行数)。既定は None
+    fn backend_scroll_land(
+        &mut self,
+        _pane: PaneId,
+        _landed: MirrorScrollLanded,
     ) -> Option<(usize, usize)> {
         None
     }
@@ -739,6 +833,12 @@ pub trait UiStateHost {
     fn limit_resume_state(&self, _pane: PaneId) -> Option<serde_json::Value> {
         None
     }
+    /// 利用上限後の自動復帰の**見回り**（GUI の 2 秒 tick の段。#2928）の生死:
+    /// 最後に走った時刻・止まっていると読むか・再開予定を過ぎても 1 回も試していないペイン。
+    /// 見回りを持たないホストは None（応答では null）
+    fn limit_resume_patrol(&self) -> Option<serde_json::Value> {
+        None
+    }
     /// ネット復帰の即時再開（FR-2.27.17 / Issue #2112）の全体の設定（既定 ON）
     fn network_resume_enabled(&self) -> bool {
         tako_core::net_resume::DEFAULT_ENABLED
@@ -809,7 +909,7 @@ pub trait UiStateHost {
         serde_json::json!({
             "claude": { "5h": null, "7d": null },
             "codex": { "primary": null, "secondary": null },
-            "agy": { "status": "unsupported" },
+            "agy": { "5h": null, "7d": null },
         })
     }
     /// AI コマンド提案カードの保管庫（FR-2.22 / #666）。
@@ -860,6 +960,76 @@ pub struct PreviewConflict {
     /// リモート（SSH 先）への書き戻しが競合で断られたものか（#1833）。抜け方は上書き
     /// （`tako edit save --force`）だけで、読み直し・差分はローカルの写しが相手なので使えない
     pub remote: bool,
+}
+
+/// SSH 先のファイルのプレビューの押し出し（#3026。[`PreviewHost::save_preview_place`] が UI スレッドで作る）。
+///
+/// 押し出す本文・宛先・順番札（[`tako_core::remote_fs::PushTicket`]）を**保存の UI の段で**写したもので、
+/// [`Self::run`] は UI スレッドの外で ssh / sftp を待つ。札の順 = 本文を写した順なので、同じファイルへ GUI の
+/// ⌘S・自動保存と CLI / MCP の保存が重なっても、最後に相手へ書かれるのは最後に写した本文になる
+#[derive(Debug)]
+pub struct RemotePreviewPush {
+    pub pane: PaneId,
+    pub remote: tako_core::remote_fs::RemoteRef,
+    /// 押し出す本文（編集バッファの写し。最大 8 MiB なので着地まで 1 つを共有する）
+    pub bytes: std::sync::Arc<Vec<u8>>,
+    /// 競合を承知で上書きする（`tako edit save --force` / MCP の `action=overwrite`。#1659 / #1833）
+    pub force: bool,
+    pub ticket: tako_core::remote_fs::PushTicket,
+}
+
+impl RemotePreviewPush {
+    /// 自分の番を待ってから書き戻す（**UI スレッドで呼ばない**。上限は `remote_fs` の各バッチ = #2973）
+    pub fn run(self) -> RemotePreviewPushed {
+        let Self {
+            pane,
+            remote,
+            bytes,
+            force,
+            ticket,
+        } = self;
+        let result = ticket.wait_turn().and_then(|()| {
+            tako_core::remote_fs::save_file(&remote.host, &remote.path, &bytes, force)
+        });
+        // 書き終えたらすぐ次の札の番にする（着地 = UI スレッドへの往復を後ろの書き戻しに待たせない）
+        drop(ticket);
+        RemotePreviewPushed {
+            pane,
+            remote,
+            bytes,
+            result,
+        }
+    }
+}
+
+/// 押し出しの結果（#3026。[`PreviewHost::land_preview_push`] が UI スレッドでペインへ反映する）
+#[derive(Debug)]
+pub struct RemotePreviewPushed {
+    pub pane: PaneId,
+    pub remote: tako_core::remote_fs::RemoteRef,
+    pub bytes: std::sync::Arc<Vec<u8>>,
+    pub result: Result<tako_core::remote_fs::SaveReport, tako_core::remote_fs::RemoteError>,
+}
+
+impl RemotePreviewPushed {
+    /// 失敗の文（GUI のヘッダ・`remote.error`・保存の断りと同じ 1 実装 = 要約 / 次の一手 / 詳細）
+    pub fn failure_message(error: &tako_core::remote_fs::RemoteError) -> String {
+        format!(
+            "{} / {} / {}",
+            error.summary(),
+            error.next_step(),
+            error.detail
+        )
+    }
+}
+
+/// 押し出しの着地の結末（#3026。[`PreviewHost::land_preview_push`]）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewPushLanding {
+    /// ペインへ反映した（同期の保存 = `save_preview` の後半と同じ結果。`Err` は失敗の文）
+    Applied(Result<(), String>),
+    /// 転送の間にペインが閉じられた・別のファイルへ差し替わった（ペインへは反映しない。失敗なら退避は済み）
+    Gone,
 }
 
 /// 整形（#1683）の材料（[`PreviewHost::preview_format_source`]）。**頼んだときの編集バッファ**の
@@ -1043,7 +1213,13 @@ pub trait PreviewHost {
         true
     }
     /// ライブリロードの ON/OFF 切替。監視登録と永続化は実装側の責務。
+    /// 既に ON のときの ON は監視の同期をやり直す（#3016。無かった親が戻った dir を付け直す口）
     fn set_preview_reload(&mut self, _enabled: bool) {}
+    /// ライブリロードの監視の状態（#3016）。監視が効いているファイルの数と、
+    /// 監視できていないファイル・理由の種類。OS 監視を持たないホストは空
+    fn preview_watch_status(&self) -> tako_core::PreviewWatchStatus {
+        tako_core::PreviewWatchStatus::default()
+    }
     /// デコード済みプレビュー画像キャッシュの上限と現在使用量（Issue #258）。
     /// #2009: 実効上限・見えている / 見えていないぶん・ペインごとの持ち分も返す。
     fn preview_cache_stats(&self) -> tako_core::PreviewCacheStats {
@@ -1182,6 +1358,31 @@ pub trait PreviewHost {
     /// （`TextBuffer::save_overwrite`）。成功すれば外部変更の競合は解ける
     fn save_preview(&mut self, _pane: PaneId, _force: bool) -> Result<(), String> {
         Err(crate::HostRefusal::DefaultPreviewEdit.into())
+    }
+    /// 保存の UI の段（#3026。CLI / MCP の保存と実行の前の保存が background の段を通るときの入口）。
+    ///
+    /// ローカルの写しへ保存し（[`Self::save_preview`] の前半と同じ口・同じ断り）、SSH 先のファイルなら押し出す
+    /// 本文と宛先を写して順番札を取った [`RemotePreviewPush`] を返す（**ssh / sftp は待たない**）。押し出しが
+    /// 要らない（ローカルのファイル・#966 の A/B）なら `None` = 保存はここで済んだ。
+    /// 既定は SSH 先のプレビューを持たない host（テストの host）= [`Self::save_preview`] のまま
+    fn save_preview_place(
+        &mut self,
+        pane: PaneId,
+        force: bool,
+    ) -> Result<Option<RemotePreviewPush>, String> {
+        self.save_preview(pane, force).map(|()| None)
+    }
+    /// 押し出しの着地（#3026。UI スレッド）。結果をペインへ反映する（同期の保存の後半と同じ = ヘッダの状態・
+    /// 競合の帯・失敗の退避）。転送の間にペインが閉じられた・別のファイルへ差し替わったら反映せず
+    /// [`PreviewPushLanding::Gone`]（失敗なら内容の退避だけは済ませる）
+    fn land_preview_push(&mut self, pushed: &RemotePreviewPushed) -> PreviewPushLanding {
+        PreviewPushLanding::Applied(
+            pushed
+                .result
+                .as_ref()
+                .map(|_| ())
+                .map_err(RemotePreviewPushed::failure_message),
+        )
     }
     /// 編集バッファをディスクの中身で読み直す（#1659。`TextBuffer::reload_from_disk`）。
     /// 成功すれば外部変更の競合は解ける。編集中の変更は undo 1 回で戻せる
@@ -1495,6 +1696,55 @@ pub trait RemoteHost {
 // SystemHost — 更新 / 診断 / ペインログ（11 メソッド）
 // ---------------------------------------------------------------------------
 
+/// `tako update`（status / check）の本体を UI スレッドの外で走らせる 1 回きりの仕事（#3018）
+pub type UpdateQueryJob = Box<dyn FnOnce() -> Value + Send>;
+
+/// `tako update` の適用系の種類（#3023。`action` = apply / apply-zip / repair）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateApplyKind {
+    /// 配布系統に任せる更新（`apply`）
+    Apply,
+    /// zip で強制的に差し替える更新（`apply-zip`。macOS）
+    ApplyZip,
+    /// broken-brew の修復（`repair`）
+    Repair,
+}
+
+impl UpdateApplyKind {
+    /// `action` の字面から（適用系でなければ `None`）
+    pub fn of(action: &str) -> Option<Self> {
+        match action {
+            "apply" => Some(Self::Apply),
+            "apply-zip" => Some(Self::ApplyZip),
+            "repair" => Some(Self::Repair),
+            _ => None,
+        }
+    }
+}
+
+/// `tako update` の適用系の本体（確認・判別・ダウンロードと展開・brew）を UI スレッドの外で走らせる
+/// 1 回きりの仕事（#3023）
+pub type UpdateApplyJob = Box<dyn FnOnce() -> UpdateApplied + Send>;
+
+/// 適用の仕事の答え（#3023）
+pub enum UpdateApplied {
+    /// そのまま応答する（済んだ・断った。`Err` は利用者へ返す文 = 表示言語）
+    Done(Result<Value, String>),
+    /// UI スレッドの着地が要る（Windows の `apply` = インストーラーへの引き渡し。layout の保存と書き手の
+    /// flush・インストーラーの起動・終了の予約は GUI の状態を書き換える）。着地は
+    /// [`SystemHost::update_hand_over`]
+    HandOver(UpdateHandOver),
+}
+
+/// 着地へ運ぶもの（#3023）
+pub struct UpdateHandOver {
+    /// 着地の前までに組んだ応答（着地が `installer_started` ほかを足す）
+    pub reply: Value,
+    /// 着地で使う中身（仕事を渡した host だけが読む = tako-app の検査済みインストーラーと、適用を 1 本ずつに
+    /// する札）。tako-control は中身を知らない
+    pub payload: Box<dyn std::any::Any + Send>,
+}
+
 pub trait SystemHost {
     /// セカンダリモード（Issue #113: 多重起動の後発。復元・layout 書き込み・persist 切替が
     /// 無効化されている）か。診断用に `tako persist` / MCP の応答へ含める
@@ -1546,10 +1796,25 @@ pub trait SystemHost {
             "duplicate_cli": [],
         })
     }
+    /// `update_status` と同じ照会を background で走らせるための仕事（#3018）。
+    ///
+    /// 配布系統の判別は Caskroom の外の install なら `brew --version` / `brew list --cask` を起こして待つ。
+    /// UI スレッドで待つとその間 GUI が止まる（本番の `dispatch:Update` 581〜903ms）。IPC の受け口は
+    /// `prepare_offload` でこれを background へ出す。`None`（既定）= 同期の腕（`update_status`）で答える
+    fn update_status_job(&self) -> Option<UpdateQueryJob> {
+        None
+    }
     /// 更新チェック（#403）。channel で指定したチャンネルの最新版の有無を返す。
     /// None なら全チャンネル同時チェック
     fn update_check(&self, _channel: Option<&str>) -> Value {
         serde_json::json!({ "available": false })
+    }
+    /// `update_check` と同じ照会を background で走らせるための仕事（#3018）。
+    ///
+    /// `gh auth token` と GitHub API の GET を待つ。扱いは [`Self::update_status_job`] と同じ
+    /// （`None` = 同期の腕 `update_check` で答える）
+    fn update_check_job(&self, _channel: Option<&str>) -> Option<UpdateQueryJob> {
+        None
     }
     /// 更新の実行（#403）。channel で対象チャンネルを指定（既定 stable）。
     /// UI 層は更新完了後に自動再起動する（dispatch は再起動しない）
@@ -1563,6 +1828,24 @@ pub trait SystemHost {
     /// broken-brew の修復（#50）。`brew install --cask --force` で台帳を再締結する
     fn update_repair(&mut self) -> Result<Value, String> {
         Err(crate::HostRefusal::DefaultRepair.into())
+    }
+    /// `update_apply` / `update_apply_zip` / `update_repair` と同じ本体を background で走らせるための仕事（#3023）。
+    ///
+    /// 適用系は更新の確認（`gh auth token` + GitHub API）・配布系統の判別（brew の子 2 本）・適用の本体
+    /// （配布物のダウンロードと展開・`brew upgrade` / `brew install --force`）を待つ。UI スレッドで待つと、
+    /// その間 GUI の画面とすべての IPC が止まる。IPC の受け口は `prepare_offload` でこれを background へ出す。
+    /// `None`（既定）= 同期の腕（`update_apply` ほか）で答える
+    fn update_apply_job(
+        &self,
+        _kind: UpdateApplyKind,
+        _channel: Option<&str>,
+    ) -> Option<UpdateApplyJob> {
+        None
+    }
+    /// 適用の仕事の UI スレッドの着地（#3023。[`UpdateApplied::HandOver`] を返した host だけが呼ばれる）。
+    /// 既定は組んだ応答をそのまま返す（着地の要る仕事を渡さない host）
+    fn update_hand_over(&mut self, hand_over: UpdateHandOver) -> Result<Value, String> {
+        Ok(hand_over.reply)
     }
     /// アップデート専用画面を開く（Issue #616）
     fn open_update_window(&mut self) {}

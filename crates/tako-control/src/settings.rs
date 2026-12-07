@@ -178,6 +178,13 @@ pub struct Settings {
     /// ファイルには無い = serde の default で false** なので、#1510 より前から使っている人には出ない
     #[serde(default)]
     pub welcome_onboarding: bool,
+    /// 初回起動から始まった導線（#2879: ボタン → setup → 対話）が続いているか（既定 false）。
+    /// 初回起動の「セットアップを実行」を押したときに立ち（**起動しただけでは書かない**。それまでは
+    /// settings.json が無いこと自体が初回の印）、master を起動したら倒れる。立っているあいだは
+    /// バナーが毎回出る。**既存の利用者のファイルには無い = serde の default で false** なので、
+    /// 初回起動を済ませた人（#1510 の `welcome_onboarding` が立ったままの人を含む）には出ない
+    #[serde(default)]
+    pub welcome_guided: bool,
     /// 更新通知カードを閉じたときの対象バージョン（Issue #616。None = 閉じていない）。
     /// 値は「どのバージョンを案内していたか」を表すキー（例 `"stable:0.6.1 test:0.7.0-test.1"`）。
     /// 新しいバージョンを検知するとキーが変わり、カードは再び出る（= バージョン単位の抑止）
@@ -319,6 +326,7 @@ impl Default for Settings {
             telemetry: false,
             welcome_dismissed: false,
             welcome_onboarding: false,
+            welcome_guided: false,
             update_card_dismissed: None,
             limit_service: default_limit_service(),
             language: default_language(),
@@ -675,24 +683,116 @@ impl ThemeWarningLog {
     }
 }
 
-/// 設定を書き出す。tmp へ書いて rename する（読み手と競合しない。discovery と同方式）
+/// 設定を**丸ごと置き換える**（設定画面の settings.json の直接編集のように、読まずに全体を書く口）。
+/// 錠（[`crate::config_io::lock_data_file`]）の内側で書くので、並ぶ [`mutate`] の読み書きの途中には割り込まない。
+///
+/// **読んで欄を変えて書くなら [`mutate`] / [`try_mutate`] を通す**（#3046）。`load()` → 欄を変える →
+/// `save()` の形は、間に GUI・CLI・remote daemon の別の保存が入るとその変更を黙って消す
+/// （番犬 `crates/tako-control/tests/issue3046_data_file_writer_watchdog.rs` が名指す）
 pub fn save(settings: &Settings) -> io::Result<PathBuf> {
     let path = settings_path().ok_or_else(|| crate::config_io::DataDirUnresolved.io_error())?;
-    save_to(&path, settings)?;
+    let w = crate::config_io::DataFileWrite::from_env();
+    let _lock = crate::config_io::lock_data_file(&path, &w);
+    write_carried(&path, settings, &w)?;
     Ok(path)
 }
 
-/// 指定パスへ設定を書き出す（`save` の本体。隔離した検証で使えるよう公開）
+/// settings.json を錠の内側で読み・変え・書く（#3046）。閉包の値によらず書き戻す
+/// （書かずに済ませたい・断りたいなら [`try_mutate`]）。
+///
+/// 読みは [`load`] と同じ（壊れていれば退避してから既定値）。錠は GUI のスレッド・CLI・remote daemon・
+/// `tako migrate` の読み書きを直列にし、待つのは上限 [`crate::config_io::DATA_FILE_LOCK_WAIT`] まで
+pub fn mutate<R>(f: impl FnOnce(&mut Settings) -> R) -> io::Result<R> {
+    try_mutate(|s| Ok::<R, std::convert::Infallible>(f(s)))
+        .map(|r| r.unwrap_or_else(|never| match never {}))
+}
+
+/// 断れる [`mutate`]。閉包が `Err` を返したら**書き戻さない**（ファイルに触らない）。
+/// 外側の `Err` は書き出しの断り、内側は閉包の値（`projects.yaml` の `try_mutate_typed` と同じ形。#2569）。
+///
+/// データディレクトリが決まらないときは、修正前（`load()` = 既定値 → 変える → `save()`）と同じ順で、
+/// 閉包を既定値へ当てて断りがあればそれを、無ければ置き場の断りを返す
+pub fn try_mutate<R, E>(f: impl FnOnce(&mut Settings) -> Result<R, E>) -> io::Result<Result<R, E>> {
+    let Some(path) = settings_path() else {
+        return match f(&mut Settings::default()) {
+            Err(e) => Ok(Err(e)),
+            Ok(_) => Err(crate::config_io::DataDirUnresolved.io_error()),
+        };
+    };
+    try_mutate_at_with(&path, &crate::config_io::DataFileWrite::from_env(), f)
+}
+
+/// [`try_mutate`] のパスと書き方を受ける本体（テストが A/B の腕と窓の注入を渡す口）
+pub fn try_mutate_at_with<R, E>(
+    path: &std::path::Path,
+    w: &crate::config_io::DataFileWrite<'_>,
+    f: impl FnOnce(&mut Settings) -> Result<R, E>,
+) -> io::Result<Result<R, E>> {
+    let _lock = crate::config_io::lock_data_file(path, w);
+    let mut settings = load_from(path).unwrap_or_default();
+    let result = f(&mut settings);
+    if result.is_ok() {
+        write_carried(path, &settings, w)?;
+    }
+    Ok(result)
+}
+
+/// 導線の印（[`CARRY_WELCOME_GUIDED`]）を載せて書く。呼び手の値は変えない（載せるのは書く写しだけ）
+fn write_carried(
+    path: &std::path::Path,
+    settings: &Settings,
+    w: &crate::config_io::DataFileWrite<'_>,
+) -> io::Result<()> {
+    if CARRY_WELCOME_GUIDED.load(std::sync::atomic::Ordering::SeqCst) && !settings.welcome_guided {
+        let mut carried = settings.clone();
+        carried.welcome_guided = true;
+        save_to_with(path, &carried, w)
+    } else {
+        save_to_with(path, settings, w)
+    }
+}
+
+/// 初回起動のこのプロセスで、ほかの設定の保存にも導線の印（`welcome_guided`）を載せるか（#2879）。
+///
+/// 導線の印は「セットアップを実行」を押したときに書く（起動しただけではファイルを増やさない）。
+/// その前に利用者が別の設定を変えて settings.json ができると、次の起動は「初回ではない・印も無い」と
+/// 読んでバナーが消える。それを防ぐため、初回起動の GUI がこれを立てているあいだは、どの保存にも印を載せる。
+/// 立てるのは GUI だけ（`welcome::carry_guided_on_first_launch`）。導線を終える・閉じると倒す
+static CARRY_WELCOME_GUIDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// [`CARRY_WELCOME_GUIDED`] を立てる / 倒す
+pub fn set_carry_welcome_guided(on: bool) {
+    CARRY_WELCOME_GUIDED.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// 指定パスへ設定を丸ごと書き出す（隔離した検証の置き場へ書く口。錠は取らない = 読んで変えて書くなら
+/// [`try_mutate_at_with`]）。書き方は共通の書き手 [`crate::config_io::write_data_file`]（#3046）
 pub fn save_to(path: &std::path::Path, settings: &Settings) -> io::Result<()> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "親ディレクトリが無い"))?;
-    std::fs::create_dir_all(dir)?;
+    save_to_with(path, settings, &crate::config_io::DataFileWrite::from_env())
+}
+
+/// [`save_to`] の書き方を受ける版（テストが A/B の腕と窓の注入を渡す口）。
+///
+/// 書き方は [`crate::config_io::write_data_file`] の 1 実装: 書き込みごとに固有の tmp 名へ書いて `sync_all` し、
+/// rename で置き換える。#3046 より前は固定の `settings.json.tmp` へ書いて fsync せずに rename していたので、
+/// 2 本が重なると同じ tmp を奪い合い（片方の rename が ENOENT・片方の中身が消える）、電源断の直後は
+/// 0 バイトの settings.json が残りえた（読み込みが退避して既定値へ落ちる = 利用者の設定がまとめて初期値へ戻る）
+pub fn save_to_with(
+    path: &std::path::Path,
+    settings: &Settings,
+    w: &crate::config_io::DataFileWrite<'_>,
+) -> io::Result<()> {
+    if path.parent().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "親ディレクトリが無い",
+        ));
+    }
     let json = serde_json::to_string_pretty(settings)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path)
+    crate::config_io::write_data_file(path, &json, crate::config_io::LegacyShape::FixedTmp, w)
+        .map_err(crate::config_io::WriteError::into_os_io_error)
 }
 
 #[cfg(test)]
@@ -930,6 +1030,7 @@ mod tests {
             telemetry: true,
             welcome_dismissed: true,
             welcome_onboarding: true,
+            welcome_guided: true,
             update_card_dismissed: Some("stable:9.9.9".into()),
             limit_service: "codex".into(),
             language: "en".into(),
@@ -1341,5 +1442,336 @@ mod tests {
         assert_eq!(theme.font_family, "Monaco");
         assert!((theme.font_size - 16.0).abs() < f32::EPSILON);
         assert!((theme.line_height - 16.0 * 17.0 / 13.0).abs() < 0.01);
+    }
+
+    // ------------------------------------------- #3046 共通の書き手と錠
+
+    use crate::config_io::agent_config_testing::{assert_sandboxed, Rendezvous};
+    use crate::config_io::DataFileWrite;
+    use std::path::Path;
+    use std::time::Duration;
+    use tako_core::test_residue::ScratchDir;
+
+    /// 書き手 A の中身（大きい = 書き終わる時刻と中身の長さを B とずらす）
+    fn big_settings() -> Settings {
+        let mut s = Settings::default();
+        for i in 0..2000 {
+            s.runner_defaults.insert(format!("ext{i}"), "x".repeat(32));
+        }
+        s
+    }
+
+    /// 書き手 B の中身（小さい）
+    fn small_settings() -> Settings {
+        Settings {
+            theme: "light".into(),
+            ..Settings::default()
+        }
+    }
+
+    /// 書き手の一時ファイル（修正後の `.tmp.<pid>.<連番>` / 修正前の `settings.json.tmp`）が残っていないこと
+    fn assert_no_data_tmp(dir: &Path) {
+        let left: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "一時ファイルが残った: {left:?}");
+    }
+
+    /// 2 本の丸ごとの保存を重ねる: A が一時ファイルを書き終えた後・置き換える前（窓）に、B が保存を
+    /// 終える。重なり方を決めて作るので、修正前の腕の壊れ方は OS に依らない（B の rename が固定の tmp を
+    /// 持ち去り、A の rename が「ファイルが無い」で断られる）
+    fn overlapping_saves(path: &Path, legacy: bool) -> (io::Result<()>, io::Result<()>) {
+        let b_result = std::sync::Mutex::new(None);
+        let (a, b) = (big_settings(), small_settings());
+        let other = || {
+            let w = DataFileWrite {
+                legacy,
+                ..DataFileWrite::default()
+            };
+            *b_result.lock().unwrap() = Some(save_to_with(path, &b, &w));
+        };
+        let w = DataFileWrite {
+            legacy,
+            delay: None,
+            hook: Some(&other),
+        };
+        let a_result = save_to_with(path, &a, &w);
+        let b_result = b_result.into_inner().unwrap().expect("窓で B が走った");
+        (a_result, b_result)
+    }
+
+    /// 受け入れ条件 1（2 本の書き手が違う中身で同時に保存する）: 両方が成功し、どちらかの完全な中身が残る。
+    /// 腕は env（`TAKO_3046_LEGACY=1` で修正前 = 片方の rename が「ファイルが無い」で断られてここが落ちる）
+    #[test]
+    fn issue3046_重なった2本の保存はどちらかの完全な中身が残る() {
+        let dir = ScratchDir::new("issue3046-overlap");
+        let path = dir.join("settings.json");
+        assert_sandboxed(&path);
+        save_to(&path, &Settings::default()).unwrap();
+        let (a, b) = overlapping_saves(&path, DataFileWrite::from_env().legacy);
+        assert!(
+            a.is_ok() && b.is_ok(),
+            "重なった保存の片方が断られた（固定の tmp を奪い合って rename が ENOENT）: A={a:?} B={b:?}"
+        );
+        let now = std::fs::read_to_string(&path).unwrap();
+        let whole = |s: &Settings| serde_json::to_string_pretty(s).unwrap();
+        assert!(
+            now == whole(&big_settings()) || now == whole(&small_settings()),
+            "どちらの完全な中身でもない settings.json が残った（{} バイト）",
+            now.len()
+        );
+        assert!(load_from(&path).is_some(), "残った中身が読めない");
+        assert_no_data_tmp(&dir);
+    }
+
+    /// 番犬自身の検査: 修正前の腕は同じ重なり方で必ず片方を断る（= 上の検査の窓が本物）。
+    /// 断られるのは先に tmp を書いた A（B の rename が固定の tmp を持ち去った後に rename する）
+    #[test]
+    fn issue3046_修正前の腕は重なった保存の片方を断る() {
+        let dir = ScratchDir::new("issue3046-overlap-legacy");
+        let path = dir.join("settings.json");
+        assert_sandboxed(&path);
+        save_to(&path, &Settings::default()).unwrap();
+        let (a, b) = overlapping_saves(&path, true);
+        assert!(b.is_ok(), "B は通る: {b:?}");
+        let err = a.expect_err("修正前の腕なのに A の rename が通った（注入の窓が効いていない）");
+        // ENOENT（unix）/ ERROR_FILE_NOT_FOUND（Windows）はどちらも 2
+        assert!(err.to_string().contains("os error 2"), "{err}");
+        // 残るのは B の中身 = A の保存は黙って消えた
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            serde_json::to_string_pretty(&small_settings()).unwrap()
+        );
+    }
+
+    /// 2 本の read-modify-write を窓（読んで一時ファイルを書いた後・置き換える前）で出会わせる。
+    /// A は表示言語を、B はサイドバーの幅を変える。修正後は錠で直列になるので、先の 1 本は相手を待ちきって
+    /// （`wait`）から置き換え、後の 1 本はその中身を読み直してから自分の欄を変える
+    fn concurrent_mutates(path: &Path, legacy: bool) -> Vec<io::Result<Result<(), ()>>> {
+        let meet = Rendezvous::new(Duration::from_millis(1000));
+        let hook = || meet.meet();
+        type Edit = fn(&mut Settings);
+        let edits: [Edit; 2] = [
+            |s| s.language = "en".into(),
+            |s| s.sidebar_width = LOST_UPDATE_WIDTH,
+        ];
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = edits
+                .iter()
+                .map(|edit| {
+                    let hook = &hook;
+                    scope.spawn(move || {
+                        let w = DataFileWrite {
+                            legacy,
+                            delay: None,
+                            hook: Some(hook),
+                        };
+                        try_mutate_at_with(path, &w, |s| {
+                            edit(s);
+                            Ok::<(), ()>(())
+                        })
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    }
+
+    /// lost update の検査で B が書く幅（既定と違う値）
+    const LOST_UPDATE_WIDTH: u32 = 333;
+
+    /// A の欄と B の欄が両方残っているか
+    fn both_fields_kept(path: &Path) -> bool {
+        load_from(path).is_some_and(|s| s.language == "en" && s.sidebar_width == LOST_UPDATE_WIDTH)
+    }
+
+    /// 受け入れ条件 1（lost update）: A が欄 a を、B が欄 b を、それぞれ読む → 変える → 書くで重ねても、
+    /// 両方が残る。腕は env（`TAKO_3046_LEGACY=1` で修正前 = 片方の欄が消えてここが落ちる）
+    #[test]
+    fn issue3046_重ねて読み変え書いても両方の変更が残る() {
+        let dir = ScratchDir::new("issue3046-lost-update");
+        let path = dir.join("settings.json");
+        assert_sandboxed(&path);
+        save_to(&path, &Settings::default()).unwrap();
+        assert_ne!(Settings::default().sidebar_width, LOST_UPDATE_WIDTH);
+        assert_ne!(Settings::default().language, "en");
+        let results = concurrent_mutates(&path, DataFileWrite::from_env().legacy);
+        assert!(
+            results.iter().all(|r| matches!(r, Ok(Ok(())))),
+            "重ねた読み変え書きの片方が断られた: {results:?}"
+        );
+        assert!(
+            both_fields_kept(&path),
+            "重ねた読み変え書きで片方の欄が消えた（lost update）: {:?}",
+            load_from(&path).map(|s| (s.language, s.sidebar_width))
+        );
+        assert_no_data_tmp(&dir);
+    }
+
+    /// 番犬自身の検査: 修正前の腕は同じ重ね方で片方の欄を消す
+    #[test]
+    fn issue3046_修正前の腕は重ねた読み変え書きで片方を消す() {
+        let dir = ScratchDir::new("issue3046-lost-update-legacy");
+        let path = dir.join("settings.json");
+        assert_sandboxed(&path);
+        save_to(&path, &Settings::default()).unwrap();
+        let results = concurrent_mutates(&path, true);
+        assert!(
+            !both_fields_kept(&path),
+            "修正前の腕なのに両方の欄が残った（注入の窓が効いていない）: {results:?}"
+        );
+    }
+
+    /// 読み変え書きの口は、閉包が断ったら書かない（ファイルに触らない）
+    #[test]
+    fn issue3046_断った読み変え書きはファイルに触らない() {
+        let dir = ScratchDir::new("issue3046-refused");
+        let path = dir.join("settings.json");
+        assert_sandboxed(&path);
+        std::fs::write(&path, "{\"theme\": \"light\"}").unwrap();
+        let w = DataFileWrite::default();
+        let got = try_mutate_at_with(&path, &w, |s| {
+            s.theme = "dark".into();
+            Err::<(), _>("断る")
+        })
+        .unwrap();
+        assert_eq!(got, Err("断る"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\"theme\": \"light\"}",
+            "断ったのに書いた（手で書いた形も変えない）"
+        );
+    }
+
+    /// 壊れた settings.json を読み変え書きの口で読んでも、修正前の `load()` と同じく退避してから既定値で始める
+    /// （書き戻しが壊れた中身を消さない = #916 / #1819 の保全が錠の内側でも効く）
+    #[test]
+    fn issue3046_壊れた設定は読み変え書きでも退避されてから既定値になる() {
+        let dir = ScratchDir::new("issue3046-broken");
+        let path = dir.join("settings.json");
+        assert_sandboxed(&path);
+        std::fs::write(&path, "{ \"theme\": ").unwrap();
+        let w = DataFileWrite::default();
+        try_mutate_at_with(&path, &w, |s| {
+            s.telemetry = false;
+            Ok::<(), ()>(())
+        })
+        .unwrap()
+        .unwrap();
+        let quarantine = tako_core::migration::quarantine_path(&path);
+        assert_eq!(
+            std::fs::read_to_string(&quarantine).expect("退避が読める"),
+            "{ \"theme\": ",
+            "元の内容が残る"
+        );
+        let now = load_from(&path).expect("書き戻した後は読める");
+        assert!(!now.telemetry);
+        assert_eq!(now.theme, Settings::default().theme, "ほかの欄は既定値");
+    }
+
+    // ---- プロセスをまたぐ確かめ（受け入れ条件 2）: このテストバイナリを子として 2 本起こす
+
+    /// 子の目印（値は書き換える settings.json のパス。無ければ子の本文は走らない）
+    const CHILD_PATH_ENV: &str = "TAKO_3046_CHILD_PATH";
+    /// 子が書き換える欄（`language` / `sidebar`）
+    const CHILD_FIELD_ENV: &str = "TAKO_3046_CHILD_FIELD";
+    /// 子が窓に入ったら作る印のファイル（A だけ）
+    const CHILD_MARK_ENV: &str = "TAKO_3046_CHILD_MARK";
+    /// 子のテスト名（`--exact` で名指しするので、改名したらここも直す）
+    const CHILD_TEST: &str = "settings::tests::issue3046_子プロセス_設定を1欄書き換える";
+    /// A が窓（錠を持ったまま）で止まる時間。B の錠の待ち（`DATA_FILE_LOCK_WAIT`）より短くする
+    const CHILD_WINDOW: Duration = Duration::from_millis(1000);
+
+    /// 子の本文: 設定を 1 欄書き換える。A は窓で印を作ってから止まる（その間に親が B を起こす）。
+    /// 結果は標準出力の 1 行で親へ渡す（断られても子は通す = 判定は親）
+    #[test]
+    fn issue3046_子プロセス_設定を1欄書き換える() {
+        let Some(path) = std::env::var_os(CHILD_PATH_ENV) else {
+            return;
+        };
+        let path = std::path::PathBuf::from(path);
+        let field = std::env::var(CHILD_FIELD_ENV).unwrap_or_default();
+        let mark = std::env::var_os(CHILD_MARK_ENV).map(std::path::PathBuf::from);
+        let window = || {
+            if let Some(mark) = &mark {
+                std::fs::write(mark, "in-window").unwrap();
+                std::thread::sleep(CHILD_WINDOW);
+            }
+        };
+        let w = DataFileWrite {
+            hook: Some(&window),
+            ..DataFileWrite::from_env()
+        };
+        let result = try_mutate_at_with(&path, &w, |s| {
+            match field.as_str() {
+                "language" => s.language = "en".into(),
+                _ => s.sidebar_width = LOST_UPDATE_WIDTH,
+            }
+            Ok::<(), ()>(())
+        });
+        println!("TAKO3046_CHILD_RESULT={}", matches!(result, Ok(Ok(()))));
+    }
+
+    /// 子を起こす（親の `TAKO_3046_LEGACY` をそのまま渡す = A/B の腕は親の env で決まる）
+    fn spawn_child(path: &Path, field: &str, mark: Option<&Path>) -> std::process::Child {
+        let exe = std::env::current_exe().expect("テストバイナリのパス");
+        let mut cmd = std::process::Command::new(exe);
+        tako_core::platform::process::no_console_window(&mut cmd);
+        cmd.args([CHILD_TEST, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_PATH_ENV, path)
+            .env(CHILD_FIELD_ENV, field)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(mark) = mark {
+            cmd.env(CHILD_MARK_ENV, mark);
+        }
+        cmd.spawn().expect("子のテストを起こせる")
+    }
+
+    /// 子の結果（子のテストが通り、書き換えが通ったか）
+    fn child_result(child: std::process::Child) -> (bool, String) {
+        let out = child.wait_with_output().expect("子を待てる");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let ran = out.status.success() && stdout.contains("test result: ok. 1 passed");
+        assert!(ran, "子のテストが走っていない:\n{stdout}");
+        (stdout.contains("TAKO3046_CHILD_RESULT=true"), stdout)
+    }
+
+    /// 受け入れ条件 2: 別のプロセスの 2 本（A は窓で錠を持ったまま止まる・B はその間に起こす）が同じ
+    /// settings.json を書き換えても、両方の変更が残る。腕は env（`TAKO_3046_LEGACY=1` で修正前 = B が A の
+    /// 読みと書きの間に割り込み、A の rename が断られて表示言語の変更が消える）
+    #[test]
+    fn issue3046_2つのプロセスが同時に書き換えても両方の変更が残る() {
+        if std::env::var_os(CHILD_PATH_ENV).is_some() {
+            return;
+        }
+        let dir = ScratchDir::new("issue3046-two-procs");
+        let path = dir.join("settings.json");
+        let mark = dir.join("a-in-window");
+        assert_sandboxed(&path);
+        save_to(&path, &Settings::default()).unwrap();
+        let a = spawn_child(&path, "language", Some(&mark));
+        // A が窓に入るまで待つ（印のファイルで知る）。来なければ A の出力を添えて落とす
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !mark.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(mark.exists(), "A が窓に入らない");
+        let b = spawn_child(&path, "sidebar", None);
+        let (a_ok, a_out) = child_result(a);
+        let (b_ok, b_out) = child_result(b);
+        assert!(
+            a_ok && b_ok,
+            "片方のプロセスの書き換えが断られた: A={a_ok} B={b_ok}\n{a_out}\n{b_out}"
+        );
+        assert!(
+            both_fields_kept(&path),
+            "2 つのプロセスの書き換えで片方の欄が消えた（lost update）: {:?}",
+            load_from(&path).map(|s| (s.language, s.sidebar_width))
+        );
     }
 }

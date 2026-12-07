@@ -60,11 +60,12 @@ fn persist_log(dir: &Path) -> String {
 
 /// GUI / dispatch の `OpenDir` と同じ手順で 1 件足して保存する
 fn recent_add(path: &str) {
-    let mut recent = tako_control::data_files::load_recent();
-    recent.push(RecentEntry::Directory {
-        path: path.to_string(),
-    });
-    recent.save();
+    tako_control::data_files::mutate_recent(|recent| {
+        recent.push(RecentEntry::Directory {
+            path: path.to_string(),
+        })
+    })
+    .expect("保存できる");
 }
 
 fn recent_paths(dir: &Path) -> Vec<String> {

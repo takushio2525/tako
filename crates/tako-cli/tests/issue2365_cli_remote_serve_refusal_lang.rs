@@ -3,8 +3,8 @@
 //!
 //! 修正前（実測）: 子が `io::Error` の日本語の固定文を stderr に書き、親（`remote::spawn_daemon`）がそれを手を
 //! 加えずに載せていたので、英語表示でも「Tailscale のセットアップが完了していないため、remote サーバーを起動
-//! できません。…」「tailscale serve に既存の設定があります…」「永続バックエンド（none）にアウトオブプロセス
-//! 到達手段が無い。…」ほかが日本語のまま出た。
+//! できません。…」「tailscale serve に既存の設定があります…」「TAKO_REMOTE_ENDPOINT の値が不正です…」ほかが
+//! 日本語のまま出た（器の門 = #2771 の断りだけは子の表示言語の文で渡っていた）。
 //!
 //! **ビルドした `tako` をそのまま**叩く（GUI の要らない手元の処理。子の `tako remote serve` も同じバイナリ）。
 //! 見ること:
@@ -15,8 +15,8 @@
 //!
 //! Tailscale は砂場の偽物（`TAKO_TAILSCALE_BIN`。`status` / `serve status` の答えを砂場のファイルで変える）。
 //! 隔離中の serve は偽の tailscale なら通る（#2619 の門）ので、本番の tailnet・tailscaled には触れない。
-//! 子は Tailscale の段より前に到達手段（tmux）を確かめるので、tmux が無い環境では Tailscale と serve のケースは
-//! 走らせない。**走ったかどうかを必ず stderr に 1 行出し**、`I2365S_REQUIRE_TMUX=1` なら走らなかったことを
+//! 子は待ち受けの指定より前に器の門（tmux。#2771）を通るので、tmux が無い環境では器の門（`no-tmux`）以外の
+//! ケースは走らせない。**走ったかどうかを必ず stderr に 1 行出し**、`I2365S_REQUIRE_TMUX=1` なら走らなかったことを
 //! 失敗にする（手元の受け入れで skip でないことを示す）。
 //!
 //! A/B: `TAKO_2365_REFUSAL_BIN=<修正前の tako>` で別のバイナリを叩ける（修正前は英語表示の検査で落ちる）。
@@ -247,12 +247,10 @@ const CASES: &[Case] = &[
         ..case("no-tmux", no_setup)
     },
     Case {
-        needs_tmux: false,
         env: &[("TAKO_REMOTE_ENDPOINT", "bogus")],
         ..case("endpoint-invalid", no_setup)
     },
     Case {
-        needs_tmux: false,
         state_dir: Some(LONG_DIR),
         env: &[("TAKO_REMOTE_ENDPOINT", "unix")],
         ..case("socket-too-long", no_setup)
@@ -261,7 +259,8 @@ const CASES: &[Case] = &[
 
 /// 1 言語分の全ケースの出力（名前, 出力）と、tmux が要るケースを走らせたか
 fn run_lang(lang: &str) -> (Vec<(&'static str, Out)>, bool) {
-    let tmux = tako_core::backend::capabilities().detached_access;
+    // 子の器の門（#2771）と同じ判定（画面を外から読めるか）
+    let tmux = tako_core::backend::capabilities().detached_capture;
     let mut outs = Vec::new();
     for case in CASES.iter().filter(|c| tmux || !c.needs_tmux) {
         let sb = Sandbox::new(lang, case.name);
@@ -290,7 +289,7 @@ fn report_tmux_cases(ran: bool) {
         eprintln!("[issue2365 remote serve refusal] tmux が要るケース: 走った（{n} 件）");
     } else {
         eprintln!(
-            "[issue2365 remote serve refusal] tmux が要るケース: tmux が無い（子は Tailscale の段の前で断る）ので走らせていない（{n} 件）"
+            "[issue2365 remote serve refusal] tmux が要るケース: tmux が無い（子は待ち受けの指定の前に器の門で断る）ので走らせていない（{n} 件）"
         );
         assert!(
             std::env::var("I2365S_REQUIRE_TMUX").as_deref() != Ok("1"),
@@ -356,9 +355,9 @@ fn old_ja(name: &str) -> String {
                                   （`tako remote status` の endpoint と `tailscale serve status` の向き先が一致するか）、\
                                   `tailscale serve --https=0 off` で設定を消してから `tako remote start` をやり直してください。\n"
             .into(),
-        "no-tmux" => "error: 永続バックエンド（none）にアウトオブプロセス到達手段が無い。\
-                      remote サーバーは tako-app の外からペインを操作するため到達手段が必須です\
-                      （macOS / Linux では tmux をインストールすると有効になります）\n"
+        "no-tmux" => "error: リモートサーバーはペインの画面を tako の外から読むので、画面を読める器（tmux）が要ります\
+                      （いまの永続バックエンド: none）。入っていなければ `tako setup deps install` で入れてから、\
+                      もう一度 `tako remote start` を実行してください\n"
             .into(),
         "endpoint-invalid" => "error: TAKO_REMOTE_ENDPOINT の値が不正です: bogus（tcp | unix）\n".into(),
         "socket-too-long" => format!(
@@ -457,7 +456,8 @@ fn 子の起動前の断りの英語の見本() {
         ),
         (
             "no-tmux",
-            &["error: the persistent backend (none) cannot be reached from outside the app."],
+            &["error: The remote server reads pane screens from outside tako, so it needs a session container \
+               that can capture them (tmux; current persistence backend: none)."],
         ),
         (
             "endpoint-invalid",
@@ -489,25 +489,37 @@ fn 子の起動前の断りの英語の見本() {
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
-/// 子を手で叩いた（親が頼んでいない = 旧版の親が起こしたのと同じ）ときの文は、英語表示でも従来どおり日本語
-/// （旧版の親の自動復帰の記録を日本語のまま保つ）。親が頼んだときは印つきの JSON 1 行（型と日本語の文）
+/// 子を手で叩いた（親が頼んでいない = 旧版の親が起こしたのと同じ）ときの文は種別ごとに従来どおり: 器の門
+/// （#2771）は子の表示言語、それ以外は #2365 より前の日本語の固定文（旧版の親の自動復帰の記録を変えない）。
+/// 親が頼んだときは印つきの JSON 1 行（型と日本語の文）。器の門は tmux の有無に依らず `TAKO_BACKEND=none` で断る
 #[test]
 fn 子は親が頼んだときだけ断りを型で渡す() {
     let probe = Case {
         needs_tmux: false,
-        env: &[("TAKO_REMOTE_ENDPOINT", "bogus")],
+        env: &[("TAKO_BACKEND", "none")],
         ..case("serve-direct", no_setup)
     };
+    let ja = "リモートサーバーはペインの画面を tako の外から読むので、画面を読める器（tmux）が要ります\
+              （いまの永続バックエンド: none）。入っていなければ `tako setup deps install` で入れてから、\
+              もう一度 `tako remote start` を実行してください";
+    let en =
+        "The remote server reads pane screens from outside tako, so it needs a session container \
+              that can capture them (tmux; current persistence backend: none). If it is not \
+              installed, run `tako setup deps install`, then run `tako remote start` again";
+    for (lang, want) in [("en", en), ("ja", ja)] {
+        let sb = Sandbox::new(lang, "serve-direct");
+        let plain = sb.run(&["remote", "serve"], &probe);
+        assert_eq!(plain.code, 1, "{}", plain.stderr);
+        assert_eq!(
+            plain.stderr,
+            format!("error: {want}\n"),
+            "{lang}: 頼まれていない子の器の門の文が従来（子の表示言語）と違う"
+        );
+    }
     let sb = Sandbox::new("en", "serve-direct");
-    let plain = sb.run(&["remote", "serve"], &probe);
-    assert_eq!(plain.code, 1, "{}", plain.stderr);
-    assert_eq!(
-        plain.stderr, "error: TAKO_REMOTE_ENDPOINT の値が不正です: bogus（tcp | unix）\n",
-        "頼まれていない子の文が従来と違う"
-    );
     let asked = Case {
         env: &[
-            ("TAKO_REMOTE_ENDPOINT", "bogus"),
+            ("TAKO_BACKEND", "none"),
             ("TAKO_REMOTE_SERVE_REFUSAL", "json"),
         ],
         ..probe
@@ -521,12 +533,26 @@ fn 子は親が頼んだときだけ断りを型で渡す() {
         .unwrap_or_else(|| panic!("印つきの 1 行で渡していない: {}", typed.stderr));
     let envelope: serde_json::Value = serde_json::from_str(line).expect("印の後ろは JSON");
     assert_eq!(
-        envelope["refusal"]["kind"], "endpoint_invalid",
+        envelope["refusal"]["kind"], "no_screen_capture",
         "{envelope}"
     );
-    assert_eq!(envelope["refusal"]["value"], "bogus", "{envelope}");
+    assert_eq!(envelope["refusal"]["container"], "tmux", "{envelope}");
+    assert_eq!(envelope["refusal"]["label"], "none", "{envelope}");
+    assert_eq!(envelope["ja"], ja, "{envelope}");
+    // 器の門の後ろの断り（待ち受けの指定）は、頼まれていなければ英語表示でも #2365 より前の日本語の固定文
+    if !tako_core::backend::capabilities().detached_capture {
+        eprintln!("[issue2365 remote serve refusal] serve-direct の待ち受けの指定: tmux が無いので走らせていない");
+        return;
+    }
+    let endpoint = Case {
+        needs_tmux: true,
+        env: &[("TAKO_REMOTE_ENDPOINT", "bogus")],
+        ..case("serve-direct", no_setup)
+    };
+    let plain = sb.run(&["remote", "serve"], &endpoint);
+    assert_eq!(plain.code, 1, "{}", plain.stderr);
     assert_eq!(
-        envelope["ja"], "TAKO_REMOTE_ENDPOINT の値が不正です: bogus（tcp | unix）",
-        "{envelope}"
+        plain.stderr, "error: TAKO_REMOTE_ENDPOINT の値が不正です: bogus（tcp | unix）\n",
+        "頼まれていない子の文が従来と違う"
     );
 }

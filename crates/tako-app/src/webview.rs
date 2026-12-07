@@ -13,6 +13,9 @@
 //! tako のオーバーレイ UI（ドロワー・ピン留め窓・ホバープレビュー等）は webview の
 //! 下に隠れる。重なりが生じる UI の表示中は呼び出し側が `sync_frame(None)` で隠すこと
 //! （`.agent/architecture.md`「Web ビューペイン」節）。
+//! Windows で「上に乗る」には gpui の DirectComposition を切る必要がある（既定の合成は木を
+//! 子窓より上に重ねる。#2429）。切るのは起動の最初の 1 か所 = 境界 B11
+//! `platform::webview_host::prepare_compositor`。キー入力の宛先の Windows の腕も同じ境界にある（#2430）。
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -267,6 +270,15 @@ impl WindowHandleBox {
     /// 採った GPUI の窓（#1837）
     pub fn owner(&self) -> gpui::AnyWindowHandle {
         self.owner
+    }
+
+    /// 親が Win32 の窓なら、その HWND（#2430。キー入力の宛先の Windows の腕へ渡す）。
+    /// OS を名指さず窓のハンドルの種類で振り分ける（[`Self::attached`] と同じ形）
+    fn win32_hwnd(&self) -> Option<isize> {
+        match &self.raw {
+            raw_window_handle::RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+            _ => None,
+        }
     }
 
     /// 親がいまも窓に載っているか（#1837。macOS = 描画ビューの `window` が nil でない /
@@ -613,6 +625,18 @@ impl WebViewEntry {
             .map_err(|e| create_failure_reason(&e.to_string(), shared))?;
         // #2445: 要素の全画面表示は切る（理由は `element_fullscreen_enabled`）
         apply_element_fullscreen(&view);
+        // #2948: 親が Win32 の窓なら、ページが宛先のあいだ tako の割り当てに当たる打鍵を
+        // WebView2 の AcceleratorKeyPressed で先取りする（macOS は #326 の NSEvent の local monitor
+        // = `key_monitor` が受け持つ）。付けられなくても Web ビューは開く（ページへ流れるだけ）
+        if window.win32_hwnd().is_some()
+            && !legacy_2948()
+            && !crate::platform::webview_host::watch_app_shortcuts(&view, steal_app_shortcut)
+        {
+            crate::persist_diag(
+                "Web ビューの打鍵の先取り（#2948）を付けられなかった: ページが宛先のあいだ \
+                 tako のショートカットはページへ流れる（ターミナルをクリックすれば戻る）",
+            );
+        }
         Ok(view)
     }
 
@@ -1158,26 +1182,13 @@ mod key_monitor {
         HAS_WEBVIEW.store(v, Ordering::Relaxed);
     }
 
-    const NS_COMMAND_KEY_MASK: u64 = 1 << 20;
+    const NS_COMMAND_KEY_MASK: u64 = crate::platform::webview_host::NS_COMMAND_KEY_MASK;
 
-    /// webview で処理させるキー（⌘C/⌘V 等）の virtual key code 集合。
-    /// これに含まれるキーは first responder を切り替えず webview にそのまま渡す
-    const WEBVIEW_PASSTHROUGH_KEYS: &[u16] = &[
-        0x00, // A  (⌘A select all)
-        0x08, // C  (⌘C copy)
-        0x03, // F  (⌘F find)
-        0x25, // L  (⌘L address bar)
-        0x23, // P  (⌘P print)
-        0x0F, // R  (⌘R reload)
-        0x01, // S  (⌘S save)
-        0x09, // V  (⌘V paste)
-        0x07, // X  (⌘X cut)
-        0x06, // Z  (⌘Z undo / ⌘Shift+Z redo)
-    ];
-
-    /// NSEvent の virtual key code が webview 用かどうか
-    fn is_webview_key(key_code: u16, _flags: u64) -> bool {
-        WEBVIEW_PASSTHROUGH_KEYS.contains(&key_code)
+    /// 打鍵（NSEvent の virtual key code と修飾）をページへ渡すか（#326 / #2948）。
+    /// 判定は Windows の AcceleratorKeyPressed と同じ 1 実装（`keybindings::webview_key_route` と
+    /// 同じ `tako_core::platform::keys::webview_key_route`。表は `WEBVIEW_PAGE_KEYS`）
+    fn routes_to_page(key_code: u16, flags: u64) -> bool {
+        crate::platform::webview_host::macos_key_routes_to_page(key_code, flags)
     }
 
     // ── キー入力の宛先（first responder）を読む・戻す 1 実装（#326 / #1481） ──
@@ -1446,7 +1457,7 @@ mod key_monitor {
             std::mem::transmute(objc_msgSend as *const c_void);
         let key_code = f_kc(event, kc_sel);
 
-        if is_webview_key(key_code, flags) {
+        if routes_to_page(key_code, flags) {
             return event;
         }
         // NSApp.keyWindow
@@ -1508,16 +1519,18 @@ mod key_monitor {
 
     pub(super) fn install() {}
     pub(super) fn set_has_webview(_: bool) {}
-    /// Windows（WebView2）のキー入力の宛先は #521 で扱う。ここでは「Web ビューが
-    /// 奪っていない」ことにして何もしない（誤って毎フレーム触らないため）
+    /// Windows（WebView2）のキー入力の宛先はここを通らない: 公開口
+    /// （[`super::webview_holds_key_focus`] ほか）が親の HWND で境界 B11
+    /// `platform::webview_host` の Win32 の腕へ振り分ける（#2430）。ここへ来るのは
+    /// AppKit でも Win32 でもない親だけなので「Web ビューが奪っていない」ことにする
     pub(super) fn holds_key_focus(_view: *const c_void) -> bool {
+        false
+    }
+    pub(super) fn return_to_app(_view: *const c_void) -> bool {
         false
     }
     pub(super) fn owner_class(_view: *const c_void) -> String {
         String::new()
-    }
-    pub(super) fn return_to_app(_view: *const c_void) -> bool {
-        false
     }
     /// 親ビューの retain は macOS だけ（#1837。Windows の親は HWND で、生存は IsWindow で見る）
     pub(super) fn retain_view(_view: *const c_void) {}
@@ -1538,23 +1551,85 @@ pub fn set_has_webview(v: bool) {
     key_monitor::set_has_webview(v);
 }
 
-/// キー入力の宛先（macOS では NSWindow の first responder）が Web ビュー側か（#1481）。
+/// キー入力の宛先（macOS = NSWindow の first responder / Windows = gpui の窓のスレッドの
+/// focus の窓）が Web ビュー側か（#1481 / #2430）。
 ///
-/// **状態ではなく AppKit の実体を読む**。「さっき Web ビューを触ったか」という印を
-/// 持つと必ずどこかで降ろし忘れる（#503）ので、問うたその場で実体へ聞く
+/// **状態ではなく OS の実体を読む**。「さっき Web ビューを触ったか」という印を
+/// 持つと必ずどこかで降ろし忘れる（#503）ので、問うたその場で実体へ聞く。
+/// 親が Win32 の窓なら境界 B11 の Win32 の腕（`GetGUIThreadInfo` + `IsChild`）、
+/// それ以外は `key_monitor`（AppKit）。A/B の `TAKO_2430_LEGACY=1` では Windows を修正前
+/// （常に偽 = `return_webview_key_focus` が入口で抜ける）へ戻す
 pub fn webview_holds_key_focus(handle: &WindowHandleBox) -> bool {
-    key_monitor::holds_key_focus(handle.ns_view_ptr())
+    match handle.win32_hwnd() {
+        Some(hwnd) => {
+            !legacy_2430() && crate::platform::webview_host::win32_child_holds_key_focus(hwnd)
+        }
+        None => key_monitor::holds_key_focus(handle.ns_view_ptr()),
+    }
 }
 
-/// キー入力の宛先の素性（診断用。`クラス名@アドレス`。gpui の描画ビュー = tako に届く /
-/// `WKWebView` 系 = ページに奪われている。アドレスは 2 枚のどちらかを言い分けるため）
+/// キー入力の宛先の素性（診断用。`クラス名@アドレス`。macOS = gpui の描画ビューなら tako に届く /
+/// `WKWebView` 系はページに奪われている。Windows = `Zed::Window@HWND` なら tako /
+/// `Chrome_…@HWND` はページ。アドレスは 2 枚のどちらかを言い分けるため）。
+/// 呼び手はセルフテスト項目 71 の #1481 群（#1537 / #2430）
 pub fn key_focus_owner(handle: &WindowHandleBox) -> String {
-    key_monitor::owner_class(handle.ns_view_ptr())
+    match handle.win32_hwnd() {
+        Some(hwnd) => crate::platform::webview_host::win32_key_focus_owner(hwnd),
+        None => key_monitor::owner_class(handle.ns_view_ptr()),
+    }
 }
 
-/// キー入力の宛先を GPUI の描画ビューへ戻す。実際に戻したら true（#1481）
+/// キー入力の宛先を GPUI の窓（macOS = 描画ビュー / Windows = gpui の窓の HWND）へ戻す。
+/// 実際に戻したら true（#1481 / #2430）
 pub fn return_key_focus_to_app(handle: &WindowHandleBox) -> bool {
-    key_monitor::return_to_app(handle.ns_view_ptr())
+    match handle.win32_hwnd() {
+        Some(hwnd) => !legacy_2430() && crate::platform::webview_host::win32_return_key_focus(hwnd),
+        None => key_monitor::return_to_app(handle.ns_view_ptr()),
+    }
+}
+
+/// #2430 の修正前へ戻す（`TAKO_2430_LEGACY=1`。Windows の実機の A/B 用）。
+/// 1 の間は Windows のキー入力の宛先を読まず戻さない = ページをクリックした後にターミナルを
+/// クリックしても打鍵がページへ流れ続ける
+fn legacy_2430() -> bool {
+    std::env::var_os("TAKO_2430_LEGACY").is_some_and(|v| !v.is_empty())
+}
+
+/// #2948 の修正前へ戻す（`TAKO_2948_LEGACY=1`。Windows の実機の A/B 用）。
+/// 1 の間は Web ビューを作るときに打鍵の先取り（WebView2 の AcceleratorKeyPressed）を付けない =
+/// ページが宛先のあいだ Ctrl+Shift+T などの tako のショートカットがページに飲まれる
+fn legacy_2948() -> bool {
+    std::env::var_os("TAKO_2948_LEGACY").is_some_and(|v| !v.is_empty())
+}
+
+/// ページが先取りした tako の打鍵の送り先（#2948）。WebView2 のコールバック（UI スレッド・
+/// gpui の App に触れない）から gpui の前景タスク（`main.rs` の `spawn_webview_shortcut_relay`）へ渡す。
+/// 前景タスクが宛先を tako へ戻し（#1481 の 1 実装）、同じ打鍵を `dispatch_keystroke` で配る
+static APP_SHORTCUT_SINK: Mutex<Option<futures::channel::mpsc::UnboundedSender<gpui::Keystroke>>> =
+    Mutex::new(None);
+
+/// 先取りした打鍵を受ける前景タスクの口を差し替える（#2948。tako の本体を作るたびに 1 回）
+pub fn set_app_shortcut_sink(tx: futures::channel::mpsc::UnboundedSender<gpui::Keystroke>) {
+    if let Ok(mut sink) = APP_SHORTCUT_SINK.lock() {
+        *sink = Some(tx);
+    }
+}
+
+/// ページが宛先のあいだに押された打鍵を tako が先取りするか（#2948。WebView2 のコールバックから
+/// 呼ばれる）。判定は macOS の #326 と同じ 1 実装（`keybindings::webview_key_route`）。
+/// 先取りするなら前景タスクへ渡して true（= ページへ渡さない）。渡せなければ false（ページへ流す =
+/// 修正前と同じ。打鍵をどこにも届けないことはしない）
+fn steal_app_shortcut(keystroke: gpui::Keystroke) -> bool {
+    if crate::keybindings::webview_key_route(&keystroke)
+        != tako_core::platform::keys::WebviewKeyRoute::App
+    {
+        return false;
+    }
+    let Ok(sink) = APP_SHORTCUT_SINK.lock() else {
+        return false;
+    };
+    sink.as_ref()
+        .is_some_and(|tx| tx.unbounded_send(keystroke).is_ok())
 }
 
 /// ナビゲーションのタイムアウト秒数。
@@ -1567,38 +1642,20 @@ fn should_track_nav(url: &str) -> bool {
 }
 
 /// スキーム無しの入力を URL に正規化する（アドレスバー入力・CLI の省略記法）。
-/// ドットも空白も無い単語はそのまま https 扱いにせず検索はしない（ローカル開発が主用途）
+/// 本体は `tako_control::web_url::normalize` の 1 実装（#2937。scheme の付いた入力はそのまま返し、
+/// 開けない scheme は [`validate_url`] が名指しで断る）
 pub fn normalize_url(input: &str) -> String {
-    let s = input.trim();
-    if s.starts_with("http://")
-        || s.starts_with("https://")
-        || s.starts_with("file://")
-        || s.starts_with("data:")
-        || s.starts_with("about:")
-    {
-        return s.to_string();
-    }
-    // localhost:3000 / 127.0.0.1:8080 のような開発サーバー指定は http に倒す
-    if s.starts_with("localhost") || s.starts_with("127.0.0.1") || s.starts_with("0.0.0.0") {
-        return format!("http://{s}");
-    }
-    format!("https://{s}")
+    tako_control::web_url::normalize(input)
 }
 
-/// 正規化済み URL を wry へ渡す前に検証する。
-/// NSURL(string:) が nil を返す文字列（空白・制御文字を含む等）を弾き、
-/// wry 内部の unwrap による panic（#334）を防ぐ
+/// 正規化済み URL を wry へ渡す前に検証する。**wry へ URL を渡す 2 か所（[`WebViewEntry::build_view`] の
+/// `with_url`・[`WebViewEntry::navigate`] の `load_url`）の直前はどれもここを通る**
+/// （番犬 `issue2937_webview_url_guard_watchdog`）。
+/// 本体は `tako_control::web_url::check` の 1 実装: 形（空白・制御文字 = #334）・scheme の表
+/// （javascript: ほか = #2937）・wry と同じ NSURL の解釈（境界 B38 = #2937）を見て、
+/// wry 内部の unwrap による panic を防ぐ
 pub fn validate_url(url: &str) -> Result<(), HostRefusal> {
-    if url.is_empty() {
-        return Err(HostRefusal::UrlEmpty);
-    }
-    if url.chars().any(|c| c.is_ascii_whitespace()) {
-        return Err(HostRefusal::UrlHasWhitespace(url.to_string()));
-    }
-    if url.bytes().any(|b| b < 0x20) {
-        return Err(HostRefusal::UrlHasControlChar(url.to_string()));
-    }
-    Ok(())
+    tako_control::web_url::check(url)
 }
 
 #[cfg(test)]
@@ -1671,6 +1728,62 @@ mod tests {
     fn validate_url_はタブや改行を拒否する() {
         assert!(validate_url("https://example.com/\there").is_err());
         assert!(validate_url("https://example.com/\nhere").is_err());
+    }
+
+    #[test]
+    fn validate_url_は_javascript_を名指しで断る() {
+        // #2937: 修正前は normalize_url が `https://javascript:alert(2936)` にし、wry が NSURL の
+        // unwrap で GUI ごと abort した
+        let url = normalize_url("javascript:alert(2936)");
+        assert_eq!(url, "javascript:alert(2936)");
+        assert_eq!(
+            validate_url(&url),
+            Err(HostRefusal::UrlScriptScheme("javascript".into()))
+        );
+    }
+
+    #[test]
+    fn validate_url_は_nsurl_が解釈できない形を断る() {
+        // #2937: ポートが数字でない形は macOS の NSURL が nil を返す（wry の unwrap に届く形）
+        let got = validate_url("https://example.com:abc");
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                got,
+                Err(HostRefusal::UrlUnparsable("https://example.com:abc".into()))
+            );
+        } else {
+            // WebView2 は解釈できない URL を Err で返す（落ちない）ので確かめない
+            assert_eq!(got, Ok(()));
+        }
+    }
+
+    #[test]
+    fn 生成待ちのエントリはwryへ渡す前にjavascriptを断る() {
+        // CLI / MCP の `web open`・dock・起動時の復元はどれも `create_webview` → ここ（#2937）
+        let err = WebViewEntry::queued(WebViewId(1), "javascript:alert(1)")
+            .err()
+            .expect("javascript: の生成待ちを作ってしまった");
+        assert_eq!(
+            err,
+            HostRefusal::UrlScriptScheme("javascript".into()).to_string()
+        );
+        assert!(WebViewEntry::queued(WebViewId(2), "http://localhost:3000").is_ok());
+    }
+
+    #[test]
+    fn wryの無いエントリのnavigateもjavascriptを断りurlを変えない() {
+        // CLI / MCP の `web nav`・アドレスバー・保留（#724 の W4）の「開く」はここ（#2937）
+        let entry = WebViewEntry::held(WebViewId(3), "https://example.com");
+        assert_eq!(
+            entry.navigate("javascript:alert(1)"),
+            Err(HostRefusal::UrlScriptScheme("javascript".into()))
+        );
+        assert_eq!(entry.current_url(), "https://example.com");
+        assert_eq!(entry.phase(), WebViewPhase::Held);
+        // 今開ける形は通る（生成待ちへ戻り、URL が差し替わる）
+        assert_eq!(entry.navigate("localhost:5173"), Ok(()));
+        assert_eq!(entry.current_url(), "http://localhost:5173");
+        assert_eq!(entry.phase(), WebViewPhase::Queued);
     }
 
     #[test]

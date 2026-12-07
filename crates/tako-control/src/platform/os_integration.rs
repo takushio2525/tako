@@ -40,8 +40,20 @@
 //! 呼び手が使う）。断りを利用者へ見せる口（dispatch・GUI の通知欄・更新の断り・プレビューのリンク）は
 //! 型の口（`*_typed`）を通して表示言語で引く。GUI だけが呼ぶ「アプリを選んで開く」と「新しいプロセスで
 //! 起動」は型の口だけを持つ
+//!
+//! ## 待たずに起こす子は刈り取り係へ渡す（#3048）
+//!
+//! `open` / `osascript`（通知）/ `explorer.exe` / `xdg-open` は結果を待たずに起こす。起こすのは
+//! [`spawn_reaped`] の 1 実装で、起こした子は刈り取り係（`tako_core::probe::reap_in_background`）へ渡す。
+//! `Child` を捨てる（`.spawn().map(|_| ())` / `.spawn().is_ok()`）と、unix では終わった子が
+//! ゾンビ（`<defunct>`）として GUI / remote daemon の終了まで残っていた（リンクの ⌘クリック・既定のアプリで
+//! 開く・通知の 1 回ごとに 1 つ）。番犬 `crates/tako-control/tests/issue3048_spawn_reap_watchdog.rs` が
+//! 捨てる形を file:line で名指す。A/B は `TAKO_3048_LEGACY=1`、検証で本物を起こさない差し替えは
+//! `TAKO_3048_INJECT_LAUNCHER=<実行ファイル>`（どちらも検証プロセスの門の内側だけで読む）
 
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use tako_core::i18n::Lang;
 use tako_core::url_guard::UrlBlocked;
@@ -417,7 +429,13 @@ pub fn file_manager() -> FileManager {
 /// `FileOpKind::Reveal` からここへ来る（#2247）。macOS は**このプロセス（tako の GUI）から**
 /// NSWorkspace で Finder を前面へ出す（子の `open -R` では Finder が前に出てこなかった = #2247）。
 /// CLI は GUI へ頼むだけで、自分のプロセスからは呼ばない（GUI が居なければ他の操作と同じく
-/// 「繋がらない」で断る）
+/// 「繋がらない」で断る）。
+///
+/// macOS の GUI では AppKit の呼び出しを main queue へ後送りし、呼び手（クリックのハンドラ・
+/// IPC の dispatch = gpui の App を借用中）の内側では呼ばない（#3014。AppKit が回す入れ子の
+/// イベントループで gpui の前景タスクが二重借用の panic を起こし、GUI ごと落ちていた）。
+/// 失敗しうる準備（URL の組み立て・AppKit の有無）は同期で済ませるので、`Err` はこれまでどおり
+/// 呼び手へ返る。`Ok` の意味は「Finder へ頼んだ」（もともと AppKit は開けたかどうかを返さない）
 pub fn reveal(path: &Path) -> Result<(), String> {
     reveal_typed(path).map_err(OsIntegrationError::into_ja)
 }
@@ -433,18 +451,126 @@ pub fn reveal_legacy_2247() -> bool {
     *LEGACY.get_or_init(|| std::env::var("TAKO_2247_LEGACY").is_ok_and(|v| v == "1"))
 }
 
+/// 「Finder で表示」の AppKit の呼び出しを修正前の形（呼び手 = gpui の App を借用中の文脈で同期に
+/// 呼ぶ）へ戻す A/B（#3014。`TAKO_3014_LEGACY=1`）。`TAKO_2247_LEGACY=1`（子の `open -R`）とは別の口
+pub fn reveal_legacy_3014() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| std::env::var("TAKO_3014_LEGACY").is_ok_and(|v| v == "1"))
+}
+
 /// [`reveal`] の検証の記録の 1 行の頭（`scripts/test-preview-reveal-2247.sh` と visual-test が数える目印）
 pub const REVEAL_RECORD_MARK: &str = "activateFileViewerSelectingURLs:";
+
+/// #3014 の注入の偽物が呼ばれた記録の 1 行の頭
+/// （`<印>\t<パス>\tyield=<0|1>\t<task|timer>`。`scripts/test-reveal-nested-3014.sh` と visual-test が数える）
+pub const REVEAL_FAKE_MARK: &str = "fake:activateFileViewerSelectingURLs:";
+
+/// #3014 の注入で gpui へ再入した結果の記録の 1 行の頭
+/// （`<印>\t<task|timer>\tnested=<0|1>\tok=<0|1>`。ok = App を借りられた）
+pub const REVEAL_REENTRY_MARK: &str = "reentry";
 
 /// 検証の口（#2247）: `TAKO_REVEAL_RECORD=<ファイル>` があれば、macOS の [`reveal`] は
 /// NSWorkspace へ渡す直前の URL を 1 行書くだけで Finder を開かない
 /// （本物の Finder の窓をユーザーの画面に出さずに、入口ごとの到達を数える）
 // macOS の実装だけが使う
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn reveal_record() -> Option<std::path::PathBuf> {
+pub(crate) fn reveal_record() -> Option<std::path::PathBuf> {
     std::env::var_os("TAKO_REVEAL_RECORD")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
+}
+
+/// #3014 の注入で、偽の `activateFileViewerSelectingURLs:` が入れ子のイベントループの中から
+/// gpui へ再入する口の種類
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevealReentry {
+    /// gpui の前景タスクを 1 本積む（本番の .ips と同じ形。入れ子のループが main queue を
+    /// drain したときだけ走る = 呼び手が main queue の callout の外のとき）
+    Task,
+    /// run loop のタイマーの callout から同期で App を借りる（窓のコールバック等の再入と同じ形）
+    Timer,
+}
+
+impl RevealReentry {
+    /// 記録・env の値の名前
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RevealReentry::Task => "task",
+            RevealReentry::Timer => "timer",
+        }
+    }
+}
+
+/// #3014 の注入の判断（純関数）: 門（macOS の検証プロセス）が開いているときだけ env の値を読む
+pub fn reveal_inject_decision(gate: bool, value: Option<&str>) -> Option<RevealReentry> {
+    if !gate {
+        return None;
+    }
+    match value? {
+        "task" => Some(RevealReentry::Task),
+        "timer" => Some(RevealReentry::Timer),
+        _ => None,
+    }
+}
+
+/// #3014 の注入（`TAKO_3014_INJECT_NESTED_LOOP=task|timer`）。**検証プロセスの門の内側だけ**で効く
+/// （`tako_core::paths::is_verification_process()`。本番の GUI では env があっても `None`）。
+///
+/// 効いているあいだ、macOS の [`reveal`] は `activateFileViewerSelectingURLs:` の代わりに偽物を呼ぶ
+/// （gpui へ再入する口を 1 つ用意してから `nextEventMatchingMask:` の入れ子のループを短く回す。
+/// 本物の Finder は開かない）。AppKit を App の借用の内側で呼ぶ形（`TAKO_3014_LEGACY=1`）なら、
+/// 本番と同じ `RefCell already borrowed` で落ちる
+pub fn reveal_inject_nested_loop() -> Option<RevealReentry> {
+    static V: std::sync::OnceLock<Option<RevealReentry>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let gate = cfg!(target_os = "macos") && tako_core::paths::is_verification_process();
+        let value = if gate {
+            std::env::var("TAKO_3014_INJECT_NESTED_LOOP").ok()
+        } else {
+            None
+        };
+        reveal_inject_decision(gate, value.as_deref())
+    })
+}
+
+/// #3014 の注入の受け口を繋ぐ（GUI が起動時に、[`reveal_inject_nested_loop`] が効いているときだけ呼ぶ）。
+/// 受け口は偽物から `Task` / `Timer` で呼ばれ、gpui の App を借りて [`note_reveal_reentry`] で結果を書く。
+/// UI スレッドから呼ぶ（macOS 以外では何もしない）
+pub fn set_reveal_reentry_probe(probe: Box<dyn Fn(RevealReentry)>) {
+    #[cfg(target_os = "macos")]
+    crate::platform::finder_reveal::set_reentry_probe(probe);
+    #[cfg(not(target_os = "macos"))]
+    drop(probe);
+}
+
+/// #3014 の注入で gpui へ再入した結果を記録の口（`TAKO_REVEAL_RECORD`）へ 1 行書く
+/// （偽物の入れ子のループの最中かも添える。macOS 以外では何もしない）
+pub fn note_reveal_reentry(kind: RevealReentry, ok: bool) {
+    #[cfg(target_os = "macos")]
+    crate::platform::finder_reveal::note_reentry(kind, ok);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (kind, ok);
+}
+
+/// #3014 の検証（visual-test）: run loop の素の文脈（main queue の callout の外 = クリックの
+/// ハンドラと同じ段）から `job` を走らせる。注入（[`reveal_inject_nested_loop`]）が効いている
+/// ときだけ積み、積めなければ偽（macOS 以外も偽）。UI スレッドから呼ぶ
+pub fn reveal_inject_run_from_event_loop(job: Box<dyn FnOnce()>) -> bool {
+    if reveal_inject_nested_loop().is_none() {
+        return false;
+    }
+    run_from_event_loop(job)
+}
+
+#[cfg(target_os = "macos")]
+fn run_from_event_loop(job: Box<dyn FnOnce()>) -> bool {
+    crate::platform::finder_reveal::run_from_event_loop(job)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn run_from_event_loop(job: Box<dyn FnOnce()>) -> bool {
+    drop(job);
+    false
 }
 
 /// 既定アプリで開く
@@ -621,6 +747,87 @@ pub fn notify(title: &str, message: &str) -> bool {
     imp::notify(title, message)
 }
 
+/// 待たずに起こす子の起動（**境界 B8 の 1 実装**。#3048）。
+///
+/// 起こした子は刈り取り係（[`tako_core::probe::reap_in_background`]）へ渡し、呼び手には今すぐ返す
+/// （`open` はハンドラへ渡した時点で終わるので、刈り取りのスレッドは短命）。`Child` は drop で wait しない
+/// ので、捨てると unix では終わった子がゾンビ（`<defunct>`）として GUI / remote daemon の終了まで残り、
+/// 利用者ごとのプロセス数の上限の枠を 1 つずつ占めていた。Windows は drop でハンドルを閉じるだけで枠は
+/// 残らないが、OS で起こし方を分けない（刈り取り係は wait してからハンドルを閉じる）。
+///
+/// 戻り値は起こせたか。呼び手から見える結果（`Ok` = 頼んだ / 通知を出せた）の意味は修正前と同じ
+/// （修正前も起こせたかしか見ていない）。検証プロセスでは [`injected_launcher`] が本物の代わりに偽物を
+/// 同じ引数で起こし、A/B（[`issue3048_legacy`]）は修正前の形 = 刈り取らずに捨てる
+fn spawn_reaped(cmd: &mut std::process::Command) -> std::io::Result<()> {
+    let child = match injected_launcher() {
+        Some(fake) => {
+            let mut fake_cmd = std::process::Command::new(fake);
+            tako_core::platform::process::no_console_window(&mut fake_cmd)
+                .args(cmd.get_args())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?
+        }
+        None => cmd.spawn()?,
+    };
+    if issue3048_legacy() {
+        // 修正前の形（A/B）: 刈り取らずに捨てる = unix では終わった子がゾンビのまま残る
+        drop(child);
+        return Ok(());
+    }
+    tako_core::probe::reap_in_background(child);
+    Ok(())
+}
+
+/// #3048 の A/B（`TAKO_3048_LEGACY=1`）: 待たずに起こす子（[`spawn_reaped`]）を修正前の形 =
+/// 刈り取らずに `Child` を捨てる形へ戻す。**検証プロセスの門の内側だけ**で env を読む
+/// （`tako_core::paths::is_verification_process()`。本番の GUI では env があっても効かない）
+pub fn issue3048_legacy() -> bool {
+    static LEGACY: OnceLock<bool> = OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        let gate = tako_core::paths::is_verification_process();
+        let value = if gate {
+            std::env::var("TAKO_3048_LEGACY").ok()
+        } else {
+            None
+        };
+        legacy_decision_3048(gate, value.as_deref())
+    })
+}
+
+/// [`issue3048_legacy`] の判断（純関数）: 門が開いていて値が `1` のときだけ
+fn legacy_decision_3048(gate: bool, value: Option<&str>) -> bool {
+    gate && value == Some("1")
+}
+
+/// #3048 の注入（`TAKO_3048_INJECT_LAUNCHER=<実行ファイル>`）。**検証プロセスの門の内側だけ**で効く。
+///
+/// 効いているあいだ、[`spawn_reaped`] は本物の `open` / `osascript` / `explorer.exe` / `xdg-open` の
+/// 代わりにこの実行ファイルを同じ引数で起こす（すぐ終わる偽物 = `/usr/bin/true` などを渡す）。
+/// 検証で利用者の画面にブラウザ・アプリ・通知を出さずに、起こした子の行方（ゾンビで残るか）を数える口
+fn injected_launcher() -> Option<&'static OsStr> {
+    static V: OnceLock<Option<OsString>> = OnceLock::new();
+    V.get_or_init(|| {
+        let gate = tako_core::paths::is_verification_process();
+        let value = if gate {
+            std::env::var_os("TAKO_3048_INJECT_LAUNCHER")
+        } else {
+            None
+        };
+        launcher_inject_decision(gate, value)
+    })
+    .as_deref()
+}
+
+/// [`injected_launcher`] の判断（純関数）: 門が閉じていれば値を問わず差し替えない。空の値も差し替えない
+fn launcher_inject_decision(gate: bool, value: Option<OsString>) -> Option<OsString> {
+    if !gate {
+        return None;
+    }
+    value.filter(|v| !v.is_empty())
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
@@ -717,24 +924,23 @@ mod imp {
         let script = "on run argv\n\
             display notification (item 1 of argv) with title (item 2 of argv)\n\
             end run";
-        std::process::Command::new("osascript")
-            .args(["-e", script, message, title])
+        let mut cmd = std::process::Command::new("osascript");
+        cmd.args(["-e", script, message, title])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .is_ok()
+            .stderr(Stdio::null());
+        // 待たずに起こし、終わった子は刈り取り係が看取る（#3048）
+        super::spawn_reaped(&mut cmd).is_ok()
     }
 
     fn spawn_open(args: &[&std::ffi::OsStr], what: Launch) -> Result<(), OsIntegrationError> {
-        std::process::Command::new("open")
-            .args(args)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| OsIntegrationError::Spawn {
-                what,
-                error: e.to_string(),
-            })
+        let mut cmd = std::process::Command::new("open");
+        cmd.args(args);
+        // 待たずに起こし、終わった子は刈り取り係が看取る（#3048）
+        super::spawn_reaped(&mut cmd).map_err(|e| OsIntegrationError::Spawn {
+            what,
+            error: e.to_string(),
+        })
     }
 }
 
@@ -926,14 +1132,14 @@ mod imp {
         // 自動クォートを避けるため raw_arg で渡す（上の doc の理由）
         cmd.raw_arg(select_argument(&abs)?);
         // explorer.exe は **成功しても終了コード 1 を返す**ので status は見ない
-        // （待っても成否の判定に使えない。開けたかどうかは画面が正）
-        tako_core::platform::process::no_console_window(&mut cmd)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| OsIntegrationError::Spawn {
+        // （待っても成否の判定に使えない。開けたかどうかは画面が正）。待たずに起こし、
+        // 終わった子は刈り取り係が看取る（#3048。Windows は枠が残らないが起こし方は OS で分けない）
+        super::spawn_reaped(tako_core::platform::process::no_console_window(&mut cmd)).map_err(
+            |e| OsIntegrationError::Spawn {
                 what: Launch::Explorer,
                 error: e.to_string(),
-            })
+            },
+        )
     }
 
     pub fn open_default(path: &Path) -> Result<(), OsIntegrationError> {
@@ -1088,13 +1294,12 @@ mod imp {
     /// URL だけは非 macOS でも従来から動いていた（`open_preview` の cfg 分岐）。
     /// その挙動をそのままここへ引き取る
     pub fn open_url(url: &str) -> Result<(), OsIntegrationError> {
-        url_command(url)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| OsIntegrationError::Spawn {
-                what: Launch::Url,
-                error: e.to_string(),
-            })
+        // 待たずに起こし、終わった子は刈り取り係が看取る（#3048。xdg-open はブラウザが終わるまで
+        // 居座ることがあるが、刈り取り係のスレッドが待つだけで呼び手は待たない）
+        super::spawn_reaped(&mut url_command(url)).map_err(|e| OsIntegrationError::Spawn {
+            what: Launch::Url,
+            error: e.to_string(),
+        })
     }
 
     pub fn open_url_wait(url: &str) -> Result<(), OsIntegrationError> {
@@ -1134,6 +1339,30 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3014 の注入は門（macOS の検証プロセス）が閉じていれば env の値を問わず効かない
+    /// （本番の GUI では `TAKO_3014_INJECT_NESTED_LOOP` があっても偽物を呼ばない）
+    #[test]
+    fn issue3014_注入は検証プロセスの門の内側だけで効く() {
+        for value in [Some("task"), Some("timer"), Some(""), Some("x"), None] {
+            assert_eq!(reveal_inject_decision(false, value), None, "{value:?}");
+        }
+        assert_eq!(
+            reveal_inject_decision(true, Some("task")),
+            Some(RevealReentry::Task)
+        );
+        assert_eq!(
+            reveal_inject_decision(true, Some("timer")),
+            Some(RevealReentry::Timer)
+        );
+        // 知らない値・空・未設定は効かない（誤記で本物の Finder を呼ぶ側へ倒れるが、検証は
+        // 記録の口を安全網として並べ、偽物の印が出ることを確かめてから判定する）
+        for value in [Some(""), Some("Task"), Some("1"), None] {
+            assert_eq!(reveal_inject_decision(true, value), None, "{value:?}");
+        }
+        assert_eq!(RevealReentry::Task.as_str(), "task");
+        assert_eq!(RevealReentry::Timer.as_str(), "timer");
+    }
 
     /// ゴミ箱操作は「存在しないパス」を渡しても panic せずエラーで返る
     /// （dispatch 側は事前に存在チェックしているが、境界単体でも安全であること）
@@ -1210,6 +1439,191 @@ mod tests {
     fn 通知は成否を呼び出し側へ返す() {
         fn assert_returns_bool(_: fn(&str, &str) -> bool) {}
         assert_returns_bool(notify);
+    }
+
+    /// #3048 の注入と A/B は門（検証プロセス）が閉じていれば env の値を問わず効かない
+    /// （本番の GUI では `TAKO_3048_INJECT_LAUNCHER` / `TAKO_3048_LEGACY` があっても本物を起こして刈り取る）
+    #[test]
+    fn issue3048_注入とa_bは検証プロセスの門の内側だけで効く() {
+        for value in [Some("/usr/bin/true"), Some(""), None] {
+            assert_eq!(
+                launcher_inject_decision(false, value.map(OsString::from)),
+                None,
+                "{value:?}"
+            );
+        }
+        assert_eq!(
+            launcher_inject_decision(true, Some(OsString::from("/usr/bin/true"))),
+            Some(OsString::from("/usr/bin/true"))
+        );
+        // 空の値は差し替えない（本物の名前を空の実行ファイルで置き換えない）
+        assert_eq!(launcher_inject_decision(true, Some(OsString::new())), None);
+        assert_eq!(launcher_inject_decision(true, None), None);
+
+        for value in [Some("1"), Some("0"), None] {
+            assert!(!legacy_decision_3048(false, value), "{value:?}");
+        }
+        assert!(legacy_decision_3048(true, Some("1")));
+        for value in [Some("0"), Some("true"), Some(""), None] {
+            assert!(!legacy_decision_3048(true, value), "{value:?}");
+        }
+    }
+
+    /// #3048: `open_url` / `open_default`（`spawn_open`）と `notify` が起こした子の行方を `ps` で見る。
+    ///
+    /// 本物の `open` / `osascript` は起こさない（利用者の画面にブラウザ・アプリ・通知が出る）。
+    /// 差し替え（`TAKO_3048_INJECT_LAUNCHER`）で、自分の pid を書いてすぐ終わる偽物を起こす。
+    /// env を書き換えるので `run_alone!` の子の中で走らせる（#2400）。子の中は自分だけなので、
+    /// A/B の門（`OnceLock`）も env を立ててから初めて読まれる
+    #[cfg(target_os = "macos")]
+    mod issue3048 {
+        use super::super::*;
+        use std::path::PathBuf;
+        use std::time::{Duration, Instant};
+        use tako_core::test_residue::ScratchDir;
+
+        /// 状態を待つ上限（刈り取りは ms で済む。CI の遅い回でも足りる幅）
+        const LIMIT: Duration = Duration::from_secs(10);
+        /// 修正前の形で「待っても Z のまま」を見る窓
+        const HOLD: Duration = Duration::from_secs(1);
+        const POLL: Duration = Duration::from_millis(20);
+        /// 起こす子の数（`open_url` / `open_default` / `notify` を 1 回ずつ）
+        const LAUNCHES: usize = 3;
+
+        /// 偽の `open` / `osascript`: 自分の pid を隣のファイルへ 1 行足してすぐ終わる
+        /// （引数は読まない）。戻り値は (偽物, pid の記録)。書く・実行権・空打ち（#2222 = 初回の exec の
+        /// 検査を待ちの外で済ませる。空打ちは本文の前で抜けるので pid の記録には残らない）は 1 実装を通す
+        fn fake_launcher(dir: &Path) -> (PathBuf, PathBuf) {
+            let script = dir.join("fake-launcher");
+            let pids = dir.join("fake-launcher.pids");
+            tako_core::fake_exec::write_script(
+                &script,
+                &format!("#!/bin/sh\necho $$ >> '{}'\n", pids.display()),
+            );
+            (script, pids)
+        }
+
+        /// その pid の `ps -o stat=`（居なければ空）
+        fn ps_stat(pid: u32) -> String {
+            let mut cmd = std::process::Command::new("/bin/ps");
+            tako_core::platform::process::no_console_window(&mut cmd)
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let out = cmd.output().expect("ps を起こせる");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+
+        /// 条件が満たされるまで上限つきで待つ（満たされたら true）
+        fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
+            let deadline = Instant::now() + LIMIT;
+            loop {
+                if cond() {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(POLL);
+            }
+        }
+
+        /// 記録された pid（偽物が書き終えた分）
+        fn recorded(pids: &Path) -> Vec<u32> {
+            std::fs::read_to_string(pids)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.trim().parse().ok())
+                .collect()
+        }
+
+        /// 境界 B8 の 3 つの口を 1 回ずつ呼び、偽物が書いた pid を返す。
+        /// 呼び手から見える結果（`Ok` / `true`）が修正前と同じこともここで確かめる
+        fn launch_each(dir: &Path, pids: &Path) -> Vec<u32> {
+            let target = dir.join("target.txt");
+            std::fs::write(&target, b"x").expect("開く対象を書ける");
+            assert_eq!(open_url("https://example.com/#3048"), Ok(()));
+            assert_eq!(open_default(&target), Ok(()));
+            assert!(notify("tako", "#3048"), "通知を出せた（= 起こせた）と返す");
+            assert!(
+                wait_until(|| recorded(pids).len() >= LAUNCHES),
+                "偽物が {LAUNCHES} 回起きていない（記録 {:?}）",
+                recorded(pids)
+            );
+            recorded(pids)
+        }
+
+        /// 修正前の形（A/B `TAKO_3048_LEGACY=1`）: 起こした子は終わってもゾンビ（Z）のまま残る
+        #[test]
+        fn issue3048_修正前の形は起こした子をゾンビのまま残す() {
+            if tako_core::run_alone!(issue3048_修正前の形は起こした子をゾンビのまま残す)
+            {
+                return;
+            }
+            let dir = ScratchDir::new("issue3048-legacy");
+            let (script, pids) = fake_launcher(&dir);
+            std::env::set_var("TAKO_3048_INJECT_LAUNCHER", &script);
+            std::env::set_var("TAKO_3048_LEGACY", "1");
+            assert!(
+                issue3048_legacy(),
+                "検証プロセスの門の内側なので A/B が効く"
+            );
+
+            let launched = launch_each(&dir, &pids);
+            for pid in &launched {
+                assert!(
+                    wait_until(|| ps_stat(*pid).starts_with('Z')),
+                    "{pid} がゾンビにならない（stat={:?}）",
+                    ps_stat(*pid)
+                );
+            }
+            // 刈り取り係が居ないので、待っても Z のまま（修正後の腕は同じ窓の中で居なくなる）
+            let until = Instant::now() + HOLD;
+            while Instant::now() < until {
+                for pid in &launched {
+                    let stat = ps_stat(*pid);
+                    assert!(
+                        stat.starts_with('Z'),
+                        "{pid} が Z のまま残らない（stat={stat:?}）"
+                    );
+                }
+                std::thread::sleep(POLL);
+            }
+            for pid in &launched {
+                // 実測の記録（`--nocapture` で見える）
+                eprintln!(
+                    "#3048 修正前の形: pid {pid} の ps -o stat= = {:?}",
+                    ps_stat(*pid)
+                );
+            }
+            // ゾンビはこの子（run_alone の子プロセス）が抜けると launchd が看取る
+        }
+
+        /// 修正後: 起こした子は刈り取り係が看取り、ゾンビで残らない（`ps` から居なくなる）
+        #[test]
+        fn issue3048_起こした子は刈り取られてゾンビで残らない() {
+            if tako_core::run_alone!(issue3048_起こした子は刈り取られてゾンビで残らない)
+            {
+                return;
+            }
+            let dir = ScratchDir::new("issue3048-reaped");
+            let (script, pids) = fake_launcher(&dir);
+            std::env::set_var("TAKO_3048_INJECT_LAUNCHER", &script);
+            assert!(!issue3048_legacy(), "A/B を立てていない");
+
+            for pid in launch_each(&dir, &pids) {
+                assert!(
+                    wait_until(|| ps_stat(pid).is_empty()),
+                    "{pid} が刈り取られずに残っている（stat={:?}）",
+                    ps_stat(pid)
+                );
+                // 実測の記録（`--nocapture` で見える）
+                eprintln!(
+                    "#3048 修正後: pid {pid} の ps -o stat= = {:?}",
+                    ps_stat(pid)
+                );
+            }
+        }
     }
 
     /// ファイルマネージャの呼び名（#617）は **`reveal` が実際に起動するもの**と

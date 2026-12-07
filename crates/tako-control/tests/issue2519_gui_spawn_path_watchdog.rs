@@ -46,6 +46,8 @@ mod production_range;
 
 use production_range::code_view::without_comments;
 
+// 使い手は unix のテスト（`resolve_within_location`）だけ（#1537）
+#[cfg(unix)]
 const BIN_RESOLVE: &str = "crates/tako-core/src/bin_resolve.rs";
 const GIT: &str = "crates/tako-core/src/git.rs";
 const TMUX: &str = "crates/tako-core/src/tmux.rs";
@@ -65,14 +67,15 @@ const PERIODIC: &[(&str, &str, &str, &str)] = &[
         "lsof",
         "GUI の会話 ID の走査（30 秒ごと × agy のペイン）",
     ),
+    // スリープ防止の macOS の手段（#2857 で `sleep_guard.rs` から境界 B9 へ移した）
     (
-        "crates/tako-control/src/sleep_guard.rs",
+        "crates/tako-control/src/platform/lid/pmset.rs",
         "set_disablesleep",
         "sudo",
         "スリープ防止の周期（状態の変わり目ごと）",
     ),
     (
-        "crates/tako-control/src/sleep_guard.rs",
+        "crates/tako-control/src/platform/power/iokit.rs",
         "force_display_sleep",
         "pmset",
         "スリープ防止の周期（蓋を閉じるたび）",
@@ -498,6 +501,7 @@ fn 逆戻りを名指しできる() {
 }
 
 /// `fn resolve_within` の場所（1 の名指し先）
+#[cfg(unix)]
 fn resolve_within_location() -> String {
     let src = read(BIN_RESOLVE);
     let (at, _) =

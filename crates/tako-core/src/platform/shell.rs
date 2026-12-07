@@ -516,6 +516,7 @@ mod imp {
             marker_prefix,
             exit_file,
             lang,
+            super::legacy_2827(),
         )
     }
 
@@ -713,7 +714,13 @@ fn posix_hold_on_failure_command(
 /// 終了コードの決め方は [`powershell_exit_code_script`] に、伝え方は実行ペインと同じ
 /// [`powershell_exit_report`] / [`powershell_exit_hint_line`] に任せる（規則を 2 つ持たない。#1778）。
 /// argv は呼び出し演算子（`&`）で起こす: `Invoke-Expression` と違って**語のリストのまま**
-/// 渡せるので、空白や日本語を含む引数が割れない
+/// 渡せるので、空白や日本語を含む引数が割れない。
+///
+/// #2827 から実行ペインと同じく、argv がこのプロセスの中で最上位の終端エラーになっても（`& .\x.ps1` の中の
+/// `throw` など）止まる: 1 行目の先頭に「最後まで来なかったとき」の口 [`powershell_unfinished_hook`] を置き、
+/// `-NoExit` で起こす（[`powershell_pane_args`]）。#2827 の前は包みごと止まり、ペインが黙って消えていた
+/// = #1031 の症状。あわせて 1 行目の末尾で 5.1 の `$MyInvocation` を外す（#2822 と同じ片。argv が
+/// `Write-Error` のとき包みの行が画面に出ていた）。argv は 2 行目のまま。`legacy_2827` = #2827 前の形
 #[cfg_attr(not(windows), allow(dead_code))]
 fn powershell_hold_on_failure_command(
     program: &str,
@@ -721,6 +728,7 @@ fn powershell_hold_on_failure_command(
     marker_prefix: &str,
     exit_file: Option<&std::path::Path>,
     lang: crate::i18n::Lang,
+    legacy_2827: bool,
 ) -> SpawnCommand {
     let invocation = std::iter::once(&command.program)
         .chain(command.args.iter())
@@ -728,22 +736,26 @@ fn powershell_hold_on_failure_command(
         .collect::<Vec<_>>()
         .join(" ");
     let (report, cleanup) = powershell_exit_report(marker_prefix, exit_file);
+    let hint = powershell_exit_hint_line(lang);
+    let invocation = format!("& {invocation}");
+    let (hook, exit_code) = if legacy_2827 {
+        (String::new(), powershell_exit_code_script(&invocation))
+    } else {
+        (
+            powershell_unfinished_hook(&report, &hint, &cleanup),
+            powershell_pane_exit_code_script(&invocation, false),
+        )
+    };
     let script = format!(
-        "{}if ($__tako_code -ne 0) {{\n\
+        "{hook}{exit_code}if ($__tako_code -ne 0) {{\n\
          {report}\n\
          {hint}\n\
          try {{ $null = [Console]::ReadLine() }} catch {{ }}\n\
          {cleanup}}}\nexit $__tako_code\n",
-        powershell_exit_code_script(&format!("& {invocation}")),
-        hint = powershell_exit_hint_line(lang),
     );
     SpawnCommand {
         program: program.to_string(),
-        args: vec![
-            "-NoLogo".to_string(),
-            "-EncodedCommand".to_string(),
-            encode_powershell_command(&script),
-        ],
+        args: powershell_pane_args(&script),
     }
 }
 
@@ -866,20 +878,21 @@ fn powershell_run_pane_command_1657(
 ) -> SpawnCommand {
     SpawnCommand {
         program: program.to_string(),
-        args: vec![
-            "-NoLogo".to_string(),
-            "-EncodedCommand".to_string(),
-            encode_powershell_command(&powershell_run_pane_script(
-                command,
-                marker_prefix,
-                exit_file,
-                lang,
-            )),
-        ],
+        args: powershell_pane_args(&powershell_run_pane_script(
+            command,
+            marker_prefix,
+            exit_file,
+            lang,
+        )),
     }
 }
 
-/// [`powershell_run_pane_command_1657`] が走らせるスクリプト（純粋関数）
+/// [`powershell_run_pane_command_1657`] が走らせるスクリプト。
+///
+/// 5.1 の最上位の `Write-Error` で包みの行が画面に出ないよう、終了コードの片は
+/// [`powershell_pane_exit_code_script`] を通す（#2822。`TAKO_2822_LEGACY=1` で #2822 前の形）。
+/// 利用者のコマンドが最上位の終端エラーで止まっても終了コード・案内・入力待ちを出す口は
+/// [`powershell_unfinished_hook`]（#2827。`TAKO_2827_LEGACY=1` で #2827 前の形）
 #[cfg_attr(not(windows), allow(dead_code))]
 fn powershell_run_pane_script(
     command: &str,
@@ -887,14 +900,46 @@ fn powershell_run_pane_script(
     exit_file: Option<&std::path::Path>,
     lang: crate::i18n::Lang,
 ) -> String {
+    powershell_run_pane_script_in(
+        command,
+        marker_prefix,
+        exit_file,
+        lang,
+        legacy_2827(),
+        legacy_2822(),
+    )
+}
+
+/// [`powershell_run_pane_script`] の本体（純粋関数。`legacy_2827` / `legacy_2822` = それぞれの Issue の前の形。
+/// 2 つは独立 = #2827 の口は 1 行目の先頭、#2822 の片は 1 行目の末尾）。
+///
+/// #2827 の形は「1 行目の先頭に口・最後に `exit $__tako_code`」の 2 か所だけを足す。最後まで来たときの
+/// 終了コードの書き込み・案内・入力待ちは #2827 の前と 1 バイトも変わらず、最後の `exit` で `-NoExit` の
+/// ホストを抜ける（抜けないと口が 2 度目の案内を出す）
+#[cfg_attr(not(windows), allow(dead_code))]
+fn powershell_run_pane_script_in(
+    command: &str,
+    marker_prefix: &str,
+    exit_file: Option<&std::path::Path>,
+    lang: crate::i18n::Lang,
+    legacy_2827: bool,
+    legacy_2822: bool,
+) -> String {
     let (report, cleanup) = powershell_exit_report(marker_prefix, exit_file);
-    format!(
+    let hint = powershell_exit_hint_line(lang);
+    let body = format!(
         "{}{report}\n\
          {hint}\n\
          try {{ $null = [Console]::ReadLine() }} catch {{ }}\n\
          {cleanup}",
-        powershell_exit_code_script(command),
-        hint = powershell_exit_hint_line(lang),
+        powershell_pane_exit_code_script(command, legacy_2822),
+    );
+    if legacy_2827 {
+        return body;
+    }
+    format!(
+        "{}{body}exit $__tako_code\n",
+        powershell_unfinished_hook(&report, &hint, &cleanup)
     )
 }
 
@@ -939,6 +984,84 @@ fn powershell_exit_hint_line(lang: crate::i18n::Lang) -> String {
         q(head),
         q(tail),
     )
+}
+
+/// 利用者のコマンドが**最後まで来なかったとき**（最上位の終端エラー = `throw` / `-ErrorAction Stop` /
+/// `$ErrorActionPreference = 'Stop'` の失敗・Ctrl+C）に、終了コード・案内・入力待ちを出す口（純粋関数。#2827）。
+/// 実行ペイン（[`powershell_run_pane_script_in`]）と失敗したときだけ止める形（[`powershell_hold_on_failure_command`]）の
+/// 1 行目の**先頭**に置き（利用者のコマンドは 2 行目のまま = `At line:2` / `2 |` の行番号を変えない）、
+/// [`powershell_pane_args`] が `-NoExit` で起こす。
+///
+/// #2827 の前は終端エラーで包みのスクリプト全体が止まり、後ろの側路への書き込み・案内・入力待ちが走らなかった
+/// （Windows の CI で 5.1 / pwsh 7 とも側路が空 = `code=None`、ペインはエラーを出してすぐ閉じる）。
+///
+/// - **利用者のコマンドを `try` / `trap` で囲まない**: どれも PowerShell の意味を変える（pwsh 7.6 で実測）。
+///   `try { } catch { }`・`try { } finally { }`・最上位の `trap` のどれかがあると、文だけを止めるエラー
+///   （`[int]::Parse('x')` やコマンドの打ち間違い）が囲いまで巻き上がり、修正前は続きが走っていた形
+///   （`f; Write-Host 後` の `f` の中の残り、`& .\x.ps1` の中の残り、同じ行の後ろの文）が走らなくなる
+/// - **代わりにホストに任せる**: `-NoExit` のホストは、スクリプトが終端エラーで止まるといつもの形でエラーを表示し、
+///   対話へ移る前に `prompt` を呼ぶ。ここで `prompt` を差し替えておき、最後まで来なかったときだけ案内と入力待ちを出す。
+///   エラーの表示はホスト自身のもの（修正前と同じ字面・同じ色・同じ位置の行）
+/// - 最後まで来たかは `$__tako_code` で見る（口と同じ 1 行目で `$null` にし、最後まで来た包みの判定の行が値を入れる。
+///   利用者が `Set-StrictMode` を立てても未定義の参照で止まらない）。来なかったときの終了コードは共有の片の失敗の腕と
+///   同じ規則（[`POWERSHELL_UNFINISHED_CODE`]。`cmd /c exit 7; throw 'x'` は 7）
+/// - **`prompt` の中の `exit` はホストに飲まれて終わらない**（既定の `PS>` が出て対話シェルに落ちる。pwsh 7.6 で実測）
+///   ので `[Environment]::Exit` で抜ける。制約付き言語モードで .NET の呼び出しが止められたら `Stop-Process -Id $PID`。
+///   入力待ちで Ctrl+C を押しても対話へ落ちないよう、抜けるのは `finally`
+/// - 利用者のコマンドの `exit N` は `-NoExit` でもそのまま N で抜ける（口は呼ばれない = 修正前と同じ）。最後まで来た
+///   包みは最後に `exit $__tako_code` で抜ける（口は呼ばれない）
+/// - Ctrl+C で利用者のコマンドを止めたときも口に来る（ホストは止めたパイプラインを `$Error` に残さないので
+///   終端エラーと見分けられない）。修正前はペインが閉じていた。#2827 からは終了コード（`$LASTEXITCODE` か 1）と
+///   案内を出して Enter を待つ
+#[cfg_attr(not(windows), allow(dead_code))]
+fn powershell_unfinished_hook(report: &str, hint: &str, cleanup: &str) -> String {
+    let tell = [
+        POWERSHELL_UNFINISHED_CODE,
+        report,
+        &hint.replace('\n', "; "),
+        "try { $null = [Console]::ReadLine() } catch { }",
+    ]
+    .join("; ");
+    let cleanup = cleanup.trim_end();
+    let leave = if cleanup.is_empty() {
+        POWERSHELL_UNFINISHED_EXIT.to_string()
+    } else {
+        format!("{cleanup}; {POWERSHELL_UNFINISHED_EXIT}")
+    };
+    format!(
+        "{POWERSHELL_UNFINISHED_HEAD}try {{ if ($null -eq $__tako_code) {{ {tell} }} }} finally {{ {leave} }} }}; \
+         $__tako_code = $null; "
+    )
+}
+
+/// [`powershell_unfinished_hook`] の書き出し（[`powershell_pane_args`] はスクリプトがこれで始まるときだけ `-NoExit` を付ける）
+#[cfg_attr(not(windows), allow(dead_code))]
+const POWERSHELL_UNFINISHED_HEAD: &str = "function global:prompt { ";
+
+/// 最後まで来なかったときの終了コード（#2827）。共有の片（[`powershell_exit_code_script_in`]）の
+/// `$__tako_ok` が偽の腕と同じ規則（ネイティブの子の非 0 が残っていればその値、無ければ 1）
+#[cfg_attr(not(windows), allow(dead_code))]
+const POWERSHELL_UNFINISHED_CODE: &str = "if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { $__tako_code = $LASTEXITCODE } else { $__tako_code = 1 }";
+
+/// 口から抜ける片（#2827。`prompt` の中の `exit` は効かない。制約付き言語モードでは `Stop-Process`）
+#[cfg_attr(not(windows), allow(dead_code))]
+const POWERSHELL_UNFINISHED_EXIT: &str =
+    "try { [Environment]::Exit($__tako_code) } catch { Stop-Process -Id $PID }";
+
+/// 実行ペインと失敗したときだけ止める形の PowerShell の引数（#2827）。
+///
+/// `-NoExit` は包みが [`powershell_unfinished_hook`] で始まるときだけ付ける。口と `-NoExit` を同じ字面から決めるので、
+/// 「口が無いのに `-NoExit` でホストが対話に落ちる」「口があるのに `-NoExit` が無くて呼ばれない」形を組めない。
+/// `TAKO_2827_LEGACY=1`（口を置かない）では #2827 前と同じ `-NoLogo -EncodedCommand <本文>`
+#[cfg_attr(not(windows), allow(dead_code))]
+fn powershell_pane_args(script: &str) -> Vec<String> {
+    let mut args = vec!["-NoLogo".to_string()];
+    if script.starts_with(POWERSHELL_UNFINISHED_HEAD) {
+        args.push("-NoExit".to_string());
+    }
+    args.push("-EncodedCommand".to_string());
+    args.push(encode_powershell_command(script));
+    args
 }
 
 /// Windows の実行ペイン用コマンド（純粋関数。**macOS 上でもテストできる**）。
@@ -991,15 +1114,48 @@ fn powershell_run_pane_command(program: &str, command: &str, marker_prefix: &str
 /// 「ペインでは正しく判定できるのにゲートでは失敗が成功に見える」形の食い違いが起きない
 #[cfg_attr(not(windows), allow(dead_code))]
 fn powershell_exit_code_script(command: &str) -> String {
+    powershell_exit_code_script_in(command, "")
+}
+
+/// [`powershell_exit_code_script`] の 1 行目の末尾へ `first_line_tail` を足せる版（#2822）。
+///
+/// 実行ペインの包み（[`powershell_pane_exit_code_script`]）が 5.1 の `$MyInvocation` を外す片を、
+/// **利用者のコマンドより前の同じ 1 行目**に置くための口（利用者のコマンドは 2 行目のまま）。
+/// 空を渡すと [`powershell_exit_code_script`] と 1 バイトも変わらない（受け入れゲートの包みと
+/// 失敗したときだけ止める形はこちらを空で通る）
+#[cfg_attr(not(windows), allow(dead_code))]
+fn powershell_exit_code_script_in(command: &str, first_line_tail: &str) -> String {
     format!(
         // プロファイルが走らせたネイティブ exe の値が残っていると誤検知するので先に消す
-        "$global:LASTEXITCODE = $null\n\
+        "$global:LASTEXITCODE = $null{first_line_tail}\n\
          {command}\n\
          $__tako_ok = $?\n\
          if ($__tako_ok) {{ $__tako_code = 0 }}\n\
          elseif ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ $__tako_code = $LASTEXITCODE }}\n\
          else {{ $__tako_code = 1 }}\n"
     )
+}
+
+/// 実行ペインの包みが通る終了コードの片（#2822。`legacy_2822` = #2822 前の形 = 何も足さない）。
+///
+/// 5.1 の `Write-Error` はエラーレコードの呼び出し元をその場の `$MyInvocation` にし、エラーの表示
+/// （NormalView）はそれが Script なら本文を「コマンド」として前に付ける。利用者のコマンドの最上位で
+/// `Write-Error` を呼ぶと、それがこの包み全体（終了コードの判定・側路への書き込み・案内・入力待ちの
+/// 約 10 行）になり、ペインの画面へ本文の前に並んでいた（Windows の CI の 5.1.26100 で実測）。
+/// 受け入れゲートの包み（#2812）と同じ片 [`POWERSHELL_51_FORGET_INVOCATION`] を 1 行目の末尾に置くと
+/// 呼び出し元は `Write-Error` 自身になり、cmdlet の失敗と同じ `Write-Error : <本文>` +
+/// `At line:2 char:1`（利用者のコマンドの位置。行番号は #2822 の前と同じ 2 行目）の形になる。
+/// pwsh 7 は外さない（#2812 と同じ理由で版で分ける）。代償として利用者のコマンドの最上位で読む
+/// `$MyInvocation` は 5.1 では `$null` になる（もともと `-EncodedCommand` の本文で、スクリプトの
+/// パスは持たない）
+#[cfg_attr(not(windows), allow(dead_code))]
+fn powershell_pane_exit_code_script(command: &str, legacy_2822: bool) -> String {
+    let tail = if legacy_2822 {
+        ""
+    } else {
+        POWERSHELL_51_FORGET_INVOCATION
+    };
+    powershell_exit_code_script_in(command, tail)
 }
 
 /// 実行ペインで走らせる PowerShell スクリプト（純粋関数）。
@@ -1011,15 +1167,22 @@ fn powershell_exit_code_script(command: &str) -> String {
 /// プロファイルを読んでいるのと揃えるため。conda / nvm が `$PROFILE` で通す PATH が
 /// 効かないと「コマンドが見つからない」になる
 /// （**PTY 無しの [`powershell_output_script`] は逆に `-NoProfile`**。あちらの
-/// POSIX 側は `sh -c` = プロファイルを読まないので、揃える先が違う）
+/// POSIX 側は `sh -c` = プロファイルを読まないので、揃える先が違う）。
+/// 5.1 の包みの行は [`powershell_pane_exit_code_script`] が消す（#2822。`TAKO_2822_LEGACY=1` で残る）
 #[cfg_attr(not(windows), allow(dead_code))]
 fn powershell_run_script(command: &str, marker_prefix: &str) -> String {
+    powershell_run_script_in(command, marker_prefix, legacy_2822())
+}
+
+/// [`powershell_run_script`] の本体（純粋関数。`legacy_2822` = #2822 前の形）
+#[cfg_attr(not(windows), allow(dead_code))]
+fn powershell_run_script_in(command: &str, marker_prefix: &str, legacy_2822: bool) -> String {
     // マーカーの引用は PowerShell 方言の `quote_arg`（単引用符 + `''` 二重化）へ委ねる
     let marker = ShellDialect::PowerShell.quote_arg(marker_prefix);
     format!(
         "{}Write-Host ({marker} + $__tako_code)\n\
          try {{ $null = [Console]::ReadLine() }} catch {{ }}\n",
-        powershell_exit_code_script(command)
+        powershell_pane_exit_code_script(command, legacy_2822)
     )
 }
 
@@ -1064,7 +1227,7 @@ fn powershell_output_argv(program: &str, script: &str) -> SpawnCommand {
 
 /// PTY 無しで走らせる PowerShell スクリプト（純粋関数）。
 ///
-/// 実行ペイン（[`powershell_run_script`]）との違いは 2 つ:
+/// 実行ペイン（[`powershell_run_script`]）との違いは次の 4 つ:
 ///
 /// 1. **確定した終了コードを `exit` で親へ返す**。`-EncodedCommand` の終了コードは
 ///    `$LASTEXITCODE` を素通しせず、実機実測では `cmd /c exit 7` が親から見て
@@ -1085,20 +1248,77 @@ fn powershell_output_argv(program: &str, script: &str) -> SpawnCommand {
 ///    出るので、**どのゲートの evidence にも数百バイトの XML が混ざる**
 ///    （実機実測: `$ProgressPreference` 未指定で stderr 400 バイト → 指定すると **0 バイト**）
 ///
-/// **既知の限界**: 上の 3 でも消えないのは **cmdlet のエラーレコード**（実機実測:
-/// `Get-Item` の失敗が CLIXML 632 バイト）と `Write-Host` の情報レコード（1078 バイト）。
-/// 5.1 にこの直列化を止める手段は無い。判定そのものは終了コードで決まるので**合否は
-/// 正しい**が、evidence は読みにくくなる。ネイティブコマンド（`cargo` / `git` / `gh`）は
-/// 失敗時も stderr が素のテキストなので（実機実測: `cmd /c exit 7` で stderr 0 バイト・
-/// exit 7）、ゲートの述語は**ネイティブコマンドで書くのが望ましい**
+/// 上の 3 でも消えないのは **cmdlet のエラーレコード**（実機実測: `Get-Item` の失敗が CLIXML
+/// 632 バイト）と `Write-Host` の情報レコード（1078 バイト）。5.1 にこの直列化を止める手段は無い
+/// （`-OutputFormat Text` も見ない = #2790 で Windows の CI が実測）。この argv は `-OutputFormat Text` を
+/// 付けないので pwsh 7 も同じく CLIXML で書く（#2800 の CI で実測）。#2800 からは捕捉した側
+/// （`acceptance_gates::format_evidence`）が [`powershell_stderr_text`] で平文へ戻してから evidence へ
+/// 載せる（導入代行と同じ 1 実装。版に依らない）。pwsh 7 がエラーの文に付ける色の符号もそこで除く
+/// （#2812）。情報レコードは平文化が捨てるが、`Write-Host` の文字は stdout にも出る（#2800 の CI で
+/// 5.1 / pwsh 7 とも実測）。判定は終了コードで決まるので、平文化の前後で合否は変わらない
+///
+/// 4. **5.1 では `$MyInvocation` を外す**（#2812）。5.1 の `Write-Error` はエラーレコードの呼び出し元を
+///    その場の `$MyInvocation` にし、エラーの表示（NormalView）はそれが Script ならスクリプトの本文を
+///    「コマンド」として前に付ける。述語の最上位ではそれがこの包み全体（9 行）になり、本文の前に
+///    包みの行が並んでいた。外すと呼び出し元は `Write-Error` 自身になり、cmdlet の失敗と同じ
+///    `Write-Error : <本文>` + `At line:4 char:1`（利用者のコマンドの位置）の形になる（Windows の CI で
+///    実測。終了コードは 9 通りの述語で変わらない）。2 行目の末尾へ置くので利用者のコマンドは 4 行目の
+///    まま。pwsh 7 は `$MyInvocation` を外すとエラーの表示が長くなる（`Line |` の位置の行が付く）ので
+///    外さない。代償として述語の最上位で読む `$MyInvocation` は 5.1 では `$null` になる
+///    （`-EncodedCommand` の述語にはもともとスクリプトのパスが無い）。
+///    `TAKO_2812_LEGACY=1` で外さない形（#2812 前）に戻る
 #[cfg_attr(not(windows), allow(dead_code))]
 fn powershell_output_script(command: &str) -> String {
+    powershell_output_script_in(command, legacy_2812())
+}
+
+/// [`powershell_output_script`] の本体（純粋関数。`legacy_2812` = #2812 前の形 = 5.1 でも `$MyInvocation` を外さない）
+#[cfg_attr(not(windows), allow(dead_code))]
+fn powershell_output_script_in(command: &str, legacy_2812: bool) -> String {
+    let forget_invocation = if legacy_2812 {
+        ""
+    } else {
+        POWERSHELL_51_FORGET_INVOCATION
+    };
     format!(
         "try {{ [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 }} catch {{ }}\n\
-         $ProgressPreference = 'SilentlyContinue'\n\
+         $ProgressPreference = 'SilentlyContinue'{forget_invocation}\n\
          {}exit $__tako_code\n",
         powershell_exit_code_script(command)
     )
+}
+
+/// [`powershell_output_script`] の 2 行目の末尾へ足す片（#2812。5.1 のときだけ `$MyInvocation` を外す）。
+/// 実行ペインの包みも同じ片を 1 行目の末尾へ足す（#2822。[`powershell_pane_exit_code_script`]）
+const POWERSHELL_51_FORGET_INVOCATION: &str =
+    "; if ($PSVersionTable.PSVersion.Major -le 5) { $MyInvocation = $null }";
+
+/// #2812 の A/B の env（`1` で #2812 前の形 = PTY 無しの包みで 5.1 の `$MyInvocation` を外さず、
+/// [`powershell_stderr_text`] が CLIXML から戻した文字の色の符号を残す）
+pub const ISSUE2812_LEGACY_ENV: &str = "TAKO_2812_LEGACY";
+
+fn legacy_2812() -> bool {
+    std::env::var_os(ISSUE2812_LEGACY_ENV).is_some()
+}
+
+/// #2822 の A/B の env（`1` で #2822 前の形 = 導入代行の起動片は scriptblock を直にドットソースして pwsh 7 の
+/// 色を止めず、実行ペインの包みは 5.1 の `$MyInvocation` を外さない）。#2812 / #2800 とは独立
+/// （それらはゲートの包みと CLIXML の平文化だけを戻す）
+pub const ISSUE2822_LEGACY_ENV: &str = "TAKO_2822_LEGACY";
+
+fn legacy_2822() -> bool {
+    std::env::var_os(ISSUE2822_LEGACY_ENV).is_some()
+}
+
+/// #2827 の A/B の env（`1` で #2827 前の形 = 実行ペインと失敗したときだけ止める形が `-NoExit` も
+/// [`powershell_unfinished_hook`] も持たず、利用者のコマンドの最上位の終端エラーで包みごと止まる。失敗したときだけ止める形は
+/// 5.1 の `$MyInvocation` も外さない）。#2822 / #2812 / #2790 / #2828 とは独立（#2822 の片は 1 行目の末尾、#2827 の口は先頭）。
+/// #1657 前の形（`TAKO_1657_LEGACY=1` の [`powershell_run_script`]）は #2827 でも変えない
+pub const ISSUE2827_LEGACY_ENV: &str = "TAKO_2827_LEGACY";
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn legacy_2827() -> bool {
+    std::env::var_os(ISSUE2827_LEGACY_ENV).is_some()
 }
 
 /// [`output_command`] の共通部分（argv を `Command` へ移して副作用の抑止を掛ける）
@@ -1109,6 +1329,386 @@ fn build_output_command(spawn: &SpawnCommand) -> std::process::Command {
     // コンソールウィンドウを出させない。呼び出し側に思い出させず境界で済ませる
     crate::platform::process::no_console_window(&mut command);
     command
+}
+
+/// `.ps1` ファイルを**実行ポリシーの対象外で**走らせる PowerShell の起動引数（純粋関数。#2790）。
+///
+/// 取得したインストーラ（`install.ps1`）の起こし方の正本で、`agent_install::InterpreterSpec::args_for`
+/// がここを通す（codex / agy の代行 = #2791 も同じ口を呼ぶ）。
+///
+/// - **スクリプトファイルを実行しない**: 実行ポリシーが止めるのはスクリプトファイル（`-File`・ファイルの
+///   ドットソース・パスの呼び出し）で、コマンドとして渡した文字列は対象外。本文はテキストで読み、
+///   `[scriptblock]::Create` で組んだ scriptblock を走らせる（シェル統合 #2432 の `powershell_bootstrap` と同じ手。
+///   scriptblock のドットソースはファイルを読まないので対象外のまま）。
+///   #2790 より前の `-ExecutionPolicy Bypass -File` は Process スコープの指定なので、グループポリシー
+///   （MachinePolicy / UserPolicy）で AllSigned / Restricted を強制した管理端末では負ける
+/// - **本文は argv に載せない**: `-EncodedCommand` に載せるのは読み込みの起動片だけで、長さは
+///   スクリプトの大きさに依らない（コマンドラインの上限は 32,767 文字。codex の `install.ps1` は
+///   71,052 バイト = UTF-16LE の base64 で約 19 万字になり載らない。2026-11-08 実測）
+/// - **パスは ASCII だけの式で埋める**（`shell_integration::powershell_ascii_literal`。空白・単引用符・
+///   日本語のユーザー名でも崩れない。#2432 と共有）
+/// - **`-OutputFormat Text` を明示する**: 指定が無いまま `-EncodedCommand` で起こすと、非対話で stderr が
+///   リダイレクトされているとき PowerShell は「PowerShell から呼ばれた」と見なしてエラーを CLIXML で書く
+///   （PowerShell のソース `ConsoleHost.ErrorFormat` の条件 `!OutputFormatSpecified && !IsInteractive &&
+///   Console.IsErrorRedirected && _wasInitialCommandEncoded`）。pwsh 7 はこれで平文に戻る（7.6 で実測）が、
+///   **Windows PowerShell 5.1 は指定を見ずに CLIXML のまま**（Windows の CI で実測。#935 の
+///   `powershell_output_script` と同じで、ゲートの evidence も #2800 から同じ平文化を通す）。そこで
+///   起動片は自分のエラーを host を通さずに平文で書き（[`powershell_script_text_command`]）、捕捉した
+///   stderr に残る CLIXML（進捗・インストーラ自身の警告やエラー）は呼び手が [`powershell_stderr_text`] で
+///   平文へ戻す
+/// - `-NoLogo -NoProfile` は #2790 より前と同じ（利用者の profile を挟まない）
+///
+/// 本文は [`powershell_script_text_command`]
+pub fn powershell_script_text_args(script: &std::path::Path) -> Vec<String> {
+    vec![
+        "-NoLogo".to_string(),
+        "-NoProfile".to_string(),
+        "-OutputFormat".to_string(),
+        "Text".to_string(),
+        "-EncodedCommand".to_string(),
+        encode_powershell_command(&powershell_script_text_command(script)),
+    ]
+}
+
+/// [`powershell_script_text_args`] が `-EncodedCommand` に載せる本文（符号化する前。純粋関数。#2790）。
+///
+/// 終了コードは `-File` で走らせたときと同じに揃える（呼び手の `setup_bootstrap::run_installer` が
+/// 終了コードで失敗の種類を分けるため）:
+///
+/// | スクリプト | `-File`（#2790 より前） | この本文 |
+/// |---|---|---|
+/// | `exit N` | N | N（`exit` は `catch` に捕まらず、プロセスごと N で終わる） |
+/// | 捕まえない終端エラー | 1 | 1（エラーレコードを `Out-String` で整形して stderr へ） |
+/// | 最後まで走った | 0 | 0 |
+///
+/// - **ドットソース（`.`）で走らせる**（#2791）: スクリプトの最上位の変数と `$script:` の変数が同じ 1 つの
+///   スコープを指すのは `-File`（スクリプトのスコープ）と公式の `irm … | iex`（今のスコープ）で、子スコープ
+///   （`&`。#2790 の初版）だけが別になる。agy の `install.ps1` は関数の中で `$script:stagingPayload` へ書き、
+///   最上位の `finally` で素の `$stagingPayload` を読んで取得物を片付けるので、子スコープでは片付けが飛ぶ
+///   （pwsh 7.6 で実測。codex の `$script:guardRejected` も同じ形）。スクリプトが立てる `Set-StrictMode` /
+///   `$ErrorActionPreference` は起動片の側にも効くが、起動片の残りは `catch` の 1 文と `exit` だけで、
+///   どちらもその下で同じに動く（終了コードの表は Windows の CI で `-File` と突き合わせる）。
+///   旧形（`&`）は [`powershell_script_text_command_in`] の `legacy_2791` で組める（比較のためだけ）
+/// - **起動片は `$ErrorActionPreference` を書き換えない**（スクリプトから見える既定値が `-File` のときと変わる）
+/// - 読み込みは `ReadAllText` = BOM が無ければ UTF-8。`-File` の Windows PowerShell 5.1 は BOM の無い
+///   ファイルを ANSI コードページで読むので、非 ASCII を含むスクリプト（codex の `install.ps1` は
+///   BOM が無く非 ASCII が 1,596 バイト）はこちらの方が化けない
+/// - スクリプトのパスを持たない（`$PSCommandPath` が空）のは公式の `irm … | iex` と同じ
+/// - **捕まえたエラーは host を通さずに書く**（`[Console]::Error`）。`Write-Error -ErrorRecord $_` で
+///   書き直すと、5.1 は起動片の全文を「コマンド」として前に付け（`try { . ([scriptblock]… : <本文>`）、
+///   stderr のリダイレクト時は CLIXML にもなる（Windows の CI で実測）。`$_ | Out-String` は元のエラーの
+///   位置（インストーラの何行目か）と本文を `-File` のときと同じ形に整える
+/// - **本文は関数 [`POWERSHELL_INSTALLER_FUNCTION`]（`install.ps1`）として定義し、名前でドットソースする**
+///   （#2822）。5.1 の `Write-Error` はエラーレコードの呼び出し元をその場の `$MyInvocation` にし、エラーの表示
+///   （NormalView）はそれが Script なら本文を「コマンド」として前に付ける。scriptblock を直にドットソースすると
+///   インストーラの最上位の `$MyInvocation` はその scriptblock（= インストーラ全体）になり、最上位の
+///   `Write-Error`（claude の `install.ps1` の失敗はどれもこの形）で**インストーラの全文**（codex は 71 KB）が
+///   断りの文の前に出ていた（Windows の CI の 5.1.26100 で実測）。関数なら呼び出し元は関数になり、表示は
+///   `install.ps1 : <本文>` + `At line:4 char:1` / `+ . install.ps1`（呼び出しの行。#2822 の前は起動片の 1 行目
+///   `try { . ([scriptblock]::Create(…` だった）になる。`$MyInvocation` を `$null` にする #2812 の手は採らない:
+///   ドットソースの呼び出しがインストーラの最上位に自分の `$MyInvocation`（`InvocationName` が `.`）を置くので
+///   起動片の側で外しても効かず（手元の pwsh 7.6 で確かめた）、agy の `install.ps1` は
+///   `Set-StrictMode -Version Latest` の下で最上位の `$MyInvocation.MyCommand` を読む（`$null` だと止まる）。
+///   関数でも `MyCommand` は在り、`Path` を持たず `InvocationName` は `.` なので agy の判定（`$isSourced`）は
+///   #2822 の前と同じ。スコープもドットソースのまま（`$script:` の片付けが同じに動く。偽物 13 種の終了コードと
+///   agy の骨組みの片付けを 5.1 / pwsh 7 の両方で突き合わせた）
+/// - **捕捉されているときだけ pwsh 7 の色を止める**（#2822。[`POWERSHELL_PLAIN_WHEN_CAPTURED`]）
+///
+/// `TAKO_2822_LEGACY=1` で #2822 前の形（scriptblock を直にドットソース・色を止めない）に戻る
+pub fn powershell_script_text_command(script: &std::path::Path) -> String {
+    if legacy_2822() {
+        return powershell_script_text_command_in(script, false);
+    }
+    powershell_installer_function_command(script)
+}
+
+/// [`powershell_script_text_command`] の本体（純粋関数。#2822）。
+///
+/// 1 行目 = 色の止め（[`POWERSHELL_PLAIN_WHEN_CAPTURED`]）、2〜5 行目 = 読み込み・関数の定義・呼び出し・捕捉、
+/// 6 行目 = `exit 0`。呼び出しの行（4 行目）は `. install.ps1` だけにする（5.1 の位置の行と pwsh 7 の
+/// `Line |` に出るのはこの 1 行。インストーラ自身の行で起きたエラーの位置はインストーラの行番号のまま）。
+/// 読み込みは `try` の中（読めない・構文エラーは捕まえて理由つきで 1 = #2790 と同じ）
+pub fn powershell_installer_function_command(script: &std::path::Path) -> String {
+    let path = crate::shell_integration::powershell_ascii_literal(&script.display().to_string());
+    let name = POWERSHELL_INSTALLER_FUNCTION;
+    format!(
+        "{POWERSHELL_PLAIN_WHEN_CAPTURED}\n\
+         try {{\n\
+         ${{function:{name}}} = [scriptblock]::Create([System.IO.File]::ReadAllText({path}))\n\
+         . {name}\n\
+         }} catch {{ [Console]::Error.WriteLine(($_ | Out-String).TrimEnd()); exit 1 }}\n\
+         exit 0\n"
+    )
+}
+
+/// 導入代行の起動片がインストーラ本文を定義する関数の名前（#2822。公式の 3 系統の取得物の名前と同じ）。
+/// 5.1 の最上位の `Write-Error` の表示は `install.ps1 : <本文>`、pwsh 7 は `install.ps1: ` になる
+pub const POWERSHELL_INSTALLER_FUNCTION: &str = "install.ps1";
+
+/// 導入代行の起動片の 1 行目（#2822）。
+///
+/// pwsh 7.2 以降は、インストーラが host に書いたエラー（`Write-Error` ほか）を `$PSStyle` の色で飾ったまま
+/// stderr へ書く（`-OutputFormat Text` の平文でも。Windows の CI の pwsh 7.6.9 で、最上位の `Write-Error` で
+/// ESC 3 個・関数の中の `Write-Error` で 32 個）。`OutputRendering` を `PlainText` にすると 0 になる（同じ CI）。
+/// 止めるのは**捕捉されている（stdout か stderr がリダイレクト）ときだけ**で、端末で対話実行するときの色は
+/// 変えない。5.1 は `$PSStyle` を持たないので `$null` で何もしない（インストーラが `Set-StrictMode` を立てる
+/// 前に読むので未定義でも止まらない。`$Error` も増えない = 同じ CI で実測）。制約付き言語モードなどで
+/// 書けなければ黙って既定のまま。ネイティブの子が同じ stderr へ直接書いた色は変えない（#2800 / #2812 と同じ）
+pub const POWERSHELL_PLAIN_WHEN_CAPTURED: &str = "try { if ($null -ne $PSStyle -and ([Console]::IsErrorRedirected -or [Console]::IsOutputRedirected)) { $PSStyle.OutputRendering = 'PlainText' } } catch { }";
+
+/// [`powershell_script_text_command`] の旧形も組める版（`legacy_2791` = #2791 より前の子スコープ `&`。
+/// `false` は #2791〜#2822 前の形 = scriptblock を直にドットソース = `TAKO_2822_LEGACY=1` の形）。
+///
+/// 製品は旧形を使わない（Windows の CI の `issue2791_agent_install_windows` が「子スコープでは agy の
+/// 取得物の片付けが飛ぶ」を同じ偽物で示すためと、#2822 の A/B のためだけに残す）
+pub fn powershell_script_text_command_in(script: &std::path::Path, legacy_2791: bool) -> String {
+    let path = crate::shell_integration::powershell_ascii_literal(&script.display().to_string());
+    let call = if legacy_2791 { '&' } else { '.' };
+    format!(
+        "try {{ {call} ([scriptblock]::Create([System.IO.File]::ReadAllText({path}))) }}\n\
+         catch {{ [Console]::Error.WriteLine(($_ | Out-String).TrimEnd()); exit 1 }}\n\
+         exit 0\n"
+    )
+}
+
+/// PowerShell が CLIXML で書く stderr の見出しの行（[`powershell_stderr_text`] はこれの有無で平文化するかを決める）
+pub const POWERSHELL_CLIXML_MARK: &str = "#< CLIXML";
+
+/// PowerShell が CLIXML で書いた stderr を、人が読む平文へ戻す（#2790）。
+///
+/// `-EncodedCommand` で起こした Windows PowerShell 5.1 は、stderr がリダイレクトされていると進捗・警告・
+/// エラーの各レコードを `#< CLIXML` + `<Objs …>` で書く（`-OutputFormat Text` を見ない。Windows の CI で
+/// 実測）。導入代行を GUI / MCP から捕捉して走らせると、これがそのまま断りの文へ載る。
+///
+/// - `<Objs …>…</Objs>` の塊だけを置き換え、塊の外の素のテキスト（インストーラが起こしたネイティブの子が
+///   同じ stderr へ直接書いたもの・起動片が `[Console]::Error` で書いたもの）はそのまま残す
+/// - ストリームの `<S S="Error|warning|verbose|debug">` だけを文字にする（警告などは host と同じ
+///   `WARNING: ` 等の前置き）。進捗（`<Obj S="progress">`）は捨てる
+/// - 文字は XML の実体参照と PowerShell の `_xHHHH_`（UTF-16 の 1 単位）を戻し、改行は LF へ揃える
+/// - **塊から戻した文字の端末の制御の列（ANSI の色の符号）は除く**（#2812。[`strip_ansi_escapes`]）。
+///   pwsh 7 はエラーの文を `$PSStyle` の色（`ESC[31;1m` ほか）で飾った文字のまま CLIXML へ直列化する
+///   （`_x001B_`。ゲートの経路 = Windows の CI の pwsh 7.6.9 で実測）。`$PSStyle.OutputRendering =
+///   'PlainText'` も env の `NO_COLOR` もこの直列化には効かない（同じ CI と手元の pwsh 7.6.4 で実測）ので、
+///   起こし方ではなくここで除く。塊の外の素のテキストの制御の列は残す（ネイティブの子の出力。#2800 から
+///   「CLIXML でない stderr は 1 バイトも変えない」）。`TAKO_2812_LEGACY=1` で残す形（#2812 前）に戻る
+/// - `#< CLIXML` を含まない入力（bash のインストーラ・pwsh 7 の平文）は借用のまま返す
+///
+/// 呼び手は 2 つ: 導入代行（`setup_bootstrap::run_installer`）と受け入れゲートの evidence（#2800。
+/// `acceptance_gates::format_evidence`）
+pub fn powershell_stderr_text(raw: &str) -> std::borrow::Cow<'_, str> {
+    powershell_stderr_text_in(raw, !legacy_2812())
+}
+
+/// 導入代行（`setup_bootstrap::run_installer`）が捕捉した出力 1 本（stdout か、[`powershell_stderr_text`] を通した
+/// stderr）を、断りの文と応答へ載せる改行にする（#2828）。`program` は起こしたインタプリタ。
+///
+/// Windows の PowerShell（5.1 / pwsh 7）は捕捉された stdout / stderr へ改行を CRLF で書く（`Write-Host`・起動片の
+/// `[Console]::Error.WriteLine`・host のエラー）。[`powershell_stderr_text`] が LF へ揃えるのは CLIXML を戻したときだけ
+/// （CLIXML でない入力は 1 バイトも変えない = #2800。受け入れゲートの evidence も同じ口を通る）なので、pwsh 7 の平文と
+/// stdout の CR が断りの文（`SetupRefusal` の `log`）へ残り、CLI / MCP / 設定画面へ返る文の行が CR で割れていた
+/// （#2790 から。Windows の CI のログで実測）。
+///
+/// - インタプリタが PowerShell のときだけ揃える（判定は [`ShellDialect::from_program`] の 1 実装）。bash / sh の
+///   インストーラ（macOS ほか）の出力は借用のまま返す = 修正前とバイト一致
+/// - CRLF を LF に、**単独の CR も LF に**する（[`newlines_to_lf`]）。単独の CR はネイティブの子の進捗表示などが行頭へ
+///   戻るのに使うもので、端末の上書きを真似て前の文字を捨てると本文が消えうる。LF にすれば 1 文字も落とさない
+/// - `TAKO_2828_LEGACY=1` で揃えない形（#2828 前）に戻る。ゲートの evidence（[`powershell_stderr_text`] だけを通る）には
+///   届かない
+pub fn powershell_captured_text<'a>(program: &str, text: &'a str) -> std::borrow::Cow<'a, str> {
+    if legacy_2828() || ShellDialect::from_program(program) != Some(ShellDialect::PowerShell) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    newlines_to_lf(text)
+}
+
+/// CRLF と単独の CR を LF へ揃える（純粋関数。#2828）。CR を含まなければ借用のまま返す
+pub fn newlines_to_lf(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\r') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+/// #2828 の A/B の env（`1` で #2828 前の形 = 導入代行が捕捉した PowerShell の出力の CR を断りの文へそのまま載せる）。
+/// #2790 / #2812 / #2822 / #2827 とは独立
+pub const ISSUE2828_LEGACY_ENV: &str = "TAKO_2828_LEGACY";
+
+fn legacy_2828() -> bool {
+    std::env::var_os(ISSUE2828_LEGACY_ENV).is_some()
+}
+
+/// [`powershell_stderr_text`] の本体（純粋関数。`strip_ansi` = 塊から戻した文字の色の符号を除く = #2812）
+pub fn powershell_stderr_text_in(raw: &str, strip_ansi: bool) -> std::borrow::Cow<'_, str> {
+    const MARK: &str = POWERSHELL_CLIXML_MARK;
+    if !raw.contains(MARK) {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("<Objs") {
+        out.push_str(&rest[..start]);
+        let block = &rest[start..];
+        let Some(end) = block.find("</Objs>") else {
+            out.push_str(block);
+            rest = "";
+            break;
+        };
+        let streams = clixml_streams_text(&block[..end]);
+        if strip_ansi {
+            out.push_str(&strip_ansi_escapes(&streams));
+        } else {
+            out.push_str(&streams);
+        }
+        rest = &block[end + "</Objs>".len()..];
+    }
+    out.push_str(rest);
+    let text = out.replace("\r\n", "\n");
+    let lines: Vec<&str> = text.lines().filter(|l| l.trim() != MARK).collect();
+    std::borrow::Cow::Owned(lines.join("\n"))
+}
+
+/// 1 つの `<Objs>` の塊から、ストリームの文字（`<S S="…">`）だけを順に取り出す
+fn clixml_streams_text(block: &str) -> String {
+    const OPEN: &str = "<S S=\"";
+    let mut out = String::new();
+    let mut rest = block;
+    while let Some(i) = rest.find(OPEN) {
+        let after = &rest[i + OPEN.len()..];
+        let Some(q) = after.find('"') else { break };
+        let stream = after[..q].to_ascii_lowercase();
+        let Some(gt) = after[q..].find('>') else {
+            break;
+        };
+        let body = &after[q + gt + 1..];
+        let Some(close) = body.find("</S>") else {
+            break;
+        };
+        let prefix = match stream.as_str() {
+            "error" => Some(""),
+            "warning" => Some("WARNING: "),
+            "verbose" => Some("VERBOSE: "),
+            "debug" => Some("DEBUG: "),
+            _ => None,
+        };
+        if let Some(prefix) = prefix {
+            out.push_str(prefix);
+            out.push_str(&clixml_unescape(&body[..close]));
+        }
+        rest = &body[close + "</S>".len()..];
+    }
+    out
+}
+
+/// XML の実体参照と PowerShell の `_xHHHH_` を戻す（サロゲートの対は UTF-16 のまま組み直す）
+fn clixml_unescape(text: &str) -> String {
+    let xml = text
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    let mut units: Vec<u16> = Vec::with_capacity(xml.len());
+    let mut rest = xml.as_str();
+    while let Some(i) = rest.find("_x") {
+        let tail = &rest[i + 2..];
+        let unit = (tail.len() >= 5 && tail.as_bytes()[4] == b'_')
+            .then(|| tail.get(..4))
+            .flatten()
+            .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| u16::from_str_radix(hex, 16).ok());
+        match unit {
+            Some(unit) => {
+                units.extend(rest[..i].encode_utf16());
+                units.push(unit);
+                // 切り出し安全: 先頭 4 バイトが ASCII の 16 進数字・5 バイト目が `_` と確かめた後
+                rest = &tail[5..];
+            }
+            None => {
+                units.extend(rest[..i + 2].encode_utf16());
+                rest = tail;
+            }
+        }
+    }
+    units.extend(rest.encode_utf16());
+    String::from_utf16_lossy(&units)
+}
+
+/// 端末の制御の列（ANSI の ESC 列）を除く（純粋関数。#2812）。
+///
+/// [`powershell_stderr_text`] が CLIXML の塊から戻した文字（pwsh 7 のエラーの色の符号）にだけ掛ける。
+///
+/// - CSI（`ESC [` + 引数 0x30–0x3F・中間 0x20–0x2F + 終端 0x40–0x7E。色の `ESC[31;1m` / `ESC[0m`）
+/// - OSC（`ESC ]` … BEL か `ESC \`。リンク）。閉じないまま改行に当たったらそこで止める（後ろの行を食わない）
+/// - 2 文字の列（`ESC` + 0x40–0x7E）と、中間つきの列（`ESC (` `B` ほか）
+/// - 終わらないまま切れた列（文字列の終わり・改行・知らない文字に当たった）も ESC ごと捨て、当たった文字は
+///   残す。**結果に ESC（0x1B）は 1 つも残らない**
+///
+/// ESC を含まない入力は借用のまま返す
+fn strip_ansi_escapes(text: &str) -> std::borrow::Cow<'_, str> {
+    const ESC: char = '\u{1b}';
+    if !text.contains(ESC) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != ESC {
+            out.push(c);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('[') => {
+                chars.next();
+                while let Some(&n) = chars.peek() {
+                    match n {
+                        '\u{20}'..='\u{3f}' => {
+                            chars.next();
+                        }
+                        '\u{40}'..='\u{7e}' => {
+                            chars.next();
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            Some(']') => {
+                chars.next();
+                while let Some(&n) = chars.peek() {
+                    match n {
+                        '\u{07}' => {
+                            chars.next();
+                            break;
+                        }
+                        ESC => {
+                            chars.next();
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                        '\n' => break,
+                        _ => {
+                            chars.next();
+                        }
+                    }
+                }
+            }
+            Some('\u{20}'..='\u{2f}') => {
+                while chars
+                    .next_if(|n| ('\u{20}'..='\u{2f}').contains(n))
+                    .is_some()
+                {}
+                chars.next_if(|n| ('\u{30}'..='\u{7e}').contains(n));
+            }
+            Some('\u{40}'..='\u{7e}') => {
+                chars.next();
+            }
+            // 後ろの無い・知らない文字が続く ESC は ESC だけを捨てる
+            _ => {}
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// `-EncodedCommand` が要求する UTF-16LE + base64。
@@ -1419,14 +2019,17 @@ mod tests_1031 {
         );
         assert!(!script.contains("rm -f"), "{script}");
         let ps = decode_powershell_command(
-            &powershell_hold_on_failure_command(
+            powershell_hold_on_failure_command(
                 "pwsh.exe",
                 &cmd(&["npm", "run", "dev"]),
                 "__TAKO_EXIT=",
                 None,
                 Lang::En,
+                false,
             )
-            .args[2],
+            .args
+            .last()
+            .expect("本文"),
         );
         assert!(
             ps.contains("Write-Host ('__TAKO_EXIT=' + $__tako_code)\n"),
@@ -1568,12 +2171,14 @@ mod tests_1031 {
     fn 失敗時だけ止めるpowershell片の構造() {
         let file =
             std::path::Path::new("C:\\Users\\winuser\\AppData\\Roaming\\tako\\run-exit\\12.code");
+        // #1031 の形そのものを見る（#2827 の口と 5.1 の片は 1 行目に足すだけ = tests_2827）
         let got = powershell_hold_on_failure_command(
             "pwsh.exe",
             &cmd(&["npm", "run dev", "it's"]),
             "__TAKO_EXIT=",
             Some(file),
             Lang::Ja,
+            true,
         );
         assert_eq!(got.program, "pwsh.exe");
         assert_eq!(got.args[0], "-NoLogo");
@@ -2045,8 +2650,14 @@ mod tests {
     #[test]
     fn 終了コードの決め方はペインとpty無しで共有する() {
         let shared = powershell_exit_code_script("cargo test");
+        // 実行ペインの片は共有の片の 1 行目の末尾に 5.1 の片を足しただけ（#2822）
+        let pane = powershell_pane_exit_code_script("cargo test", false);
+        assert_eq!(
+            pane.replacen(POWERSHELL_51_FORGET_INVOCATION, "", 1),
+            shared
+        );
         assert!(
-            powershell_run_script("cargo test", "__TAKO_EXIT=").starts_with(&shared),
+            powershell_run_script("cargo test", "__TAKO_EXIT=").starts_with(&pane),
             "実行ペインが共有の片から始まっていない"
         );
         assert!(
@@ -2696,12 +3307,13 @@ mod tests_1657 {
         let got =
             powershell_run_pane_command_1657(PWSH, "cargo test", MARKER, Some(file), Lang::Ja);
         assert_eq!(got.program, PWSH);
-        // 切り出し安全: args は引数の Vec
-        assert_eq!(&got.args[..2], ["-NoLogo", "-EncodedCommand"]);
-        let script = decode_powershell_command(&got.args[2]);
-        // 終了コードの決め方は PTY 無しの実行と同じ 1 実装（#935）
+        // 切り出し安全: args は引数の Vec。`-NoExit` は最後まで来なかったときの口のため（#2827）
+        assert_eq!(&got.args[..3], ["-NoLogo", "-NoExit", "-EncodedCommand"]);
+        let script = decode_powershell_command(&got.args[3]);
+        // 終了コードの決め方は PTY 無しの実行と同じ 1 実装（#935。ペインは 1 行目に 5.1 の片を足す = #2822、
+        // 先頭に #2827 の口を足す）
         assert!(
-            script.starts_with(&powershell_exit_code_script("cargo test")),
+            script.contains(&powershell_pane_exit_code_script("cargo test", false)),
             "{script}"
         );
         let quoted = "'C:\\Users\\winuser\\AppData\\Roaming\\tako\\run-exit\\12.code'";
@@ -2725,10 +3337,10 @@ mod tests_1657 {
             .expect("後片付け");
         assert!(read_at < rm_at, "{script}");
         // 引用符・空白を含んでも符号化の外へ漏れない（#906 の二重パディングも無い）
-        assert!(got.args[2]
+        assert!(got.args[3]
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)));
-        assert!(!got.args[2].ends_with("=="));
+        assert!(!got.args[3].ends_with("=="));
     }
 
     /// 書き先の単引用符は PowerShell 流に二重化する（`tako's` のようなフォルダ名）
@@ -2827,5 +3439,983 @@ mod tests_1657 {
         let got = imp::run_pane_command_legacy("npm test", MARKER);
         let want = posix_run_pane_command("npm test", MARKER);
         assert_eq!((got.program, got.args), (want.program, want.args));
+    }
+}
+
+#[cfg(test)]
+mod tests_2790 {
+    use super::*;
+
+    /// Windows の CI の 5.1 が `-EncodedCommand` + stderr の捕捉で書いた実物の形（置き場だけ伏せた）。
+    /// 先頭に「モジュールの初回の準備」の進捗、続いてエラーの文が 1 行ずつ `<S S="Error">` に入る
+    const PS51_CLIXML: &str = "#< CLIXML\r\n<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\"><Obj S=\"progress\" RefId=\"0\"><TN RefId=\"0\"><T>System.Management.Automation.PSCustomObject</T><T>System.Object</T></TN><MS><I64 N=\"SourceId\">1</I64><PR N=\"Record\"><AV>Preparing modules for first use.</AV><AI>0</AI><Nil /><PI>-1</PI><PC>-1</PC><T>Completed</T><SR>-1</SR><SD> </SD></PR></MS></Obj><S S=\"Error\">fake installer terminating error 2790_x000D__x000A_</S><S S=\"Error\">At line:13 char:29_x000D__x000A_</S><S S=\"Error\">+ if ($env:TAKO_2790_THROW) { throw 'x' } &amp;&amp; &lt;ok&gt;_x000D__x000A_</S><S S=\"Error\">    + CategoryInfo          : OperationStopped: (C:\\Users\\winuser\\AppData:String) [], RuntimeE _x000D__x000A_</S><S S=\"Error\">   xception_x000D__x000A_</S></Objs>";
+
+    #[test]
+    fn issue2790_51のclixmlのstderrを平文へ戻す() {
+        let got = powershell_stderr_text(PS51_CLIXML);
+        assert_eq!(
+            got,
+            "fake installer terminating error 2790\n\
+             At line:13 char:29\n\
+             + if ($env:TAKO_2790_THROW) { throw 'x' } && <ok>\n    \
+             + CategoryInfo          : OperationStopped: (C:\\Users\\winuser\\AppData:String) [], RuntimeE \n   \
+             xception"
+        );
+        for junk in [
+            "#< CLIXML",
+            "<Objs",
+            "<S S=",
+            "_x000D_",
+            "Preparing modules",
+        ] {
+            assert!(!got.contains(junk), "{junk} が残っている: {got}");
+        }
+    }
+
+    /// 塊の外の素のテキスト（ネイティブの子・起動片の `[Console]::Error`）は順番ごと残し、
+    /// 警告は host と同じ前置きを付ける。進捗だけの塊は何も残さない
+    #[test]
+    fn issue2790_clixmlの外の素の行と警告を順に残す() {
+        let raw = "native child said hello\r\n#< CLIXML\r\n\
+                   <Objs Version=\"1.1.0.1\"><Obj S=\"progress\" RefId=\"0\"><AV>Preparing</AV></Obj></Objs>\
+                   <Objs Version=\"1.1.0.1\"><S S=\"warning\">Could not remove temporary file_x000D__x000A_</S></Objs>\
+                   Installation failed (exit code 3)\r\n";
+        assert_eq!(
+            powershell_stderr_text(raw),
+            "native child said hello\n\
+             WARNING: Could not remove temporary file\n\
+             Installation failed (exit code 3)"
+        );
+    }
+
+    /// CLIXML でない出力（bash のインストーラ・pwsh 7 の平文）は借用のまま 1 バイトも変えない
+    #[test]
+    fn issue2790_clixmlでない出力は素通りする() {
+        for raw in [
+            "",
+            "curl: (6) Could not resolve host\n",
+            "\u{1b}[31;1mException: \u{1b}[31;1mboom\u{1b}[0m\n",
+            "日本語のエラー _x000D_ <Objs> は CLIXML の印が無ければ触らない",
+        ] {
+            let got = powershell_stderr_text(raw);
+            assert!(matches!(got, std::borrow::Cow::Borrowed(_)), "{raw:?}");
+            assert_eq!(got, raw);
+        }
+    }
+
+    /// 文字の戻し方: XML の実体参照・`_xHHHH_`（制御文字・`_` そのもの・サロゲートの対）・非 ASCII。
+    /// 色の符号を除く段（#2812）を切って、戻し方だけを見る（除いた形は `tests_2812`）
+    #[test]
+    fn issue2790_clixmlの文字の符号を戻す() {
+        let raw = "#< CLIXML\n<Objs><S S=\"Error\">&quot;a&apos; &amp;amp; _x001B_[31m _x005F_x0041_ _xD83D__xDE00_ 日本語 _x41_ tako_x86_64</S></Objs>";
+        assert_eq!(
+            powershell_stderr_text_in(raw, false),
+            "\"a' &amp; \u{1b}[31m _x0041_ \u{1f600} 日本語 _x41_ tako_x86_64"
+        );
+    }
+
+    /// 終わりの無い塊（途中で切れた出力）は捨てずにそのまま残す（理由を消さない）
+    #[test]
+    fn issue2790_閉じていないclixmlは残す() {
+        let raw = "#< CLIXML\n<Objs><S S=\"Error\">cut";
+        assert_eq!(powershell_stderr_text(raw), "<Objs><S S=\"Error\">cut");
+    }
+}
+
+#[cfg(test)]
+mod tests_2812 {
+    use super::*;
+
+    /// Windows の CI の pwsh 7.6 がゲートの経路（`-EncodedCommand` + stderr の捕捉・`-OutputFormat` なし）で
+    /// 書いた実物（#2800 の CI の `TAKO2800_EVIDENCE_LEGACY arm=default case=cmdlet`。置き場は架空のパス）。
+    /// ConciseView の各行が `$PSStyle` の色の符号（`_x001B_[31;1m` ほか）で飾られている
+    const PWSH7_CMDLET_CLIXML: &str = "#< CLIXML\r\n<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\"><S S=\"Error\">_x001B_[31;1mGet-Item: _x001B_[0m_x000D__x000A_</S><S S=\"Error\">_x001B_[31;1m_x001B_[36;1mLine |_x001B_[0m_x000D__x000A_</S><S S=\"Error\">_x001B_[31;1m_x001B_[36;1m_x001B_[36;1m   4 | _x001B_[0m _x001B_[36;1mGet-Item -LiteralPath 'C:\\tako-2800-no-such\\missing.txt'_x001B_[0m_x000D__x000A_</S><S S=\"Error\">_x001B_[31;1m_x001B_[36;1m_x001B_[36;1m_x001B_[0m_x001B_[36;1m_x001B_[0m_x001B_[36;1m     | _x001B_[31;1m ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~_x001B_[0m_x000D__x000A_</S><S S=\"Error\">_x001B_[31;1m_x001B_[36;1m_x001B_[36;1m_x001B_[0m_x001B_[36;1m_x001B_[0m_x001B_[36;1m_x001B_[31;1m_x001B_[31;1m_x001B_[36;1m     | _x001B_[31;1mCannot find path 'C:\\tako-2800-no-such\\missing.txt' because it does not exist._x001B_[0m_x000D__x000A_</S></Objs>";
+
+    /// 同じ CI の `case=two-errors`（最上位の `Write-Error` を 2 回）
+    const PWSH7_WRITE_ERROR_CLIXML: &str = "#< CLIXML\r\n<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\"><S S=\"Error\">_x001B_[31;1mWrite-Error: _x001B_[31;1mfirst error 2800_x001B_[0m_x000D__x000A_</S><S S=\"Error\">_x001B_[31;1mWrite-Error: _x001B_[31;1msecond error 2800_x001B_[0m_x000D__x000A_</S></Objs>";
+
+    #[test]
+    fn issue2812_pwsh7のclixmlから戻した文字の色の符号を除く() {
+        let got = powershell_stderr_text_in(PWSH7_CMDLET_CLIXML, true);
+        assert_eq!(
+            got,
+            format!(
+                "Get-Item: \n\
+                 Line |\n   \
+                 4 |  Get-Item -LiteralPath 'C:\\tako-2800-no-such\\missing.txt'\n     \
+                 |  {}\n     \
+                 | Cannot find path 'C:\\tako-2800-no-such\\missing.txt' because it does not exist.",
+                "~".repeat(56)
+            )
+        );
+        assert_eq!(
+            powershell_stderr_text_in(PWSH7_WRITE_ERROR_CLIXML, true),
+            "Write-Error: first error 2800\nWrite-Error: second error 2800"
+        );
+    }
+
+    /// A/B: 除かない形（#2812 前）は ESC が残る = #2812 の症状
+    #[test]
+    fn issue2812_除かない形は色の符号が残る() {
+        assert_eq!(
+            powershell_stderr_text_in(PWSH7_WRITE_ERROR_CLIXML, false),
+            "\u{1b}[31;1mWrite-Error: \u{1b}[31;1mfirst error 2800\u{1b}[0m\n\
+             \u{1b}[31;1mWrite-Error: \u{1b}[31;1msecond error 2800\u{1b}[0m"
+        );
+        let cmdlet = powershell_stderr_text_in(PWSH7_CMDLET_CLIXML, false);
+        assert_eq!(cmdlet.matches('\u{1b}').count(), 32, "{cmdlet:?}");
+    }
+
+    /// 既定の入口（env を読む）は除く形を使う。`TAKO_2812_LEGACY=1` で走らせるとここが名指しで落ちる
+    #[test]
+    fn issue2812_既定の入口は色の符号を除く() {
+        let got = powershell_stderr_text(PWSH7_CMDLET_CLIXML);
+        assert!(
+            !got.contains('\u{1b}'),
+            "powershell_stderr_text が pwsh 7 の色の符号（ESC）を残した（#2812。{ISSUE2812_LEGACY_ENV} が立っている？）: {got:?}"
+        );
+    }
+
+    /// 塊の外の素のテキスト（ネイティブの子が同じ stderr へ書いたもの）の制御の列は残す（#2800 から不変）
+    #[test]
+    fn issue2812_塊の外の素の行の制御の列は残す() {
+        let raw = "\u{1b}[32mnative ok\u{1b}[0m\r\n#< CLIXML\r\n\
+                   <Objs><S S=\"Error\">_x001B_[31;1mboom 2812_x001B_[0m_x000D__x000A_</S></Objs>";
+        assert_eq!(
+            powershell_stderr_text_in(raw, true),
+            "\u{1b}[32mnative ok\u{1b}[0m\nboom 2812"
+        );
+    }
+
+    /// 制御の列の形ごと。終わらないまま切れた列・後ろの無い ESC も含め、結果に ESC は残らない
+    #[test]
+    fn issue2812_制御の列の形ごとに除く() {
+        let cases = [
+            ("\u{1b}[31;1mred\u{1b}[0m", "red"),
+            ("a\u{1b}[?25lb", "ab"),
+            (
+                "\u{1b}]8;;https://example.com\u{7}link\u{1b}]8;;\u{7}",
+                "link",
+            ),
+            ("\u{1b}]0;title\u{1b}\\after", "after"),
+            ("x\u{1b}(By", "xy"),
+            ("x\u{1b}Mz", "xz"),
+            ("\u{1b}\u{1b}[0mx", "x"),
+            ("日本語\u{1b}[1m太字\u{1b}[0m", "日本語太字"),
+            // 窓の端で切れた列: 文字列の終わり・改行・知らない文字で止め、当たった文字は残す
+            ("cut at end \u{1b}[31;", "cut at end "),
+            ("cut at end \u{1b}", "cut at end "),
+            ("\u{1b}[", ""),
+            ("cut \u{1b}[31\nnext", "cut \nnext"),
+            ("osc \u{1b}]unterminated\nnext", "osc \nnext"),
+            ("cut \u{1b}[31日本", "cut 日本"),
+        ];
+        for (input, want) in cases {
+            let got = strip_ansi_escapes(input);
+            assert_eq!(got, want, "{input:?}");
+            assert!(!got.contains('\u{1b}'), "{input:?} → {got:?}");
+        }
+        for plain in [
+            "",
+            "no escape 日本語",
+            "_x001B_ は戻す前の文字なので触らない",
+        ] {
+            assert!(
+                matches!(strip_ansi_escapes(plain), std::borrow::Cow::Borrowed(_)),
+                "{plain:?}"
+            );
+        }
+    }
+
+    /// 包みは 5.1 のときだけ `$MyInvocation` を外し、利用者のコマンドを 4 行目のまま置く（位置の行番号を変えない）
+    #[test]
+    fn issue2812_pty無しの包みは51でだけ呼び出し元を外す() {
+        let script = powershell_output_script_in("cargo test", false);
+        let lines: Vec<&str> = script.lines().collect();
+        assert_eq!(
+            lines[1],
+            "$ProgressPreference = 'SilentlyContinue'; if ($PSVersionTable.PSVersion.Major -le 5) { $MyInvocation = $null }"
+        );
+        assert_eq!(lines[3], "cargo test", "{script}");
+        // 外すのは利用者のコマンドより前（後ろでは最上位の Write-Error が包みを拾ったまま）
+        let forget = script.find("$MyInvocation = $null").expect("外す片が無い");
+        assert!(forget < script.find("cargo test").expect("コマンドが無い"));
+
+        // A/B: #2812 前の形は 2 行目に何も足さない。差はその片だけ
+        let legacy = powershell_output_script_in("cargo test", true);
+        assert_eq!(
+            legacy.lines().nth(1),
+            Some("$ProgressPreference = 'SilentlyContinue'")
+        );
+        assert_eq!(legacy.lines().nth(3), Some("cargo test"));
+        assert!(!legacy.contains("$MyInvocation"), "{legacy}");
+        assert_eq!(script.replace(POWERSHELL_51_FORGET_INVOCATION, ""), legacy);
+    }
+
+    /// 既定の入口（env を読む）は修正後の包みを使う。`TAKO_2812_LEGACY=1` で走らせるとここが名指しで落ちる
+    #[test]
+    fn issue2812_既定の入口の包みは呼び出し元を外す() {
+        assert!(
+            powershell_output_script("cargo test").contains(POWERSHELL_51_FORGET_INVOCATION),
+            "powershell_output_script が 5.1 の $MyInvocation を外していない（#2812。{ISSUE2812_LEGACY_ENV} が立っている？）"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests_2822 {
+    use super::*;
+    use crate::i18n::Lang;
+
+    /// 共有の終了コードの片（ゲート・実行ペイン・失敗時だけ止める形の 3 つが通る）の #2822 前の字面
+    const EXIT_CODE_CARGO_TEST: &str = "$global:LASTEXITCODE = $null\n\
+        cargo test\n\
+        $__tako_ok = $?\n\
+        if ($__tako_ok) { $__tako_code = 0 }\n\
+        elseif ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { $__tako_code = $LASTEXITCODE }\n\
+        else { $__tako_code = 1 }\n";
+
+    /// 受け入れゲートの経路（PTY 無しの包み）と共有の片は #2822 の前後でバイト一致（受け入れ条件 5）
+    #[test]
+    fn issue2822_ゲートの包みと共有の片は修正前とバイト一致() {
+        assert_eq!(
+            powershell_exit_code_script("cargo test"),
+            EXIT_CODE_CARGO_TEST
+        );
+        let head = "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }\n";
+        assert_eq!(
+            powershell_output_script_in("cargo test", false),
+            format!(
+                "{head}$ProgressPreference = 'SilentlyContinue'; if ($PSVersionTable.PSVersion.Major -le 5) {{ $MyInvocation = $null }}\n\
+                 {EXIT_CODE_CARGO_TEST}exit $__tako_code\n"
+            )
+        );
+        assert_eq!(
+            powershell_output_script_in("cargo test", true),
+            format!("{head}$ProgressPreference = 'SilentlyContinue'\n{EXIT_CODE_CARGO_TEST}exit $__tako_code\n")
+        );
+    }
+
+    /// macOS の経路（実行ペインの `/bin/sh -c`・PTY 無しの `sh -c`）は #2822 の前後でバイト一致（受け入れ条件 5）
+    #[test]
+    fn issue2822_macosの実行ペインとpty無しの実行は修正前とバイト一致() {
+        let file = std::path::Path::new("/tmp/tako-2822/run-exit/1.code");
+        assert_eq!(
+            posix_run_pane_script("cargo test", "__TAKO_EXIT=", Some(file), Lang::Ja),
+            "cargo test\n\
+             __tako_code=$?\n\
+             { printf '%s\\n' \"$__tako_code\" > /tmp/tako-2822/run-exit/1.code; } 2>/dev/null\n\
+             printf '\\n\\033[2m%s%s%s\\033[0m\\n' '[tako] 終了コード ' \"$__tako_code\" ' / Enter でこのペインを閉じます'\n\
+             read -r __TAKO_DUMMY__ 2>/dev/null || true\n\
+             rm -f /tmp/tako-2822/run-exit/1.code 2>/dev/null"
+        );
+        assert_eq!(
+            posix_run_pane_script("cargo test", "__TAKO_EXIT=", None, Lang::En),
+            "cargo test\n\
+             __tako_code=$?\n\
+             echo \"__TAKO_EXIT=$__tako_code\"\n\
+             printf '\\n\\033[2m%s%s%s\\033[0m\\n' '[tako] Exit code ' \"$__tako_code\" ' / Press Enter to close this pane'\n\
+             read -r __TAKO_DUMMY__ 2>/dev/null || true"
+        );
+        let argv = posix_output_argv("cargo test");
+        assert_eq!(
+            (argv.program.as_str(), argv.args.as_slice()),
+            ("sh", &["-c".to_string(), "cargo test".to_string()][..])
+        );
+        // macOS の導入代行は bash / sh のインストーラ。平文化は CLIXML でない入力を借用のまま返す（1 バイトも変えない）
+        let raw = "\u{1b}[31merror: install failed\u{1b}[0m\n";
+        assert!(matches!(powershell_stderr_text(raw), std::borrow::Cow::Borrowed(r) if r == raw));
+    }
+
+    const SCRIPT: &str = "C:\\Users\\winuser\\AppData\\Local\\Temp\\tako-codex-install-1.ps1";
+
+    /// 導入代行の起動片（#2822）: 1 行目で捕捉されているときだけ pwsh 7 の色を止め、本文を関数 `install.ps1` として
+    /// 定義し、4 行目の `. install.ps1` だけでドットソースする（5.1 の位置の行と pwsh 7 の `Line |` に出るのはこの行）
+    #[test]
+    fn issue2822_起動片は本文を関数として定義し名前でドットソースする() {
+        let script = std::path::Path::new(SCRIPT);
+        let got = powershell_installer_function_command(script);
+        let path = crate::shell_integration::powershell_ascii_literal(SCRIPT);
+        assert_eq!(
+            got,
+            format!(
+                "try {{ if ($null -ne $PSStyle -and ([Console]::IsErrorRedirected -or [Console]::IsOutputRedirected)) {{ $PSStyle.OutputRendering = 'PlainText' }} }} catch {{ }}\n\
+                 try {{\n\
+                 ${{function:install.ps1}} = [scriptblock]::Create([System.IO.File]::ReadAllText({path}))\n\
+                 . install.ps1\n\
+                 }} catch {{ [Console]::Error.WriteLine(($_ | Out-String).TrimEnd()); exit 1 }}\n\
+                 exit 0\n"
+            )
+        );
+        let lines: Vec<&str> = got.lines().collect();
+        assert_eq!(
+            lines[3], ". install.ps1",
+            "呼び出しの行は 4 行目に 1 文だけ: {got}"
+        );
+        // 5.1 で外すのではなく関数にする（agy の install.ps1 は StrictMode の下で $MyInvocation.MyCommand を読む）
+        assert!(!got.contains("$MyInvocation"), "{got}");
+        // scriptblock を直にドットソースする形（#2822 前）・子スコープの形が残っていない
+        assert!(!got.contains(". ([scriptblock]"), "{got}");
+        assert!(
+            !got.contains("& install.ps1") && !got.contains("& ([scriptblock]"),
+            "{got}"
+        );
+        // 読み込みは try の中（読めない・構文エラーは捕まえて理由つきで 1 = #2790）
+        let open = got.find("try {\n").expect("try が無い");
+        assert!(open < got.find("ReadAllText(").expect("読み込みが無い"));
+        // 5.1 には $PSStyle が無い: 未定義の参照で止まらないよう `$null -ne` で見てから書く
+        assert!(got.starts_with(POWERSHELL_PLAIN_WHEN_CAPTURED), "{got}");
+        assert!(
+            POWERSHELL_PLAIN_WHEN_CAPTURED.contains("$null -ne $PSStyle -and")
+                && POWERSHELL_PLAIN_WHEN_CAPTURED.contains("IsErrorRedirected"),
+            "{POWERSHELL_PLAIN_WHEN_CAPTURED}"
+        );
+        assert!(got.is_ascii(), "起動片は ASCII だけ: {got}");
+    }
+
+    /// A/B: `TAKO_2822_LEGACY=1` の形は #2822 前の製品の起動片（scriptblock を直にドットソース）と 1 バイトも違わない
+    #[test]
+    fn issue2822_旧形は2791の起動片そのもの() {
+        let script = std::path::Path::new(SCRIPT);
+        let path = crate::shell_integration::powershell_ascii_literal(SCRIPT);
+        assert_eq!(
+            powershell_script_text_command_in(script, false),
+            format!(
+                "try {{ . ([scriptblock]::Create([System.IO.File]::ReadAllText({path}))) }}\n\
+                 catch {{ [Console]::Error.WriteLine(($_ | Out-String).TrimEnd()); exit 1 }}\n\
+                 exit 0\n"
+            )
+        );
+    }
+
+    /// 実行ペインの包み（#2822）: 1 行目の末尾で 5.1 の `$MyInvocation` を外し、利用者のコマンドは 2 行目のまま
+    #[test]
+    fn issue2822_実行ペインの包みは51でだけ呼び出し元を外しコマンドは2行目のまま() {
+        let file =
+            std::path::Path::new("C:\\Users\\winuser\\AppData\\Roaming\\tako\\run-exit\\3.code");
+        for (what, new, old) in [
+            (
+                "#1657 の形",
+                // #2822 の片だけを見る（#2827 の口は 1 行目の先頭に足すだけ = tests_2827 が見る）
+                powershell_run_pane_script_in(
+                    "Write-Error 'x'",
+                    "__TAKO_EXIT=",
+                    Some(file),
+                    Lang::Ja,
+                    true,
+                    false,
+                ),
+                powershell_run_pane_script_in(
+                    "Write-Error 'x'",
+                    "__TAKO_EXIT=",
+                    Some(file),
+                    Lang::Ja,
+                    true,
+                    true,
+                ),
+            ),
+            (
+                "#1657 前の形",
+                powershell_run_script_in("Write-Error 'x'", "__TAKO_EXIT=", false),
+                powershell_run_script_in("Write-Error 'x'", "__TAKO_EXIT=", true),
+            ),
+        ] {
+            let lines: Vec<&str> = new.lines().collect();
+            assert_eq!(
+                lines[0],
+                "$global:LASTEXITCODE = $null; if ($PSVersionTable.PSVersion.Major -le 5) { $MyInvocation = $null }",
+                "{what}: {new}"
+            );
+            assert_eq!(
+                lines[1], "Write-Error 'x'",
+                "{what}: 利用者のコマンドが 2 行目でない: {new}"
+            );
+            // 旧形は 1 行目に何も足さない。差はその片だけ
+            assert_eq!(
+                old.lines().next(),
+                Some("$global:LASTEXITCODE = $null"),
+                "{what}"
+            );
+            assert!(!old.contains("$MyInvocation"), "{what}: {old}");
+            assert_eq!(
+                new.replacen(POWERSHELL_51_FORGET_INVOCATION, "", 1),
+                old,
+                "{what}"
+            );
+        }
+    }
+
+    /// 既定の入口（env を読む）は修正後の形を使う。`TAKO_2822_LEGACY=1` で走らせるとここが名指しで落ちる
+    #[test]
+    fn issue2822_既定の入口は修正後の形() {
+        let script = std::path::Path::new(SCRIPT);
+        assert_eq!(
+            powershell_script_text_command(script),
+            powershell_installer_function_command(script),
+            "導入代行の起動片が #2822 前の形（{ISSUE2822_LEGACY_ENV} が立っている？）"
+        );
+        assert!(
+            powershell_run_pane_script("x", "__TAKO_EXIT=", None, Lang::En)
+                .contains(POWERSHELL_51_FORGET_INVOCATION),
+            "実行ペインの包みが 5.1 の $MyInvocation を外していない（#2822。{ISSUE2822_LEGACY_ENV} が立っている？）"
+        );
+        assert!(
+            powershell_run_script("x", "__TAKO_EXIT=").contains(POWERSHELL_51_FORGET_INVOCATION),
+            "#1657 前の実行ペインの包みが 5.1 の $MyInvocation を外していない（#2822）"
+        );
+    }
+
+    /// `TAKO_2822_LEGACY=1` は導入代行の起動片と実行ペインの包みだけを戻し、ゲートの包み（#2812）は動かさない。
+    /// 逆に `TAKO_2812_LEGACY=1` は #2822 の 2 つを動かさない（独立した A/B）
+    #[test]
+    fn issue2822_旧形の門は2812と独立() {
+        if crate::run_alone!(issue2822_旧形の門は2812と独立) {
+            return;
+        }
+        let script = std::path::Path::new(SCRIPT);
+        let gate = powershell_output_script("cargo test");
+        let launcher = powershell_installer_function_command(script);
+        let pane = powershell_run_pane_script("x", "__TAKO_EXIT=", None, Lang::En);
+
+        std::env::set_var(ISSUE2822_LEGACY_ENV, "1");
+        assert_eq!(
+            powershell_script_text_command(script),
+            powershell_script_text_command_in(script, false)
+        );
+        assert!(
+            !powershell_run_pane_script("x", "__TAKO_EXIT=", None, Lang::En)
+                .contains("$MyInvocation")
+        );
+        assert!(!powershell_run_script("x", "__TAKO_EXIT=").contains("$MyInvocation"));
+        assert_eq!(
+            powershell_output_script("cargo test"),
+            gate,
+            "TAKO_2822_LEGACY がゲートの包みを動かした"
+        );
+        std::env::remove_var(ISSUE2822_LEGACY_ENV);
+
+        std::env::set_var(ISSUE2812_LEGACY_ENV, "1");
+        assert_eq!(powershell_script_text_command(script), launcher);
+        assert_eq!(
+            powershell_run_pane_script("x", "__TAKO_EXIT=", None, Lang::En),
+            pane
+        );
+        assert_ne!(
+            powershell_output_script("cargo test"),
+            gate,
+            "TAKO_2812_LEGACY がゲートの包みを戻さない"
+        );
+        std::env::remove_var(ISSUE2812_LEGACY_ENV);
+    }
+}
+
+#[cfg(test)]
+mod tests_2827 {
+    use super::*;
+    use crate::i18n::Lang;
+
+    const FILE: &str = "C:\\Users\\winuser\\AppData\\Roaming\\tako\\run-exit\\3.code";
+
+    /// 実行ペインの包みの #2827 前の字面（#2822 の後。修正前のコードで採った値）
+    const PANE_BEFORE_JA: &str = "$global:LASTEXITCODE = $null; if ($PSVersionTable.PSVersion.Major -le 5) { $MyInvocation = $null }\n\
+        Write-Error 'x'\n\
+        $__tako_ok = $?\n\
+        if ($__tako_ok) { $__tako_code = 0 }\n\
+        elseif ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { $__tako_code = $LASTEXITCODE }\n\
+        else { $__tako_code = 1 }\n\
+        try { Set-Content -LiteralPath 'C:\\Users\\winuser\\AppData\\Roaming\\tako\\run-exit\\3.code' -Value ([string]$__tako_code) -Encoding ascii -ErrorAction Stop } catch { }\n\
+        Write-Host ''\n\
+        Write-Host ('[tako] 終了コード ' + $__tako_code + ' / Enter でこのペインを閉じます') -ForegroundColor DarkGray\n\
+        try { $null = [Console]::ReadLine() } catch { }\n\
+        Remove-Item -LiteralPath 'C:\\Users\\winuser\\AppData\\Roaming\\tako\\run-exit\\3.code' -ErrorAction SilentlyContinue\n";
+
+    /// 同じく側路の無い英語の形（画面のマーカーで伝える退避路）
+    const PANE_BEFORE_EN_NO_FILE: &str = "$global:LASTEXITCODE = $null; if ($PSVersionTable.PSVersion.Major -le 5) { $MyInvocation = $null }\n\
+        Write-Error 'x'\n\
+        $__tako_ok = $?\n\
+        if ($__tako_ok) { $__tako_code = 0 }\n\
+        elseif ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { $__tako_code = $LASTEXITCODE }\n\
+        else { $__tako_code = 1 }\n\
+        Write-Host ('__TAKO_EXIT=' + $__tako_code)\n\
+        Write-Host ''\n\
+        Write-Host ('[tako] Exit code ' + $__tako_code + ' / Press Enter to close this pane') -ForegroundColor DarkGray\n\
+        try { $null = [Console]::ReadLine() } catch { }\n";
+
+    /// `split --command` の失敗したときだけ止める形の #2827 前の字面（修正前のコードで採った値）
+    const HOLD_BEFORE_JA: &str = "$global:LASTEXITCODE = $null\n\
+        & 'Write-Error' 'x y'\n\
+        $__tako_ok = $?\n\
+        if ($__tako_ok) { $__tako_code = 0 }\n\
+        elseif ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { $__tako_code = $LASTEXITCODE }\n\
+        else { $__tako_code = 1 }\n\
+        if ($__tako_code -ne 0) {\n\
+        try { Set-Content -LiteralPath 'C:\\Users\\winuser\\AppData\\Roaming\\tako\\run-exit\\3.code' -Value ([string]$__tako_code) -Encoding ascii -ErrorAction Stop } catch { }\n\
+        Write-Host ''\n\
+        Write-Host ('[tako] 終了コード ' + $__tako_code + ' / Enter でこのペインを閉じます') -ForegroundColor DarkGray\n\
+        try { $null = [Console]::ReadLine() } catch { }\n\
+        Remove-Item -LiteralPath 'C:\\Users\\winuser\\AppData\\Roaming\\tako\\run-exit\\3.code' -ErrorAction SilentlyContinue\n\
+        }\n\
+        exit $__tako_code\n";
+
+    fn write_error_argv() -> SpawnCommand {
+        SpawnCommand {
+            program: "Write-Error".into(),
+            args: vec!["x y".into()],
+        }
+    }
+
+    fn file() -> &'static std::path::Path {
+        std::path::Path::new(FILE)
+    }
+
+    /// argv の本文（最後の引数）を復号する（符号化は `==` を避けて末尾に空白を 1 つ足すことがある = #906）
+    fn script_of(args: &[String]) -> String {
+        let script = decode_powershell_command(args.last().expect("本文"));
+        script
+            .strip_suffix(' ')
+            .map(str::to_string)
+            .unwrap_or(script)
+    }
+
+    /// A/B: `TAKO_2827_LEGACY=1` の形は #2827 前の製品の包み・argv と 1 バイトも違わない
+    #[test]
+    fn issue2827_旧形は修正前とバイト一致() {
+        assert_eq!(
+            powershell_run_pane_script_in(
+                "Write-Error 'x'",
+                "__TAKO_EXIT=",
+                Some(file()),
+                Lang::Ja,
+                true,
+                false
+            ),
+            PANE_BEFORE_JA
+        );
+        assert_eq!(
+            powershell_run_pane_script_in(
+                "Write-Error 'x'",
+                "__TAKO_EXIT=",
+                None,
+                Lang::En,
+                true,
+                false
+            ),
+            PANE_BEFORE_EN_NO_FILE
+        );
+        assert_eq!(
+            powershell_pane_args(PANE_BEFORE_JA),
+            vec![
+                "-NoLogo".to_string(),
+                "-EncodedCommand".to_string(),
+                encode_powershell_command(PANE_BEFORE_JA)
+            ]
+        );
+        let hold = powershell_hold_on_failure_command(
+            "powershell.exe",
+            &write_error_argv(),
+            "__TAKO_EXIT=",
+            Some(file()),
+            Lang::Ja,
+            true,
+        );
+        assert_eq!(hold.program, "powershell.exe");
+        assert_eq!(
+            hold.args,
+            vec![
+                "-NoLogo".to_string(),
+                "-EncodedCommand".to_string(),
+                encode_powershell_command(HOLD_BEFORE_JA)
+            ]
+        );
+    }
+
+    /// 受け入れゲートの経路（PTY 無しの包みと argv）と macOS の経路は #2827 の前後でバイト一致（受け入れ条件 5）
+    #[test]
+    fn issue2827_ゲートとmacosの経路は修正前とバイト一致() {
+        let shared = "$global:LASTEXITCODE = $null\n\
+            cargo test\n\
+            $__tako_ok = $?\n\
+            if ($__tako_ok) { $__tako_code = 0 }\n\
+            elseif ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { $__tako_code = $LASTEXITCODE }\n\
+            else { $__tako_code = 1 }\n";
+        assert_eq!(powershell_exit_code_script("cargo test"), shared);
+        let gate = format!(
+            "try {{ [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 }} catch {{ }}\n\
+             $ProgressPreference = 'SilentlyContinue'; if ($PSVersionTable.PSVersion.Major -le 5) {{ $MyInvocation = $null }}\n\
+             {shared}exit $__tako_code\n"
+        );
+        assert_eq!(powershell_output_script_in("cargo test", false), gate);
+        let argv = powershell_output_argv("pwsh.exe", "cargo test");
+        assert_eq!(
+            // 切り出し安全: args は引数の Vec（文字列の添字ではない）
+            &argv.args[..3],
+            ["-NoLogo", "-NoProfile", "-EncodedCommand"],
+            "ゲートは -NoExit を持たない（終わったら親へ終了コードを返す）"
+        );
+        assert!(!script_of(&argv.args).contains(POWERSHELL_UNFINISHED_HEAD));
+
+        let pfile = std::path::Path::new("/tmp/tako-2827/run-exit/1.code");
+        assert_eq!(
+            posix_run_pane_script("cargo test", "__TAKO_EXIT=", Some(pfile), Lang::Ja),
+            "cargo test\n\
+             __tako_code=$?\n\
+             { printf '%s\\n' \"$__tako_code\" > /tmp/tako-2827/run-exit/1.code; } 2>/dev/null\n\
+             printf '\\n\\033[2m%s%s%s\\033[0m\\n' '[tako] 終了コード ' \"$__tako_code\" ' / Enter でこのペインを閉じます'\n\
+             read -r __TAKO_DUMMY__ 2>/dev/null || true\n\
+             rm -f /tmp/tako-2827/run-exit/1.code 2>/dev/null"
+        );
+        let hold = posix_hold_on_failure_command(
+            &write_error_argv(),
+            "__TAKO_EXIT=",
+            Some(pfile),
+            Lang::Ja,
+        );
+        assert_eq!(
+            (hold.program.as_str(), hold.args.as_slice()),
+            (
+                "/bin/sh",
+                &[
+                    "-c".to_string(),
+                    "Write-Error 'x y'\n\
+                     __tako_code=$?\n\
+                     if [ \"$__tako_code\" -ne 0 ]; then\n\
+                     { printf '%s\\n' \"$__tako_code\" > /tmp/tako-2827/run-exit/1.code; } 2>/dev/null\n\
+                     printf '\\n\\033[2m%s%s%s\\033[0m\\n' '[tako] 終了コード ' \"$__tako_code\" ' / Enter でこのペインを閉じます'\n\
+                     read -r __TAKO_HOLD__ 2>/dev/null || true\n\
+                     rm -f /tmp/tako-2827/run-exit/1.code 2>/dev/null\n\
+                     fi\n\
+                     exit \"$__tako_code\""
+                        .to_string()
+                ][..]
+            )
+        );
+    }
+
+    /// 実行ペインの新しい形（#2827）: 足すのは「1 行目の先頭の口」と「最後の `exit`」の 2 か所だけ。
+    /// 利用者のコマンドは 2 行目のまま（`At line:2` / `2 |` を変えない）
+    #[test]
+    fn issue2827_実行ペインは1行目の先頭に口を置き利用者のコマンドは2行目のまま() {
+        for (lang, exit_file, before) in [
+            (Lang::Ja, Some(file()), PANE_BEFORE_JA),
+            (Lang::En, None, PANE_BEFORE_EN_NO_FILE),
+        ] {
+            let got = powershell_run_pane_script_in(
+                "Write-Error 'x'",
+                "__TAKO_EXIT=",
+                exit_file,
+                lang,
+                false,
+                false,
+            );
+            let (report, cleanup) = powershell_exit_report("__TAKO_EXIT=", exit_file);
+            let hook =
+                powershell_unfinished_hook(&report, &powershell_exit_hint_line(lang), &cleanup);
+            assert_eq!(got, format!("{hook}{before}exit $__tako_code\n"));
+            let lines: Vec<&str> = got.lines().collect();
+            assert!(lines[0].starts_with(POWERSHELL_UNFINISHED_HEAD), "{got}");
+            assert!(
+                lines[0].ends_with(POWERSHELL_51_FORGET_INVOCATION),
+                "#2822 の片は 1 行目の末尾のまま: {got}"
+            );
+            assert_eq!(
+                lines[1], "Write-Error 'x'",
+                "利用者のコマンドが 2 行目でない: {got}"
+            );
+            let args = powershell_pane_args(&got);
+            // 切り出し安全: args は引数の Vec（文字列の添字ではない）
+            assert_eq!(&args[..3], ["-NoLogo", "-NoExit", "-EncodedCommand"]);
+            assert_eq!(script_of(&args), got);
+        }
+    }
+
+    /// 口（#2827）の中身: 1 行に収まり、最後まで来なかったときだけ終了コード・側路・案内・入力待ちを出し、
+    /// `finally` で後片付けして `[Environment]::Exit`（`prompt` の中の `exit` は効かない）で抜ける
+    #[test]
+    fn issue2827_口は最後まで来なかったときだけ伝えてfinallyで抜ける() {
+        let (report, cleanup) = powershell_exit_report("__TAKO_EXIT=", Some(file()));
+        let hint = powershell_exit_hint_line(Lang::Ja);
+        let hook = powershell_unfinished_hook(&report, &hint, &cleanup);
+        assert!(
+            !hook.contains('\n'),
+            "口は 1 行目に収める（利用者のコマンドの行番号を変えない）: {hook}"
+        );
+        assert!(
+            hook.starts_with("function global:prompt { try { if ($null -eq $__tako_code) { "),
+            "{hook}"
+        );
+        assert!(hook.ends_with("}; $__tako_code = $null; "), "{hook}");
+        let gate_at = hook
+            .find("if ($null -eq $__tako_code)")
+            .expect("最後まで来たかの判定");
+        let code_at = hook
+            .find(POWERSHELL_UNFINISHED_CODE)
+            .expect("終了コードの規則");
+        let report_at = hook.find(&report).expect("側路へ書く");
+        let hint_at = hook.find(&hint.replace('\n', "; ")).expect("案内");
+        let read_at = hook.find("[Console]::ReadLine()").expect("入力待ち");
+        let finally_at = hook.find("} finally { ").expect("finally");
+        let rm_at = hook.find(cleanup.trim_end()).expect("後片付け");
+        let exit_at = hook.find(POWERSHELL_UNFINISHED_EXIT).expect("抜ける");
+        assert!(
+            gate_at < code_at
+                && code_at < report_at
+                && report_at < hint_at
+                && hint_at < read_at
+                && read_at < finally_at
+                && finally_at < rm_at
+                && rm_at < exit_at,
+            "並びが違う: {hook}"
+        );
+        assert!(
+            POWERSHELL_UNFINISHED_EXIT.contains("[Environment]::Exit($__tako_code)")
+                && POWERSHELL_UNFINISHED_EXIT.contains("Stop-Process -Id $PID"),
+            "{POWERSHELL_UNFINISHED_EXIT}"
+        );
+        assert!(
+            !hook.contains("exit $"),
+            "prompt の中の exit はホストに飲まれる: {hook}"
+        );
+        // 側路が無いときは画面のマーカー（退避路）と案内、後片付けは無い
+        let (marker, none) = powershell_exit_report("__TAKO_EXIT=", None);
+        let bare = powershell_unfinished_hook(&marker, &powershell_exit_hint_line(Lang::En), &none);
+        assert!(
+            bare.contains("Write-Host ('__TAKO_EXIT=' + $__tako_code)"),
+            "{bare}"
+        );
+        assert!(
+            bare.contains("} finally { try { [Environment]::Exit"),
+            "{bare}"
+        );
+        assert!(!bare.contains("Remove-Item"), "{bare}");
+    }
+
+    /// 最後まで来なかったときの終了コードは、共有の片の `$__tako_ok` が偽の腕と同じ規則（規則を 2 つに割らない）
+    #[test]
+    fn issue2827_最後まで来なかったときの終了コードは共有の片の失敗の腕と同じ規則() {
+        let shared = powershell_exit_code_script("x");
+        for piece in [
+            "($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { $__tako_code = $LASTEXITCODE }",
+            "{ $__tako_code = 1 }",
+        ] {
+            assert!(shared.contains(piece), "共有の片: {shared}");
+            assert!(
+                POWERSHELL_UNFINISHED_CODE.contains(piece),
+                "{POWERSHELL_UNFINISHED_CODE}"
+            );
+        }
+    }
+
+    /// 失敗したときだけ止める形の新しい形（#2827）: 1 行目の先頭に口、末尾に 5.1 の片（#2822 と同じ）を足すだけ。
+    /// argv は 2 行目のまま
+    #[test]
+    fn issue2827_失敗時だけ止める形も口と51の片を1行目に足すだけ() {
+        let got = powershell_hold_on_failure_command(
+            "powershell.exe",
+            &write_error_argv(),
+            "__TAKO_EXIT=",
+            Some(file()),
+            Lang::Ja,
+            false,
+        );
+        // 切り出し安全: args は引数の Vec（文字列の添字ではない）
+        assert_eq!(&got.args[..3], ["-NoLogo", "-NoExit", "-EncodedCommand"]);
+        let script = script_of(&got.args);
+        let (report, cleanup) = powershell_exit_report("__TAKO_EXIT=", Some(file()));
+        let hook =
+            powershell_unfinished_hook(&report, &powershell_exit_hint_line(Lang::Ja), &cleanup);
+        assert_eq!(
+            script,
+            format!(
+                "{hook}{}",
+                HOLD_BEFORE_JA.replacen(
+                    "$global:LASTEXITCODE = $null\n",
+                    &format!("$global:LASTEXITCODE = $null{POWERSHELL_51_FORGET_INVOCATION}\n"),
+                    1
+                )
+            )
+        );
+        let lines: Vec<&str> = script.lines().collect();
+        assert_eq!(
+            lines[1], "& 'Write-Error' 'x y'",
+            "argv が 2 行目でない: {script}"
+        );
+    }
+
+    /// `-NoExit` は口で始まる包みにだけ付く（口と `-NoExit` を食い違わせない）
+    #[test]
+    fn issue2827_noexitは口で始まる包みにだけ付く() {
+        assert_eq!(
+            powershell_pane_args("Write-Host x"),
+            vec![
+                "-NoLogo".to_string(),
+                "-EncodedCommand".to_string(),
+                encode_powershell_command("Write-Host x")
+            ]
+        );
+        let hooked = format!("{POWERSHELL_UNFINISHED_HEAD}}}\nWrite-Host x");
+        assert!(powershell_pane_args(&hooked).iter().any(|a| a == "-NoExit"));
+        // #1657 前の形（TAKO_1657_LEGACY）は #2827 でも変えない
+        let legacy_1657 = powershell_run_pane_command("pwsh.exe", "x", "__TAKO_EXIT=");
+        // 切り出し安全: args は引数の Vec（文字列の添字ではない）
+        assert_eq!(&legacy_1657.args[..2], ["-NoLogo", "-EncodedCommand"]);
+    }
+
+    /// 既定の入口（env を読む）は修正後の形。`TAKO_2827_LEGACY=1` で走らせるとここが名指しで落ちる
+    #[test]
+    fn issue2827_既定の入口は修正後の形() {
+        let pane =
+            powershell_run_pane_command_1657("pwsh.exe", "x", "__TAKO_EXIT=", None, Lang::En);
+        assert!(
+            pane.args.iter().any(|a| a == "-NoExit")
+                && script_of(&pane.args).starts_with(POWERSHELL_UNFINISHED_HEAD),
+            "実行ペインが #2827 前の形（{ISSUE2827_LEGACY_ENV} が立っている？）: {:?}",
+            pane.args
+        );
+    }
+
+    /// `TAKO_2827_LEGACY=1` は #2827 の口だけを戻し、#2822 の片とゲートの包みは動かさない。
+    /// 逆に `TAKO_2822_LEGACY=1` は #2827 の口を動かさない（独立した A/B）
+    #[test]
+    fn issue2827_旧形の門は2822と独立() {
+        if crate::run_alone!(issue2827_旧形の門は2822と独立) {
+            return;
+        }
+        let gate = powershell_output_script("cargo test");
+        std::env::set_var(ISSUE2827_LEGACY_ENV, "1");
+        let pane = powershell_run_pane_script("x", "__TAKO_EXIT=", None, Lang::En);
+        assert!(!pane.starts_with(POWERSHELL_UNFINISHED_HEAD), "{pane}");
+        assert!(
+            pane.contains(POWERSHELL_51_FORGET_INVOCATION),
+            "#2822 の片まで戻った: {pane}"
+        );
+        assert_eq!(powershell_output_script("cargo test"), gate);
+        std::env::remove_var(ISSUE2827_LEGACY_ENV);
+
+        std::env::set_var(ISSUE2822_LEGACY_ENV, "1");
+        let pane = powershell_run_pane_script("x", "__TAKO_EXIT=", None, Lang::En);
+        assert!(
+            pane.starts_with(POWERSHELL_UNFINISHED_HEAD),
+            "TAKO_2822_LEGACY が #2827 の口を外した: {pane}"
+        );
+        assert!(!pane.contains("$MyInvocation"), "{pane}");
+        std::env::remove_var(ISSUE2822_LEGACY_ENV);
+    }
+}
+
+#[cfg(test)]
+mod tests_2828 {
+    use super::*;
+    use std::borrow::Cow;
+
+    /// CRLF も単独の CR も LF に揃え、CR 以外の文字は 1 つも落とさない（受け入れ条件: 本文は消えない）
+    #[test]
+    fn issue2828_改行はcrlfも単独のcrもlfへ揃え本文を落とさない() {
+        for (raw, want) in [
+            ("a\r\nb\r\n", "a\nb\n"),
+            // 進捗の上書き（単独の CR）と本文の途中の CRLF
+            (
+                "50%\r100%\r\ninstall failed: x\r\ndone",
+                "50%\n100%\ninstall failed: x\ndone",
+            ),
+            ("x\r\r\ny", "x\n\ny"),
+            ("end\r", "end\n"),
+            ("\r", "\n"),
+        ] {
+            let got = newlines_to_lf(raw);
+            assert_eq!(got, want, "{raw:?}");
+            assert!(!got.contains('\r'), "{raw:?}");
+            assert_eq!(
+                got.replace('\n', ""),
+                raw.replace(['\r', '\n'], ""),
+                "改行以外の文字が消えた: {raw:?}"
+            );
+        }
+        let plain = "no cr\nhere";
+        assert!(matches!(newlines_to_lf(plain), Cow::Borrowed(r) if r == plain));
+    }
+
+    /// 揃えるのはインタプリタが PowerShell（5.1 / pwsh 7）のときだけ。bash / sh のインストーラ（macOS ほか）は
+    /// 借用のまま = 修正前とバイト一致（受け入れ条件: macOS の経路）
+    #[test]
+    fn issue2828_揃えるのはpowershellのインタプリタだけ() {
+        for program in [
+            "powershell",
+            "powershell.exe",
+            "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+            "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+            "pwsh",
+        ] {
+            assert_eq!(
+                powershell_captured_text(program, "a\r\nb\rc"),
+                "a\nb\nc",
+                "{program}"
+            );
+        }
+        let raw = "a\r\nb\rc";
+        for program in ["bash", "/bin/bash", "sh", "/bin/sh"] {
+            assert!(
+                matches!(powershell_captured_text(program, raw), Cow::Borrowed(r) if r == raw),
+                "{program}"
+            );
+        }
+    }
+
+    /// 製品のレシピの表（`agent_install::recipe`）で: macOS の 3 系統のインタプリタ（bash / sh）は借用のまま、
+    /// Windows の 3 系統（PowerShell）は揃える。表が変わってもここが追う
+    #[test]
+    fn issue2828_レシピの表でmacosは借用のままwindowsは揃える() {
+        use crate::platform::agent_install::{recipe, AgentKind};
+        use crate::platform::support::Platform;
+        let raw = "progress 10%\rprogress 100%\r\ninstall failed";
+        for agent in AgentKind::ALL {
+            let mac = recipe(Platform::MacOs, agent).runner;
+            for program in mac.candidates.iter().copied().chain([mac.fallback]) {
+                assert!(
+                    matches!(powershell_captured_text(program, raw), Cow::Borrowed(r) if r == raw),
+                    "{agent:?} {program}"
+                );
+            }
+            let win = recipe(Platform::Windows, agent).runner;
+            for program in win.candidates.iter().copied().chain([win.fallback]) {
+                assert_eq!(
+                    powershell_captured_text(program, raw),
+                    "progress 10%\nprogress 100%\ninstall failed",
+                    "{agent:?} {program}"
+                );
+            }
+        }
+    }
+
+    /// 受け入れゲートの evidence が通る平文化（`powershell_stderr_text`）は #2828 で変えない
+    /// （CLIXML でない入力は借用のまま = #2800）
+    #[test]
+    fn issue2828_ゲートの平文化は変えない() {
+        let raw = "line 1\r\nline 2\r";
+        assert!(matches!(powershell_stderr_text(raw), Cow::Borrowed(r) if r == raw));
+    }
+
+    /// 既定の入口は修正後の形。`TAKO_2828_LEGACY=1` で走らせるとここが名指しで落ちる
+    #[test]
+    fn issue2828_既定の入口は修正後の形() {
+        assert_eq!(
+            powershell_captured_text("pwsh.exe", "a\r\nb"),
+            "a\nb",
+            "導入代行の出力の CR が残る（{ISSUE2828_LEGACY_ENV} が立っている？）"
+        );
+    }
+
+    /// `TAKO_2828_LEGACY=1` は CR を残す形（#2828 前）に戻す。#2827 の門は #2828 に効かない（独立した A/B）
+    #[test]
+    fn issue2828_旧形の門は2827と独立() {
+        if crate::run_alone!(issue2828_旧形の門は2827と独立) {
+            return;
+        }
+        let raw = "a\r\nb";
+        std::env::set_var(ISSUE2828_LEGACY_ENV, "1");
+        assert!(matches!(powershell_captured_text("pwsh.exe", raw), Cow::Borrowed(r) if r == raw));
+        std::env::remove_var(ISSUE2828_LEGACY_ENV);
+        std::env::set_var(ISSUE2827_LEGACY_ENV, "1");
+        assert_eq!(powershell_captured_text("pwsh.exe", raw), "a\nb");
+        std::env::remove_var(ISSUE2827_LEGACY_ENV);
     }
 }

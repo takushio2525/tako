@@ -363,6 +363,16 @@ resident なので減らない（減るのは仮想サイズだけ）。**バッ
   `issue1857_*` が旧経路では「クライアント: pid は居ない」で落ちる = 待っている間に流した
   端末の応答がクライアントの終わった後の PTY へ届く）。番犬は
   `pty_loop::tests::issue2114_*`（実 PTY を包み、合図を握って順序を必ず作る）
+- **登録より前に終わった子の `ChildExit` も落とさない**（#2729。Windows だけ）。Windows の
+  子の終了の合図（alacritty の `ChildExitWatcher`）は、子が終わった時点で poller への登録が
+  無ければ合図を内側のチャネルへ積むだけで **poller を起こさない**（読み取り側の
+  `UnblockedReader::register` は初回の登録で必ず 1 回起こすが、子の側にはその段が無い）。
+  ループは PTY を張った後に別スレッドで登録するので、すぐ終わる子（`cmd.exe /c exit 0`）が
+  登録より先に終わると `ChildExit` が永久に届かない（Windows CI の `tick_screens` のテストが
+  30 秒待って落ちた間欠）。tako は登録の直後に子のトークンの完了パケットを 1 つ置き
+  （`arm_child_event`）、子の腕が積まれた合図を拾う。unix は合図が SIGCHLD のパイプに残り
+  level の poll が登録の後に拾うので何もしない。A/B は `TAKO_2729_LEGACY=1`。番犬は
+  `pty_loop::tests::issue2729_*`（合図が積まれたのを見届けてからループへ渡し、順序を必ず作る）
 - 由来と改変内容の告知は `THIRD-PARTY-NOTICES.md`（Apache-2.0 → GPL-3.0-or-later は一方向互換）
 
 **「tako は使っていない」に見える段を落とさない**（#1707 の教訓）。#817 の移植は upstream の
@@ -426,6 +436,12 @@ Phase 2 時点では `TAKO_MCP_URL` 以外の 4 つを `TerminalSession::spawn`�
   残り時間を入れ直す。macOS は相手が閉じた後の入れ直しを EINVAL で拒むので、その読みは待たない
   読みを 1 回だけして届いている応答を読む = #2169）、windows の named pipe は往復を別スレッドで
   回して待つ。時間切れは他の候補へ回らない（固まった GUI で待ちが候補の数だけ伸びるため）
+- **remote daemon → GUI の読み取りは両 OS とも同じ上限で打ち切る**（FR-6.28 / #2774）: 上限は
+  `remote::APP_IPC_READ_TIMEOUT`（10 秒・読み取り 1 回あたり）の 1 つで、unix はソケットの
+  `set_read_timeout`、windows は境界 B3 の `named_pipe::connect_client_stream` が返す
+  `PipeStream`（overlapped で開き、上限を過ぎたら `CancelIoEx` → **取り消しの完了まで待って**から
+  `TimedOut` を返す = スレッドもハンドルも残さない）。CLI の `connect_client`（同期の `File`）は
+  変えていない（CLI は上の別スレッドの待ちで上限を持つ）
 - CLI / MCP からの `close` は「最後のタブの最後のペイン」を拒否する
   （アプリ終了に等しい操作は UI の cmd+W のみ。FR-2.5.9 の安全性方針）
 - **接続情報の永続化と発見（FR-2.2.9、2026-06-12）**: アプリ起動時に
@@ -442,7 +458,9 @@ Phase 2 時点では `TAKO_MCP_URL` 以外の 4 つを `TerminalSession::spawn`�
      既存クライアントがそのまま繋ぎ直せる**を保つ）
   2. 収まらないなら `<$TMPDIR>/tako-<data dir の 16 桁 FNV-1a>.sock` へ逃がし、
      data dir 側には参照ファイル `tako.sock.path` だけを残す。**pid ではなくハッシュ**
-     なのは 1 の性質を短縮パスでも保つため。`$TMPDIR` 自体が深い機のために `/tmp` も候補
+     なのは 1 の性質を短縮パスでも保つため。`$TMPDIR` 自体が深い機のために `/tmp` も候補。
+     1〜2 の順と長さの測り方は ssh の ControlPath（下の項目）と共有し、正本は境界 B35
+     `platform::unix_socket::place_with`
   3. **symlink では解決しない**（`sun_path` の上限は繋ぐ側が `connect()` へ渡すパスに
      掛かるので、長いパスの symlink を置いてもクライアントが同じ上限で弾かれる）
   4. 生きた先客が居るパスは奪わない（先客が居れば pid 入り一時パスへ逃げる）。短縮パスは
@@ -534,13 +552,38 @@ Phase 2 時点では `TAKO_MCP_URL` 以外の 4 つを `TerminalSession::spawn`�
      **残る穴**: 1 本受けてから次のインスタンスを作るまでの一瞬は待ち受けが無く、その間に繋いだ
      クライアントは `ERROR_FILE_NOT_FOUND` で即座に失敗する（修正前からある窓。作り直しの間は
      この窓が最長 5 秒に伸びる）
+- **ssh の ControlPath の置き場（`tako-core::remote_fs::control_path`。#2855）**: IPC と同じ
+  境界 B35 の `place_with` を通る。違いは 2 つ。**上限から OpenSSH の一時の接尾辞 17 バイトを引く**
+  （master は `<ControlPath>.<16 文字>` へ bind してから link する = openssh-portable `mux.c` の
+  `muxserver_listen`。一時パスが `sun_path` を超えると `ENAMETOOLONG` → `cleanup_exit(255)` で、
+  **ログインの後に ssh ごと落ちる**。上限は macOS 86 / Linux 90 バイト。#2855 の前は安全域 92 で、
+  87〜92 バイトがすり抜けていた）。**短い置き場（`$TMPDIR` / `/tmp`）は書けるかも見る**（ソケットを
+  作るのは ssh なので、書けない置き場を渡すと同じく exit 255 = #1040 と同じ形）。どの候補も使えなければ
+  `None` = ControlPath を渡さずに多重化なしで繋ぎ、`remote_fs::multiplexing_for(host)` が偽になる
+  （`liveness` は `Unknown`・`ensure_master` は器を作らない・ペインの成功の出口は `ssh_progress` の
+  規則 ⑥・ペインを開く dispatch が persist.log へ長さの理由だけを 1 行）。多重化の無い Windows（B26）は
+  ControlPath を渡さないので上限を掛けない（第一候補のまま = 修正前と同じ答え）
 
-- **TODO(Phase 6): Windows named pipe**。`IpcServer::start` と CLI の transport は
-  `#[cfg(windows)]` でスタブ化済み（サーバー起動失敗でもアプリは IPC なしで継続する）。
-  実装時の検討事項:
-  - パイプ名規約（`\\.\pipe\tako-<pid>` 想定）を `TAKO_SOCKET` に入れる
-  - アクセス制御: UDS の 0600 に相当する DACL（同一ユーザー限定）+ トークン認証の二段
-  - ConPTY 環境での env 注入は alacritty_terminal の `tty::Options::env` 依存のため実機確認
+- **Windows の本体の受け口（名前付きパイプ）の名前（#2940）**: 決め方は
+  `tako_core::ipc_socket::plan_pipe_name`（純関数。env を読む入口は `pipe_name_plan_from_env` だけで、
+  `ipc.rs` の `windows_imp::preferred_pipe_name` が呼ぶ）。パイプ名の名前空間はマシン全体で 1 つなので、
+  unix（data dir ごとのソケット）と違い、名前に data dir が入らないと別の data dir の tako どうしが取り合う。
+  | 起動 | 名前 |
+  |---|---|
+  | 本番 | 固定名 `\\.\pipe\tako-<ユーザー>`（再起動をまたいで同じ。変えない） |
+  | 検証プロセス（`paths::is_verification_process` = `TAKO_ISOLATED` / visual-test / テスト） | data dir ごとの名前 `\\.\pipe\tako-<ユーザー>.<data dir の 16 桁>`（data dir が決まらなければ一時名） |
+  | セカンダリ・単体テスト・セルフテスト | pid 入りの一時名 `\\.\pipe\tako-<ユーザー>-<pid>-<連番>` |
+
+  `<ユーザー>` は `USERNAME` から英数字と `-` / `_` だけを残したもの（`pipe_user_tag`）なので、区切りの `.` を
+  含む検証の名前は**どの利用者の固定名・一時名とも一致しない**。data dir ごとに安定なので、同じ data dir で
+  起こし直した検証の GUI は同じ名前に戻る（psmux は update-environment が効かず、器のペインのシェルの
+  `TAKO_SOCKET` は起こした時の値のまま = #1886）。同じ data dir の 2 本目は先客が名前を持っているので一時名へ
+  逃げる（`FILE_FLAG_FIRST_PIPE_INSTANCE` の失敗 = 固定名と同じ扱い）。長さは 95 文字まで（利用者名を 64 文字で
+  切る。上限 256）。CLI は discovery（control.json）に書いた実際の名前で繋ぐので名前の決め方を知らない。
+  修正前は検証起動の GUI も固定名を取り、隔離の GUI が先に立つと本番の GUI が一時名へ逃げ、本番の器のペインの
+  シェル（固定名の `TAKO_SOCKET`）から叩いた CLI が隔離の GUI へ繋がった。A/B は `TAKO_2940_LEGACY=1`、
+  番犬は `issue2940_verification_pipe_name_watchdog`、実経路は `crates/tako-cli/tests/issue2940_isolated_pipe_name.rs`。
+  アクセス制御は既定 DACL（同一ユーザー）+ トークン認証の二段（`platform::named_pipe`）
 
 ### Layer 2: 内蔵 MCP サーバー → ✅ 実装済み（Phase 3、2026-06-11）
 
@@ -595,6 +638,15 @@ Phase 2 時点では `TAKO_MCP_URL` 以外の 4 つを `TerminalSession::spawn`�
   同じ run が見える。#1745 まではこの処理が HTTP のハンドラにだけあり、stdio ブリッジからの
   非同期 run は `sync=true` を付けないと JSON-RPC エラーで返っていた。
   実経路の検証は `scripts/test-orchestrator-run-stdio-1745.sh`（3 経路 × 境界値）
+- **変化の出来事の購読（`Request::Events`。FR-2.45 / #2731）も受け口で答える**: 外の購読者が
+  長ポーリング（最大 30 秒）で待つので、`ipc::submit` が UI の受け口へ渡す前に
+  `tako_control::events::answer` で答え、待ちは接続のスレッド（IPC は接続ごと・HTTP MCP は要求ごと・
+  named pipe も同じ `submit`）の `Condvar` で行う（`Request::Queue` = #1994 と同じ形）。UI スレッドの
+  dispatch へ来た要求は決して待たない。バッファは tako-core の `events::log()`（プロセスに 1 つ・
+  1000 件のリング・同時の待ちは 8 本まで）で、書き手はドメインの書き換えの 1 か所（`Pane` の生成と
+  `Drop`・`Pane::set_role`・`Tab` のタイトル・`ModHub::accept`）が前後の値を比べて積むだけ
+  （UI スレッドに読み取りを足さない）。IPC / HTTP MCP にサーバー発信は足さない（#1884 の S6 も
+  この `EventLog` と `Request::Events` に載せられる）
 
 #### Claude Code「設定ゼロ接続」の検証結果（2.1.172、2026-06-11）
 
@@ -612,6 +664,10 @@ Phase 2 時点では `TAKO_MCP_URL` 以外の 4 つを `TerminalSession::spawn`�
 
   以後はどのプロジェクト・どのペインでも設定なしでペイン操作ツールが使える。
   ブリッジが毎回環境変数を読むため URL / トークンの変動に強く、tako 外では 0 ツールで邪魔しない
+- **tako が起こす claude（master / solo / worker）は登録に頼らず起動の行で受け取る**（#2912）:
+  `--mcp-config=<data_dir>/worker-mcp/tako-<hash>.json` を 1 語で渡す（`--strict-mcp-config` は付けない）。
+  登録は打ったシェルの `CLAUDE_CONFIG_DIR` の 1 か所にしか入らず、アカウント（#504）の設定 dir では
+  tako のツールが 0 本になっていた。詳細は `.agent/orchestrator.md`「tako の MCP は起動の行で渡す」
 - 実機検証は `scripts/verify-claude-mcp.sh`（GUI なしで IPC + MCP + dispatch を立てる
   `tako-control` の example `mcp_host` 内で実物の `claude -p` を実行。stdio / HTTP の両経路。
   ユーザーのグローバル claude 設定は変更しない `--mcp-config --strict-mcp-config` 方式）
@@ -655,7 +711,10 @@ Phase 2 時点では `TAKO_MCP_URL` 以外の 4 つを `TerminalSession::spawn`�
   を足す（unix は `None` = 従来どおり。tmux へコマンドを渡すと zsh ラッパーが ZDOTDIR を食うため）。
   スクリプトファイルを実行しないので実行ポリシー（Restricted を含む）の対象外で、`-NoProfile` を
   付けないのでユーザーの profile も今までどおり読まれる。`-ExecutionPolicy Bypass` は採らない
-  （ペインと子の PowerShell の Process スコープまで緩むため）。既知の制限: ペインの中で手で起こした
+  （ペインと子の PowerShell の Process スコープまで緩むため。グループポリシーで強制された AllSigned /
+  Restricted にも負ける）。エージェント CLI の導入代行が取得した `install.ps1` を起こす形も同じ手
+  （`platform::shell::powershell_script_text_args`。#2790・FR-2.33.1。#2791 から scriptblock はドットソースで
+  走らせる = `irm | iex` / `-File` と同じスコープ。agy の `install.ps1` の取得物の片付けが `$script:` に依る。#2822 から本文は関数 `install.ps1` として定義してその名前をドットソースし、捕捉中だけ pwsh 7 の色を止める = 失敗の文にインストーラ本文と色の符号を載せない。#2828 から捕捉した出力の改行は `powershell_captured_text` で LF へ揃える = 失敗の文に CR を載せない。FR-2.33.1）。既知の制限: ペインの中で手で起こした
   入れ子の PowerShell には統合が入らない。残った `$PROFILE` のブロックは移行
   （`SchemaId::PowerShellProfile`）が取り除く。
   **読み込みは共有違反のときだけ読み直す**（#2659）: `ReadAllText` は他の書き手を許さない開き方なので、
@@ -668,7 +727,10 @@ Phase 2 時点では `TAKO_MCP_URL` 以外の 4 つを `TerminalSession::spawn`�
     突き合わせで「ペイン配下」を判定 → `PROC_PIDLISTFDS` + `PROC_PIDFDSOCKETINFO` で
     LISTEN 中 TCP を列挙）。libc に無い `socket_fdinfo` 系は SDK ヘッダから転記し、
     **自プロセスで実際に listen するユニットテストで ABI を e2e 検証**している。
-    Windows: `GetExtendedTcpTable`（Phase 6）
+    Windows: `GetExtendedTcpTable` + Toolhelp32 の親子で「根のプロセスの子孫」を集める（#524）。
+    根は器なしなら PTY 直下の子、器（psmux）のペインなら器の中のシェル（#2935。再 attach したペインでは
+    器のサーバーが死んだ旧クライアントの子のまま残り、新しいクライアントの子孫に入らないため）。
+    器の中のシェルの pid は下の「tty 突き合わせの維持」と同じ 1 回の `list-panes` から採る
   - ポーリング方式（3 秒）。スキャンは background executor、結果は TerminalSession に保持し
     list / MCP の `listen_ports`（port / pid / process）として公開
 - 検知結果は**提案チップ**（「localhost:5173 をプレビューで開く？」）として UI に出すだけ。
@@ -808,7 +870,7 @@ tako mod / MCP tako_mod ──▶ ModHub を読んで行に組む（報告が無
   既定書式は先頭行タイムスタンプ = **時刻表示**を含み、スクロール中に謎の時計として
   見える実機バグ (2) の正体だった。位置は tako 側スクロールバーが示す）。
   **conf はサーバー起動時にしか読まれない**ため、稼働中サーバーへは起動時に
-  `tmux_backend::sync_conf`（`source-file`）で再適用する（下記の罠）。
+  `backend().sync_config()`（tmux は `tmux_backend::sync_conf` = `source-file`・psmux は器ごと。#2484）で再適用する（下記の罠）。
   **中身は器の能力で出し分ける**（#974）: 行ごとに `Directive::needs` で
   「書くために器へ求める能力」を宣言し、`tmux_backend::backend_conf(caps)` が
   `BackendCapabilities` を見て組む（器の実装名で分岐しない）。psmux 3.3.7 は
@@ -817,10 +879,42 @@ tako mod / MCP tako_mod ──▶ ModHub を読んで行に組む（報告が無
   `psmux: N config warning(s):` が**ペインの出力へ**混ざって画面解析と `tako read` を
   汚す（実機実測）。警告が出る = その行は元から効いていないので、落としても器の挙動は
   変わらない。対応する能力は `extended_keys`（CSI u / kitty の要求を器へ渡せるか。
-  #28 の前提）と `suppresses_copy_mode_indicator` で、どちらも `tako persist` /
+  #28 の前提。false の器のペインは修飾付き Enter を `ESC CR` で送る = #729・下記「修飾付きキー」）と
+  `suppresses_copy_mode_indicator` で、どちらも `tako persist` /
   MCP の `backend` 応答に出る。拒否される設定の正本は
-  `backend::psmux::UNKNOWN_OPTIONS`（実測で拒否されたものだけ。psmux 版 conf に
-  無いだけの `default-terminal` / `escape-time` は psmux が受理するので含めない）
+  `backend::psmux::UNKNOWN_OPTIONS`（実測で拒否されたものだけ。`default-terminal` /
+  `escape-time` は psmux も受理して解釈するので含めない: psmux 3.3.7 のソースでは
+  `default-terminal` がペインの子の `TERM` を決め、`escape-time` は prefix キーの後の待ちにだけ使う
+  = `prefix None` の tako では効かない。どちらも #2484 で現状のまま残すと決めた）
+- **器の conf の正本は 1 つ**（#2484）: psmux 版の conf（`backend::psmux::BACKEND_CONF` と
+  `psmux-backend.conf` の書き手）は消し、`set -g warm off` を本番の conf の行の表へ能力
+  `disables_shell_prewarm` つきで載せた（tmux は false = 書かない）。psmux は既定でサーバーごとに
+  次のペイン用の pwsh（warm pane）と待機サーバー（`<ソケット>____warm__`）を先に起こすが、`-f` で起こす
+  tako の器は待機サーバーを拾わない（psmux の仕様）ので丸ごと無駄だった（Windows 実機: 器 2 本で
+  pwsh 10 本 → 4 本・private 291 MB → 115 MB）。書き手（`tmux_backend::write_conf_in`）は
+  **内容が同じなら書かない**（#1314 の判断を寄せた。Windows では `-f` で読んでいる器のサーバーが
+  置換先を開いていると rename が失敗し、器が conf 無し = `warm on` で起きる）。
+  **走っている器への再適用は器ごと**: psmux はセッション 1 本ごとに別のサーバーで、`-t` の無い
+  `source-file` は「いちばん最近のセッション」の 1 本にしか届かない。GUI は
+  `backend().sync_config()` を呼び、psmux の腕（`PsmuxBackend::sync_config`）は器ごとに `-t` を付けて
+  読ませてから、修正前に立った待機サーバーを `-L <ソケット>__ kill-server`（ポートファイルの名前が
+  `<ソケット>____` で始まるサーバー = 待機サーバーだけ）で落とす。`warm off` を読んだサーバーは
+  自分の warm pane を畳む。tmux の腕は従来どおり `tmux_backend::sync_conf`
+- **器のクライアントは器の他の操作と同じ実行ファイル**（#2484）: `PsmuxBackend` の client は
+  `backend::binary()` の `bin`（PATH で見つけた素の名前は境界 B16 の `exe::pin_process_path` で
+  絶対パスへ寄せる = `TAKO_PSMUX_BIN` の指定も spawn に効く）。#885〜#2484 は `tmux::tmux_bin()`
+  （psmux が配る `tmux.exe` を素の名前で）だった。tmux の器は従来どおり `tmux::tmux_bin()`
+- **素のペインのシェルは psmux の包みの pwsh を挟まない**（#2484 の段 2。能力 `direct_inner_argv`）:
+  psmux は `new-session` のコマンドを必ず `pwsh -NoLogo -Command "<cmd>"` で包む（`default-shell` も
+  見ない）ので、統合つきの `pwsh -NoExit -EncodedCommand …`（#2432）は包みの pwsh の子として起き、
+  器 1 本に pwsh が 2 本だった。psmux 3.2 以降は `new-session … -- <プログラム> <引数>…` を包まずに
+  `CreateProcess` へ渡すので、素のペインのシェルはこの形で渡す（`tmux_backend::inner_args`）。
+  **明示のコマンドは従来どおり包ませる**（包みの pwsh が `.cmd` / `.ps1` のシムの解決と `$PROFILE` の
+  環境を担っている）。A/B は `TAKO_2484_LEGACY=1`（warm off・クライアント・段 2・器ごとの再適用・
+  絶対パスへの寄せ・書き手の「同じなら書かない」をまとめて修正前へ戻す）。番犬は
+  `crates/tako-control/tests/issue2484_psmux_warm_off_watchdog.rs`、実機の結合テストは
+  `crates/tako-core/tests/psmux_backend.rs` の `本番が書くconfは警告なしで受理されwarm_offが効く` /
+  `走っている器へ後からwarm_offを届けて待機サーバーを落とす` / `素のペインのシェルは包みのpwshを挟まずに起きる`
 - **最後のセッションが消えても器のサーバーを残す**（#2741。`exit-empty off` = `tmux_backend::exit_empty_conf`）:
   tmux の既定（`exit-empty on`）では、最後のセッションが消えたサーバーは「終わる」と決めてからプロセスが
   消えるまで待ち受けのソケットを開いたままにし、その間に繋いだ器のペインのクライアントが
@@ -854,9 +948,11 @@ tako mod / MCP tako_mod ──▶ ModHub を読んで行に組む（報告が無
   合わせて返す。統合の置き場は `options.env` には載らない（`TerminalSession::spawn` が
   **外側 PTY** の env へ足す）ので、正本から直接引くのが要点
 - **tty 突き合わせの維持**: ペイン配下プロセスの制御端末はバックエンドサーバー側の
-  ペイン tty になるため、spawn 後に `list-panes -t =<session> -F '#{pane_tty}'` で解決して
-  `TerminalSession::set_tty_name` で差し替える（listen ポート検知 FR-2.4.2 と
-  tmuxview FR-2.13.2 が引き続き機能する）
+  ペイン tty になるため、spawn 後に `list-panes -t =<session> -F '#{pane_tty}\t#{pane_pid}'`
+  （`tmux_backend::pane_facts`）で解決して `TerminalSession::set_tty_name` で差し替える
+  （listen ポート検知 FR-2.4.2 と tmuxview FR-2.13.2 が引き続き機能する）。同じ 1 回の答えの
+  `#{pane_pid}` は側路の書き手（#1199）と、Windows のポート検知の根
+  （`TerminalSession::set_container_shell_pid`。#2935）に使う
 
 ### スクロール制御（`tako-core::scroll`。2026-06-12 夜に方式転換）
 
@@ -1040,6 +1136,21 @@ client_tty = backend セッションの pane_tty）ため、backend を先に見
   Esc を CSI 27u で送るのはアプリ自身の kitty 要求を外側 Term が直接見た場合
   （`CsiUMode::Full`）のみ。往復 + 「27u」非漏出は e2e 済み、Shift+Enter の
   GUI 実キー経路はセルフテスト 45b で回帰防止
+  - **例外: CSI u を運べない器のペインでは修飾付き Enter を `ESC CR` へ落とす**（#729）。
+    「全ペイン常時」の前提は器が CSI u を運ぶこと（tmux は `extended-keys`）で、psmux は
+    CSI u も modifyOtherKeys（`ESC[27;2;13~`）も内側へ通さない。psmux が通す形のうち
+    Claude Code が「送信せず改行」と読むのは `ESC CR`（meta-Enter）だけ（Issue #729 の実測表）。
+    判定は**ペイン単位**: `TmuxHost::pane_extended_keys(pane)` = そのペインが器に包まれて
+    いれば器の能力 `BackendCapabilities::extended_keys`（tmux = true / psmux = false）、
+    包まれていなければ true（Windows の ConPTY の直接ペインは CSI u をそのまま運ぶので
+    `cfg!(windows)` では分岐しない）。符号化は `tako_core::backend::modified_enter_bytes`
+    の 1 実装で、GUI の打鍵（`keystroke_to_bytes`）と AI の送信（`tako_send_input` の keys の
+    `S-Enter` / `C-Enter` / `M-Enter` = `key_name_bytes_in`）が同じ関数を通る。Shift / Ctrl /
+    Alt の区別は畳まれる（区別を保って何も届かないより改行が届く方を採る）。Enter 以外の
+    修飾キー（Shift+Tab 等）は対象外で CSI u のまま。器を知らない呼び手（ダイアログの応答）の
+    `key_name_bytes` は修飾付き Enter を推測で出さない（None）。A/B は `TAKO_729_LEGACY=1`
+    （常に CSI u）、検証プロセスだけの注入 `TAKO_729_INJECT=no-extended-keys` は器のペインを
+    CSI u を運べない器として扱う（psmux の無い macOS の tmux の器で `1b 0d` の実経路を見る）
 - **IME 候補・未確定文字列の位置は shaping で出す**: `pane_cursor_origin` を
   col × セル幅の線形換算にすると全角行で打ち進めるほど右へずれる（描画は実フォント幅）。
   `cell_at` の逆写像（`ScreenLine::cell_cols` + `shape_line`）で求める
@@ -1321,6 +1432,46 @@ GPUI のオーバーレイ（ピン留め窓 FR-2.16.15・ホバープレビュ�
 オフスクリーン合成（CEF/Servo 級の重量）か webview 内 JS オーバーレイが要る。
 スクリーンショット系機能（terminal_screen_lines 等）には webview の中身は映らない
 
+### Web ビューへ渡す URL の検査（#334 / #2937）
+
+wry 0.57.1 の macOS 実装は `navigate_to_url`（生成時の `with_url` も読み込みの `load_url` も通る）で
+`NSURL::URLWithString(…).unwrap()` を呼ぶので、NSURL が解釈できない文字列を渡すと **GUI ごと abort** する
+（`wkwebview/mod.rs:917`）。#334 で空白・制御文字を入口で断ったが、`tako web open 'javascript:alert(2936)'` は
+正規化が表に無い scheme に `https://` を前に付けて `https://javascript:alert(2936)`（ポートが数字でない形）に
+してしまい、検査を抜けて落ちた（#2937）。
+
+- **1 実装**: 正規化と検査は `tako_control::web_url`（`normalize` / `check`）。GUI の `webview::normalize_url` /
+  `validate_url` はそこへ委ねるだけ。scheme の文法は `tako_core::url_guard::split_scheme`（#1376 と同じ読み方）
+- **検査の 3 段**: ①形（空・空白・制御文字 = #334）②scheme の表（開くのは http / https / file / data / about =
+  修正前の正規化が通していた 5 つ。`javascript:` / `vbscript:` は「ページの外から任意のスクリプトを走らせる形」
+  として名指しで断り、次の一手は `tako web eval`。それ以外の scheme は「開けない」と断る）③解釈の確かめ（境界 B38。
+  macOS は wry と同じ NSURL を先に呼ぶ）。断りは `HostRefusal::UrlScriptScheme` / `UrlSchemeUnsupported` /
+  `UrlUnparsable`（日英。#2365）
+- **正規化**: scheme の付いた入力はそのまま返す（開けない scheme は検査が断る）。`host:port`（`localhost:3000`・
+  `example.com:8080/x`）と `user:pass@host` は scheme と読まず、修正前と同じく `http://`（localhost /
+  127.0.0.1 / 0.0.0.0）か `https://` を前に付ける。scheme の大文字小文字は区別しない（`HTTPS://…` は修正前は
+  `https://HTTPS://…` になっていた）
+- **wry へ渡すのは 2 か所だけ**（`WebViewEntry::build_view` の `with_url` と `navigate` の `load_url`）で、
+  どちらも渡す直前に `validate_url` を通る。入口はどれもこの 2 か所に集まる:
+
+| 入口 | 経路 | 断りの出先 |
+|---|---|---|
+| CLI `tako web open` / MCP `tako_web` open | dispatch → `web_open` → `create_webview` → `queued` / `build_view` | CLI / MCP の応答（分割したペインは閉じ戻る） |
+| CLI `tako web nav` / MCP navigate | dispatch → `web_navigate` → `navigate`（wry の無いエントリは `navigate_pending`） | CLI / MCP の応答 |
+| ポート提案のチップ | `accept_port_suggestion` → CLI と同じ dispatch | （`http://localhost:<port>` なので断らない） |
+| dock の URL 欄（Enter・「開く」） | `open_webview_from_dock` → `accept_typed_web_url` → `create_webview` | URL 欄の下（欄の文字列が断ったときのままの間） |
+| アドレスバー（Enter） | `handle_webview_address_bar_key` → `accept_typed_web_url` → `navigate` | バーを開いたまま本文に（Esc で閉じると消える） |
+| ページの target=_blank / window.open | `process_pending_new_windows` → `validate_url` → dock と同じ生成 | 出さない（ページ発の要求。修正前と同じく黙って捨てる） |
+| エラー画面の「再読み込み」・⟳ | `retry` / `navigate("reload")` → `navigate` | 出さない（修正前と同じ） |
+| 起動時の復元（自動・保留の「開く」） | `create_webview` / `held` → `navigate_pending` → 生成タスクの `build_view` | stderr / persist.log |
+
+- A/B は `TAKO_2937_LEGACY=1`（修正前の正規化 + 形の検査だけ）。**検証プロセス（隔離 GUI・セルフテスト・テスト）
+  でだけ効く**（本番の GUI を abort する形へは戻さない）。実経路は `bash scripts/test-webview-url-2937.sh`
+  （CLI の新旧の腕 + visual-test `webview-url-2937`）、番犬は `issue2937_webview_url_guard_watchdog`
+  （wry へ渡す直前の検査・GUI の口の委ね・検査の 3 段・入口表）
+- Windows（WebView2）は解釈できない URL を Err で返す（落ちない）ので B38 は確かめないが、①②は同じく効く。
+  WebView2 での見え方は実機の確認待ち（`.agent/manual-checks.md` の #2937）
+
 ### Windows の生成は App の借用の外で 1 本ずつ（#724）
 
 Windows では Web ビューを開くと tako がプロセスごと落ちていた。原因は 2 つ。
@@ -1425,6 +1576,106 @@ wry の版を変えたら W1 / W2 の根拠を読み直す（番犬が Cargo.loc
   分類の 1 か所を通る）と `issue2431_求めるwebview2の版はwryの既定と同じ`（Cargo.lock の webview2-com の
   版で止め、registry に実ソースがあれば対象の版・既定・表示の形を確かめる）
 
+### Windows の合成と子窓（#2429）
+
+gpui_windows（rev `cafbf4b`）は既定で DirectComposition の合成を使う。トップレベルに
+`WS_EX_NOREDIRECTIONBITMAP` を立て（`window.rs:472`）、合成のターゲットを `CreateTargetForHwnd(hwnd, true)`
+（`directx_renderer.rs:901`）で作る。第 2 引数 `topmost = TRUE` は合成の木を**子窓より上**に重ねる意味なので、
+WebView2 の子 HWND（`WRY_WEBVIEW` → `Chrome_WidgetWin_*`）は gpui の swap chain の下に入り、tako が不透明に
+塗るペインの本文に覆われる。`web list` は `state: ready`・`visible: true`・`attached: true` で、クリックは
+ページへ届く（HWND の当たり判定）のに中身が見えない（11/16 の実機。同じバイナリに env だけ渡す A/B で確定）。
+
+- **手当て**: gpui を作る前に `GPUI_DISABLE_DIRECT_COMPOSITION=1` を立てる（Zed が RDP / 一部の GPU 向けに持つ
+  正規の逃げ道）。swap chain が HWND 直結（`CreateSwapChainForHwnd`・flip sequential）になり、子窓は DWM が
+  上に重ねる。gpui がこの env を読むのは platform を作る 1 回だけ（`platform.rs:167` → 窓ごとに同じ値を渡す）
+  なので、`main` の最初（#2570 の env の整理の直後・最初のスレッドの前）で立て、`application()` の直後に外す
+  （ペインの子 = シェル・別の gpui アプリへ tako の内部の選択を渡さない）。判断は境界 B11
+  `platform::webview_host::prepare_compositor` の 1 か所で、persist.log へ 1 行残す
+- **利用者の値を上書きしない**: 外から `GPUI_DISABLE_DIRECT_COMPOSITION` が渡されていれば（切らない `0` も）
+  そのまま従う。空・空白だけは渡していないのと同じ
+- **全画面の描画に効く**（Web ビューを使わない利用者にも）。tako は窓の透過・ぼかし
+  （`WindowBackgroundAppearance`）を使っていないので、DirectComposition でしか出せない見た目は失わない。
+  11/16 の実機（Windows 11・表示倍率 125%・同じバイナリで切る / 切らない）で差が出なかった:
+
+  | 測ったもの | 切る（修正後） | 切らない（`TAKO_2429_LEGACY=1`） |
+  |---|---|---|
+  | アイドル 10 秒の CPU | 172 ms | 188 ms |
+  | 出力を流し続ける 15.7 秒の CPU / GPU 3D / 描画回数 | 4266 ms（27.2%）/ 4.36% / 196 回 | 4422 ms（28.2%）/ 4.43% / 195 回 |
+  | 窓の幅を 10 px ずつ 30 段広げた直後と 50 ms 後の、新しく見えた帯の黒・白の抜け | 0 / 30 段 | 0 / 30 段 |
+  | 窓の中身（1500×950）と影を含む外周 30 px の画素 | 1 画素も違わない | （基準） |
+  | DWM の枠（`DWMWA_EXTENDED_FRAME_BOUNDS`） | 窓の矩形の 8 px 内側 | 同じ |
+
+  Web ビューの見え方は、本文の 95.8% がページの地の色（切らないと 0%）
+- 採らなかった手: (b) Web ビューの矩形を gpui のすべての層で α = 0 に抜く（`topmost = TRUE` のままでは描く
+  すべての要素が守る必要があり手が大きい）、(c) gpui の側で `topmost = FALSE` にする（合成の木が子窓の下へ
+  入るので最も素直だが、fork か上流への変更が要る = 上流への提案として残す）、(d) WebView2 を所有付きの
+  ポップアップ窓に載せる（窓の移動・Z 順・活性化を tako が追う必要がある）
+- A/B は `TAKO_2429_LEGACY=1`（切らない = 修正前）。番犬は `issue2429_windows_webview_watchdog`
+  （立てる位置・外す位置・env を扱うのは境界だけ・A/B の口が 1 か所）
+
+### Windows のキー入力の宛先（#2430）
+
+macOS の #1481 と同じ症状が Windows でも起きていた: ページをクリックすると Win32 の focus が WebView2 の
+子窓（別プロセスの `Chrome_WidgetWin_1`）へ移り、ターミナルのペインをクリックしても打鍵がページへ流れ続ける。
+gpui_windows のマウス押下は `SetCapture` だけで `SetFocus` を呼ばず（`events.rs:417`）、`WM_MOUSEACTIVATE` も
+`SetActiveWindow` だけ（`events.rs:44`）なので、窓がすでに活性なら宛先は動かない。#1481 の戻し
+（`return_webview_key_focus`）は、Windows の `key_monitor` が空で常に「Web ビューは持っていない」と答えて
+いたので入口で抜けていた。
+
+- **読む**: gpui の窓のスレッドの宛先（`GetGUIThreadInfo` の `hwndFocus`）が gpui の窓の子孫（`IsChild`）なら
+  Web ビュー側。WebView2 の子窓は親子関係で入力の状態を共有するので UI スレッドから読める
+- **戻す**: `SetFocus(gpui の窓)`。wry 0.57.1 の Windows の `focus_parent`（`webview2/mod.rs:1678`）と同じで、
+  実機で「タブを切り替えて戻す」（= `sync_frame(None)` の `focus_parent`）が効くことを確かめた経路。
+  gpui_windows は `WM_SETFOCUS` / `WM_KILLFOCUS` を扱わないので活性の状態は動かない
+- 腕は境界 B11 `platform::webview_host`（`win32_child_holds_key_focus` / `win32_return_key_focus` /
+  `win32_key_focus_owner`）。`webview.rs` の公開口（`webview_holds_key_focus` / `return_key_focus_to_app` /
+  `key_focus_owner`）は親の窓のハンドルが Win32 かで振り分ける（OS を名指さない。`attached` と同じ形）。
+  macOS の腕（AppKit の `key_monitor`）は動かしていない
+- 呼ぶ場所は #1481 のまま（`clear_text_input_focus` と破棄の直前）。セルフテスト項目 71 の #1481 群を
+  Windows でも走らせ、宛先の素性は `Zed::Window@HWND`（tako）/ `Chrome_…@HWND`（ページ）で読む。
+  WebView2 の `MoveFocus`（ページのクリック相当）はブラウザのプロセスで着地するので、前提の「ページへ
+  移った」と 2 枚目への寄せ直しは状態を待って確かめる。「戻った」は宛先そのものが在ることまで見る
+  （宛先が無い `@0x0` を戻ったと読まない）
+- A/B は `TAKO_2430_LEGACY=1`（宛先を読まず戻さない = 修正前）。番犬は `issue2429_windows_webview_watchdog`
+  （宛先の 3 つの口が Win32 の親を境界の腕へ振り分ける・腕が実体を読む・項目 71 / 155 に Windows の
+  無条件スキップが戻っていない）
+- 11/16 の実機: 実マウス・実キーでページ → ターミナルの順にクリックした後の打鍵はターミナルへ入る
+  （`TAKO_2430_LEGACY=1` ではページへ流れる）。セルフテスト項目 71 / 155 も Windows で通る。
+  WebView2 の `MoveFocus` は実測では呼び出しの中で着地した（待ちは 0.0 秒）
+
+### ページが宛先のあいだの tako のショートカット（#326 / #2948）
+
+ページ（WKWebView / WebView2）がキー入力の宛先のあいだに押された tako のショートカットを先取りし、宛先を
+gpui へ戻して同じ打鍵を tako のキーバインドへ配る。macOS は #326 の NSEvent の local monitor、Windows は
+#2948 で WebView2 の `AcceleratorKeyPressed`（修正前は口が無く、Ctrl+Shift+T がページに飲まれた）。
+
+- **判定は 1 実装**: `tako_core::platform::keys::webview_key_route`（表 `WEBVIEW_PAGE_KEYS` = #326 の
+  A/C/F/L/P/R/S/V/X/Z をキー名へ移した 10 行 + Windows の Shift+Insert）。OS ごとに表を持たない。
+  macOS の monitor は境界の `macos_key_routes_to_page`（virtual key code は ANSI の英字の位置 =
+  `macos_ansi_letter` で名前へ）、WebView2 の側は `keybindings::webview_key_route`（いまの OS の
+  キーバインド表に GPUI 自身の照合 `match_keystrokes` で当たるかを添える）を通る
+- **macOS は #326 の答えのまま**: ⌘ + 表に無いキーは tako（割り当ての有無を問わない。⌘ の打鍵は PTY へ
+  届かないので、割り当ての無い ⌘ を gpui へ回しても端末へ漏れない）。旧表との一致は virtual key code の
+  全域 × 修飾の全組み合わせの単体テストで固定
+- **Windows は tako の割り当てに当たる打鍵だけ**を先取りする。割り当ての無い Ctrl / Alt の打鍵（Ctrl+← /
+  Ctrl+Backspace / Ctrl+Y …）はページの編集の打鍵で、gpui へ回すと端末へバイトで送られるため。割り当てに
+  当たってもページの編集系（Ctrl+V・Ctrl+Shift+V / Z / A / C / F / S・Shift+Insert）はページへ。表の P / R は
+  ⇧ なしだけをページの行にし、Ctrl+Shift+P（パレット）/ Ctrl+Shift+R は tako の段（#585 で tako の割り当てを
+  Ctrl+Shift の段へ逃がしたため。macOS は ⇧ を問わない）
+- **Windows の流れ**: wry 0.57.1 は `AcceleratorKeyPressed` を公開していないので、`WebViewExtWindows::controller()`
+  から直に付ける（`webview2-com` は wry が引いている版そのものを名指すだけ = 依存の木は増えない）。
+  コールバック（境界 B11 `watch_app_shortcuts`）は、打鍵を gpui_windows（rev `cafbf4b`）と同じ規則・同じ
+  Win32 の呼び出しでキー名へ直し（`win32_named_key` / `win32_shifts_to_symbol`）、判定して tako のものだけ
+  `Handled` にして前景タスクへ渡す。前景タスク（`main.rs` の `spawn_webview_shortcut_relay`）が #1481 の
+  `return_webview_key_focus(true)` で宛先を戻し、`dispatch_keystroke` で同じ打鍵を配る。
+  コールバックの中で `SetFocus` を呼ばないのは、答えを待って打鍵を止めている WebView2 の窓への同期送信に
+  なるため。窓へ `WM_KEYDOWN` を投げ直さないのは、gpui が届いた時点の修飾キーの状態を読み直すので、
+  その前に指を離すと修飾の無い文字としてターミナルへ流れるため
+- A/B は `TAKO_2948_LEGACY=1`（先取りを付けない = 修正前）。番犬は `issue2948_webview_shortcut_watchdog`
+  （Windows の腕が空に戻らない・作る口が付ける・判定が 1 実装を通り表が 1 つ・前景タスクが戻して配る・
+  A/B の口が 1 か所）
+- 対応表 `tako_web` の Windows は、タイトル・URL の 2 秒ごとの更新（#724 の W2）で `Degraded`
+
 ## AI 誘導・注釈レイヤ（FR-2.6、後段フェーズ）
 
 ペイン上のハイライト・指し示しは **GPUI の描画だけで完結する見込み**（deferred / overlay 描画、
@@ -1441,8 +1692,18 @@ MCP / CLI から受け、UI 層がレイアウト矩形に変換して描画す�
 | IPC | Unix domain socket | Named pipe |
 | プロセスツリー / listen ポート | libproc | Toolhelp32 / GetExtendedTcpTable |
 | プロセスの停止（B5 の制御側 `platform::process::terminate`） | SIGTERM / SIGKILL | `TerminateProcess`（穏当な終了要求は無い = `force` に関わらず強制。#1599） |
+| プロセスグループ・打ち切り・終了シグナル・daemon 化（B5。`tako_core::platform::process` の `lead_own_group` / `spawn_with_default_sigmask` / `signal_own_group` / `await_group_or_kill` / `kill_group` / `exit_signal` / `force_kill_pid` = probe のログインシェルの打ち切り・待つ子のシグナルマスク（#2979）・attach クライアントの終わり方・器の回収、`tako_control::platform::process` の `watch_shutdown_signals` / `configure_daemon_child` / `signal_relay` / `terminate_child_tree` = remote daemon・`tako queue` の包み。呼び手は境界の口を 1 本呼ぶだけで、`cfg` はこの 2 ファイルの中だけ。#2860） | `process_group(0)` で頭として起こし、打ち切りはグループへ SIGTERM 1 回 → 猶予の後に SIGKILL（#2633）・待つ子は `spawn` の間だけ起こすスレッドのマスクを空にして既定のマスクで起こす（posix_spawn のまま。#2979）・終了シグナルは `ExitStatusExt::signal`・器の回収は `kill(pid, SIGKILL)`・daemon は `pre_exec` で `setsid` + シグナルマスクを空に・SIGTERM / SIGINT を受けて止まる・queue の包みは INT / TERM / HUP / QUIT を子へ転送し、取り消しは子と子孫へ送る | グループは分けない（打ち切りは直接の子だけ。孫は B30 の入れ物）・シグナルマスクは無い（そのまま起こす）・終了シグナルは `None`・器の回収は `taskkill /PID <pid> /T /F`・daemon の切り離しとシグナルの受け口は何もしない（停止は admin API）・queue の包みの転送は何もしない（Ctrl+C はコンソールの全員に届く）で、取り消しは入れ物（B30）ごと止める。どれも #2860 の前の挙動のまま（Job Object へ寄せるかは別 Issue） |
+| 待たずに起こす子の刈り取り（B8 `tako_control::platform::os_integration::spawn_reaped` → `tako_core::probe::reap_in_background`。`open` / 通知の `osascript` / `explorer.exe` / `xdg-open`。#3048 = 「待たずに起こす子は刈り取り係へ」の節） | 刈り取り係のスレッドが wait する（捨てると終わった子がゾンビで親の終了まで残る） | 同じ口（drop でハンドルを閉じるだけでも枠は残らないが、起こし方は OS で分けない） |
 | 子孫の回収（B30 `platform::job`。ペインを閉じる・言語サーバを止める・打ち切り / 取り消し / 再起動） | 何もしない（PTY の HUP / stdin の EOF と kill / プロセスグループ・木への SIGTERM） | Job Object（`KILL_ON_JOB_CLOSE`。#2454 / #2462） |
 | cargo の共有 jobserver（B31 `platform::jobserver`。fifo の作成・`FIONREAD` で札を数える・札の出し入れ。#1998） | fifo（`mkfifo` + `O_RDWR \| O_NONBLOCK \| O_CLOEXEC`） | 対象外（`Unsupported`。名前付きセマフォは #2000） |
+| 8.3 の短い形を長い形へ戻す（B34 `platform::long_path`。claude の事前信頼の鍵を作る前。#2843） | 何もしない（8.3 の名前が無い） | `GetLongPathNameW`（`~` を含むときだけ問い合わせる。存在しない・8.3 の名前が無いボリュームは入力のまま。symlink は辿らない。A/B `TAKO_2843_LEGACY=1`） |
+| unix ドメインソケットのパスの上限と短い置き場（B35 `platform::unix_socket`。IPC の受け口と ssh の ControlPath が同じ `place_with` を通る。#1441 / #2855） | `sun_path` 104 − 終端 1 = 103 バイト（Linux は 107）。第一候補（data dir の下）→ `$TMPDIR` → `/tmp` の順に収まる最初の 1 つ。ssh は書けるか（`access(2)` の `W_OK \| X_OK`）も見る | 使う経路が無い（IPC は名前付きパイプ・ssh は多重化を渡さない = B26）。ControlPath は上限を掛けず第一候補のまま |
+| ファイルのメタデータ（B37 `tako_core::platform::fs_meta`。同一性 `identity`・状態変更時刻 `change_time_secs`・実行ビット `is_executable` / `make_executable` / `EXECUTABLE_BY_MODE`・symlink `make_symlink`・置き換え保存 `save_replacing`。呼び手 = usage の索引・利用者タスクの置き場の版・remote daemon の世代・言語サーバの取得・`tako setup bootstrap`・`tako setup` の CLI の置き場・エディタの保存・テストの偽の実行ファイル。`std::os::unix::fs` の `MetadataExt` / `PermissionsExt` / `symlink` の直呼びが境界の外の本番コードに増えないことを番犬 `platform_parity.rs` が件数で見る。#2861。同一性と状態変更時刻はパスも受ける `identity(path, m)` / `change_time_secs(path, m)` = Windows がハンドルを開くため。#2921） | `Some((st_dev, st_ino))` / `Some(st_ctime)` / mode の実行ビット・`0o755` / `symlink(2)` / 同じフォルダの一時ファイル + 権限の引き継ぎ + rename | 同一性 = 属性だけのハンドル（`FILE_READ_ATTRIBUTES`・共有はすべて許す = 他のプロセスと共有違反を起こさない）で `FileIdInfo`（無ければ `GetFileInformationByHandle`）のボリュームのシリアル + ファイル ID・ctime = 同じハンドルの `FileBasicInfo` の ChangeTime（開けない = `None` = 呼び手は 0 で埋める）・置き換え保存 = 一時ファイル + `ReplaceFileW`（ACL・作成時刻・別のストリームを引き継ぐ。元が無ければ rename。共有違反は 10 / 20 / 40 / 80 ms で試し直し、置き換えられない・一時ファイルを作れないときは #2921 前のその場の上書きへ倒す。一時ファイルへの書き込みの失敗は倒さずに返す = 元が残る）（#2921。A/B `TAKO_2921_LEGACY=1`・CI の Windows ジョブの名指しの段 `platform::fs_meta`）。**縮退のまま**: `is_executable` は通常ファイルかだけ・`make_executable` は何もしない（`EXECUTABLE_BY_MODE` = false）・`make_symlink` は `None`（張らない） |
+| 窓の枠（B36 `tako-app::platform::window_chrome`。位置・寸法の適用 = `tako window move` / `resize`・最大化のトグル・元に戻す・アプリメニュー・枠の寸法と表記。呼び手は境界を名指す 1 経路で、`cfg` はこのファイルの中だけ。#2858） | NSWindow `setFrame:display:`（CoreGraphics のグローバル矩形を挟む）・`zoom_window()` のトグル・アプリ名メニューあり・メニューバー行 0・traffic lights の余白 68 | user32 `SetWindowPos`（論理 → 物理ピクセル）・最大化中なら `ShowWindowAsync(SW_RESTORE)`・アプリ名メニューなし（`menu_bar.rs` が窓の中に 1 行で描く）・メニューバー行 30・自前のウィンドウコントロール 102。macOS のアプリ名メニューだけの文言 5 つは `ui_text::menu` に残り、Windows で未使用の分の `allow(dead_code)` も向こうに残る（lint の属性で分岐ではない） |
+| プライバシー許可の案内（B15 `tako_control::platform::fda`。フルディスクアクセス = 診断の `fda` 項目・`tako setup` の FDA の段・`tako fda status` / `open` と MCP `tako_fda`。呼び手は対象か `supported` の答えを見る 1 本の経路で、対象外なら項目を出さない。`cfg` はこのファイルの中だけ。#2859） | TCC。付与は保護下のパス（`~/Library/Mail` ほか）への `read_dir` で判定し、設定画面はシステム設定の URL スキームで開く | 対象外（`supported` が false。判定は常に付与済み・設定画面は `OsRefusal::FdaMacOnly`。TCC 相当が無い） |
+| インストーラーの記録（B20 `tako_core::platform::install_info`。入れた版数 `installed_version`・入れた先 `install_location`・「入れた本体か」の判定の正本 `runs_from_install_dir`。呼び手 = アプリ内更新の配布系統の判定（#2434）と tako の CLI の解決 `dispatch::resolve_tako_binary` の ②「入れた本体の隣を PATH より先に」（#2931）。比べ方を 1 実装にして、更新と MCP の登録先で「入れた本体か」の答えをずらさない） | 記録なし（`None`。入れた本体は `.app` で決まり、CLI の解決は ① の `/Applications/tako.app` で見る = ② に当たらない） | Inno Setup のアンインストールキー（HKCU の `DisplayVersion` / `InstallLocation`）。比べ方は Windows のパスの流儀（大文字小文字・`/` と `\`・末尾の区切り・`\\?\` を同一視）。ポータブル zip・開発ビルドは入れた先の外 |
+| Web ビュー（wry）が URL を解釈できるか（B38 `tako_control::platform::webview_url::webview_parses`。呼び手は `tako_control::web_url::check` の 1 か所 = 生成・読み込みの前の検査。#2937） | wry と同じ `+[NSURL URLWithString:]` を同じプロセスで先に呼び、nil なら解釈できない（wry の `unwrap` が GUI ごと abort する形。同じプロセス・同じ SDK の印なので wry が受ける結果と一致する。規則を手で写さない） | 確かめない（常に通す）。WebView2 の `Navigate` は解釈できない URL を `E_INVALIDARG` の Err で返し、wry も Err で返す（落ちない）ので、tako は「URL 読み込み失敗」・生成失敗の理由として返す |
+| 既知フォルダ（B39 `tako_core::platform::known_folder`。`os_path(KnownFolder)` = プロファイル・デスクトップ・ダウンロード・ドキュメントの OS が答える置き場・`KnownFolder::home_relative` = 答えが無いときのホームの下の慣例の名前。呼び手 = スマホのファイル閲覧の既定のショートカット `remote_shortcuts::defaults_for`（#2939）と、以前の版が書いた `$PROFILE` の置き場 `shell_integration` の Windows の腕（#2432。#2939 でここへ寄せた）。答えは本物の利用者の置き場で `HOME` / `USERPROFILE` の差し替えに追従しないので、検証プロセスの扱いは呼び手が決める: #2432 は本物の「ドキュメント」を見ない、#2939 は渡されたホームが OS のプロファイル（`FOLDERID_Profile`）と同じとき = 砂場へ差し替えていないときだけ使う。A/B `TAKO_2939_LEGACY=1`（ショートカットだけ修正前の `~\Desktop` 決め打ち）・番犬 `issue2939_known_folder_watchdog`・CI の Windows ジョブの名指しの段 `platform::known_folder`） | 答えない（`None`。既知フォルダの登録が無い = 呼び手が `~/Desktop` / `~/Downloads` で組む。macOS のデスクトップは iCloud へ寄せても `~/Desktop` のまま） | `SHGetKnownFolderPath`（フラグなし = 置き場が無ければ失敗 → `None`。GUID の表は OS に依らないデータで、正規の文字列の形との一致を macOS のテストも見る）。OneDrive へ移した（Known Folder Move）デスクトップは `~\OneDrive\デスクトップ` を返す |
 | シェル統合 | zsh / bash / fish | PowerShell |
 
 trait で抽象化し、core/ と control/ は platform/ の trait のみに依存する。
@@ -1578,6 +1839,46 @@ lid-guard.json が使う）:
   ローテーション（本体 → .bak.1 は copy。rename だと本体不在の瞬間が生まれるため）。
   内容不変の save は書き込みもバックアップ回転もしない
 - 読み取り側はロック不要（rename により常に完全なスナップショットが見える）
+- **利用者のエージェントの設定ファイル**（#3045）: 事前信頼と Bypass Permissions の事前承認が書く claude の
+  `.claude.json`・codex の `config.toml`・agy の `settings.json` は `update_agent_config` を通す。
+  本体（claude / codex / agy）も読み書きするファイルなので `<path>.lock` の flock は置かない（本体の錠と
+  衝突しうる名前を作らない）。代わりに書き込みごとに固有の tmp 名（`<名前>.tako.tmp.<pid>.<連番>`）+
+  `sync_all` + 元の permissions の引き継ぎ（無ければ `private_file::create_new` = 本人だけ）+ パスごとの
+  プロセス内の錠（spawn の記録の段は GPUI の背景スレッドプールで並ぶ）+ 置き換える直前の読み直し
+  （変わっていたら読み直した中身から組み直す。5 回続けば書かずに断る = 本体の書き込みを消さない）。
+  修正前は固定の `<名前>.tako-tmp`・錠なし・fsync なし・umask の 0644 で、並べた spawn が `.claude.json` を
+  壊しえた。A/B `TAKO_3045_LEGACY=1`・番犬 `issue3045_agent_config_write_watchdog`
+- **同じファイルを MCP の登録で書く 3 か所**（#3061）も同じ 1 実装を通す（入口は `update_mcp_config_with` =
+  中身は `update_agent_config_with`。A/B の旧アームだけを持つ）。書き手の表（どれも本体が読み書きする利用者のファイル）:
+
+  | 書き手 | 書く先 | 呼ばれるとき |
+  |---|---|---|
+  | `claude_tui::write_claude_json` | claude の `.claude.json` | 事前信頼・Bypass Permissions の事前承認（#3045） |
+  | `orchestrator::agent::ensure_codex_trusted_at` | codex の `config.toml` | 事前信頼（#3045） |
+  | `orchestrator::agent::ensure_agy_trusted_at` | agy の `settings.json` | 事前信頼（#3045） |
+  | `agent_mcp::apply_env_allowlist_at` | codex の `config.toml`（`[mcp_servers.tako]` の `env_vars`） | `codex mcp add` の後（#3061） |
+  | `dispatch::setup_mcp_direct_with` | claude の `.claude.json` / `<cwd>/.mcp.json` | claude CLI が引けないときの登録（#3061） |
+  | `dispatch::clean_legacy_settings_json_at` | claude の旧 `~/.claude/settings.json` | `setup_mcp` のたび（旧版の `mcpServers.tako` があるときだけ書く。#3061） |
+
+  修正前の 3 か所は `std::fs::write` でその場を切り詰めて直に書き（錠・tmp・fsync・読み直しなし）、setup-mcp と
+  並べた spawn が重なると事前信頼の行や claude 本体の書き込みを消し、途中で失敗すると空か途中までの設定を残しえた。
+  **symlink は辿った先を置き換える**（#3061。dotfiles で張った `settings.json` ほかを実体で置き換えない。
+  修正前の直書きも symlink を辿っていた）。旧 settings.json の掃除の失敗は `SetupMcpResult::legacy_clean_error` で
+  返す（修正前は捨てて「除去しました」と言っていた）。A/B `TAKO_3061_LEGACY=1`（修正前の直書き。検証プロセスでだけ読む）。
+  下の #3046 の `write_data_file` / `lock_data_file` は使わない: `<path>.lock` を利用者の設定 dir に作ると本体の錠と
+  衝突しうる（#3045 の方針）ので、利用者のファイルはプロセス内の錠 + 置き換える直前の読み直しで守る
+- **tako 自身のデータファイル**（#3046）: settings.json / layout.json / recent.json / remote/shortcuts.json は
+  `config_io::write_data_file`（`atomic_write` と同じ本体 = 書き込みごとに固有の tmp 名 + `sync_all` + rename）で書き、
+  読んで変えて書く口は `config_io::lock_data_file`（`<path>.lock` の flock・上限 `DATA_FILE_LOCK_WAIT` = 2 秒）を
+  取ってから読む。settings.json は `settings::mutate` / `try_mutate`（閉包が `Err` なら書かない）、丸ごとの
+  置き換え（設定画面の直接編集）は錠の内側の `settings::save`。recent / shortcuts の書く口は core ではなく
+  tako-control の `data_files`（`mutate_recent` / `try_mutate_remote_shortcuts`。core は `config_io` を呼べない）。
+  layout.json は GUI の書き手が `layout_writer` の 1 本なので錠は取らず、固有の tmp 名と `sync_all` で
+  `tako recover --apply` との重なりと電源断に耐える。錠は UI スレッドからも取るので上限つきで、超えたら
+  persist.log へ 1 行残して錠なしで書く（修正前と同じ書き方 = それより悪くしない）。修正前は固定の
+  `<名前>.json.tmp` か本体への直書き・fsync なし・錠なしで、GUI・CLI・remote daemon の約 60 か所の
+  `load()` → 1 欄を変える → `save()` が重なると片方の変更が黙って消えた。A/B `TAKO_3046_LEGACY=1`・
+  窓の注入 `TAKO_3046_WINDOW_MS`（どちらも検証プロセスでだけ読む）・番犬 `issue3046_data_file_writer_watchdog`
 
 **プロセス間で共有する記録には所有者（pid + 起動時刻）も要る**（#1373）。
 原子書き込みは「壊れた内容を読ませない」までしか守らないので、
@@ -1688,7 +1989,8 @@ lid-guard.json が使う）:
   確認して差し替え（後勝ち）。コード / MD / 画像は従来どおり同期（軽量）
 - **ライブリロード経路のスパン（#233）**: `preview_watch_sync` / `preview_watch_event` /
   `preview_reload_apply` は、それぞれ監視集合の同期、イベント受理 + デバウンス予約、
-  完成状態の差し替えだけを測る。ファイル I/O / パース / PDF 処理はこれらの UI
+  完成状態の差し替えだけを測る。監視集合の同期は張れない dir だけを外す（#3016。まだ無い親は
+  OS の監視 API を叩かずに外す = FSEvents はパスを足すたびにストリームを作り直すため）。ファイル I/O / パース / PDF 処理はこれらの UI
   スパン外の background にあり、アイドル時は event / apply 自体が 0 回となる
 
 ストール診断（恒久・`tako-control::diag`）:
@@ -1778,7 +2080,7 @@ lid-guard.json が使う）:
   着地（`land_offload`）が答えの不足を見たらもう一巡 background へ出す（`OffloadLanding::Again`。
   最大 3 巡。受け口と GUI のボタンは `drive_offload` の 1 実装でこれを回す）。GUI の再起動のボタン 2 つ
   （会話を引き継いだ再起動・stale の張り直し）も `dispatch_off_ui` で同じ経路を通る。
-  `sleep_guard::check_qos` の `ps` は `probe::output_with_timeout`（5 秒）へ（呼び出し元は自分のテストだけで
+  `sleep_guard::check_qos`（本体は #2857 から境界の `platform::power::check_qos`）の `ps` は `probe::output_with_timeout`（5 秒）へ（呼び出し元は自分のテストだけで
   UI スレッドからは届かないが、上限なしの型を残さない）。番犬
   `crates/tako-control/tests/issue1984_ui_thread_offload_watchdog.rs`（注入 10 通りを file:line で名指し）、
   A/B は同一バイナリの `TAKO_1984_LEGACY=1`（全部を UI スレッドの同期の dispatch へ戻す）。
@@ -1919,6 +2221,35 @@ lid-guard.json が使う）:
   記録の後**（送達フローが到達を書くレジストリのエントリが先に在る = #790・事前信頼も起動より前）。同期の腕も同じ 3 段を同じ順に
   通す。番犬 `issue2646_orchestrator_offload_watchdog.rs`、A/B は `TAKO_2646_LEGACY=1`、注入は `TAKO_2646_INJECT_IO_MS`、実経路は
   `scripts/test-orchestrator-offload-2646.sh`（FR-2.26.8）
+- **`orchestrator self` のファイルの読みも UI スレッドで待たない**（#3017）: 本番の perf.log（12/05 の約 9.3 時間）で
+  `dispatch:OrchestratorSelf` が 866 回・中央値 67ms・90% 点 281ms・最大 646ms 専有し、その記録が perf.log の 95% を占めて
+  約 7 時間で回転させていた（#2646 の対象外だった）。隔離 GUI の内訳（大きめの合成データ）では transcript の読み
+  （`claude_ctx::resolve` = 所在の探索 + 末尾 1 MiB・usage 行が無ければ全走査）が 177〜220ms でほぼ全部、レジストリは中身が
+  変わったときの解釈 10ms（同じ中身なら使い回しで 0ms）、引き継ぎファイルは数 ms、プロファイル・移行・画面は 0ms。
+  self は写す段 `self_seed`（UI・メモリだけ = 呼び出し元のペイン・role・mod の報告の写し `ModSnapshot`・先取りした走査の答え・
+  画面を読む手 `PaneAccess`・タブのペインの一覧 `tab_pane_ids`）と組む段 `SelfSeed::finish`（background = workers.yaml・transcript・
+  プロファイル・引き継ぎファイル・画面の採取と応答の組み立て）に分け、先取りの要る self は着地 `land_probed` で写して
+  `OffloadLanding::Again` → `OffloadJob::OrchestratorSelf`、要らない self（`caller_pid` を載せない MCP・`--pane` の名指し・
+  器の無いペイン = 修正前は同期の腕）は先取りの腕が `self_prepare_unprobed` で写して出す。同期の腕も同じ 2 段を順に通す
+  （応答は修正前と同じ）。background で並ぶ self が旧形式の運用メモを同時に移さないよう、`handoff_store::ensure_migrated` は
+  読みから書き終わりまで錠の内側。番犬は `issue2646_orchestrator_offload_watchdog.rs` の 5 節、A/B は `TAKO_3017_LEGACY=1`、
+  内訳は `TAKO_PERF_VERBOSE=1` の span 統計の `self:*`（background では `bg:self:*`）、実経路は
+  `scripts/test-self-offload-3017.sh`（FR-2.26.10）
+- **orchestrator の設定（projects / profiles / accounts）の読み書きも UI スレッドで待たない**（#3028）: 本番の perf.log
+  （12/05 06:46Z〜21:20Z）で `dispatch:OrchestratorProjects` が 161 回（平均 41ms・最大 98ms。projects.yaml は 47 KB・93 件）
+  専有していた（#2646 の対象外だった）。MCP の `tako_orchestrator_projects` / `profiles` / `accounts` は host に触らないので、
+  `prepare_offload` が門つきの 1 つの腕で要求を写して `OffloadJob::OrchestratorConfig` にし、`run_reply` と同期の腕
+  （`dispatch_inner`）は同じ `orchestrator_config_reply` で答える（読み取り・書き込み・断りの全 action）。書き込みはファイル
+  ごとの錠（`config_io::lock_exclusive_typed` = flock / LockFileEx。スレッドをまたいでも 1 本ずつ）の下の read-modify-write
+  なので、background で並んで走っても片方が消えない（CLI は手元で同じ関数を呼ぶので GUI と CLI の並びも同じ錠）。
+  設定画面のプロファイルのタブは list / show / accounts / projects の 4 本を `load_profiles` の background
+  （`load_profiles_snapshot` + `orchestrator_config_reply`）で読み、着地で種別・一覧・選択・詳細・選択肢を**まとめて**映す
+  （待つ間は前の状態のまま = チップだけ新しくフォームは前のプロファイル、にならない。世代 `load_seq` が進んでいれば古い答えは
+  捨てる。書き込みの後の読み直しは、着地を待っているチップ・種別の行き先 `pending` を引き継いで取り消さない）。
+  書き込み（set / create / copy / delete）は UI スレッドの同期のまま（プロファイル 1 件の read-modify-write。続けて押した
+  項目が押した順に当たる）で、set の応答（`show` と同じ形）を詳細へその場で映す（着地の前の次の操作が古い値から組まれない）。
+  番犬は `issue2646_orchestrator_offload_watchdog.rs` の 6 節、A/B は `TAKO_3028_LEGACY=1`（設定画面も同じ門）、
+  実経路は `scripts/test-orchestrator-config-offload-3028.sh`（visual-test の節 `profiles-3028` を含む。FR-2.26.11）
 - **ペインの close の worker レジストリへの記録も UI スレッドで書かない**（#2657）: 明示 close の記録
   （`mark_closed_by_origin`）は workers.yaml を読んで YAML を解釈し、上限の無い flock を取り、書き出して世代バックアップを回し
   `sync_all`（macOS は F_FULLFSYNC）まで行う。#2618 の段 1 の実測では器の worker の close の専有の 9 割以上がこれで、裾は
@@ -1947,6 +2278,71 @@ lid-guard.json が使う）:
   `TAKO_2663_LEGACY=1`、注入は `TAKO_2663_INJECT_HOLD_MS`（PTY の読み手がロックを持ったまま止まる。検証プロセスだけ）、
   実経路は `scripts/test-mod-dispatch-offload-2663.sh`（FR-2.42.56）。`tako list` 自身も UI スレッドで各ペインの
   端末のロックを取る（スクロールの位置・alt screen の印）のは残っている
+- **エージェント CLI の導入（`tako_setup_bootstrap`）とモデル一覧（`tako_setup_models`）も UI スレッドで待たない**（#2956）:
+  状態の確かめは認証の問い合わせ（`claude auth status` ほか。上限 `auth_probe_timeout` = 既定 10 秒）とログインシェルの PATH の
+  読み取り、`install` は公式インストーラ、モデル一覧は `codex debug models` / `agy models` を待つ。以前は `prepare_offload` の
+  腕が無く、IPC の受け口が UI スレッドの同期の dispatch で待っていた（隔離 GUI の perf.log で `dispatch:SetupBootstrap` 3089ms =
+  #2942 の上限 3 秒の注入・修正前の上限なしでは返らない CLI で無期限）。`SetupDeps`（#2433）と同じく、アプリの状態に依存しない
+  ので要求だけを写して `OffloadJob::SetupBootstrap` / `OffloadJob::SetupModels` へ包み、`run_reply` が同期の腕と同じ
+  `setup_bootstrap_reply` / `setup_models_reply` で background から応答する。UI スレッドで 1 本ずつだった書き込み（`dry_run` でない
+  `install`・`path`・`undo-path`）の順序は錠 `SETUP_WRITE_SERIAL` で保つ（#2961 で setup-mcp・`tako setup` の実行と共有）。#1984 の番犬は集約点の `dispatch` を辿らない
+  ので、番犬 `issue2956_setup_dispatch_offload_watchdog.rs` が `dispatch_inner` の腕のうち `prepare_offload` が出さない要求の腕を
+  入口に呼び出しを辿り、#1984 の葉（`RAW` + `GRAPH_LEAVES` を本文から読む）へ届く行を file:line で名指す（今ある残りは理由つきで
+  `KNOWN`）。A/B は `TAKO_2956_LEGACY=1`（UI スレッドで同期に答える）
+- **setup-mcp・`tako setup` の実行・設定共有も UI スレッドで待たない**（#2961）: #2956 の番犬が洗い出した同期の腕の残りのうち
+  `SetupMcp`（`claude mcp add` ほか）・`SetupRun`（子の `tako setup`）・`ConfigShare`（git）を `prepare_offload` → `OffloadJob::SetupMcp` /
+  `SetupRun` / `ConfigShare` へ出し、`run_reply` と同期の腕が同じ `setup_mcp_reply` / `setup_run_reply` / `config_share_reply` で答える。
+  UI スレッドで写すのは setup-mcp の project スコープのペインの cwd だけ（`setup_mcp_prepare`）。書き込みは錠で 1 本ずつ（setup 系は
+  `SETUP_WRITE_SERIAL` を bootstrap の書き込みと共有・config share は `CONFIG_SHARE_WRITE_SERIAL`）。設定画面の「MCP 登録」も同じ 3 段。
+  A/B は `TAKO_2961_LEGACY=1`（門は `sync_arm_offload_legacy()` の 1 か所）、実経路は `scripts/test-sync-arm-offload-2961.sh`（FR-2.14.26）
+- **リモートのセットアップ・スクロールバック・SSH ペインの ssh の解決も UI スレッドで待たない**（#2961 の 2 本目）: `RemoteSetup`（tailscale の CLI）は
+  `OffloadJob::RemoteSetup`、`RemoteScrollback` は器のセッション名だけ UI で解いて `OffloadJob::RemoteScrollback`（器の `capture-pane`）。
+  `OpenRemote` はペインを作るので同期の腕のまま、ssh の実体（ログインシェルの `command -v ssh`）だけを #1984 の先取り
+  （`ProbeNeeds::ssh_bin`）で background に済ませ、`remote_ssh_argv_probed` が答えで argv を組む（`remote_ssh_argv_with` = 実体を引数で受ける
+  本体・tako-core の `ssh_pane_argv_using`）。メソッド呼び出し越しの採取は番犬の葉 `METHOD_LEAVES`（`.capture_scrollback(`）で見る（FR-2.14.27）
+- **リモートフォルダの操作も UI スレッドで ssh / sftp を待たない**（#2961 の 3 本目）: `prepare_offload` の腕が `remote_folder_prepare` で
+  action ごとに段を分ける（`open` / `ls` / `open-file` / `push` / `list` = background の `remote_folder_run`、`open` / `open-file` は
+  着地でツリー・プレビューへ、`close` は着地でフォルダを外してから ControlMaster の後始末を background = `Settled`、`ssh-pane` は ssh の
+  実体の先取り、`auto` / `pending` は同期の腕）。背景の本体はメソッドではなく関数にしてある（番犬の呼び出しのグラフが同期の腕から
+  辿れるように）。UI スレッドで回る段は #1984 の番犬の `UI_PATHS` が見る（FR-2.14.28）
+- **スリープ防止の蓋閉じの準備・片付けと stale の着地も UI スレッドで待たない**（#2961 の 4 本目・#2966）: `SleepGuard` の外部プロセスを
+  待つ 3 つの action は `OffloadJob::SleepGuardOs`（background = sudoers の osascript / `open`、着地 = 設定の書き込みと応答）。
+  tako-app の `apply_stale_binary_scan` が読んでいた起動時のバイナリの版は背景の走査が読んで運ぶ（`StaleScanResult::running_version`）。
+  #2961 の番犬の `KNOWN` は空になった。グラフの外の tako-app の着地は番犬の `TAKO_APP_UI_LANDINGS` が本文で見る。
+  状態の照会は今の claude の版を覚えから使う（#2966。`stale_status_versions`）（FR-2.14.29）
+- **会話ログの末尾（`tako_remote_messages`）も UI スレッドで会話ファイルを読まない**（#3032）: `RemoteMessages` は会話の所在の走査
+  （設定 dir ごとの `projects/` の `read_dir`）と、会話ファイルの全行の読み + 全行の JSON の解析（`normalize_lines`）を行う。準備の段
+  （UI）は要求の値（`session_id` / `tail`）だけを写して `OffloadJob::RemoteMessages` を作り、`run_reply` と同期の腕が同じ
+  `remote_messages_reply` で答える（応答の JSON と日英の断りは修正前とバイト一致。断りの言語は全体の設定なのでどのスレッドで組んでも同じ）。
+  スマホ（remote daemon）の `/api/sessions/<id>/messages` は daemon のプロセスで同じ `read_messages_typed` を呼ぶので元から GUI を止めない。
+  読みそのものを末尾だけにしたのは #3042（次の項）。A/B は `TAKO_3032_LEGACY=1`（門は `remote_messages_offload_legacy()` の 1 か所）・番犬
+  `issue3032_remote_messages_offload_watchdog`（#2956 の葉は外部プロセスだけなので、この要求に絞ってファイルの読みを葉にする）・
+  実経路 `scripts/test-remote-messages-offload-3032.sh`（FR-2.14.34）
+- **会話ログの末尾は、応答が全行の読みとバイト一致する形で末尾の窓だけを解析する**（#3042）: MCP `tako_remote_messages`・スマホ・
+  CLI `tako remote messages`・GUI モードのチャットは `transcript::read_messages_typed` / `read_messages_at` から 1 実装
+  `transcript_tail::read_tail` を通る。正規化は `LineEvent`（1 行 → 1 手。純関数 `line_event`）と `Fold`（状態 = 末尾 `tail` 件と
+  直前の requestId）に分けてあり、全行の読み（`normalize_lines`）も末尾の窓も同じ `Fold::apply` を通る。窓を使ってよい条件
+  （`transcript_tail` のモジュールの説明に根拠）: 窓の先頭で全行の畳み込みの状態を「何でもありうる」として、必ず積む手だけを数える
+  抽象の畳み込み（`find_cut`）が enqueue の後に `tail` 回数えた点 → そこから最初に必ず積む手 `c` → `e[c..]` を空の状態から畳んで
+  `tail` 回以上積めた、のとき全行の畳み込みと結果が同じ（窓より前のエントリが `out` に残らず、送信待ちの印も無く、`c` の後は
+  `last_request_id` と末尾のエントリが揃う）。窓より前は読まない（#3050 から全行の読みも UTF-8 でない行で打ち切らない。次の項）。
+  窓は 256 KiB から倍々・上限 32 MiB。決まらなければ窓より前だけを流し読みして解析済みの手へつなぐ（解析は全体で 1 回ぶん）。
+  実測（100 MB・末尾 30 件）は debug の CLI 2526ms → 68ms・release 410ms → 51ms・MCP（隔離 GUI・debug）2483ms → 78ms。
+  #3042 の時点で大きな会話に残っていた費用（窓より前の UTF-8 の検査。release・345 MB で約 145ms）は #3050 で無くなった（159ms → 13ms）。
+  A/B は `TAKO_3042_LEGACY=1`（検証プロセスの内側でだけ読む）・番犬 `issue3042_transcript_tail_read_watchdog`・
+  実経路と計測 `scripts/test-transcript-tail-3042.sh`（FR-2.14.36）
+- **会話ログの行の読み方は 1 実装で、UTF-8 でない行で読みを打ち切らない**（#3050）: 会話ログ（claude の transcript・codex の rollout・
+  agy の会話ログ）を読む所はすべて `transcript_lines` を通る（`lines(reader)` = 行の並び・`read_to_string` / `read_bytes` = ファイル全体・
+  `decode_line` = 読み位置を自分で数える走査用）。行は改行のバイトで区切り、改行で終わる行は改行と直前の `\r` を 1 つ落とし
+  （`BufRead::lines` と同じ切り方）、UTF-8 でないバイトは U+FFFD へ直す。読みの失敗でだけ止まる（`Lines::stopped`）。JSON として
+  読めない行はその行だけ飛ばす（呼び手の解析のまま）。位置で切る読み（peer 送達の確認）はバイトで切ってから直す。修正前の
+  `lines().map_while(Result::ok)` / `read_line` / `std::fs::read_to_string` は壊れた行より後ろを見ず（公式リンクの走査は読み位置が
+  壊れた行の頭に止まり続けた）、末尾読みは打ち切りを再現するため窓より前を UTF-8 として検査していた。A/B は `TAKO_3050_LEGACY=1`
+  （門は `transcript_lines::issue3050_legacy()` の 1 か所。末尾読みは全行の読みで答える）・番犬 `issue3050_transcript_line_read_watchdog`
+  （読み手 12 か所の本体が 1 実装を通る・打ち切る形を持たない）・実経路と計測 `scripts/test-transcript-nonutf8-3050.sh`（FR-2.14.38）
+- **MCP の登録とリモートフォルダの外部コマンドは上限つきで待つ**（#2967 / #2973）: #2961 で UI スレッドからは出したが、background の待ち自体に上限が無かった（返らない CLI で応答と setup の書き込みの錠が止まる）。エージェント CLI の書き込み（`claude mcp remove` / `add`・`codex mcp list` / `add`・`agy mcp add`）は門番 `agent_probe::command_with_timeout`（組み立て済みの `Command` = cwd を持てる・名札を呼び手が決める = 実体のパスを載せない。上限 `probe_timeout`・孫まで止める）、ssh / sftp は `remote_fs::spawn_capture` が `probe::wait_with_timeout` で待つ（上限は `remote_timeout` 30 秒・`ssh -O` 5 秒・転送は大きさから）。打ち切りは `SetupRefusal::ClaudeMcpTimedOut` / `AgentMcpError::TimedOut` / `RemoteErrorKind::NoResponse` で理由と次の一手を返す。番犬 `issue2967_unbounded_cli_wait_watchdog.rs` が入口から辿って上限なしの `.output()` / `.wait_with_output()` を名指す（FR-2.14.30）
+- **リモートフォルダの自動復帰の見張りも UI スレッドで ssh を待たない**（#2976）: 定期の tick の `drive_remote_recovery` は積み込みだけ（判定の最中の印の無いホストを選び、ホストごとの背景の仕事を切り離して投げる）。生死の判定 `remote_fs::liveness`（ログインシェルで ssh を引き `ssh -O check`）は背景の `judge_remote_host`、着地 `land_remote_liveness` が修正前と同じ判断の 1 実装 `advance_recovery` で進める。同じホストの判定は重ねない。tako-app の着地なので番犬 #2956 の `TAKO_APP_UI_LANDINGS` が本文で見る（FR-2.14.31）
+- **残骸の掃除・設定の移行・ペインログの一覧と読みも UI スレッドでディスクを走査・削除しない**（#3029）: MCP `tako_test_residue` / `tako_migrate` と `tako logs list` / `show`（MCP `tako_logs` の list / read）は `prepare_offload` の腕（A/B の門 `disk_scan_offload_legacy`）が `OffloadJob::TestResidue` / `Migrate` / `LogsScan` にし、background が同期の腕と同じ `test_residue_reply` / `migrate_reply` / `logs_scan_reply` で答える。UI スレッドで写すのはログの読みのライブのペインの現行ファイルの名前だけ（`logs_scan_prepare`）。並ぶ掃除・移行は錠 `TEST_RESIDUE_SERIAL` / `MIGRATE_SERIAL` で 1 本ずつ（UI スレッドの直列と同じ結果）。番犬 #2956 の 5 節（`DISK_TARGETS`）が UI スレッドで回る段からディスクの走査・削除へ届く行を名指す（FR-2.14.35）
 - **照会 1 回の中では `ps` / `tmux list-panes -a` を 1 回だけ起こす**（#1968）: 状態照会は
   `has_running_children` と claude / codex / agy の会話 ID 解決が**それぞれ** `ps` と
   `tmux list-panes -a` を起こしていた（報告 1 回で `ps` 3 本）。`agents::with_shared_scan` の
@@ -3351,7 +3747,7 @@ worker が並走。電力は `powermetrics` が sudo のパスワードを要す
   カーソルが画面の外へ出ていた。文書が器より短いときは残りを 1 行の高さで埋めて器の容量を
   返し、まだ 1 行も描いていなければ同じ gpui の計算で行の高さを見積もる。既知の限界:
   追従の算術は行の単位なので、折り返しで行の高さが不揃いな区間では下の余白が 2〜4 行で
-  揺れる（カーソルは器の外へ出ない。tako-vd 実測）。番犬は
+  揺れる（カーソルは器の外へ出ない。tako-vd 実測。器より背の高い行の次の行だけは出ていた = #2757 で直した）。番犬は
   `issue1741_viewport_lines_watchdog`（4 規則）、実測は `scripts/test-viewport-lines-1741.sh`
   （visual-test 節 `viewport-lines`。正解は描いた行の実矩形。文字サイズ 8 / 13 / 32pt で
   実矩形 49 / 30 / 12 行と一致・器が動き始める行と下の余白 3 行が設計どおり）
@@ -3372,6 +3768,22 @@ worker が並走。電力は `powermetrics` が sudo のパスワードを要す
   `scripts/test-viewport-lines-1741.sh` の 6 腕（広い窓・狭い器・帯・旧 2 腕・途中で縮める）。
   帯が後から出て器が縮んだ瞬間、下端近くのカーソルは次の打鍵まで器の外に残る（追従は編集・移動の
   ときだけ動く = 「理由なく動かさない」設計どおり）
+- **カーソル行そのものが器に入ることを余白より優先する**（#2757。PR #2750 = #2737 の確かめ直しの退行の修正）:
+  `LineViewport::fit_top`（カーソル行が器に丸ごと入る、いちばん上の先頭行）より上へ `follow_cursor` は
+  先頭を置かない。行の数だけで決めると、器より背の高い折り返し行（狭いペインの長い行）の次の行へ ↓ した
+  とき「背の高い行が先頭 = 可視 1 行・余白 0 → 先頭を下へ」と「下げた先で数え直すと可視 4 行 = 余白 1 行 →
+  先頭を上へ」を確かめ直しの上限まで往復し、キャレットが器の外に残った。規則は `follow_cursor` の 1 か所で、
+  追従も確かめ直しも `preview_cursor_viewport` の同じ `fit_top` で判断する（確かめ直し側に規則を足さない）。
+  `fit_top` は `editor_scroll::fit_top` の純関数が行の実寸から出す: 今のフレームで描いた行 → 一度描いた
+  背の高い行の覚え（`RowHeightMemo`。描いた行の控えは描くたびに作り直されるので、器の外へ出た上の行の実寸は
+  覚えないと消える。1 行ぶんより背の高い行だけを、行が実寸を書く paint で `note_row_height` が書き、行の版・
+  文字サイズ・器の幅が変われば `renew_row_height_memo` が捨てる）→ 見積もり。行の高さが揃っていれば余白は
+  `(可視 − 1) / 2` 行までなので、この制約は行数だけの答えと必ず一致する（#1741 / #2714 の判定は変わらない =
+  単体テスト `行の高さが揃っていればfit_topは行数だけの答えを変えない`）。カーソル行だけで器より高ければ
+  その行を先頭に置く（行頭のキャレットが見える）。A/B は `TAKO_2757_LEGACY=1`、番犬は
+  `issue2757_follow_fit_watchdog`（4 規則 + 注入）、単体テストは `背の高い行の次の短い行へ下りても先頭が往復せず1回で収束する`
+  （修正前は 3 ⇄ 2 を往復）、実測は `scripts/test-editor-font-2757.sh`（560×600 の窓で修正前は行 3 が
+  描かれない）
 - **本文の文字サイズはペイン単位**（#1772）: ⌘+ / ⌘- / ⌘0 はコード / md では `pane_font_sizes`
   （ターミナルと同じ値）を動かす。gpui の `StyledText` は字の大きさと行高を**祖先の text style** から採り、
   `with_default_highlights` へ渡す `TextStyle` のそれは使わない（#947 と同じ機序）ので、効かせる場所は
@@ -4336,6 +4748,32 @@ Markdown / PDF のリンク注釈 / ポート検知の提案チップ）。OS �
   診断に残すのは理由の分類（`UrlBlocked`）だけで、**リンク文字列そのものは出さない**
   （PDF の中身はペイン内容に相当する）
 
+### 待たずに起こす子は刈り取り係へ（境界 B8。#3048）
+
+境界 B8 が結果を待たずに起こす子（macOS の `open` / 通知の `osascript`・Windows の `explorer.exe /select,`・
+その他 unix の `xdg-open`）は、すべて `os_integration::spawn_reaped` の 1 実装で起こし、起こした子は
+刈り取り係 `tako_core::probe::reap_in_background`（#1979 で打ち切った子を看取るのと同じ口）へ渡す。
+呼び手（リンクの ⌘クリック・既定のアプリで開く・Finder で表示の A/B・設定画面・remote daemon の
+デスクトップ通知）には今すぐ返り、戻り値の意味（`Ok` = 頼んだ / 通知は `true` = 出せた）は変わらない。
+
+- **なぜ要るか**: std の `Child` は drop で wait しない。tako には子をまとめて刈る仕組み
+  （`waitpid(-1)`・SIGCHLD の無視）が無く、alacritty_terminal が SIGCHLD で刈るのも自分のシェルの子だけ。
+  修正前は `.spawn().map(|_| ())` / `.spawn().is_ok()` で捨てていたので、unix では終わった子がゾンビ
+  （`<defunct>`）として GUI / remote daemon の終了まで残り、1 回ごとに利用者ごとのプロセス数の上限
+  （`kern.maxprocperuid`）の枠を 1 つ占めた。Windows は drop でハンドルを閉じれば枠は残らないが、
+  起こし方は OS で分けない（刈り取り係は wait してからハンドルを閉じる）
+- **刈り取りのスレッドは短命**: `open` はハンドラへ渡した時点で終わる。`xdg-open` はブラウザが終わるまで
+  居座ることがあるが、待つのは刈り取り係のスレッドだけ
+- **検証で本物を起こさない口**: `TAKO_3048_INJECT_LAUNCHER=<実行ファイル>` で、`spawn_reaped` は本物の代わりに
+  その実行ファイルを同じ引数で起こす（利用者の画面にブラウザ・アプリ・通知を出さない）。A/B は
+  `TAKO_3048_LEGACY=1`（刈り取らずに捨てる修正前の形）。どちらも検証プロセスの門
+  （`tako_core::paths::is_verification_process()`）の内側でだけ読む = 本番の GUI では効かない
+- 番犬 `crates/tako-control/tests/issue3048_spawn_reap_watchdog.rs` が、4 クレートの本番コードで `.spawn()` の
+  結果を捨てる形（`.map(|_| ())` / `.is_ok()` / `.is_err()`・`let _ =`・束縛しない `….spawn()?;`・
+  `Ok(_)` で受ける `if let` / `match`）を file:line で名指し、`os_integration.rs` の `.spawn()` が
+  `spawn_reaped` の本文の中だけにあることを縛る（例外は `// tako:spawn-drop-ok <理由>`）。子の行方
+  （修正前は `ps -o stat=` が Z のまま・後は居なくなる）は `os_integration` の単体テストが偽物で実測する
+
 ### remote デーモンのローカルエンドポイント（#1038 / #971）
 
 `tailscale serve` が中継する先（= daemon の待ち受け）は **127.0.0.1 のエフェメラル
@@ -4361,6 +4799,46 @@ Markdown / PDF のリンク注釈 / ポート検知の提案チップ）。OS �
 A/B は `TAKO_1038_LEGACY=1`（UDS 固定 + 自己疎通チェック無し = #1038 前）、
 502 の経路は `TAKO_1038_INJECT_UNREACHABLE=1` で決定的に踏める。
 
+**`/ws` の upgrade 後のソケットと送信の期限（#3047）**: tiny_http の `Request::upgrade` はソケットを
+中身の見えない箱（`Box<dyn ReadWrite>`）で返すので、そのままでは書き込みの期限も受信の待ちも当てられない。
+同じ境界に 2 つの口を足した（OS の差はこの境界の内側に閉じる）:
+
+| 口 | unix | Windows |
+|---|---|---|
+| `adopt_upgraded_socket(local, peer)` | 開いている fd（`/dev/fd`）を `getsockname` / `getpeername` で 4 つ組と突き合わせ、`F_DUPFD_CLOEXEC` で複製を返す（期限・受信の待ちはソケットに付くので箱の側にも効く）。複製した後に 4 つ組を確かめ直す（突き合わせから複製までに別のスレッドが fd 番号を閉じて開き直しうる。#3056） | **None**。ハンドルを列挙する口が無く、総当たりで Winsock を呼ぶとソケットでない同期ハンドル（読み待ちのパイプ）で I/O の錠を待って固まりうる |
+| `bind` の待ち受けの送信の期限 | **当てない**。macOS は受け入れた接続が受け継がない（実測・単体テスト `issue3047_macosは待ち受けの送信の期限を受け継がない`） | 待ち受けに `SO_SNDTIMEO` を当て、受け入れた接続が受け継ぐ（単体テスト `issue3047_windowsは…受け継ぐ`） |
+
+引き当てられない接続（Windows・UDS）は、送り出しが書き手を別スレッドへ出して書けたバイト数の進みを
+見張る（`remote_ws_feed::forward_detached`）。購読キューの上限・つなぎ直しの扱いを含む全体は FR-6.29。
+
+**`/ws` 以外の HTTP 応答の送信の期限（#3056）**: unix は待ち受けの期限が受け入れた接続へ届かないので、
+`/ws` 以外の要求は**要求の頭で**同じ口 `adopt_upgraded_socket` を引き、受け入れた接続へ送信の期限
+（`remote_http_send::HTTP_SEND_STALL` = `WS_WRITE_STALL` の 30 秒）を当ててからハンドラへ渡す
+（`remote_http_send::serve`。`remote.rs` の `dispatch_one` の `/ws` 以外の枝）。tiny_http は書き込みが失敗しても
+接続を閉じないので、応答の送り口 `remote_http_send::respond`（daemon の応答の書き手はすべてここを通る）が
+期限切れを拾い、`serve` が引き当てたソケットを `shutdown` で畳む。期限を当てた接続は送り口が tiny_http の
+書き手を `StallGuard` で包み（`raw_print` で書く）、最初の期限切れで以後の書き込みを断る（tiny_http の chunked の
+書き手は失敗の後の drop で塊を書き直すので、止めが無いと期限をもう 2 回待ち、壊れた本文が届きうる）。Windows は待ち受けから受け継いだ期限で
+もとから戻る（引き当てない = 畳む口は無い）。UDS は 4 つ組が無く引き当てられない（既知の制約）。全体は FR-6.31。
+
+**待ち受けの持ち手と張り直し（#3060）**: tiny_http の受け入れのスレッドは accept(2) の誤りを 1 回受けると
+止まり、待ち受けを閉じる（panic で居なくなったときも巻き戻しで閉じる）。受け入れた接続を tiny_http へ渡す口は無い
+（`ClientConnection` は非公開）ので、daemon は待ち受けのソケットの**複製（持ち手）**を持ち、受け入れのスレッドが
+居なくなったら持ち手から同じソケットの新しい Server を立てる（監督は `remote_accept::AcceptSupervisor`）。
+同じ境界に足した口:
+
+| 口 | unix | Windows |
+|---|---|---|
+| `adopt_listener(endpoint)` | 開いている fd から、自分側の名前が待ち受けの名前（ポート・パス）で**相手を持たない**（`getpeername` が ENOTCONN）ソケットを引き当てて `F_DUPFD_CLOEXEC` で複製する。macOS は `getsockopt(SO_ACCEPTCONN)` を読めない（ENOPROTOOPT = 実測）ので相手の有無で見分ける | **None**（ハンドルを列挙する口が無い = `adopt_upgraded_socket` と同じ理由） |
+| `ListenerKeeper::spawn_server` | 持ち手をもう 1 本複製して `tiny_http::Server::from_listener` へ渡す（ポートもパスも変わらない = port ファイル・tailscale serve の向き先はそのまま） | — |
+| `listener_alive(watch)` | tiny_http が持つ待ち受けの fd が同じ名前の待ち受けのままか（閉じれば EBADF で false） | **None**（見られない） |
+| `rebind_same(endpoint)` | 持ち手が無いときの張り直し（ループバックだけ・同じポート。UDS は `Unsupported` = 張り直さずに降りる） | 同じ（Windows はこれが張り直しの経路） |
+| `release_retired(server, endpoint)` | 張り直す前の Server を手放す。ループバックは drop、**UDS は drop しない**（tiny_http の Server は drop でソケットのパスを消す） | 同じ |
+| `os_error_name(e)` | errno の短い名前（`EMFILE` 等） | Winsock の名前（`WSAEMFILE` 等） |
+
+XNU の accept は EMFILE のとき、待ち行列から取り出した接続を戻さずに捨てる（相手は切られる）ので、救えるのは
+張り直した後に来る接続。Windows は誤りを積まずに居なくなる形（panic）を見張れない（既知の制約）。全体は FR-6.32。
+
 ### remote の秘密のファイルの置き場（境界 B32。#1632 / #2581）
 
 管理トークン・QR（トークン入り URL）・pid / url / port・devices.json などは `<data_dir>/remote/`
@@ -4376,8 +4854,9 @@ A/B は `TAKO_1038_LEGACY=1`（UDS 固定 + 自己疎通チェック無し = #10
 | `load_or_create_token_at`（tako-control の lib） | IPC / MCP の常設トークン `<data_dir>/token` | `create` → `restrict` |
 | `usage::load_or_create_salt` | usage の鍵の塩 `<data_dir>/machine_id` | `create_new` |
 | `ShortcutsFile::save_to` | `remote/remote_shortcuts.json`（管理トークンと同じ置き場） | `restrict_dir` → `restrict` |
-| `remote::save_received_file` | スマホから受け取ったファイル（#287 P2-1。置き場 `.tako-remote-uploads/` はペインの作業ディレクトリなので絞らない） | `create` → `restrict` |
+| `remote::save_received_file` | スマホから受け取ったファイルの**修正前の書き方**（#287 P2-1。#3055 から A/B `TAKO_3055_LEGACY=1` の腕 `store_upload_legacy` だけが使う。置き場 `.tako-remote-uploads/` はペインの作業ディレクトリなので絞らない） | `create` → `restrict` |
 | `tmux_backend::ensure_pane_died_dir` | ペインの最後の出力の置き場（#2085） | `restrict_dir` |
+| `uploads::stage_all`（`tako_send_input` の `attachments`。#2743）/ `uploads::stage_bytes`（スマホの添付 `POST /api/upload` = `remote::store_upload`。#3055） | 添付の写し（書き手は 1 実装 `uploads::write_new` = 同じ名前を上書きせず `名前-2.拡張子` へずらす。置き場 `.tako-remote-uploads/` は同じく絞らず、`.gitignore` を無ければ置く） | `create_new` |
 
 | | unix | Windows |
 |---|---|---|
@@ -4395,6 +4874,12 @@ A/B は `TAKO_1038_LEGACY=1`（UDS 固定 + 自己疎通チェック無し = #10
   トークンが Err だと GUI は IPC / MCP ごと立たず、control.json が書けないと CLI が GUI を見つけられない
   ので、ACL が無いだけの置き場でそれを起こさない（#2581）。unix の腕の失敗はこれまでどおり返る。
   効いているかは `private_file::inspect` で読み戻せる
+- **長いパス（#2824）**: tako の実行ファイルは longPathAware の manifest を持たないので、OS の
+  `LongPathsEnabled` が立っていても、前置きの無い MAX_PATH 超のパスは `SetNamedSecurityInfoW` /
+  `GetNamedSecurityInfoW` が断る（Windows CI の実測: ERROR_INVALID_NAME = 123）。std の fs は自分で `\\?\` を
+  付けるので作れはするのに、上の「当てられないとき」へ黙って落ちて継承のままだった（深い作業ディレクトリへの
+  添付で再現）。Win32 へ渡すパスは 248 単位以上なら `std::path::absolute` で正規化してから verbatim の前置き
+  （`\\?\` / UNC は `\\?\UNC\`）を付ける（`private_file::long_path_form`。A/B `TAKO_2824_LEGACY=1`）
 - control.json の置き場は data dir そのもの（unix は起動のたびに 0700）。Windows の継承を切った
   OI / CI の DACL は、`SetNamedSecurityInfoW` が data dir の中身全体へ受け継ぎを配り直す = unix の
   0700 と同じく data dir の中は本人だけになる。配り直しを毎回しないよう、既に同じ DACL なら当て直さない

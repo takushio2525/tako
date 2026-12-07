@@ -70,6 +70,9 @@ pub enum ReplyNote {
     // ---- プレビュー・編集・ファイルツリー ----
     /// `git 管理外のファイル`（変更履歴を開いたファイルがリポジトリの外）
     ChangelogUntracked,
+    /// `保存の途中でプレビュー（ペイン <pane>）が閉じられた。<label> への書き戻しは済んでいる`（#3026。
+    /// SSH 先のプレビューの押し出しの最中にペインが閉じられた・別のファイルへ差し替わった）
+    PreviewClosedDuringSave { pane: u64, label: String },
     /// `<path>（ディスク）`（ディスクとの差分の見出し）
     DiskDiffDisk(String),
     /// `<path>（編集中）`（ディスクとの差分の見出し）
@@ -94,6 +97,12 @@ pub enum ReplyNote {
     SoloLimitResumeScope,
     /// codex の承認スキップとサンドボックス解除が同じフラグ
     CodexBypassSandboxOff,
+    /// `worker_model` / `worker_effort` が既定の worker の起動に使われない（#2891。
+    /// `profile` は直し方のコマンドに埋めるプロファイル名）
+    WorkerSettingUnused {
+        profile: String,
+        setting: crate::orchestrator::UnusedWorkerSetting,
+    },
     /// プロファイルの remote_control が有効にできない（`detail` は env 名・設定ファイル名・系統名）
     ProfileRemoteControlBlocked {
         detail: String,
@@ -238,8 +247,14 @@ pub enum ReplyNote {
     // ---- `tako master` / `tako solo` の起動の流れ ----
     /// MCP の登録パス（`~/.claude.json` の `mcpServers.tako.command`）が消えている（2 行）
     McpPathMissing(String),
-    /// `[警告] <source> のモデル '<model>' は 1M コンテキスト版のため…`（2 行。`profile_warnings` と共有）
-    OneMModelWarning { source: String, model: String },
+    /// `[警告] <source> のモデル '<model>' は 1M コンテキスト版のため…`（2 行。`profile_warnings` と共有）。
+    /// 2 行目の解除の案内は `clear`（モデルを決めた段）から組む（#2918。`Box` は `ReplyNote` を
+    /// `Err` に載せる関数の大きさ = clippy の result_large_err を抑えるため）
+    OneMModelWarning {
+        source: String,
+        model: String,
+        clear: Box<crate::orchestrator::OneMClear>,
+    },
     /// `master を起動しました: <場所>`（場所は `LaunchTab*` / `LaunchInline` の文）
     MasterLaunched(String),
     /// `solo を起動しました: <場所>`
@@ -271,6 +286,19 @@ pub enum ReplyNote {
     WorkerPolicyFixed { model: String, effort: String },
     /// `worker モデルポリシー: delegate（master が判断）`
     WorkerPolicyDelegate,
+    /// `worker モデルポリシー: <policy>（worker の既定: <model> / <effort>。<欄> は <出どころ>）`（#2907）。
+    /// ポリシーの文が spawn の値を言えないとき（上の段が決める・既定の worker が claude 以外）。
+    /// `worker` は Box（この腕が `ReplyNote` の最大の腕になり、`Result<_, ReplyNote>` が
+    /// clippy の result_large_err の閾値を超えるため。#2915 で値の欄が 1 つ増えた）
+    WorkerPolicyResolved {
+        policy: crate::orchestrator::WorkerModelPolicy,
+        worker: Box<crate::orchestrator::DefaultWorkerLaunch>,
+    },
+    /// `worker モデルポリシー: <policy>（worker の既定を決められない: <理由>）`（#2907。`why` は spawn と同じ断り）
+    WorkerPolicyUnresolved {
+        policy: crate::orchestrator::WorkerModelPolicy,
+        why: ConfigError,
+    },
     /// `projects 制限: <keys>`
     ProjectsRestriction(String),
     /// `ファイルツリーに追加: <names>`
@@ -343,6 +371,10 @@ pub enum ReplyNote {
     McpCodexKeepMissing(String),
     /// worker の MCP（codex）: `-c` で表せない名前 `<name>` は止めずに持ち込む
     McpCodexNameInexpressible(String),
+    /// claude の起動の行で渡す tako の MCP（#2912）: 設定ファイルを書けなかった（`why` は同じ言語で組む）
+    McpLaunchUnwritable(SessionRefusal),
+    /// claude の起動の行で渡す tako の MCP（#2912）: 設定ファイルの置き場（データディレクトリ）が決まらない
+    McpLaunchNoDataDir,
 
     // ---- orchestrator の応答の warnings に並ぶ別モジュールの注記 ----
     /// 引き継ぎファイルの移行: projects.yaml が読めないので見送った（`handoff_store::ensure_migrated`）
@@ -516,6 +548,8 @@ pub enum ReplyNote {
     SleepGuardBatteryUnknown,
     /// `tako sleep-guard status`: 蓋閉じ継続が効かない理由（中身は同じ言語の `LidSkipReason`）
     SleepGuardLidSkip(String),
+    /// `tako sleep-guard status`: いま効いている蓋閉じ継続の上書きの持ち主（#2904。GUI から見た立場）
+    SleepGuardLidHolder(crate::platform::lid::LidHolder),
     /// `tako sleep-guard status`: 蓋閉じ中にディスプレイを消した
     SleepGuardDisplayOff,
     /// `tako sleep-guard set`: 変えた後の設定（値は設定の表記のまま）
@@ -619,6 +653,13 @@ pub enum ReplyNote {
     WatchAgentDeadDetail,
     /// `tako orchestrator watch`: session ID が無く resume のコマンドを組めない（`resume: ` の後ろ）
     WatchResumeUnbuildable,
+    /// `tako orchestrator watch`: キーの案内で答えるダイアログ（#2841。`note: ` の後ろ）
+    WatchNoteKeyDialog,
+    /// `tako orchestrator watch`: キーの案内が画面外で選択肢は実測の並び（#2841。同上）
+    WatchNoteKeyHintOffscreen,
+    /// 選択肢ダイアログの案内（#2841。`choice_dialog.note` と watch の `note: ` の後ろ）: claude の auto mode の
+    /// 安全確認がこのセッションで使えないときの確認の原因と答え方
+    DialogAutoModeUnchecked,
     // ---- CLI の人向けの表示: tako queue（状況・cancel / start / priority / limits）----
     // 調停役（GUI）が組む文（待つ理由・見込み・札を配らない理由）は応答の値のまま変えず、日本語は
     // その文をそのまま、英語は同じ応答の構造の欄（`reason` / `code` / `eta` / `start_s`）から組む
@@ -1092,6 +1133,12 @@ impl ReplyNote {
         match (self, lang) {
             (Self::ChangelogUntracked, Ja) => "git 管理外のファイル".into(),
             (Self::ChangelogUntracked, En) => "the file is not tracked by git".into(),
+            (Self::PreviewClosedDuringSave { pane, label }, Ja) => format!(
+                "保存の途中でプレビュー（ペイン {pane}）が閉じられた。{label} への書き戻しは済んでいる"
+            ),
+            (Self::PreviewClosedDuringSave { pane, label }, En) => format!(
+                "the preview (pane {pane}) was closed while saving. Writing back to {label} finished"
+            ),
             (Self::DiskDiffDisk(path), Ja) => format!("{path}（ディスク）"),
             (Self::DiskDiffDisk(path), En) => format!("{path} (on disk)"),
             (Self::DiskDiffEditing(path), Ja) => format!("{path}（編集中）"),
@@ -1149,6 +1196,12 @@ impl ReplyNote {
                  while bypass_sandbox is false (commands ask for approval).\n  To lift it, use \
                  `--bypass-sandbox true` (this disables both the sandbox and approvals)"
                     .into()
+            }
+            (Self::WorkerSettingUnused { profile, setting }, Ja) => {
+                worker_setting_unused_text(profile, setting, Ja)
+            }
+            (Self::WorkerSettingUnused { profile, setting }, En) => {
+                worker_setting_unused_text(profile, setting, En)
             }
             (
                 Self::ProfileRemoteControlBlocked {
@@ -1641,15 +1694,28 @@ impl ReplyNote {
                 "[warning] the registered MCP path is gone: {cmd}\n        \
                  starting without the tako MCP. Run tako setup-mcp to repair it."
             ),
-            (Self::OneMModelWarning { source, model }, Ja) => format!(
-                "[警告] {source} のモデル '{model}' は 1M コンテキスト版のため、Pro プランでは起動できない可能性があります（Max / API プラン向け）。\n  \
-                 起動に失敗する場合は `tako orchestrator profiles set <プロファイル名> --clear-model` で解除してください"
+            (
+                Self::OneMModelWarning {
+                    source,
+                    model,
+                    clear,
+                },
+                Ja,
+            ) => format!(
+                "[警告] {source} のモデル '{model}' は 1M コンテキスト版のため、Pro プランでは起動できない可能性があります（Max / API プラン向け）。\n  {}",
+                one_m_clear_line(clear, Ja)
             ),
-            (Self::OneMModelWarning { source, model }, En) => format!(
+            (
+                Self::OneMModelWarning {
+                    source,
+                    model,
+                    clear,
+                },
+                En,
+            ) => format!(
                 "[warning] the {source} model '{model}' is a 1M-context model, so it may not start \
-                 on the Pro plan (it is meant for the Max / API plans).\n  \
-                 If it fails to start, clear it with \
-                 `tako orchestrator profiles set <profile> --clear-model`"
+                 on the Pro plan (it is meant for the Max / API plans).\n  {}",
+                one_m_clear_line(clear, En)
             ),
             (Self::MasterLaunched(location), Ja) => format!("master を起動しました: {location}"),
             (Self::MasterLaunched(location), En) => format!("launched master: {location}"),
@@ -1685,45 +1751,32 @@ impl ReplyNote {
             (Self::LimitResumeOn, En) => {
                 "auto-resume after usage limits: on (profile default; #1140)".into()
             }
-            (Self::WorkerPolicyInherit { model, effort }, Ja) => {
-                format!("worker モデルポリシー: inherit（master と同じ {model} / {effort}）")
-            }
-            (Self::WorkerPolicyInherit { model, effort }, En) => {
-                format!("worker model policy: inherit (same as master: {model} / {effort})")
-            }
+            // #2907: 見出しの後ろの本文は `worker_policy_body_in` が日英で持つ（system prompt の
+            // Session Identity の行も同じ本文を載せる）
             (
-                Self::WorkerPolicyInheritNonClaude {
-                    agent,
-                    model,
-                    effort,
-                },
+                Self::WorkerPolicyInherit { .. }
+                | Self::WorkerPolicyInheritNonClaude { .. }
+                | Self::WorkerPolicyFixed { .. }
+                | Self::WorkerPolicyDelegate
+                | Self::WorkerPolicyResolved { .. }
+                | Self::WorkerPolicyUnresolved { .. },
                 Ja,
             ) => format!(
-                "worker モデルポリシー: inherit（master は {agent} のため claude worker へは非継承: {model} / {effort}）"
+                "worker モデルポリシー: {}",
+                self.worker_policy_body_in(Ja).unwrap_or_default()
             ),
             (
-                Self::WorkerPolicyInheritNonClaude {
-                    agent,
-                    model,
-                    effort,
-                },
+                Self::WorkerPolicyInherit { .. }
+                | Self::WorkerPolicyInheritNonClaude { .. }
+                | Self::WorkerPolicyFixed { .. }
+                | Self::WorkerPolicyDelegate
+                | Self::WorkerPolicyResolved { .. }
+                | Self::WorkerPolicyUnresolved { .. },
                 En,
             ) => format!(
-                "worker model policy: inherit (the master is {agent}, so claude workers do not \
-                 inherit it: {model} / {effort})"
+                "worker model policy: {}",
+                self.worker_policy_body_in(En).unwrap_or_default()
             ),
-            (Self::WorkerPolicyFixed { model, effort }, Ja) => {
-                format!("worker モデルポリシー: fixed（{model} / {effort}）")
-            }
-            (Self::WorkerPolicyFixed { model, effort }, En) => {
-                format!("worker model policy: fixed ({model} / {effort})")
-            }
-            (Self::WorkerPolicyDelegate, Ja) => {
-                "worker モデルポリシー: delegate（master が判断）".into()
-            }
-            (Self::WorkerPolicyDelegate, En) => {
-                "worker model policy: delegate (the master decides)".into()
-            }
             (Self::ProjectsRestriction(keys), Ja) => format!("projects 制限: {keys}"),
             (Self::ProjectsRestriction(keys), En) => format!("projects restriction: {keys}"),
             (Self::TreeFoldersAdded(names), Ja) => format!("ファイルツリーに追加: {names}"),
@@ -1978,6 +2031,28 @@ impl ReplyNote {
                 "codex's -c cannot express names with '.', spaces and the like, so '{name}' is \
                  brought in without being turned off"
             ),
+            (Self::McpLaunchUnwritable(why), Ja) => format!(
+                "tako の MCP を起動の行で渡す設定ファイルを書けなかったので、今回は claude の設定 dir の\
+                 登録に頼って起動する（登録が無ければ tako のツールが出ない）: {}",
+                why.text_in(lang)
+            ),
+            (Self::McpLaunchUnwritable(why), En) => format!(
+                "could not write the file that passes tako's MCP on the launch line, so this launch \
+                 relies on the registration in claude's settings directory (without one, tako's \
+                 tools do not appear): {}",
+                why.text_in(lang)
+            ),
+            (Self::McpLaunchNoDataDir, Ja) => {
+                "tako の MCP を起動の行で渡す設定ファイルの置き場が無いので、今回は claude の設定 dir の\
+                 登録に頼って起動する（登録が無ければ tako のツールが出ない）: データディレクトリを特定できない"
+                    .into()
+            }
+            (Self::McpLaunchNoDataDir, En) => {
+                "there is no place for the file that passes tako's MCP on the launch line, so this \
+                 launch relies on the registration in claude's settings directory (without one, \
+                 tako's tools do not appear): cannot determine the data directory"
+                    .into()
+            }
 
             (Self::HandoffMigrationDeferred(e), Ja) => format!(
                 "projects.yaml が読めないため移行を見送った: {}",
@@ -2422,6 +2497,42 @@ impl ReplyNote {
             (Self::SleepGuardLidSkip(reason), En) => {
                 format!("why staying awake with the lid closed is not applied: {reason}")
             }
+            (Self::SleepGuardLidHolder(holder), Ja) => {
+                use crate::platform::lid::LidHolder;
+                let who = match holder {
+                    LidHolder::Mine => "この tako（設定 off・エージェントの一段落・終了で戻す）",
+                    LidHolder::OtherTako => {
+                        "同じデータディレクトリの別の tako（この tako は戻さない）"
+                    }
+                    LidHolder::Stale => {
+                        "もう居ない tako（異常終了の残り。隔離でなく他の tako が居なければ戻す）"
+                    }
+                    LidHolder::NoRecord => {
+                        "記録なし（tako 以外か別のデータディレクトリの tako。この tako は戻さない）"
+                    }
+                };
+                format!("蓋閉じ継続の上書きの持ち主: {who}")
+            }
+            (Self::SleepGuardLidHolder(holder), En) => {
+                use crate::platform::lid::LidHolder;
+                let who = match holder {
+                    LidHolder::Mine => {
+                        "this tako (released when the setting is off, agents go idle, or it quits)"
+                    }
+                    LidHolder::OtherTako => {
+                        "another tako with the same data directory (this tako does not release it)"
+                    }
+                    LidHolder::Stale => {
+                        "a tako that is no longer running (left over from a crash; released when \
+                         not isolated and no other tako is running)"
+                    }
+                    LidHolder::NoRecord => {
+                        "unrecorded (set outside tako or by a tako with another data directory; \
+                         this tako does not release it)"
+                    }
+                };
+                format!("lid-close override held by: {who}")
+            }
             (Self::SleepGuardDisplayOff, Ja) => "ディスプレイ: 消灯済み（蓋閉じ中）".into(),
             (Self::SleepGuardDisplayOff, En) => "display: turned off (lid closed)".into(),
             (
@@ -2677,6 +2788,46 @@ impl ReplyNote {
             (Self::WatchResumeUnbuildable, En) => {
                 "(no session ID recorded, so the resume command cannot be built)".into()
             }
+            (Self::WatchNoteKeyDialog, Ja) => {
+                "番号もカーソルも無くキーの案内で答えるダイアログ（tako が選んだ選択肢のキーを 1 つ送る）".into()
+            }
+            (Self::WatchNoteKeyDialog, En) => {
+                "a dialog without numbers or a cursor that is answered by the keys in its hint line \
+                 (tako sends the key of the choice you pick)"
+                    .into()
+            }
+            (Self::WatchNoteKeyHintOffscreen, Ja) => {
+                "ダイアログがペインより高くキーの案内が画面外（選択肢は実測の既定の並び。番号で応答する）".into()
+            }
+            (Self::WatchNoteKeyHintOffscreen, En) => {
+                "the dialog is taller than the pane and its key hint is off the screen (the choices \
+                 are the measured default ones; answer by number)"
+                    .into()
+            }
+            (Self::DialogAutoModeUnchecked, Ja) => {
+                "worker の claude は auto mode だが、その安全確認（サーバー側）がこのセッションでは使えない\
+                 （原因は title。ANTHROPIC_BASE_URL のゲートウェイ経由・実験的 beta の無効化・組織の方針など）。\
+                 「stay in auto mode」（Enter）= auto mode のまま進める。以後は確認が要る操作ごとに承認\
+                 ダイアログ（WORKER_PERMISSION。既定は No）が出るので 1 件ずつ respond する。\
+                 「leave for accept edits mode and stop」（shift+Tab）= accept edits mode へ移ってこの\
+                 ターンを止める（安全確認なしで編集や作業フォルダ内の rm / mv が通る。許可モードが変わるので\
+                 利用者に確かめる）。「cancel」（Esc）= このターンを止める（auto mode のまま。次に確認が要る\
+                 操作でまた同じ確認が出る）。worker を止めずに進めるなら stay in auto mode"
+                    .into()
+            }
+            (Self::DialogAutoModeUnchecked, En) => {
+                "the worker's claude is in auto mode, but its safety check (server side) is not \
+                 available in this session (the cause is in title: requests through a gateway via \
+                 ANTHROPIC_BASE_URL, experimental betas turned off, an organization policy, ...). \
+                 \"stay in auto mode\" (Enter) = keep going in auto mode; from then on every action that \
+                 needs the check opens a permission dialog (WORKER_PERMISSION, default No) to answer \
+                 one by one with respond. \"leave for accept edits mode and stop\" (shift+Tab) = switch \
+                 to accept edits mode and stop this turn (edits and rm / mv in the working folders then \
+                 run without the check; it changes the permission mode, so ask the user). \"cancel\" \
+                 (Esc) = stop this turn (it stays in auto mode, and the next action that needs the \
+                 check shows this dialog again). To keep the worker going, pick stay in auto mode"
+                    .into()
+            }
             (Self::QueueOfflineNote, Ja) => "順番待ちは無効（tako が起動していない）".into(),
             (Self::QueueOfflineNote, En) => "the queue is off (tako is not running)".into(),
             (Self::QueueUnresponsiveNote(secs), Ja) => format!(
@@ -2740,20 +2891,28 @@ impl ReplyNote {
                     .unwrap_or_default()
             ),
             (Self::QueueLimits(f), Ja) => {
-                let QueueLimitsFields { max_jobs, reserve_gb, swap_guard_gb, max_wait_min, jobserver, configured } = f.as_ref();
+                let QueueLimitsFields { max_jobs, reserve_gb, swap_guard_gb, swap_growth, max_wait_min, jobserver, configured } = f.as_ref();
                 format!(
-                "同時 {max_jobs} 件・予約 {reserve_gb} GB・swap の警戒線 {swap_guard_gb} GB・\
+                "同時 {max_jobs} 件・予約 {reserve_gb} GB・swap の警戒線 {swap_guard_gb} GB{}・\
                  待ちの上限 {max_wait_min} 分・cargo の札 {jobserver}（{}）",
+                swap_growth
+                    .as_ref()
+                    .map(|(mb, secs)| format!("（直近 {secs} 秒で {mb} MB 以上増えたら待つ）"))
+                    .unwrap_or_default(),
                 configured
                     .as_ref()
                     .map_or_else(|| "すべて機に合わせた既定".to_string(), |c| format!("設定: {c}"))
             )
             }
             (Self::QueueLimits(f), En) => {
-                let QueueLimitsFields { max_jobs, reserve_gb, swap_guard_gb, max_wait_min, jobserver, configured } = f.as_ref();
+                let QueueLimitsFields { max_jobs, reserve_gb, swap_guard_gb, swap_growth, max_wait_min, jobserver, configured } = f.as_ref();
                 format!(
-                "concurrent {max_jobs} job(s), reserve {reserve_gb} GB, swap guard {swap_guard_gb} GB, \
+                "concurrent {max_jobs} job(s), reserve {reserve_gb} GB, swap guard {swap_guard_gb} GB{}, \
                  max wait {max_wait_min} min, cargo tokens {jobserver} ({})",
+                swap_growth
+                    .as_ref()
+                    .map(|(mb, secs)| format!(" (waits when it grows {mb} MB or more within {secs} s)"))
+                    .unwrap_or_default(),
                 configured.as_ref().map_or_else(
                     || "all defaults for this machine".to_string(),
                     |c| format!("configured: {c}")
@@ -3113,11 +3272,15 @@ impl ReplyNote {
                 None => "machine: unavailable".into(),
             },
             (Self::QueueMemoryLine(f), Ja) => {
-                let QueueMemoryLineFields { used, total, app, wired, compressed, available, swap, pressure } = f.as_ref();
+                let QueueMemoryLineFields { used, total, app, wired, compressed, available, swap, swap_growth, pressure } = f.as_ref();
                 format!(
-                "メモリ {used} / {total}（app {app}・wired {wired}・圧縮 {compressed}・空き {available}）{}{}",
+                "メモリ {used} / {total}（app {app}・wired {wired}・圧縮 {compressed}・空き {available}）{}{}{}",
                 swap.as_ref()
                     .map(|(u, t)| format!("  swap {u} / {t}"))
+                    .unwrap_or_default(),
+                swap_growth
+                    .as_ref()
+                    .map(|(mb, secs)| format!("（直近 {secs} 秒で +{mb} MB）"))
                     .unwrap_or_default(),
                 pressure
                     .as_ref()
@@ -3126,12 +3289,16 @@ impl ReplyNote {
             )
             }
             (Self::QueueMemoryLine(f), En) => {
-                let QueueMemoryLineFields { used, total, app, wired, compressed, available, swap, pressure } = f.as_ref();
+                let QueueMemoryLineFields { used, total, app, wired, compressed, available, swap, swap_growth, pressure } = f.as_ref();
                 format!(
                 "memory {used} / {total} (app {app}, wired {wired}, compressed {compressed}, \
-                 available {available}){}{}",
+                 available {available}){}{}{}",
                 swap.as_ref()
                     .map(|(u, t)| format!("  swap {u} / {t}"))
+                    .unwrap_or_default(),
+                swap_growth
+                    .as_ref()
+                    .map(|(mb, secs)| format!(" (+{mb} MB in the last {secs} s)"))
                     .unwrap_or_default(),
                 pressure
                     .as_ref()
@@ -4275,6 +4442,8 @@ pub struct QueueLimitsFields {
     pub max_jobs: String,
     pub reserve_gb: String,
     pub swap_guard_gb: String,
+    /// swap の増加の警戒（#3015）: (量 MB, 窓 秒)。旧い GUI・A/B（`TAKO_3015_LEGACY=1` = 絶対量）は `None`
+    pub swap_growth: Option<(String, String)>,
     pub max_wait_min: String,
     pub jobserver: String,
     pub configured: Option<String>,
@@ -4346,6 +4515,8 @@ pub struct QueueMemoryLineFields {
     pub compressed: String,
     pub available: String,
     pub swap: Option<(String, String)>,
+    /// swap の直近の増え方（#3015）: (増えた MB, 見た秒数)。推移が無い（CLI 単独・旧い GUI・観測 1 回目）は `None`
+    pub swap_growth: Option<(String, String)>,
     pub pressure: Option<String>,
 }
 
@@ -4409,6 +4580,10 @@ fn wait_reason_en(code: Option<&str>) -> String {
             "memory pressure warn (one at a time after the running jobs finish)".into()
         }
         Some("swap") => "swap in use (one at a time after the running jobs finish)".into(),
+        Some("swap_growth") => {
+            "swap is growing (one at a time after the running jobs finish, until it stops growing)"
+                .into()
+        }
         Some("max_jobs") => "the concurrent job limit is reached".into(),
         Some("memory") => "not enough free memory".into(),
         Some("ahead") => "behind jobs queued earlier".into(),
@@ -4439,6 +4614,284 @@ fn jobserver_off_en(code: Option<&str>) -> String {
         }
         Some(other) => other.to_string(),
         None => "?".into(),
+    }
+}
+
+/// [`ReplyNote::OneMModelWarning`] の 2 行目 = 解除の案内（#2918）。
+///
+/// コマンドは `clear`（モデルを決めた段）から [`crate::orchestrator::OneMClear::command`] が組む。
+/// 値の引用はペインのシェルの方言（`launch_cmd::launch_dialect` = 利用者がコマンドを打つシェル）。
+/// アカウントの既定は全プロファイルで共有なので、どのアカウントから来たかと影響の広さを添える
+fn one_m_clear_line(clear: &crate::orchestrator::OneMClear, lang: Lang) -> String {
+    use crate::orchestrator::OneMClear;
+    let dialect = crate::launch_cmd::launch_dialect();
+    let command = clear.command(dialect);
+    match (clear, command, lang) {
+        (OneMClear::AccountModel { account, .. }, Some(cmd), Lang::Ja) => format!(
+            "このモデルはアカウント '{account}' の default_model から来ています。起動に失敗する場合は \
+             `{cmd}` で default_model を外してください（このアカウントを使う他のプロファイルにも効きます）"
+        ),
+        (OneMClear::AccountModel { account, .. }, Some(cmd), Lang::En) => format!(
+            "This model comes from the default_model of account '{account}'. If it fails to start, \
+             remove that default_model with `{cmd}` (this also applies to the other profiles that \
+             use this account)"
+        ),
+        // 残す欄が読めない（accounts.yaml がその場で変わった等）: 欄を落とすコマンドを組まない
+        (OneMClear::AccountModel { account, .. }, None, Lang::Ja) => format!(
+            "このモデルはアカウント '{account}' の default_model から来ています。起動に失敗する場合は \
+             アカウントの default_model を外してください（今の設定は `tako orchestrator accounts show {}`）",
+            dialect.quote_fragment(account)
+        ),
+        (OneMClear::AccountModel { account, .. }, None, Lang::En) => format!(
+            "This model comes from the default_model of account '{account}'. If it fails to start, \
+             remove the account's default_model (see its current settings with \
+             `tako orchestrator accounts show {}`)",
+            dialect.quote_fragment(account)
+        ),
+        (_, cmd, Lang::Ja) => format!(
+            "起動に失敗する場合は `{}` で解除してください",
+            cmd.unwrap_or_default()
+        ),
+        (_, cmd, Lang::En) => format!(
+            "If it fails to start, clear it with `{}`",
+            cmd.unwrap_or_default()
+        ),
+    }
+}
+
+/// [`ReplyNote::WorkerSettingUnused`] の文（#2891）。「何が・なぜ使われない」→「spawn が実際に使う値と
+/// 出どころ」→「効く直し方」（`worker_agents.<agent>.<欄>` が効くときだけ）の順に言う
+fn worker_setting_unused_text(
+    profile: &str,
+    s: &crate::orchestrator::UnusedWorkerSetting,
+    lang: Lang,
+) -> String {
+    use crate::orchestrator::{LaunchValueSource as Src, UnusedWorkerReason as Why};
+    let key = s.field.profile_key();
+    let field = s.field.as_str();
+    let agent = s.agent.as_str();
+    let value = &s.value;
+    let policy = s.policy.as_str();
+    let account = s.account.as_deref().unwrap_or("?");
+    // 直し方に埋める値。claude の語彙を受け取らない系統へはプロファイルの値を写さない（#1013）
+    let fix_value = |placeholder: &str| match s.fix_value() {
+        Some(v) if v.chars().any(char::is_whitespace) => format!("'{v}'"),
+        Some(v) => v.to_string(),
+        None => placeholder.to_string(),
+    };
+    let fix_command = |placeholder: &str| {
+        format!(
+            "tako orchestrator profiles set {profile} --agent {agent} --agent-{field} {}",
+            fix_value(placeholder)
+        )
+    };
+    match lang {
+        Lang::Ja => {
+            let why = match s.reason {
+                Why::Policy => format!(
+                    " worker_model_policy が {policy} のあいだ使われません（使うのは fixed のときだけ）"
+                ),
+                Why::NotInherited => format!(
+                    " claude の表記の既定なので、既定の worker（{agent}）には渡しません（claude の worker にだけ効きます）"
+                ),
+                Why::Shadowed => "上の段が先に決めるので使われません".to_string(),
+            };
+            let effective = s.effective.as_deref().unwrap_or("CLI の既定");
+            let source = match s.source {
+                Src::Explicit => "（spawn の指定）".to_string(),
+                Src::Account => format!("（アカウント {account} の default_{field}）"),
+                Src::AgentConfig => format!("（worker_agents.{agent}.{field}）"),
+                Src::ProfilePolicy => format!("（worker_model_policy: {policy}）"),
+                Src::CliDefault => String::new(),
+            };
+            let fix = if s.agent_config_fixes() {
+                format!("\n  変えるなら `{}`", fix_command("<値>"))
+            } else {
+                String::new()
+            };
+            format!(
+                "{key}（{value}）は{why}。既定の worker（{agent}）の {field} は {effective}{source}です。{fix}"
+            )
+        }
+        Lang::En => {
+            let why = match s.reason {
+                Why::Policy => format!(
+                    "is not used while worker_model_policy is {policy} (only fixed uses it)"
+                ),
+                Why::NotInherited => format!(
+                    "is a claude-style default, so it is not passed to the default worker \
+                     ({agent}) (it only applies to claude workers)"
+                ),
+                Why::Shadowed => "is not used because a higher stage decides first".to_string(),
+            };
+            let effective = s.effective.as_deref().unwrap_or("the CLI default");
+            let source = match s.source {
+                Src::Explicit => " (the spawn argument)".to_string(),
+                Src::Account => format!(" (account {account}'s default_{field})"),
+                Src::AgentConfig => format!(" (worker_agents.{agent}.{field})"),
+                Src::ProfilePolicy => format!(" (worker_model_policy: {policy})"),
+                Src::CliDefault => String::new(),
+            };
+            let fix = if s.agent_config_fixes() {
+                format!("\n  To change it: `{}`", fix_command("<value>"))
+            } else {
+                String::new()
+            };
+            format!(
+                "{key} ({value}) {why}. The default worker ({agent}) starts with {field} \
+                 {effective}{source}.{fix}"
+            )
+        }
+    }
+}
+
+impl ReplyNote {
+    /// `tako master` の起動の行（と system prompt の Session Identity の行）の worker ポリシー（#2907）。
+    ///
+    /// 値は spawn と同じ 1 実装（`Profile::default_worker_launch` = `plan_worker_launch_typed`）の答え。
+    /// ポリシーの文（「master と同じ」「fixed」）が値を言えるときは #2365 より前からの文のまま、言えない
+    /// とき（上の段が決める・既定の worker が claude 以外）は [`Self::WorkerPolicyResolved`]、spawn が断る
+    /// 状態（未登録のアカウント）は [`Self::WorkerPolicyUnresolved`]（起動は止めない）
+    pub fn worker_policy(profile: &crate::orchestrator::Profile) -> Self {
+        use crate::orchestrator::WorkerModelPolicy as Policy;
+        let policy = profile.worker_model_policy;
+        let worker = match profile.default_worker_launch() {
+            Ok(w) => w,
+            Err(why) => return Self::WorkerPolicyUnresolved { policy, why },
+        };
+        match policy {
+            // delegate は値を出さない（master がタスクごとに決める）
+            Policy::Delegate => Self::WorkerPolicyDelegate,
+            _ if !worker.follows_policy() => Self::WorkerPolicyResolved {
+                policy,
+                worker: Box::new(worker),
+            },
+            Policy::Inherit if profile.master_agent_is_claude() => Self::WorkerPolicyInherit {
+                model: worker.model,
+                effort: worker.effort,
+            },
+            // master が claude 以外なら master の model / effort は claude worker へ継承しない（#127）
+            Policy::Inherit => Self::WorkerPolicyInheritNonClaude {
+                agent: profile
+                    .master_agent
+                    .clone()
+                    .unwrap_or_else(|| "claude".into()),
+                model: worker.model,
+                effort: worker.effort,
+            },
+            Policy::Fixed => Self::WorkerPolicyFixed {
+                model: worker.model,
+                effort: worker.effort,
+            },
+        }
+    }
+
+    /// worker ポリシーの行の本文（見出し「worker モデルポリシー: 」の後ろ。#2907）。
+    /// worker ポリシーの注記でなければ `None`
+    pub fn worker_policy_body_in(&self, lang: Lang) -> Option<String> {
+        use Lang::{En, Ja};
+        Some(match (self, lang) {
+            (Self::WorkerPolicyInherit { model, effort }, Ja) => {
+                format!("inherit（master と同じ {model} / {effort}）")
+            }
+            (Self::WorkerPolicyInherit { model, effort }, En) => {
+                format!("inherit (same as master: {model} / {effort})")
+            }
+            (
+                Self::WorkerPolicyInheritNonClaude {
+                    agent,
+                    model,
+                    effort,
+                },
+                Ja,
+            ) => format!(
+                "inherit（master は {agent} のため claude worker へは非継承: {model} / {effort}）"
+            ),
+            (
+                Self::WorkerPolicyInheritNonClaude {
+                    agent,
+                    model,
+                    effort,
+                },
+                En,
+            ) => format!(
+                "inherit (the master is {agent}, so claude workers do not inherit it: \
+                 {model} / {effort})"
+            ),
+            (Self::WorkerPolicyFixed { model, effort }, Ja) => {
+                format!("fixed（{model} / {effort}）")
+            }
+            (Self::WorkerPolicyFixed { model, effort }, En) => {
+                format!("fixed ({model} / {effort})")
+            }
+            (Self::WorkerPolicyDelegate, Ja) => "delegate（master が判断）".into(),
+            (Self::WorkerPolicyDelegate, En) => "delegate (the master decides)".into(),
+            (Self::WorkerPolicyResolved { policy, worker }, Ja) => format!(
+                "{}（worker の既定: {} / {}{}）",
+                policy.as_str(),
+                worker.model,
+                worker.effort,
+                worker_origin_text(worker, Ja)
+            ),
+            (Self::WorkerPolicyResolved { policy, worker }, En) => format!(
+                "{} (worker defaults: {} / {}{})",
+                policy.as_str(),
+                worker.model,
+                worker.effort,
+                worker_origin_text(worker, En)
+            ),
+            (Self::WorkerPolicyUnresolved { policy, why }, Ja) => format!(
+                "{}（worker の既定を決められない: {}）",
+                policy.as_str(),
+                why.text_in(Ja)
+            ),
+            (Self::WorkerPolicyUnresolved { policy, why }, En) => format!(
+                "{} (cannot resolve the worker defaults: {})",
+                policy.as_str(),
+                why.text_in(En)
+            ),
+            _ => return None,
+        })
+    }
+}
+
+/// [`ReplyNote::WorkerPolicyResolved`] の出どころ（ポリシーの段より上が決めた欄。#2907）。
+/// 2 欄が同じ段なら 1 つにまとめる。どちらもポリシーの段 / CLI の既定なら空
+fn worker_origin_text(worker: &crate::orchestrator::DefaultWorkerLaunch, lang: Lang) -> String {
+    use crate::orchestrator::WorkerValueOrigin as Origin;
+    let origin = |o: &Origin| match (o, lang) {
+        (Origin::Account(name), Lang::Ja) => format!("アカウント {name} の既定"),
+        (Origin::Account(name), Lang::En) => format!("account {name}"),
+        (Origin::AgentConfig(agent), _) => format!("worker_agents.{}", agent.as_str()),
+    };
+    let fields: Vec<(&str, String)> = match (&worker.model_origin, &worker.effort_origin) {
+        (Some(m), Some(e)) if m == e => vec![(
+            match lang {
+                Lang::Ja => "model・effort",
+                Lang::En => "model and effort",
+            },
+            origin(m),
+        )],
+        (m, e) => [("model", m), ("effort", e)]
+            .into_iter()
+            .filter_map(|(field, o)| o.as_ref().map(|o| (field, origin(o))))
+            .collect(),
+    };
+    if fields.is_empty() {
+        return String::new();
+    }
+    match lang {
+        Lang::Ja => {
+            let parts: Vec<String> = fields.iter().map(|(f, o)| format!("{f} は {o}")).collect();
+            format!("。{}", parts.join("、"))
+        }
+        Lang::En => {
+            let parts: Vec<String> = fields
+                .iter()
+                .map(|(f, o)| format!("{f} from {o}"))
+                .collect();
+            format!("; {}", parts.join(", "))
+        }
     }
 }
 

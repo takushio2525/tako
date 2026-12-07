@@ -6,6 +6,21 @@ use super::tools;
 use crate::dispatch::Reason;
 use crate::protocol::{Axis, Direction, Request};
 
+/// `tako_setup` の答えの鍵（`setup::SetupAnswers` の最上位の欄。`undo` と一緒に来たら名指して断る。#2788）
+const SETUP_ANSWER_KEYS: [&str; 11] = [
+    "selected_agent",
+    "provider_plans",
+    "instruction_content",
+    "profile",
+    "projects",
+    "orchestrator",
+    "sleep_guard",
+    "launch_agent",
+    "config_share",
+    "mod_ui",
+    "install",
+];
+
 /// 前段の断りの文（#2365）。表示言語に従う（日英の正本は [`Reason::text_in`]）。
 /// GUI の HTTP 経路は GUI の表示言語、stdio ブリッジは起動時に設定から決めた表示言語
 fn missing(key: &str) -> String {
@@ -25,6 +40,13 @@ pub(super) fn build_request(
 ) -> Result<Request, String> {
     Ok(match name {
         "tako_list_panes" => Request::List,
+        // #2731: 変化の出来事の購読（長ポーリング）。種類の検証は dispatch（`events::query_of`）の 1 か所
+        "tako_events" => Request::Events {
+            since: u64_arg(args, "since")?,
+            kinds: str_vec_arg(args, "kinds")?.unwrap_or_default(),
+            panes: u64_list_arg(args, "panes")?,
+            wait_ms: u64_arg(args, "wait_ms")?,
+        },
         "tako_split_pane" => {
             let tab = u64_arg(args, "tab")?;
             Request::Split {
@@ -42,10 +64,30 @@ pub(super) fn build_request(
                 focus: bool_arg(args, "focus")?,
             }
         }
+        // #2743: `keys` を渡すと文字の代わりに生のキーを名前で送る（ツールは増やさない。
+        // 語彙は `tako_core::backend::key_name_bytes` の 1 か所 = 名前の検証は dispatch）
+        "tako_send_input" if args.get("keys").is_some_and(|v| !v.is_null()) => {
+            for other in ["text", "click", "attachments"] {
+                if args.get(other).is_some_and(|v| !v.is_null()) {
+                    return Err(Reason::NotTogether("keys", other).to_string());
+                }
+            }
+            if bool_arg(args, "await_prompt")? == Some(true) {
+                return Err(Reason::NotTogether("keys", "await_prompt").to_string());
+            }
+            Request::SendKeys {
+                pane: Some(required_u64(args, "pane")?),
+                keys: str_vec_arg(args, "keys")?.ok_or_else(|| missing("keys"))?,
+                tmux_session: str_arg(args, "tmux_session")?,
+            }
+        }
         // #1961: `click` を渡すと文字の代わりに左クリック（ツールは増やさない）
         "tako_send_input" if args.get("click").is_some() => {
             if args.get("text").is_some() {
                 return Err(Reason::NotTogether("click", "text").to_string());
+            }
+            if args.get("attachments").is_some_and(|v| !v.is_null()) {
+                return Err(Reason::NotTogether("click", "attachments").to_string());
             }
             let click = args
                 .get("click")
@@ -64,15 +106,25 @@ pub(super) fn build_request(
                 col: cell("col")?,
             }
         }
-        "tako_send_input" => Request::Send {
-            pane: Some(required_u64(args, "pane")?),
-            text: str_arg(args, "text")?.ok_or_else(|| missing("text"))?,
-            newline: bool_arg(args, "newline")?.unwrap_or(true),
-            tmux_session: str_arg(args, "tmux_session")?,
-            await_prompt: bool_arg(args, "await_prompt")?.unwrap_or(false),
-            // #2050: MCP は AI の送信 = 止めずに送って応答で警告するだけ（人の中継の印は付けない）
-            paste_guard: None,
-        },
+        "tako_send_input" => {
+            // #2743: 添付だけなら text は省ける（本文は写した先のパスだけになる）
+            let attachments = str_vec_arg(args, "attachments")?.unwrap_or_default();
+            let text = match str_arg(args, "text")? {
+                Some(text) => text,
+                None if !attachments.is_empty() => String::new(),
+                None => return Err(missing("text")),
+            };
+            Request::Send {
+                pane: Some(required_u64(args, "pane")?),
+                text,
+                newline: bool_arg(args, "newline")?.unwrap_or(true),
+                tmux_session: str_arg(args, "tmux_session")?,
+                await_prompt: bool_arg(args, "await_prompt")?.unwrap_or(false),
+                // #2050: MCP は AI の送信 = 止めずに送って応答で警告するだけ（人の中継の印は付けない）
+                paste_guard: None,
+                attachments,
+            }
+        }
         "tako_read_pane" => Request::Read {
             pane: Some(required_u64(args, "pane")?),
             lines: u64_arg(args, "lines")?.map(|n| n as usize),
@@ -1310,13 +1362,47 @@ pub(super) fn build_request(
             action: str_arg(args, "action")?.map(|s| s.to_string()),
             dep: str_arg(args, "dep")?.map(|s| s.to_string()),
             dry_run: bool_arg(args, "dry_run")?,
+            consent: bool_arg(args, "consent")?,
         },
         "tako_setup_models" => Request::SetupModels {
             agent: str_arg(args, "agent")?,
         },
-        "tako_setup" => Request::SetupRun {
-            answers: Some(args.clone()),
-        },
+        // #2788: `undo: true` は setup の逆 = tako が外へ書いた連携を外す（ツールは増やさない）。
+        // 答え（answers）と一緒には受けない（片付けと setup を 1 回で両方やる意味は無い）
+        "tako_setup" if bool_arg(args, "undo")? == Some(true) => {
+            let other = args.as_object().and_then(|o| {
+                o.iter()
+                    .find(|(k, v)| !v.is_null() && !matches!(k.as_str(), "undo" | "dry_run"))
+            });
+            if let Some((key, _)) = other {
+                let name = SETUP_ANSWER_KEYS
+                    .iter()
+                    .find(|k| **k == key.as_str())
+                    .copied()
+                    .unwrap_or("answers");
+                return Err(Reason::NotTogether("undo", name).to_string());
+            }
+            Request::SetupUndo {
+                dry_run: bool_arg(args, "dry_run")?,
+            }
+        }
+        "tako_setup" => {
+            if bool_arg(args, "dry_run")?.is_some() {
+                return Err(Reason::ActionNeeds {
+                    action: "dry_run".into(),
+                    key: "undo",
+                }
+                .to_string());
+            }
+            // `undo: false` は素の setup（答えには載せない = SetupAnswers は知らない鍵を断る）
+            let mut answers = args.clone();
+            if let Some(o) = answers.as_object_mut() {
+                o.remove("undo");
+            }
+            Request::SetupRun {
+                answers: Some(answers),
+            }
+        }
         "tako_agents_sync_rules" => Request::AgentsSyncRules {
             action: str_arg(args, "action")?.map(|s| s.to_string()),
             source: str_arg(args, "source")?.map(|s| s.to_string()),
@@ -1757,6 +1843,19 @@ pub(super) fn u64_arg(args: &Value, key: &str) -> Result<Option<u64>, String> {
             .as_u64()
             .map(Some)
             .ok_or_else(|| Reason::NotNonNegInt(key.to_string()).to_string()),
+    }
+}
+
+/// 非負整数の配列（1 つだけなら配列でなくてもよい）。省略は空
+fn u64_list_arg(args: &Value, key: &str) -> Result<Vec<u64>, String> {
+    let not_int = || Reason::NotNonNegInt(key.to_string()).to_string();
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| v.as_u64().ok_or_else(not_int))
+            .collect(),
+        Some(v) => v.as_u64().map(|n| vec![n]).ok_or_else(not_int),
     }
 }
 

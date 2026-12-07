@@ -983,6 +983,7 @@ impl TakoApp {
                 tmux_session: None,
                 await_prompt: false,
                 paste_guard: None,
+                attachments: Vec::new(),
             },
             PaneOrigin::User,
         );
@@ -3139,7 +3140,7 @@ impl TakoApp {
                         cx.stop_propagation();
                         this.close_pane_with_confirm(
                             pane_id,
-                            event.modifiers().platform,
+                            crate::keybindings::platform_modifier_active(&event.modifiers()),
                             CloseOrigin::PaneButton,
                             cx,
                         );

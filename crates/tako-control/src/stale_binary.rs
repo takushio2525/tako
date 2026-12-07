@@ -65,9 +65,20 @@ const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// `~/.local/bin/claude`（または PATH 上の claude）の symlink を解決し実パスを返す
 pub fn resolve_current_claude_binary() -> Option<PathBuf> {
+    resolve_current_claude_binary_with_version().map(|(path, _)| path)
+}
+
+/// [`resolve_current_claude_binary`] と同じ解決で、覚え（[`CachedResult::current_version`]）の版も返す（#2966）。
+///
+/// 解決のときに版を読んで覚えへ入れているので、呼び手がパスからもう一度読むと、パスにも版リソースにも版が
+/// 無い claude では `claude --version`（上限 `probe_timeout`）を 2 回起こす（返らない claude で上限の 2 倍待つ）
+pub fn resolve_current_claude_binary_with_version() -> Option<(PathBuf, String)> {
     if let Some(cached) = CACHE.lock().ok()?.as_ref() {
         if cached.at.elapsed() < CACHE_TTL {
-            return Some(cached.current_binary.clone());
+            return Some((
+                cached.current_binary.clone(),
+                cached.current_version.clone(),
+            ));
         }
     }
 
@@ -77,11 +88,40 @@ pub fn resolve_current_claude_binary() -> Option<PathBuf> {
     if let Ok(mut guard) = CACHE.lock() {
         *guard = Some(CachedResult {
             current_binary: path.clone(),
-            current_version: version,
+            current_version: version.clone(),
             at: std::time::Instant::now(),
         });
     }
-    Some(path)
+    Some((path, version))
+}
+
+/// #2966 の A/B の env（`1` = 修正前と同じく、状態の照会が今の claude の版をパスからもう一度読む）
+pub const ISSUE2966_LEGACY_ENV: &str = "TAKO_2966_LEGACY";
+
+/// #2966 の A/B の門（要求のたびに読む = テストが `run_alone!` の子で切り替えられるよう、値を覚えない）
+pub fn issue2966_legacy() -> bool {
+    matches!(
+        std::env::var(ISSUE2966_LEGACY_ENV).ok().as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// 状態の照会の版（起動時のバイナリの版, 今の claude の版）を決める（#2966。版の読み方を引数で受ける純関数）。
+///
+/// 今の claude の版は解決のときに読んだ覚えの版をそのまま使い、起動時のバイナリが今の claude と同じパスなら
+/// それも使う（同じ実行ファイルを 2 回読まない）。違うパスのときだけ `extract` で読む
+pub fn stale_status_versions(
+    spawned: Option<&Path>,
+    current: Option<(&Path, &str)>,
+    extract: &dyn Fn(&Path) -> String,
+) -> (String, String) {
+    let current_version = current.map(|(_, v)| v.to_string()).unwrap_or_default();
+    let spawned_version = match (spawned, current) {
+        (Some(s), Some((c, v))) if s == c => v.to_string(),
+        (Some(s), _) => extract(s),
+        (None, _) => String::new(),
+    };
+    (spawned_version, current_version)
 }
 
 /// `claude` コマンドの symlink 先を実パスまで解決する。
@@ -266,10 +306,22 @@ fn version_from_segments(segments: &[String]) -> Option<String> {
     None
 }
 
+/// `<binary> --version` で版を読む（パスにも版リソースにも版が無いときの最終手段）。
+///
+/// **上限つき**で待つ（#2951）: 上限は [`bounded_claude_version`] の `claude --version` と同じ
+/// `probe::probe_timeout()`（既定 15 秒・env `TAKO_SETUP_PROBE_TIMEOUT_SECS`）。打ち切ったら子を孫まで止め
+/// （#2942 の門番 `agent_probe::output_within`。打ち切りの知らせも門番が出す）、版は空 = 取れない扱い。
+/// A/B の `TAKO_2951_LEGACY=1` は修正前と同じく上限なし（返らない CLI で呼び手のスレッドが戻らない）
 fn extract_version_via_cli(binary: &Path) -> String {
     // #1261: 問い合わせの起動は正本の門番を通す（#586 のコンソール窓抑止もそこで当たる）。
     // テストプロセスでは実 claude を起こさない = 版は空文字（版が取れない環境と同じ経路）
-    crate::agent_probe::run(std::process::Command::new(binary).arg("--version"))
+    let output = if crate::agent_probe::issue2951_legacy() {
+        crate::agent_probe::run(std::process::Command::new(binary).arg("--version"))
+    } else {
+        let program = binary.to_string_lossy();
+        crate::agent_probe::output_with_timeout(&program, &["--version"]).into_output()
+    };
+    output
         .filter(|o| o.status.success())
         .and_then(|o| {
             let text = String::from_utf8_lossy(&o.stdout).to_string();
@@ -283,13 +335,39 @@ fn extract_version_via_cli(binary: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// #2842 の A/B: `TAKO_2842_LEGACY=1` は修正前と同じく、[`quick_claude_version`] が
+/// パスからしか版を読まない（Windows のランチャは実体のコピーなので `None` になる）
+pub const QUICK_VERSION_LEGACY_ENV: &str = "TAKO_2842_LEGACY";
+
+/// [`QUICK_VERSION_LEGACY_ENV`] が立っているか。呼ばれるたびに読む（起動時と背景の判定の 2 回だけ）
+fn quick_version_legacy() -> bool {
+    matches!(
+        std::env::var(QUICK_VERSION_LEGACY_ENV).ok().as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
 /// 子プロセスを起こさずに claude の版を読む（#1879。tako mod の注入判定の控え）。
 ///
 /// PATH の走査と `~/.local/bin/claude`（ネイティブインストーラの既定の置き場。Finder から
-/// 起動した .app の PATH には入っていない）を stat し、symlink の先のパスから版を読むだけ。
-/// GUI の起動直後に復元するペインへも注入を効かせたいので、ここは UI スレッドで呼べる重さに保つ。
+/// 起動した .app の PATH には入っていない）を stat し、symlink の先のパスから版を読む。
+/// パスに版が無ければ実行ファイルの版リソース（境界 B16 の [`tako_core::platform::exe::file_version`]）を読む。
+/// Windows のランチャ `…\.local\bin\claude.exe` は symlink ではなく実体のコピーで、パスに版が入らない
+/// （#2842。修正前は `None` で、起動直後に作るペインの注入判定が「版が不明」へ落ちていた）。
+/// unix の境界は常に `None` を返すので、unix の答えは変わらない。
+/// GUI の起動直後に復元するペインへも注入を効かせたいので、ここは UI スレッドで呼べる重さに保つ
+/// （版リソースの読み取りは exe をデータとして写像して固定情報を引くだけで、子プロセスを起こさない）。
 /// 読めなければ `None`（[`bounded_claude_version`] を背景で回す）
 pub fn quick_claude_version() -> Option<String> {
+    quick_version_among(
+        &quick_candidates(),
+        quick_version_legacy(),
+        tako_core::platform::exe::file_version,
+    )
+}
+
+/// [`quick_claude_version`] が見る候補（PATH の各 dir の claude → `~/.local/bin/claude` の順）
+fn quick_candidates() -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|path| {
             std::env::split_paths(&path)
@@ -302,15 +380,43 @@ pub fn quick_claude_version() -> Option<String> {
         candidates.push(home.join(".local").join("bin").join(CLAUDE_BIN));
     }
     candidates
+}
+
+/// 候補を前から見て、最初に版が読めたものを返す。版リソースの読み手は引数
+/// （テストで偽物に差し替え、macOS からも Windows の形を通す）
+fn quick_version_among(
+    candidates: &[PathBuf],
+    legacy: bool,
+    file_version: impl Fn(&Path) -> Option<String>,
+) -> Option<String> {
+    candidates
         .iter()
         .filter(|c| is_executable_file(c))
         .find_map(|c| {
             let real = tako_core::platform::path::canonicalize(c).ok()?;
-            version_from_segments(&path_segments(&real))
+            launcher_version(&real, legacy, &file_version)
         })
 }
 
+/// 実体のパス 1 つから版を読む（純粋関数）。パスの成分 → 版リソースの順で、
+/// `legacy`（#2842 の A/B）は版リソースを読まない
+fn launcher_version(
+    real: &Path,
+    legacy: bool,
+    file_version: &impl Fn(&Path) -> Option<String>,
+) -> Option<String> {
+    if let Some(version) = version_from_segments(&path_segments(real)) {
+        return Some(version);
+    }
+    if legacy {
+        return None;
+    }
+    file_version(real)
+}
+
 /// 上限つきで claude の版を判定する（#1879。[`quick_claude_version`] で読めないときに背景で 1 回）。
+/// Windows の `.local\bin\claude.exe` は #2842 から [`quick_claude_version`] の時点で読めるので、
+/// ここまで落ちるのは claude が PATH と `~/.local/bin` に無い・版リソースを持たない（npm の `claude.cmd` 等）とき。
 ///
 /// ランチャの探索（ログインシェルの `command -v`）と `claude --version` の起動はどちらも
 /// 上限を持つ経路（#1503）を通す。**background executor から呼ぶこと**
@@ -441,6 +547,10 @@ pub struct StaleScanResult {
     pub key: u64,
     /// ペイン内で動いている claude の実パス（見つからなければ None）
     pub running_binary: Option<PathBuf>,
+    /// 動いている claude の版（#2961）。**今の claude と違うパスのとき（stale）だけ**ここ（background）で読む。
+    /// 着地（UI スレッドの `apply_stale_binary_scan`）がバナーへ出す版で、パスにも版リソースにも版が無ければ
+    /// `claude --version`（上限 `probe_timeout`）を起こすので UI スレッドでは読まない
+    pub running_version: Option<String>,
 }
 
 /// claude バイナリの変化を検出するための指紋。サブプロセスを起こさず
@@ -588,9 +698,18 @@ fn poll_with_launcher_and_snapshot(
         };
         targets
             .iter()
-            .map(|t| StaleScanResult {
-                key: t.key,
-                running_binary: find_claude_pid(snapshot, &t.backend_session).and_then(pidpath),
+            .map(|t| {
+                let running_binary =
+                    find_claude_pid(snapshot, &t.backend_session).and_then(pidpath);
+                let running_version = running_binary
+                    .as_deref()
+                    .filter(|running| Some(*running) != current_binary.as_deref())
+                    .map(extract_version_from_path);
+                StaleScanResult {
+                    key: t.key,
+                    running_binary,
+                    running_version,
+                }
             })
             .collect()
     };
@@ -621,6 +740,43 @@ pub fn status_to_json(status: &StaleStatus) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+
+    /// #2966: 今の claude の版は覚えの版を使い、版を読み直さない。起動時のバイナリが今と同じパスならそれも使い、
+    /// 違うパスのときだけ読む
+    #[test]
+    fn issue2966_状態の照会は今のclaudeの版を読み直さない() {
+        let calls = std::cell::Cell::new(0);
+        let extract = |p: &Path| {
+            calls.set(calls.get() + 1);
+            format!("read:{}", p.display())
+        };
+        let current = (Path::new("/opt/c/claude"), "2.1.300");
+        // 起動時のバイナリが無い（器のペインに claude が居ない）= 読まない
+        assert_eq!(
+            stale_status_versions(None, Some(current), &extract),
+            (String::new(), "2.1.300".to_string())
+        );
+        assert_eq!(calls.get(), 0);
+        // 同じパス = 覚えの版をそのまま
+        assert_eq!(
+            stale_status_versions(Some(Path::new("/opt/c/claude")), Some(current), &extract),
+            ("2.1.300".to_string(), "2.1.300".to_string())
+        );
+        assert_eq!(calls.get(), 0);
+        // 違うパス（stale）だけ読む
+        assert_eq!(
+            stale_status_versions(Some(Path::new("/old/claude")), Some(current), &extract),
+            ("read:/old/claude".to_string(), "2.1.300".to_string())
+        );
+        assert_eq!(calls.get(), 1);
+        // 今の claude が解けない = 版は空・起動時のバイナリは読む
+        assert_eq!(
+            stale_status_versions(Some(Path::new("/old/claude")), None, &extract),
+            ("read:/old/claude".to_string(), String::new())
+        );
+        assert_eq!(calls.get(), 2);
+    }
+
     use super::*;
 
     /// #1968: 保険の探索（ログインシェル）は覚えを通す。見つかったパスは実行できる限り
@@ -994,5 +1150,254 @@ mod tests {
             }
             None => assert!(launcher_path().is_none() || resolve_claude_symlink().is_none()),
         }
+    }
+
+    // ===== #2842: 起動時の版の控えは版リソースも読む =====
+
+    /// 置き場 `dir` に「実行できる claude」を 1 つ置く（中身は `bytes`）
+    fn place_claude(dir: &Path, bytes: &[u8]) -> PathBuf {
+        std::fs::create_dir_all(dir).expect("置き場を作れる");
+        let bin = dir.join(CLAUDE_BIN);
+        std::fs::write(&bin, bytes).expect("claude を置ける");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        bin
+    }
+
+    /// パスに版が無い実体（Windows のランチャ = 実体のコピー）は版リソースから読む。
+    /// パスに版があれば版リソースは読まない。A/B（legacy）は修正前と同じく読まない
+    #[test]
+    fn パスに版が無ければ版リソースから読む_2842() {
+        use std::cell::Cell;
+        let reads = Cell::new(0);
+        let with_info = |_: &Path| {
+            reads.set(reads.get() + 1);
+            Some("2.1.319".to_string())
+        };
+        let launcher = Path::new(r"C:\Users\winuser\.local\bin\claude.exe");
+        assert_eq!(
+            launcher_version(launcher, false, &with_info).as_deref(),
+            Some("2.1.319"),
+            "quick_claude_version がパスに版の無い実体の版リソースを読んでいない（#2842）"
+        );
+        // 修正前（A/B）は読まない = Windows のランチャで None
+        assert_eq!(launcher_version(launcher, true, &with_info), None);
+        // パスに版があればそれを使い、版リソースは読まない（unix の symlink の先・Windows の versions\<版>）
+        let before = reads.get();
+        for path in [
+            "/Users/user/.local/share/claude/versions/2.1.300",
+            r"C:\Users\winuser\.local\share\claude\versions\2.1.300",
+        ] {
+            assert_eq!(
+                launcher_version(Path::new(path), false, &with_info).as_deref(),
+                Some("2.1.300"),
+                "{path}"
+            );
+        }
+        assert_eq!(reads.get(), before, "パスで読めたのに版リソースも読んだ");
+        // 版リソースを持たない・読めない exe は従来どおり None
+        assert_eq!(launcher_version(launcher, false, &|_: &Path| None), None);
+    }
+
+    /// 候補を前から見て、版の読めない候補（版リソースを持たない exe）は飛ばして次を見る。
+    /// 無い候補は版リソースを読みに行かない
+    #[test]
+    fn 版の読めない候補を飛ばして次の候補から読む_2842() {
+        use std::cell::RefCell;
+        let scratch = tako_core::test_residue::ScratchDir::new("stale-binary-2842");
+        let no_info = place_claude(&scratch.join("no-info"), b"no version resource");
+        let with_info = place_claude(&scratch.join("with info 版"), b"has version resource");
+        let missing = scratch.join("missing").join(CLAUDE_BIN);
+        let asked = RefCell::new(Vec::new());
+        // 版リソースを持つのは「with info 版」の置き場の実体だけ
+        let reader = |p: &Path| {
+            let dir = p
+                .parent()
+                .and_then(|d| d.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            asked.borrow_mut().push(dir.clone());
+            (dir == "with info 版").then(|| "2.1.319".to_string())
+        };
+        let candidates = [missing.clone(), no_info.clone(), with_info.clone()];
+        assert_eq!(
+            quick_version_among(&candidates, false, reader).as_deref(),
+            Some("2.1.319")
+        );
+        assert_eq!(
+            *asked.borrow(),
+            ["no-info", "with info 版"],
+            "無い候補の版リソースを読みに行った・候補の順に見ていない"
+        );
+        // 版リソースを持つ候補が無ければ None
+        assert_eq!(
+            quick_version_among(&[missing, no_info.clone()], false, reader),
+            None
+        );
+        // A/B は修正前と同じく None
+        assert_eq!(
+            quick_version_among(&[no_info, with_info], true, reader),
+            None
+        );
+    }
+
+    /// unix の答えは変わらない。境界の unix の腕は版リソースを持たない（常に `None`）ので、
+    /// 本物の読み手を通しても新旧（A/B）が同じ答えになる
+    #[cfg(unix)]
+    #[test]
+    fn unixの版の読み方は修正前と同じ_2842() {
+        let scratch = tako_core::test_residue::ScratchDir::new("stale-binary-2842-unix");
+        // ネイティブインストーラの形: bin/claude → share/claude/versions/2.1.300
+        let versions = scratch.join("share").join("claude").join("versions");
+        std::fs::create_dir_all(&versions).unwrap();
+        let real = place_claude(&versions, b"#!/bin/sh\n");
+        let real_versioned = versions.join("2.1.300");
+        std::fs::rename(&real, &real_versioned).unwrap();
+        let bin = scratch.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let link = bin.join(CLAUDE_BIN);
+        std::os::unix::fs::symlink(&real_versioned, &link).unwrap();
+        // パスに版が無い実体（symlink でない置き場）
+        let plain = place_claude(&scratch.join("plain"), b"#!/bin/sh\n");
+        let reader = tako_core::platform::exe::file_version;
+        assert_eq!(reader(&plain), None, "unix の境界が版リソースを返した");
+        for legacy in [false, true] {
+            assert_eq!(
+                quick_version_among(std::slice::from_ref(&link), legacy, reader).as_deref(),
+                Some("2.1.300"),
+                "legacy={legacy}"
+            );
+            assert_eq!(
+                quick_version_among(std::slice::from_ref(&plain), legacy, reader),
+                None,
+                "legacy={legacy}"
+            );
+            assert_eq!(
+                quick_version_among(&[plain.clone(), link.clone()], legacy, reader).as_deref(),
+                Some("2.1.300"),
+                "legacy={legacy}"
+            );
+        }
+    }
+
+    /// OS の cmd.exe（版リソースを持つ）を `dir` に claude.exe の名前で写し、写しのパスと版を返す。
+    ///
+    /// 期待値は**写しから**読む: System32 の OS のファイルは、Windows 10 を名乗るマニフェストを持たない
+    /// プロセス（このテストバイナリ）には版を 6.2.x と返す（CI の実測: その場は `6.2.26100.7309`・
+    /// 写しは `10.0.26100.7309`）。写しが cmd.exe の版リソースそのものであることは 3 成分目以降の一致で見る
+    #[cfg(windows)]
+    fn place_cmd_as_claude(dir: &Path) -> (PathBuf, String) {
+        let system = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot がある"))
+            .join("System32")
+            .join("cmd.exe");
+        let copy = place_claude(dir, &std::fs::read(&system).expect("cmd.exe を読める"));
+        let reader = tako_core::platform::exe::file_version;
+        let at_system = reader(&system).expect("前提: cmd.exe は版リソースを持つ");
+        let at_copy = reader(&copy).expect("前提: 写した cmd.exe も版リソースを持つ");
+        let build = |v: &str| v.split('.').skip(2).collect::<Vec<_>>().join(".");
+        assert_eq!(
+            build(&at_copy),
+            build(&at_system),
+            "写しの版リソースが cmd.exe のものでない: {at_copy} / {at_system}"
+        );
+        (copy, at_copy)
+    }
+
+    /// Windows の実ファイルで、版リソースを持つ exe からは版を読み、持たない・読めない exe は `None`。
+    /// 置き場には空白と日本語を含める（利用者名に空白・日本語がある PC の `~\.local\bin` と同じ形）
+    #[cfg(windows)]
+    #[test]
+    fn windowsは版リソースを持つexeから版を読み無ければnone_2842() {
+        let scratch = tako_core::test_residue::ScratchDir::new("stale-binary-2842-win");
+        let odd = scratch.join("空白 と 日本語");
+        let reader = tako_core::platform::exe::file_version;
+        // 版リソースを持つ exe（OS の cmd.exe を claude.exe の名前で置く）
+        let (with_info, expected) = place_cmd_as_claude(&odd.join("with"));
+        // 版リソースを持たない exe（Rust のテストバイナリ自身。名前は問わないのでその場で使う）
+        let no_info = std::env::current_exe().expect("テストバイナリのパス");
+        assert_eq!(
+            reader(&no_info),
+            None,
+            "前提: テストバイナリは版リソースを持たない"
+        );
+        // 読めない exe（PE でない中身・0 バイト）
+        let garbage = place_claude(&odd.join("garbage"), b"MZ this is not a PE image");
+        let empty = place_claude(&odd.join("empty"), b"");
+
+        assert_eq!(
+            quick_version_among(std::slice::from_ref(&with_info), false, reader),
+            Some(expected.clone()),
+            "quick_claude_version が版リソースを持つ claude.exe から版を読んでいない（#2842）"
+        );
+        assert_eq!(
+            quick_version_among(std::slice::from_ref(&with_info), true, reader),
+            None,
+            "A/B（修正前）は版リソースを読まない"
+        );
+        for (name, path) in [
+            ("版リソース無し", &no_info),
+            ("PE でない", &garbage),
+            ("0 バイト", &empty),
+        ] {
+            assert_eq!(
+                quick_version_among(std::slice::from_ref(path), false, reader),
+                None,
+                "{name}: {}",
+                path.display()
+            );
+        }
+        // 読めない候補を飛ばして、版リソースを持つ候補まで進む
+        assert_eq!(
+            quick_version_among(&[garbage, empty, no_info, with_info], false, reader),
+            Some(expected)
+        );
+    }
+
+    /// 製品の口（env から候補を集める [`quick_claude_version`]）を通しで見る。PATH に claude が無く
+    /// `~/.local/bin` にだけある（ネイティブインストーラの直後・.app を Finder から起こした PATH と同じ形）。
+    /// unix は symlink の先のパスから新旧とも読め、Windows は実体のコピーなので新だけが読める
+    #[test]
+    fn 製品の口はホームのlocal_binから版を読む_2842() {
+        if tako_core::run_alone!(製品の口はホームのlocal_binから版を読む_2842) {
+            return;
+        }
+        let scratch = tako_core::test_residue::ScratchDir::new("stale-binary-2842-home");
+        let home = scratch.join("home 空白 と 日本語");
+        let local_bin = home.join(".local").join("bin");
+        #[cfg(unix)]
+        let (want_new, want_legacy) = {
+            let versions = home
+                .join(".local")
+                .join("share")
+                .join("claude")
+                .join("versions");
+            let real = place_claude(&versions, b"#!/bin/sh\n");
+            let real_versioned = versions.join("2.1.300");
+            std::fs::rename(&real, &real_versioned).unwrap();
+            std::fs::create_dir_all(&local_bin).unwrap();
+            std::os::unix::fs::symlink(&real_versioned, local_bin.join(CLAUDE_BIN)).unwrap();
+            (Some("2.1.300".to_string()), Some("2.1.300".to_string()))
+        };
+        #[cfg(windows)]
+        let (want_new, want_legacy) = {
+            let (_, version) = place_cmd_as_claude(&local_bin);
+            (Some(version), None)
+        };
+        let empty_path = scratch.join("empty-path");
+        std::fs::create_dir_all(&empty_path).unwrap();
+        let _home = crate::test_home::HomeGuard::set(&home);
+        std::env::set_var("PATH", &empty_path);
+        std::env::remove_var(QUICK_VERSION_LEGACY_ENV);
+        assert!(want_new.is_some(), "前提: 置いた claude の版");
+        assert_eq!(
+            quick_claude_version(),
+            want_new,
+            "quick_claude_version が ~/.local/bin の claude の版を読んでいない（#2842）"
+        );
+        std::env::set_var(QUICK_VERSION_LEGACY_ENV, "1");
+        assert_eq!(quick_claude_version(), want_legacy, "A/B（修正前）の答え");
     }
 }

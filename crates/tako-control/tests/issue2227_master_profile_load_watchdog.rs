@@ -692,13 +692,13 @@ fn scan_dispatch(src: &str) -> Vec<Offender> {
              見えない（#2233）",
         ),
         (
-            "fn dispatch_orchestrator_self(",
+            "impl SelfSeed {",
             "load_for_display(",
             "self が表示用の読み込み（`load_for_display`）を通っていない = 既定値で答えたことを \
              黙る（#2233）",
         ),
         (
-            "fn dispatch_orchestrator_self(",
+            "impl SelfSeed {",
             "warnings.extend(profile_note",
             "self が読めない理由を `warnings` へ出していない（#2233）",
         ),
@@ -834,7 +834,9 @@ fn scan_dispatch(src: &str) -> Vec<Offender> {
         &mut out,
     );
     for fn_needle in [
-        "fn dispatch_orchestrator_self(",
+        // #3017: self はプロファイルを組む段 `SelfSeed::finish` で読む（写す段は名前を解くだけ）
+        "fn self_seed(",
+        "impl SelfSeed {",
         "fn dispatch_orchestrator_supervisor(",
     ] {
         if let Some((at, window)) = fn_window(src, fn_needle) {
@@ -970,7 +972,7 @@ fn 走査が空振りしていない() {
         (ORCH, &s.orch, "fn load_for_display_at("),
         (CLI, &s.cli, "fn orchestrator_solo("),
         (DISPATCH, &s.dispatch, "fn dispatch_orchestrator_handoff("),
-        (DISPATCH, &s.dispatch, "fn dispatch_orchestrator_self("),
+        (DISPATCH, &s.dispatch, "impl SelfSeed {"),
         (
             DISPATCH,
             &s.dispatch,
@@ -1171,18 +1173,18 @@ fn 逆戻りを名指しできる() {
         // 注入 12: self が修正前そのもの
         Injection {
             rel: DISPATCH,
-            fn_needle: "fn dispatch_orchestrator_self(",
-            from: "orchestrator::load_for_display(orchestrator::ProfileKind::Master, profile_name);",
-            to: "(orchestrator::Profile::load(profile_name).unwrap_or_default(), None::<String>);",
+            fn_needle: "impl SelfSeed {",
+            from: "orchestrator::load_for_display(orchestrator::ProfileKind::Master, profile_name)",
+            to: "(orchestrator::Profile::load(profile_name).unwrap_or_default(), None::<String>)",
             marker: "orchestrator::Profile::load(profile_name)",
         },
         // 注入 13: self が理由を warnings へ出さない
         Injection {
             rel: DISPATCH,
-            fn_needle: "fn dispatch_orchestrator_self(",
+            fn_needle: "impl SelfSeed {",
             from: "warnings.extend(profile_note.map(|note| note.to_string()));",
             to: "let _ = profile_note;",
-            marker: "fn dispatch_orchestrator_self(",
+            marker: "impl SelfSeed {",
         },
         // 注入 14: supervisor status が修正前そのもの
         Injection {

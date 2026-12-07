@@ -16,9 +16,9 @@
     {
       "key": "tako_auto_rename",
       "status": "degraded",
-      "note_ja": "AI 命名は動くが、シェル統合が無い（#525）ためタブの素材（cwd / タイトル / 実行状態）が起動後に変化せず、命名はタブごとに 1 回だけになる。claude を導入していない環境ではタブ名が PowerShell の実行ファイルパスになる（#760）",
+      "note_ja": "AI 命名は動く（#722）。シェル / psmux の実行ファイルパスはタブ名の素材にせず cwd の末尾へ落とし、素材が動かないタブも 5 分 → 20 分 → 60 分でやり直す（#760）。tako のペインの PowerShell は起動引数で統合を読むので cwd と実行状態が命名の素材として動く（#2432）が、ペインの中で手で起こした入れ子の PowerShell では動かず、やり直しの 3 回に頼る。どちらの手当ても Windows 実機のタブバーでの見え方は未確認",
       "evidence": "measured",
-      "evidence_detail": "#722 の Windows 11 実測: 隔離 GUI で AI 経路が走りタブ名が AI 由来（同素材のヒューリスティックは PowerShell のパス由来で別物）。セルフテスト項目 51 / 52（適用・手動優先・ON/OFF）も緑。残る縮退は #760 の実測（素材が不変なので 2 回目以降が発火しない）"
+      "evidence_detail": "#722 の Windows 11 実測: 隔離 GUI で AI 経路が走りタブ名が AI 由来（同素材のヒューリスティックは PowerShell のパス由来で別物）。セルフテスト項目 51 / 52（適用・手動優先・ON/OFF）も緑。#760 の実測（素材が不変なので 2 回目以降が発火しない・ヒューリスティックが pwsh / psmux のパスを掴む）は PR #1561（2026-09-22 close）で直した: 実行ファイルパスの関門と凍った素材のやり直し（5 分 / 20 分 / 60 分）を Windows 形の入力の単体と macOS の隔離 GUI の A/B で確かめ、Windows 実機の見え方は未確認。#2432 の起動引数の統合で cwd と実行状態が動くことは CI の Windows ランナーの shell_integration_powershell（22 本）が根拠"
     },
     {
       "key": "tako_autosuggest",
@@ -100,6 +100,12 @@
       "evidence_detail": "項目 23（tako equalize）"
     },
     {
+      "key": "tako_events",
+      "status": "supported",
+      "evidence": "unit-test",
+      "evidence_detail": "issue2731_events_long_poll の HTTP MCP の段（UI の受け口を読まない状態での長ポーリング・時間切れ・丸め・9 本目）と issue2731_events_no_body が Windows CI でも緑。#1886: Windows CI（windows-latest・build 26100）で本物の Claude Code 2.1.319 の mod の報告が名前付きパイプで ModHub::accept（turn_changed の書き手）へ届き（run 42624715941）、同じ実測（issue1886_windows_claude_loads_tako_mod_and_reports の inline の回）で、その名前付きパイプに製品の `tako events --kind turn_changed --wait-ms 30000` を待たせると上限まで待たずに最初のターンの移りで起きて返り（受け口は ipc::submit = UI の受け口を通らない）、積まれた turn_changed は報告のターンの移り（idle → permission → idle を含む・source=mod）と 1 対 1。実機の GUI での通しは未実測（#1886）"
+    },
+    {
       "key": "tako_fda",
       "status": "unsupported",
       "note_ja": "Windows に macOS の TCC（フルディスクアクセス）に相当する仕組みが無い",
@@ -108,9 +114,10 @@
     },
     {
       "key": "tako_file_op",
-      "status": "supported",
+      "status": "degraded",
+      "note_ja": "ごみ箱への移動は Windows 実機で、復元できる状態で入ることを確かめた（空白 / 日本語の名前・読み取り専用・中身入りのフォルダ）。エクスプローラーで表示・既定のアプリで開く・MAX_PATH を超えるパスのごみ箱は移植前の実装でだけ確かめ、今の版では実機で測り直していない。このアプリで開く（openas のダイアログ）・ファイルツリーのドラッグでの移動・エクスプローラーとのコピー / 切り取り / 貼り付けの往復・別のドライブへの移動の断りは Windows 実機で未確認（#617）",
       "evidence": "measured",
-      "evidence_detail": "#617 の Windows 11 実測: 空白 + 日本語名 / 読み取り専用 / ディレクトリ / 315 文字のパスがいずれも復元可能な状態でごみ箱へ入り、reveal で対象が選択され、既定アプリが起動する。実機で緑のテスト: os_integration の windows モジュール（FOF_ALLOWUNDO のフラグ構成 / 絶対化 / /select, の形）。#1182 のターミナル内パスリンクの cmd+右クリックメニューもこの op 群（open_in_tako / open_default / open_with / reveal / copy_*）だけで出来ているので、**Windows でも項目は 1 つも消えない**（「Finder で表示」が「エクスプローラーで表示」へ入れ替わるだけ = #617 の呼び名 1 実装。文言の入れ替えと項目の並びが変わらないことは path_link_menu_items の単体が macOS 上から両 OS 分を検査する）。ただし**メニューを出す前段のパス検出は Windows では狭い**: links::is_path_like が `/` を含む形だけを候補にするので `C:\\…` の絶対パスはリンクにならず（`src/main.rs` のような `/` 区切りの相対パスは効く）、これは #1182 以前からの #153 の範囲の制約。#1834 の `op=move`（ツリーの D&D と同じ移動）は CI の Windows ランナーで tako_core::file_move の単体（実ファイルの移動・同名の拒否・配下の拒否・実体の形での照合）が緑。**Windows 実機の D&D と別ボリューム（ERROR_NOT_SAME_DEVICE）の断りは未実測**。#1842 で移動の実行は上書きしない rename（`platform::fs_move::rename_noreplace`）になり、Windows は `MoveFileExW` をフラグ 0（`MOVEFILE_REPLACE_EXISTING` も `MOVEFILE_COPY_ALLOWED` も付けない）で呼ぶ。確認から移動までの隙間に作られた同名は OS が `ERROR_ALREADY_EXISTS` で断り、どちらの中身も残る（CI の Windows ランナーで fs_move と file_move の単体（同名のファイル・空のフォルダの上へ・隙間の注入）が根拠。実機は未実測）。#1860 の `op=copy`（複製）/ `clipboard_copy` / `clipboard_cut` / `clipboard` / `paste` は CI の Windows ランナーで tako_core::file_copy（別名はエクスプローラーと同じ「- コピー (2)」の形・上書きしない・戻す）と file_clipboard の単体、DROPFILES の組み立て・読みと Preferred DropEffect の読み分けの単体（macOS の上でも走る）が緑。OS のクリップボードは CF_HDROP + Preferred DropEffect + CF_UNICODETEXT を書き、CF_HDROP を読む。**Windows 実機のエクスプローラーとの往復（貼れる・切り取りが移動になる）とシンボリックリンクの複製（開発者モードが要る = 理由つきで断る）は未実測**。#1867 の `paths`（まとめた clipboard_copy / clipboard_cut / trash / move）・`paste_move`・`copy_progress` / `copy_cancel` は OS に依らない dispatch の 1 実装で、CI の Windows ランナーで tako_core::tree_select（選択の状態遷移・範囲・配下の除去）・file_copy（進み具合・取り消しで作りかけを戻す）・keys（Ctrl+Alt+V と、AltGr の文字を奪わない判定）の単体が緑。**Windows 実機の Ctrl+クリック・Ctrl+Alt+V・AltGr 配列での打鍵は未実測**。#1895 の `paths` の `op=copy`（まとめたコピー = 1 つのジョブ）と `copy_progress` の `eta_secs` は OS に依らない dispatch の 1 実装。1 つのファイルは Windows では `CopyFileExW`（`COPY_FILE_FAIL_IF_EXISTS` で上書きしない・進み具合ルーチンでバイトを進め `PROGRESS_CANCEL` で途中で止めて作りかけを消す）で写し、CI の Windows ランナーで fs_copy / file_copy（累計が減らない・途中の取り消しで作りかけを残さない・同名を上書きしない・0 バイト）と keys（Delete だけを奪い Shift+Delete は端末へ流す）の単体が緑。**Windows 実機の Delete キーでのごみ箱・大きな 1 ファイルの途中の取り消しの手触りは未実測**"
+      "evidence_detail": "#617 の Windows 11 実測（8/27 の最後の記録・main = PR #959 の移植後）: `tako file trash` で空白入り・日本語名・読み取り専用・中身入りのディレクトリの 4 件が、ごみ箱の項目数 +4・元の場所つき（復元できる状態）で入りディスクから消えた（MAX_PATH 超えは未）。reveal で対象が選択されること・既定アプリの起動・315 文字のパスのごみ箱は移植前のブランチ（7/27）でだけ実測し（PR #959 は同じ os_integration.rs をファイルごと移した）、8/27 の記録では reveal / 開く系 / 文言の目視 / #[cfg(windows)] の単体 5 本の実機実行がどれも未実施。「このアプリで開く…」（openas）は一度も実測していない。CI の Windows ランナーで緑のテスト: os_integration の windows モジュール 5 本（FOF_ALLOWUNDO のフラグ構成 / 絶対化 / /select, の形 / 引用符の拒否 / 存在しないパス。reveal / 既定アプリ / ごみ箱の実 e2e 3 本は ignored の手動確認用）。#1182 のターミナル内パスリンクの cmd+右クリックメニューもこの op 群（open_in_tako / open_default / open_with / reveal / copy_*）だけで出来ているので、**Windows でも項目は 1 つも消えない**（「Finder で表示」が「エクスプローラーで表示」へ入れ替わるだけ = #617 の呼び名 1 実装。文言の入れ替えと項目の並びが変わらないことは path_link_menu_items の単体が macOS 上から両 OS 分を検査する）。メニューを出す前段のパス検出は #2435 で `\\` 区切りの形（`C:\\…`・UNC・`src\\main.rs:10:5`）も候補にした（残る狭さは tako_links の行の理由）。#1834 の `op=move`（ツリーの D&D と同じ移動）は CI の Windows ランナーで tako_core::file_move の単体（実ファイルの移動・同名の拒否・配下の拒否・実体の形での照合）が緑。**Windows 実機の D&D と別ボリューム（ERROR_NOT_SAME_DEVICE）の断りは未実測**。#1842 で移動の実行は上書きしない rename（`platform::fs_move::rename_noreplace`）になり、Windows は `MoveFileExW` をフラグ 0（`MOVEFILE_REPLACE_EXISTING` も `MOVEFILE_COPY_ALLOWED` も付けない）で呼ぶ。確認から移動までの隙間に作られた同名は OS が `ERROR_ALREADY_EXISTS` で断り、どちらの中身も残る（CI の Windows ランナーで fs_move と file_move の単体（同名のファイル・空のフォルダの上へ・隙間の注入）が根拠。実機は未実測）。#1860 の `op=copy`（複製）/ `clipboard_copy` / `clipboard_cut` / `clipboard` / `paste` は CI の Windows ランナーで tako_core::file_copy（別名はエクスプローラーと同じ「- コピー (2)」の形・上書きしない・戻す）と file_clipboard の単体、DROPFILES の組み立て・読みと Preferred DropEffect の読み分けの単体（macOS の上でも走る）が緑。OS のクリップボードは CF_HDROP + Preferred DropEffect + CF_UNICODETEXT を書き、CF_HDROP を読む。**Windows 実機のエクスプローラーとの往復（貼れる・切り取りが移動になる）とシンボリックリンクの複製（開発者モードが要る = 理由つきで断る）は未実測**。#1867 の `paths`（まとめた clipboard_copy / clipboard_cut / trash / move）・`paste_move`・`copy_progress` / `copy_cancel` は OS に依らない dispatch の 1 実装で、CI の Windows ランナーで tako_core::tree_select（選択の状態遷移・範囲・配下の除去）・file_copy（進み具合・取り消しで作りかけを戻す）・keys（Ctrl+Alt+V と、AltGr の文字を奪わない判定）の単体が緑。**Windows 実機の Ctrl+クリック・Ctrl+Alt+V・AltGr 配列での打鍵は未実測**。#1895 の `paths` の `op=copy`（まとめたコピー = 1 つのジョブ）と `copy_progress` の `eta_secs` は OS に依らない dispatch の 1 実装。1 つのファイルは Windows では `CopyFileExW`（`COPY_FILE_FAIL_IF_EXISTS` で上書きしない・進み具合ルーチンでバイトを進め `PROGRESS_CANCEL` で途中で止めて作りかけを消す）で写し、CI の Windows ランナーで fs_copy / file_copy（累計が減らない・途中の取り消しで作りかけを残さない・同名を上書きしない・0 バイト）と keys（Delete だけを奪い Shift+Delete は端末へ流す）の単体が緑。**Windows 実機の Delete キーでのごみ箱・大きな 1 ファイルの途中の取り消しの手触りは未実測**"
     },
     {
       "key": "tako_focus_pane",
@@ -280,9 +287,9 @@
     },
     {
       "key": "tako_mod",
-      "status": "pending",
-      "note_ja": "実装はプラットフォーム共通で macOS と同じ経路を通るが、Windows 実機での実測がまだ無い（動く見込み。失敗したらまずここを疑う）",
-      "evidence": "unverified"
+      "status": "supported",
+      "evidence": "unit-test",
+      "evidence_detail": "#1886: Windows CI（windows-latest・build 26100）で本物の Claude Code 2.1.319 を偽の Messages API へ向けて起こし（scripts/windows/test-claude-mod-1886.ps1 → issue1886_windows_claude_loads_tako_mod_and_reports。run 42624715941）、空白と日本語を含む data dir に展開した mod が env CLAUDE_CODE_PLUGIN_DIRS から読まれ（-p の init の plugins に展開先のパス）、既に値がある場合の `;` 連結では 2 本とも読まれ、`tako mod install`（claude の版は GUI と同じ bounded_claude_version で 2.1.319 と判定）が置いた <設定 dir>\\skills\\tako の写しからも読まれることを確認。ConPTY のペイン（command 直起動とペインの PowerShell 5.1 から打つ形）に渡した TAKO_PANE_ID / TAKO_CLI（空白と日本語を含むパス）/ TAKO_SOCKET / CLAUDE_CODE_PLUGIN_DIRS はシェルを経てもバイト一致で届き、mod → tako mod report → 名前付きパイプの報告が受け口に届いて mod_turn が idle → permission（pending_tool=Bash）→ idle（last_turn）と遷移し、/exit で ended が届く（注入しない対照は 0 本・mod_reason=ab_off）。Windows の区切りを `:` にする注入で `;` 連結の回だけが名指しで落ちる（run 42625653487）。信頼の確認が通るまで hooks module は読まれないので、tako の事前信頼の鍵を claude の形（`/` 区切り）へ寄せた（claude_tui::claude_project_key。修正前の形では確認が出る）。#2842: GUI の起動時の版の控え quick_claude_version も、symlink でない実体のコピーの <home>\\.local\\bin\\claude.exe から exe の版リソースで版を返す（同じ ps1 の段 → issue2842_quick_claude_version_reads_real_claude_exe。claude 2.1.321・PATH に無い形も PATH の先頭の形も 2.1.321・注入の判断は on。修正前の腕 TAKO_2842_LEGACY=1 は None → claude_unknown。run 42706011277。読み取りを外す注入で名指しで落ちる = run 42706068854）。#2843: 作業 dir が 8.3 の短い形のとき、claude は鍵を正規化せず自分のプロセスの作業 dir の形で引く（短い形の cwd の ConPTY から直起動すると短い形・ペインの PowerShell 5.1 から打つと長い形。同じ ps1 の段 → issue2843_windows_claude_trusts_short_cwd。run 42731844788 / 42731760676）ので、事前信頼は長い形（境界 B34 platform::long_path）の鍵と渡された形の鍵の両方を書く（claude_tui::claude_project_keys。A/B TAKO_2843_LEGACY=1）。器（psmux）のペインと実機の GUI・本物のアカウントでの通しは未実測（#1886）"
     },
     {
       "key": "tako_move_pane_to_tab",
@@ -589,7 +596,8 @@
       "key": "tako_queue",
       "status": "pending",
       "note_ja": "PC 全体のメモリ・CPU とプロセスごとの消費の計測（境界 B29）は macOS だけ。Windows は機の値を「まだ採れない」と返す（#2000）。tako のペインの cargo が共有する札（jobserver・境界 B31）も unix の fifo なので Windows では配らない（cargo は従来どおり自前の並列で走る。Windows の名前付きセマフォに cargo が従うかは未実測）",
-      "evidence": "unverified"
+      "evidence": "measured",
+      "evidence_detail": "#937 / #2462 の Windows 11 実測（2026-11-16・0.8.40）: `tako queue` は機の値を「この OS ではまだ採れない（#2000）」と返し、cargo の札も配らない。`TAKO_QUEUE_SOCKET` を明示した調停役（`tako queue serve`）の下で、ペインから `tako queue cmd /c ping …` が受付されて走り、`tako queue cancel <番号>` で cmd.exe と孫の ping まで止まる（旧アーム `TAKO_2454_LEGACY=1` では孫が残る）。本番の GUI が調停役になる形は未実測"
     },
     {
       "key": "tako_read_pane",
@@ -627,9 +635,9 @@
     {
       "key": "tako_remote_messages",
       "status": "pending",
-      "note_ja": "remote デーモンの起動に unix 前提の処理（setsid / シグナルマスク）が残っており、Windows 実機での通し確認も未了（停止は #1599 で境界の終了要求と admin API の shutdown へ寄せた）",
-      "evidence": "measured",
-      "evidence_detail": "#937 の Windows 11 実測: CLI が <SESSION_ID> を要求するところまで確認。実機の claude が未認証で会話を作れないため本体は未実測（デーモン側は #971 でブロック）"
+      "note_ja": "実装はプラットフォーム共通で macOS と同じ経路を通るが、Windows 実機での実測がまだ無い（動く見込み。失敗したらまずここを疑う）",
+      "evidence": "unit-test",
+      "evidence_detail": "transcript の単体（issue2768_windowsの会話の写しを読める）が `C:\\…` 入りの会話の写し（cwd・ツールの file_path / command・Windows 形のスラグのフォルダ）を所在の解決から正規化まで通す。daemon は通らない（dispatch の RemoteMessages は transcript::read_messages_typed を呼ぶだけ）。#937 の Windows 11 実測は CLI が <SESSION_ID> を要求するところまでで、実機の claude が未認証で会話を作れず本体は未実測"
     },
     {
       "key": "tako_remote_scrollback",
@@ -648,7 +656,8 @@
       "key": "tako_remote_shortcuts",
       "status": "pending",
       "note_ja": "#1038 で serve の中継先をループバック TCP へ変えたので、`unix socket serve target is not supported on Windows` で止まる原因は無くなった。ただし Windows 実機での通し（setup の 4 段目 → デーモン起動 → スマホからの接続）は未実測（#971）",
-      "evidence": "unverified"
+      "evidence": "measured",
+      "evidence_detail": "#937 の Windows 11 実測（2026-11-16・0.8.40）: `tako remote shortcuts` の一覧・add・remove の往復は通る（登録分は足せて消せる）。既定は `~\\Desktop` の実在だけを見ていたので、OneDrive へ移したデスクトップが既定に出なかった → #2939 で既定のデスクトップ・ダウンロードを Known Folder（`SHGetKnownFolderPath`・境界 B39）から引くようにした（CI の Windows ジョブが Known Folder の答えと .NET / シェルの答えの一致を見る。OneDrive へ移した実機での再測は #2939）。スマホからの閲覧には daemon が要る（#971）"
     },
     {
       "key": "tako_remote_start",
@@ -730,9 +739,9 @@
     },
     {
       "key": "tako_scrollback",
-      "status": "pending",
-      "note_ja": "実装はプラットフォーム共通で macOS と同じ経路を通るが、Windows 実機での実測がまだ無い（動く見込み。失敗したらまずここを疑う）",
-      "evidence": "unverified"
+      "status": "supported",
+      "evidence": "measured",
+      "evidence_detail": "#937 の Windows 11 実測（2026-11-16・0.8.40）: `tako scrollback 1500` で settings.json の `scrollback_lines` が 1500 になり、既存の直接ペインと新しい直接ペインでそれぞれ 3000 行を出したあと、`tako list` の `scroll.history` が両方 1500 で止まる"
     },
     {
       "key": "tako_search",
@@ -748,9 +757,23 @@
     },
     {
       "key": "tako_send_input",
-      "status": "supported",
+      "status": "degraded",
+      "note_ja": "器（psmux）のペインでは修飾付き Enter（keys の S-Enter / C-Enter / M-Enter と GUI の Shift / Ctrl / Alt+Enter）を ESC CR（Alt+Enter）へ畳んで送る。Claude Code では改行になるが、Shift / Ctrl / Alt の区別は失われる（psmux が CSI u を内側へ通さないため。#729）。器に包まれていないペインは CSI u のまま。本物の psmux 3.3.7 で claude に改行として届くかは今の実装では未実測",
       "evidence": "self-test",
-      "evidence_detail": "項目 19（tako send）。非 ASCII は #907 で器の注入口へ迂回済み"
+      "evidence_detail": "項目 19（tako send）。非 ASCII は #907 で器の注入口へ迂回済み。#729: 修飾付き Enter の形はペインの器の能力 extended_keys（psmux = false）で選び、GUI の打鍵と keys が同じ tako_core::backend::modified_enter_bytes を通ることを tako-core / tako-control / tako-app の単体（CI の Windows ジョブでも走る）が固定。本物の psmux 3.3.7 での到達は未実測"
+    },
+    {
+      "key": "tako_send_input.attachments",
+      "status": "supported",
+      "evidence": "unit-test",
+      "evidence_detail": "#2824: Windows CI で、添付が対象ペインの作業ディレクトリの .tako-remote-uploads へ写り、送った本文にドライブ文字から始まり \\ で区切った写し先のパスが入る（日本語と空白を含むパスは \"…\" で囲む。verbatim の前置きは付けない）ことを実 ConPTY の子が受け取った本文で確認（issue2743_添付は置き場へ写し本文にパスを足して送る・issue2824_添付は日本語と空白を含むパスでも写り本文にそのパスが入る）。ダイアログ中・相対パス・無い・20 MB 超の断りも unix と同じ（issue2743_ダイアログ中の添付は写す前に断る）。置き場がジャンクションなら書かない（uploads::tests::置き場がジャンクションなら書かない）。MAX_PATH を超える作業ディレクトリでも写り本人だけの DACL が当たる（#2824 で境界 B32 の長いパスを直した。uploads::tests::長いパスの作業ディレクトリでも写して本人だけの形にする・platform::private_file::tests::issue2824_長いパスにも本人だけのdaclを当てる）。実機の Claude Code が添付の画像を読むかは #937 で未実測"
+    },
+    {
+      "key": "tako_send_input.keys",
+      "status": "degraded",
+      "note_ja": "器（psmux）のペインでは修飾付き Enter（keys の S-Enter / C-Enter / M-Enter と GUI の Shift / Ctrl / Alt+Enter）を ESC CR（Alt+Enter）へ畳んで送る。Claude Code では改行になるが、Shift / Ctrl / Alt の区別は失われる（psmux が CSI u を内側へ通さないため。#729）。器に包まれていないペインは CSI u のまま。本物の psmux 3.3.7 で claude に改行として届くかは今の実装では未実測",
+      "evidence": "unit-test",
+      "evidence_detail": "#2824: Windows CI の実 ConPTY（build 26100 の inbox の conhost）で、器なしのペインへ送った keys の語彙の全名前（Escape / Enter / 矢印 / Tab / Space / C-<英字> / 1 文字 / 修飾付き Enter）が、VT 入力の子（node / claude と同じ条件）に tako の書いたバイト列のまま届く（issue2824_keysの語彙は名前ごとに同じバイト列で子に届く・issue2743_keysは名前の順に届き知らない名前は何も送らない・issue729_keysの修飾付きenterは器がcsi_uを運べないペインへesc_crで届く）。ダイアログ中の断り・知らない名前 / 空の列の断りも unix と同じ（issue2743_ダイアログ中のkeysは断り選択を確定させない）。キーイベントで読む子（VT 入力を立てない Win32 のコンソールアプリ）には、ConPTY が CSI u の修飾付き Enter を落とし、ESC と次のキーが 1 回の読み取りに入ると Alt+そのキーへ畳む（issue2824_conptyのキーイベントは修飾付きenterを落としescと次のキーをaltへ畳む）。器（psmux）のペインは CI に psmux が無く未実測。実機の Claude Code で Esc が生成を止めるかは #937 で未実測"
     },
     {
       "key": "tako_session_restart",
@@ -763,7 +786,7 @@
       "key": "tako_sessions",
       "status": "supported",
       "evidence": "measured",
-      "evidence_detail": "#877 で実機の session_id 解決（resolve_session_id_for_backend -> Some）を実測 + sessions の単体 14 本が実機で緑。resume のペイン起動そのものは未実測だが、経路は #867 で実機実測済みの launch と同じ"
+      "evidence_detail": "#877 で実機の session_id 解決（resolve_session_id_for_backend -> Some）を実測 + sessions の単体 14 本が実機で緑。resume のペイン起動そのものは未実測だが、経路は #867 で実機実測済みの launch と同じ。#2753（PR #2763）以後、カタログの書き手は persist ON の走査と tako mod の報告（persist OFF の唯一の書き手・新しい会話の前倒し）で、門は sessions::scan_plan の純関数（単体は OS を見ない）。#1886: session_id 入りの mod の報告が Windows の Claude Code 2.1.319 から名前付きパイプで届くことを Windows CI の ConPTY のペインで実測（run 42624715941・tako_mod の行と同じ検査）。persist が OFF で mod も無い（tako mod off・claude の版が下限未満・--bare / --safe-mode）と、master / solo は会話カタログに載らず、worker は spawn の時点の記録のまま会話 ID と結ばれない（OS 共通の依存）"
     },
     {
       "key": "tako_set_title",
@@ -786,9 +809,9 @@
     {
       "key": "tako_setup_bootstrap",
       "status": "degraded",
-      "note_ja": "3 系統とも状態照会と公式手順の案内はできるが、導入の実行代行は claude だけ（#1057 で実機実測）。codex / agy の install.ps1 は実在するが未実測なので代行せずコマンドを案内する（実行代行は #525 の範囲）",
+      "note_ja": "3 系統とも公式の install.ps1 で導入を代行する（管理者権限は使わない）。claude は Windows 11 実機で実測（#1057）、codex / agy は Windows の CI のランナーで公式の install.ps1 を実際に走らせて確かめたが、Windows 実機では未実測（#2791）",
       "evidence": "measured",
-      "evidence_detail": "#1057 の Windows 11 実測: 隔離 USERPROFILE + PATH 剥ぎで `tako setup` が install（install.ps1 を -ExecutionPolicy Bypass -File で実行）→ path（ユーザー環境変数 Path へ追記・undo-path で完全復帰）→ auth 誘導 まで到達。2 回目は無言で素通り。#989 で足した codex / agy は recipe の tako_can_run=false（状態照会・PATH・認証誘導は動くが install は代行しない）"
+      "evidence_detail": "#1057 の Windows 11 実測: 隔離 USERPROFILE + PATH 剥ぎで `tako setup` が install（install.ps1 を -ExecutionPolicy Bypass -File で実行）→ path（ユーザー環境変数 Path へ追記・undo-path で完全復帰）→ auth 誘導 まで到達。2 回目は無言で素通り。#2790 で install の起こし方を、本文をテキストで読む -EncodedCommand（実行ポリシーの対象外）へ替えた。新しい形は Windows の CI でグループポリシー（HKLM AllSigned / HKCU Restricted）を置き、偽の install.ps1 で確かめた。#2791 で codex / agy も代行へ倒し、Windows の CI のランナーで `tako setup bootstrap install --agent codex|agy` が公式の install.ps1 を実際に走らせ、status が導入済みを返すことを、ポリシーなし・HKCU Restricted・HKLM AllSigned の 3 通りで確かめた（起動片は #2791 からドットソース。実機では未実測）"
     },
     {
       "key": "tako_setup_changes",
@@ -799,9 +822,9 @@
     {
       "key": "tako_setup_deps",
       "status": "degraded",
-      "note_ja": "依存の検出はできるが、導入の実行代行は macOS（Homebrew）だけ。Windows は winget のコマンドを案内する",
+      "note_ja": "依存の導入を winget で代行する（psmux は利用者の権限でそのまま、Git は管理者の確認（UAC）への同意があるときだけ）。Windows の CI のランナーで psmux と Git を実際に入れて確かめたが、ランナーは UAC の確認が出ない設定なので、確認の画面と拒否は Windows 実機で未実測（#2433）",
       "evidence": "measured",
-      "evidence_detail": "#1057 の Windows 11 実測: `tako setup deps` が器（psmux）/ git / tailscale を実際の解決結果つきで列挙し、install は winget を代行せず not_delegable で理由 + コマンドを返す"
+      "evidence_detail": "#1057 の Windows 11 実測: `tako setup deps` が器（psmux）/ git / tailscale を実際の解決結果つきで列挙する。#2433 で winget の代行を足し、Windows の CI のランナー（Windows Server 2025・winget v1.11.510）で `tako setup deps install --dep psmux` が winget を起こして入れ、status が未導入 → 導入済みへ変わること、Git は同意なしでは起こさず `--yes` で入ることを確かめた（scripts/windows/test-deps-install-2433.ps1。UAC の取り消し・取得元に届かない・winget が古い・途中の失敗は偽の winget で終了コードを注入して確かめた）"
     },
     {
       "key": "tako_setup_mcp",
@@ -812,8 +835,9 @@
     {
       "key": "tako_setup_models",
       "status": "pending",
-      "note_ja": "実装はプラットフォーム共通で macOS と同じ経路を通るが、Windows 実機での実測がまだ無い（動く見込み。失敗したらまずここを疑う）",
-      "evidence": "unverified"
+      "note_ja": "claude の一覧（同梱の既知リスト + 設定 dir の `.claude.json` のキャッシュ）と、codex / agy が見つからないときの導入案内は Windows 実機で確かめた。codex / agy の一覧コマンド（`codex debug models` / `agy models`）を Windows 実機で起こして取ったことはまだ無い",
+      "evidence": "measured",
+      "evidence_detail": "#937 の Windows 11 実測（2026-11-16・0.8.40）: `tako setup models` が claude を同梱の既知リスト（opus / sonnet / fable）と設定 dir の `.claude.json` の `additionalModelOptionsCache`（砂場に置いた 1 件が local_cache で並ぶ）で返す。codex / agy は実機に無く、`irm …/install.ps1 | iex` の導入案内つきの失敗を返す。一覧コマンドの実取得は未実測"
     },
     {
       "key": "tako_shell_integration",
@@ -947,9 +971,9 @@
     },
     {
       "key": "tako_todo",
-      "status": "pending",
-      "note_ja": "実装はプラットフォーム共通で macOS と同じ経路を通るが、Windows 実機での実測がまだ無い（動く見込み。失敗したらまずここを疑う）",
-      "evidence": "unverified"
+      "status": "supported",
+      "evidence": "measured",
+      "evidence_detail": "#937 の Windows 11 実測（2026-11-16・0.8.40）: `tako todo` の add → list → show → update → expand（右パネルが tasks ビューで開く）→ respond（返答がスレッドに積まれる）→ done / dismiss の往復が通る。起票元の master への返答の配送は本物の master（実エージェント）が要るので未実測（role の札だけのペインでは「宛先不明」と理由つきで failed になる）"
     },
     {
       "key": "tako_tree_folder",
@@ -993,10 +1017,10 @@
     },
     {
       "key": "tako_web",
-      "status": "pending",
-      "note_ja": "Web ビューを開くとアプリごと落ちていた原因（WebView2 の生成中の二重借用と COM コールバックの中の unwrap）への手当てを入れたが、Windows 実機で未確認（#724）。WebView2 ランタイム（145.0.3800.47 以上）が要り、無い・古い PC では生成の失敗が入れ方を案内する（版は check-health の webview2。ユーザーデータは %LOCALAPPDATA%\\tako\\WebView2。#2431）",
+      "status": "degraded",
+      "note_ja": "Web ビューは開けて中身が見え、ターミナルのペインをクリックすれば打鍵はターミナルへ戻る（#2429 / #2430）。ページが宛先のあいだも tako のショートカット（Ctrl+Shift+T 等）は tako へ届き、ページの編集系（Ctrl+C / Ctrl+V 等）はページへ渡る（#2948）。タイトル・URL はページからの即時の通知を付けていないので 2 秒ごとに更新する（#724）。WebView2 ランタイム（145.0.3800.47 以上）が要り、無い・古い PC では生成の失敗が入れ方を案内する（版は check-health の webview2。ユーザーデータは %LOCALAPPDATA%\\tako\\WebView2。#2431）",
       "evidence": "measured",
-      "evidence_detail": "修正前の実機の記録: panic.log に gpui の async_context.rs:65 の二重借用（CallWindowProcW が 2 段）、セルフテスト項目 71 で wry/src/webview2/mod.rs:910 の InvalidUri(Empty)。#724 で生成を App の借用の外へ出し・Windows では ipc を付けず・生成中に落ちた Web ビューを次の起動で保留にした。項目 71 は実機で通るまでスキップのまま"
+      "evidence_detail": "2026-11-16 の Windows 11 実機（表示倍率 125%・WebView2 152）。同じバイナリの A/B で、修正後は Web ビューの本文の 95.8% がページの地の色（TAKO_2429_LEGACY=1 = DirectComposition のままでは 0%）。実マウス・実キーでページ → ターミナルの順にクリックした後の打鍵はターミナルへ入る（TAKO_2430_LEGACY=1 ではページへ流れる）。セルフテスト項目 71（#1481 群を含む）と 155（パレット・アドレスバー・dock の URL 欄）を Windows で走らせて中の失敗 0 件（手前の項目の既存の落ちは #2949 に記録して流した）。生成で落ちないことは #2445 の実機の確認。ページが宛先のあいだの先取り（#2948）は、どの打鍵を先取りするかの判定を単体（両 OS の CI）で固定し、WebView2 の AcceleratorKeyPressed を通る実キーの到達は実機で確かめる（未実測）"
     },
     {
       "key": "tako_welcome",

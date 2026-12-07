@@ -218,12 +218,6 @@ case "$LIMIT0" in *"limit"*) pass "--limit 0 は拒否" ;; *) fail "--limit 0: $
 HUMAN="$("$TAKO_BIN" lsp completion --pane "$SRC" --line 3 --column 6 --limit 2 2>/dev/null | head -1)"
 check_eq "人向けの 1 行目" "found total=1000 shown=2 truncated=998" "$HUMAN"
 
-echo
-echo "== 参考: main の CLI（/Applications の tako）には completion が無い =="
-if [ -x /Applications/tako.app/Contents/MacOS/tako ]; then
-  /Applications/tako.app/Contents/MacOS/tako lsp completion --line 1 --column 0 2>&1 | head -2 | sed 's/^/    /'
-fi
-
 stop_isolated_gui "$APP_PID"; APP_PID=""
 echo
 echo "PASS=$PASS FAIL=$FAIL"

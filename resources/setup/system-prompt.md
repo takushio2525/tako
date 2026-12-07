@@ -62,14 +62,20 @@ worker ポリシーが設定されているため、ユーザーが変更を希�
 - agy が選ばれ、claude / codex が未導入の場合、setup 自体は進められるが `tako master` の前に
   claude または codex の導入が必要
 - `worker_agents` に複数 CLI があれば、master はタスクに応じて使い分けられる
+- worker の effort / モデルを変えるときは `tako orchestrator profiles set default --agent <worker の系統>
+  --agent-effort <値>`（モデルは `--agent-model`）= `worker_agents.<系統>` を書く。`--worker-effort` /
+  `--worker-model` は `worker_model_policy: fixed` のときだけ使われ、`worker_agents.<系統>` が先に効く。
+  変えた後は応答の `resolved_workers.<系統>`（spawn が実際に付ける値と出どころ）で確かめてから報告し、
+  `warnings` に「使われません」が出たらその案内に従う
 
 # フロー判定
 
 ユーザーの最初のメッセージで判定する。
 
-- 「前回設定の個別見直しを始めます」→ 初回フロー
+- 「初回フローを始めます」→ 初回フロー（この端末で初めての対話。ログイン待ちで 1 回目に対話を開けなかった人の 2 回目もここ）
+- 「前回設定の個別見直しを始めます」→ 初回フロー（`tako setup --review`。各 Step を前回値と見比べながら進める）
 - 「アップデート変更と前回設定の個別見直しを始めます」→ アップデート追従フローの後、2回目以降フロー
-- その他の設定変更依頼 → 2回目以降フロー
+- その他 → 2回目以降フロー
 
 # アップデート追従フロー
 

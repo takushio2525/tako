@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use tako_control::config_share::env::ShareEnvironment;
 use tako_control::setup::{
     compare_instruction_coverage, load_config, pending_changes, resolve_setup_value, ChangeKind,
-    InstructionCoverage, ResolvedSetupValue, SetupAnswers, SetupChange, SetupPlan,
+    InstructionCoverage, ResolvedSetupValue, RunningPhase, SetupAnswers, SetupChange, SetupPlan,
     SetupValueSource, CHANGES_YAML, INSTRUCTIONS_DEFAULT, RECOMMENDED_SECTIONS,
 };
 use tako_control::setup_bootstrap::{self, InstallOptions, Step};
@@ -37,21 +37,36 @@ use tako_control::setup::SYSTEM_PROMPT;
 const CONFIG_DEFAULT: &str = include_str!("../../../resources/setup/templates/config-default.yaml");
 
 pub fn load_answers(input: Option<&str>) -> Result<SetupAnswers, String> {
+    load_answers_from(input, &mut std::io::stdin())
+}
+
+/// [`load_answers`] の本体（標準入力を引数で受ける = 単体テストが stdin の経路を通せる）。
+///
+/// 読み元は**バイト列のまま**読み、符号化の判定と復号は `SetupAnswers::from_bytes` の 1 実装に任せる
+/// （#2789）。`read_to_string` で読むと、Windows PowerShell 5.1 の `Out-File` の既定（BOM 付きの UTF-16LE）は
+/// 読み取りの段で「UTF-8 でない」と断られ、`-Encoding utf8`（BOM 付きの UTF-8）は BOM が残って
+/// JSON の解析が 1 文字目で落ちていた
+fn load_answers_from(
+    input: Option<&str>,
+    stdin: &mut dyn std::io::Read,
+) -> Result<SetupAnswers, String> {
+    use tako_control::setup::AnswersSource;
     let Some(input) = input else {
         return Ok(SetupAnswers::default());
     };
-    let json = if input == "-" {
-        let mut json = String::new();
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut json)
+    if input == "-" {
+        let mut bytes = Vec::new();
+        stdin
+            .read_to_end(&mut bytes)
             .map_err(|e| format!("setup answers の標準入力読み取りに失敗: {e}"))?;
-        json
+        SetupAnswers::from_bytes(&bytes, &AnswersSource::Stdin)
     } else if let Some(path) = input.strip_prefix('@') {
-        std::fs::read_to_string(path)
-            .map_err(|e| format!("setup answers ファイルの読み取りに失敗 ({path}): {e}"))?
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("setup answers ファイルの読み取りに失敗 ({path}): {e}"))?;
+        SetupAnswers::from_bytes(&bytes, &AnswersSource::File(path.to_string()))
     } else {
-        input.to_string()
-    };
-    SetupAnswers::from_json(&json)
+        SetupAnswers::from_bytes(input.as_bytes(), &AnswersSource::Arg)
+    }
 }
 
 // --- パスユーティリティ ---
@@ -71,17 +86,13 @@ fn setup_dir() -> Result<PathBuf, String> {
     tako_control::setup::setup_dir()
 }
 
-fn codex_home_dir() -> Option<PathBuf> {
-    std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home_dir().map(|home| home.join(".codex")))
-}
-
 fn instruction_path(agent: SetupAgent) -> Option<PathBuf> {
     let home = home_dir()?;
     Some(match agent {
         SetupAgent::Claude => home.join(".claude/CLAUDE.md"),
-        SetupAgent::Codex => codex_home_dir()?.join("AGENTS.md"),
+        // 空・空白だけの `CODEX_HOME` は未設定と同じ = `~/.codex`（#2798。前は作業 dir の AGENTS.md へ
+        // 書いていた）。解決の正本は codex_session。ここに来た時点でホームは絶対パス
+        SetupAgent::Codex => tako_control::codex_session::codex_home()?.join("AGENTS.md"),
         SetupAgent::Agy => home.join(".gemini/GEMINI.md"),
     })
 }
@@ -230,6 +241,9 @@ struct DetectedAgent {
     authenticated: bool,
     /// 正規化済みプラン名。個人識別子や token は保持しない。
     plan: Option<String>,
+    /// 認証の問い合わせを上限で打ち切った秒数（#2942）。`Some` なら `authenticated: false` は
+    /// 未認証ではなく**確かめられなかった**（表示を「認証: 不明」へ言い分ける）
+    auth_unconfirmed_secs: Option<u64>,
 }
 
 /// 外部コマンドへ 1 回聞く（**setup の probe は全部ここを通る**）。
@@ -281,13 +295,15 @@ fn detect_agents() -> (Vec<DetectedAgent>, Vec<(SetupAgent, u64)>) {
             continue;
         };
         // 認証とプランの問い合わせは正本 1 実装（#1505）。ここで別に CLI を
-        // 起こすと `tako setup --check` が 3 系統ぶんを 2 度ずつ叩くことになる
-        let auth = setup_bootstrap::auth_state_for(kind.install_kind(), &path);
+        // 起こすと `tako setup --check` が 3 系統ぶんを 2 度ずつ叩くことになる。
+        // 上限つき（#2942。返らない claude で `tako setup` が無言で固まらない）
+        let (auth, timeout) = setup_bootstrap::auth_state_bounded(kind.install_kind(), &path);
         detected.push(DetectedAgent {
             kind,
             path,
             authenticated: auth.authenticated,
             plan: auth.plan,
+            auth_unconfirmed_secs: timeout.map(|notice| notice.waited_secs),
         });
     }
     (detected, unconfirmed)
@@ -577,6 +593,31 @@ pub fn run_bootstrap(
     Ok(())
 }
 
+/// `tako setup undo [--dry-run] [--json]`（#2788）。tako が外へ書いた連携を外し、data dir は残す。
+///
+/// 判断と書き込みは `tako_control::setup_undo` の 1 実装（MCP `tako_setup` の `undo` と同じ）。
+/// GUI を通さず data dir にも触れないので、tako が動いていなくても・アンインストーラーからでも打てる。
+/// 外せなかった項目があれば終了コード 1（残りは進めてある）
+pub fn run_undo(dry_run: bool, json: bool) -> Result<(), String> {
+    use tako_control::setup_undo;
+    // 守る data dir が引けない隔離（`TAKO_ISOLATED=1` で `TAKO_DATA_DIR` が無い）は断る（#2694）
+    crate::local_data_gate()?;
+    let lang = tako_core::i18n::lang();
+    let targets = setup_undo::Targets::from_process().map_err(|e| e.text_in(lang))?;
+    let report = setup_undo::run(&targets, dry_run);
+    if json {
+        println!("{}", crate::pretty_json(&report.to_json(lang)));
+    } else {
+        for line in report.render_lines(lang) {
+            eprintln!("{line}");
+        }
+    }
+    match report.failed() {
+        0 => Ok(()),
+        count => Err(setup_undo::UndoText::FailedCount { count }.text_in(lang)),
+    }
+}
+
 fn print_bootstrap_human(action: &str, value: &serde_json::Value) {
     match action {
         "status-all" => {
@@ -592,7 +633,11 @@ fn print_bootstrap_human(action: &str, value: &serde_json::Value) {
             let agent = value["agent"].as_str().unwrap_or("?");
             eprintln!("エージェント CLI の導入状況");
             eprintln!("─────────────────────────");
-            if value["next_step_unconfirmed"].is_object() {
+            // 段が打ち切りで決まっている（ログインシェル = #1532 / #1533・認証 = #2942）なら、
+            // 確かめられなかったことだけを言う（未導入・PATH に無い・未ログインとは言わない）
+            if value["next_step_unconfirmed"].is_object()
+                || auth_step_unconfirmed_secs(value).is_some()
+            {
                 print_bootstrap_agent_line(value);
                 return;
             }
@@ -605,14 +650,7 @@ fn print_bootstrap_human(action: &str, value: &serde_json::Value) {
                     ))
             );
             eprintln!("  PATH:   {}", path_label(value));
-            eprintln!(
-                "  認証:   {}",
-                if value["authenticated"].as_bool() == Some(true) {
-                    "済み"
-                } else {
-                    "未ログイン"
-                }
-            );
+            eprintln!("  認証:   {}", auth_label(value, tako_core::i18n::lang()));
             eprintln!(
                 "  次の一歩: {} ({step})",
                 value["next_step_description"].as_str().unwrap_or("")
@@ -624,6 +662,10 @@ fn print_bootstrap_human(action: &str, value: &serde_json::Value) {
         "install" => {
             if value["performed"].as_bool() == Some(true) {
                 eprintln!("インストールが完了しました");
+                // 入れた後に知っておくこと（Windows の claude = Git for Windows は要らない。#2433）
+                if let Some(note) = value["install_plan"]["shell_note"].as_str() {
+                    eprintln!("  {note}");
+                }
             } else {
                 eprintln!("実行はしていません（--dry-run）。実行される内容:");
                 print_install_plan(&value["install_plan"]);
@@ -640,7 +682,9 @@ fn print_bootstrap_human(action: &str, value: &serde_json::Value) {
         _ => {
             for key in ["profile_display", "dir_display", "change", "note"] {
                 if let Some(text) = value[key].as_str() {
-                    eprintln!("  {key}: {text}");
+                    // 複数行の注記（#2959 の検証プロセスの知らせ）は 2 行目から字下げをそろえる
+                    let pad = format!("\n  {}  ", " ".repeat(key.len()));
+                    eprintln!("  {key}: {}", text.replace('\n', &pad));
                 }
             }
         }
@@ -662,6 +706,13 @@ fn print_bootstrap_agent_line(state: &serde_json::Value) {
         );
         return;
     }
+    let lang = tako_core::i18n::lang();
+    // 段が「ログイン」なのは認証の問い合わせを上限で打ち切ったせい（#2942）。未ログインとは言わず、
+    // 環境診断（`tako check-health` の `agent_cli.<系統>`）と同じ「認証: 不明（N 秒で応答なし）」
+    if let Some(secs) = auth_step_unconfirmed_secs(state) {
+        eprintln!("  [警告] {}", auth_unknown_line(agent, secs, lang));
+        return;
+    }
     let binary = state["binary"].as_str().map_or("未導入".to_string(), |p| {
         display_home_relative(Path::new(p))
     });
@@ -671,13 +722,37 @@ fn print_bootstrap_agent_line(state: &serde_json::Value) {
     eprintln!(
         "        PATH: {} / 認証: {} / 次の一歩: {}",
         path_label(state),
-        if state["authenticated"].as_bool() == Some(true) {
-            "済み"
-        } else {
-            "未ログイン"
-        },
+        auth_label(state, lang),
         state["next_step_description"].as_str().unwrap_or("")
     );
+}
+
+/// 段が「ログイン」で、それが認証の問い合わせを上限で打ち切ったせいなら、その秒数（#2942）。
+/// `BootstrapState::auth_unconfirmed` の JSON 側（`next_step` と `auth_unconfirmed` から読む）
+fn auth_step_unconfirmed_secs(state: &serde_json::Value) -> Option<u64> {
+    (state["next_step"].as_str() == Some("auth"))
+        .then(|| state["auth_unconfirmed"]["waited_secs"].as_u64())
+        .flatten()
+}
+
+/// 導入状況の認証の欄（**純粋関数**）。打ち切った系統は「未ログイン」と言わず「不明」（#2942）
+fn auth_label(state: &serde_json::Value, lang: tako_core::i18n::Lang) -> String {
+    if state["authenticated"].as_bool() == Some(true) {
+        "済み".to_string()
+    } else if state["auth_unconfirmed"].is_object() {
+        tako_control::HealthText::Unknown.text_in(lang)
+    } else {
+        "未ログイン".to_string()
+    }
+}
+
+/// 認証を確かめられなかった系統の 1 行（**純粋関数**）。文面は環境診断の `agent_cli.<系統>` の行
+/// （`diagnostics::agent_cli_items`）と同じ「{系統}: 認証: 不明（N 秒で応答なし）」（#2255 / #2942）
+fn auth_unknown_line(agent: &str, secs: u64, lang: tako_core::i18n::Lang) -> String {
+    format!(
+        "{agent}: {}",
+        tako_control::HealthText::AuthUnknown { secs }.text_in(lang)
+    )
 }
 
 /// 導入状況の PATH の欄。新しいタブでだけ引ける（#2428。Windows でインストーラが足した直後）なら
@@ -795,6 +870,7 @@ fn try_agent_handoff(target: AgentKind, reason: &str, assume_yes: bool) -> bool 
         path: path.to_string(),
         authenticated: false,
         plan: None,
+        auth_unconfirmed_secs: None,
     };
     let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     eprintln!();
@@ -894,6 +970,23 @@ fn run_bootstrap_stage(assume_yes: bool, install: InstallGate) -> BootstrapOutco
             "  .zprofile などのログインシェルの設定が入力を待っていないか確かめてから、tako setup をやり直してください"
         );
         return BootstrapOutcome::stuck(None, RemainingKind::AgentStatusUnknown, unconfirmed);
+    }
+    // 認証の問い合わせが上限内に答えず、ログイン済みかを確かめられない系統がある（#2942）。
+    // 「未ログイン」と見なしてログインへ人を送らない（ログイン済みかもしれない）。上の
+    // ログインシェルと同じく、理由をその場で出し、状態の確認を残り作業にして先へ進む（#1501）
+    let lang = tako_core::i18n::lang();
+    let auth_unknown: Vec<String> = states
+        .iter()
+        .filter_map(|(agent, state)| {
+            let notice = state.as_ref().ok()?.auth_unconfirmed()?;
+            Some(auth_unknown_line(agent.as_str(), notice.waited_secs, lang))
+        })
+        .collect();
+    if !auth_unknown.is_empty() {
+        for line in &auth_unknown {
+            eprintln!("  [警告] {line}");
+        }
+        return BootstrapOutcome::stuck(None, RemainingKind::AgentStatusUnknown, auth_unknown);
     }
     // 全滅の理由が「状態を読めない」なら、**それを残り作業として置いて先へ進む**（#1501）。
     // 読めないだけで設定の書き出し（指示ファイル / プロファイル / テンプレ）は通る
@@ -1094,6 +1187,16 @@ fn run_bootstrap_for(
                 )
             }
         };
+        // #2959: 検証プロセスはユーザー環境変数 Path（利用者全体のレジストリ）に触っていない。
+        // 通っていないのは事実なので「追加しました」とは言わず、理由と通す対象の置き場を残り作業にする
+        if result["change"].as_str() == Some(setup_bootstrap::USER_PATH_SKIPPED) {
+            let lang = tako_core::i18n::lang();
+            let note = result["note"].as_str().unwrap_or_default();
+            return stuck(
+                RemainingKind::AgentPath(target),
+                format!("{} {note}", setup_bootstrap::UserPathSkipText::tag_in(lang)),
+            );
+        }
         let profile = result["profile_display"].as_str().unwrap_or("(不明)");
         match result["change"].as_str() {
             Some("already_on_path") => eprintln!("  [OK] すでに使える状態です"),
@@ -1122,6 +1225,14 @@ fn run_bootstrap_for(
         Ok(state) => state,
         Err(e) => return stuck(RemainingKind::AgentStatusUnknown, e),
     };
+    // 認証の問い合わせを上限で打ち切った（#2942）。ログイン済みかもしれないのでログインへ送らない
+    if let Some(notice) = state.auth_unconfirmed() {
+        eprintln!();
+        return stuck(
+            RemainingKind::AgentStatusUnknown,
+            auth_unknown_line(target.as_str(), notice.waited_secs, tako_core::i18n::lang()),
+        );
+    }
     if state.step == Step::Auth {
         eprintln!();
         eprintln!("  [3/3] {}", Step::Auth.describe_for(target));
@@ -1306,6 +1417,16 @@ struct DepCheckOutcome {
     tailscale: Option<setup_deps::DepStatus>,
 }
 
+/// `[検出]` 行の認証の欄（**純粋関数**）。認証の問い合わせを上限で打ち切った系統は「未認証」と
+/// 言わず、環境診断と同じ「認証: 不明（N 秒で応答なし）」（`HealthText::AuthUnknown`）にする（#2942）
+fn detected_auth_label(agent: &DetectedAgent, lang: tako_core::i18n::Lang) -> String {
+    match (agent.authenticated, agent.auth_unconfirmed_secs) {
+        (true, _) => "認証済み".to_string(),
+        (false, Some(secs)) => tako_control::HealthText::AuthUnknown { secs }.text_in(lang),
+        (false, None) => "未認証".to_string(),
+    }
+}
+
 /// 依存ツールのチェック段階。検出結果を `[OK]` / `[任意]` / `[不足]` / `[警告]` で表示し、
 /// 未導入の CLI 依存は「何を・どの導入器で・どこへ入れるか」を見せて
 /// `[y/N]` を聞く（#1499。`--yes` は同意扱い・非 TTY は案内だけで素通り）。
@@ -1322,11 +1443,7 @@ fn run_dependency_check(
     let (agents, unconfirmed) = detect_agents();
     eprintln!("  エージェント CLI:");
     for agent in &agents {
-        let auth = if agent.authenticated {
-            "認証済み"
-        } else {
-            "未認証"
-        };
+        let auth = detected_auth_label(agent, tako_core::i18n::lang());
         let plan = agent.plan.as_deref().unwrap_or("プラン不明");
         eprintln!(
             "    [検出] {}: {}（{auth} / {plan}）",
@@ -1362,12 +1479,15 @@ fn run_dependency_check(
         // 在るが動かない（tailscale の `--version` が固まる / 非 0 = #1797）。在るので入れ直させないが、
         // 動かないので `[OK]` とも言わない（#1816）。任意依存なので残り作業にも数えない（tako は動く =
         // FR-2.41 の「残り N 件は整わないと tako が動かない詰まりだけ」の線引き）
-        if let Some(text) = state.unrunnable_text() {
-            eprintln!("  [警告] {text}");
+        // 見つけたパスはホームを `~` に縮めて出す（ほかの行と同じ。#2892）
+        if let Some(path) = state.found.as_deref().filter(|_| state.unrunnable()) {
+            let path = display_home_relative(Path::new(path));
+            eprintln!("  [警告] {}", setup_deps::unrunnable_line(dep.bin, &path));
             eprintln!("      {}", tako_control::tailscale::UNRUNNABLE_HINT);
             continue;
         }
         if let Some(path) = &state.found {
+            let path = display_home_relative(Path::new(path));
             eprintln!("  [OK] {}: {path}", dep.bin);
             continue;
         }
@@ -1412,6 +1532,7 @@ fn run_dependency_check(
         .unwrap_or(setup_deps::DepOutcome::NotInstalled);
         match outcome {
             setup_deps::DepOutcome::Installed(path) => {
+                let path = display_home_relative(Path::new(&path));
                 eprintln!("  [OK] {}: {path}（インストール完了）", dep.bin);
                 installed_bins.push(dep.bin);
             }
@@ -1435,11 +1556,8 @@ fn run_dependency_check(
                 state
             }
         });
-    // FDA チェック（macOS のみ。任意だが強く推奨）
-    #[cfg(target_os = "macos")]
-    {
-        run_fda_check(mode.review_settings);
-    }
+    // FDA チェック（対象は macOS のみ = 境界 B15 の答え。任意だが強く推奨）
+    run_fda_check(mode.review_settings);
     // スリープ防止の設定案内
     run_sleep_guard_check(mode.review_settings, sleep_guard_answer);
     DepCheckOutcome {
@@ -1449,11 +1567,13 @@ fn run_dependency_check(
     }
 }
 
-/// `tako setup deps [install]`。MCP `tako_setup_deps` と 1:1（#88 / #1057）
+/// `tako setup deps [install]`。MCP `tako_setup_deps` と 1:1（#88 / #1057）。
+/// `yes` = UAC が出る導入への同意（MCP の `consent`。#2433）
 pub fn run_deps(
     action: Option<&str>,
     dep: Option<&str>,
     dry_run: bool,
+    yes: bool,
     json: bool,
 ) -> Result<(), String> {
     let action = action.unwrap_or("status");
@@ -1465,15 +1585,28 @@ pub fn run_deps(
         // ここだけは `offer_and_install` を通さず `install` を直に呼ぶ（#1524）。
         // 利用者が導入そのものを名指しで打った経路なので、案内も `[y/N]` も要らない
         // （聞き直すのは #322 の逆）。判断（`offer_for`）が要るのは「ついでに勧める」
-        // 側 = `tako setup` の依存チェック段と `tako remote setup` の [1/5] だけ
-        "install" => setup_deps::install(
-            dep,
-            DepInstallOptions {
-                dry_run,
-                // CLI は端末を持つので進捗をそのまま流す
-                interactive: std::io::IsTerminal::is_terminal(&std::io::stdin()),
-            },
-        )?,
+        // 側 = `tako setup` の依存チェック段と `tako remote setup` の [1/5] だけ。
+        // 例外は UAC が出る導入（#2433）: 利用者の同意が要るので、端末なら 1 回だけ聞く（`--yes` で省く）
+        "install" => {
+            let states = setup_deps::status();
+            let tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+            let consent = yes
+                || (!dry_run
+                    && tty
+                    && ask_elevation_consent(&setup_deps::consent_needed(&states, dep)));
+            setup_deps::install_in(
+                states,
+                dep,
+                DepInstallOptions {
+                    dry_run,
+                    // CLI は端末を持つので進捗をそのまま流す
+                    interactive: tty,
+                    consent,
+                },
+                tako_core::i18n::Lang::Ja,
+            )
+            .map_err(tako_control::SetupRefusal::into_ja)?
+        }
         other => {
             return Err(format!(
                 "不明な action: {other:?}（status / install のいずれか）"
@@ -1486,6 +1619,26 @@ pub fn run_deps(
     }
     print_deps_human(action, &value);
     Ok(())
+}
+
+/// UAC が出る導入への同意を 1 回だけ聞く（#2433。対象が無ければ聞かない = false）。
+/// y / yes だけを同意と読む（読めない入力・空は同意しない）
+fn ask_elevation_consent(bins: &[&str]) -> bool {
+    if bins.is_empty() {
+        return false;
+    }
+    eprintln!(
+        "次の依存の導入では Windows の管理者の確認（UAC）が出ます: {}",
+        bins.join(" / ")
+    );
+    eprint!("続けますか？ [y/N]: ");
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    let mut input = String::new();
+    if std::io::stdin().read_line(&mut input).is_err() {
+        eprintln!();
+        return false;
+    }
+    matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 fn print_deps_human(action: &str, value: &serde_json::Value) {
@@ -1501,12 +1654,17 @@ fn print_deps_human(action: &str, value: &serde_json::Value) {
             }
             // 在るが動かない（#1816）。`[OK]` と言わず、入れ直しも勧めない（依存段と同じ文面）
             if let (Some(false), Some(path)) = (dep["runnable"].as_bool(), dep["found"].as_str()) {
-                eprintln!("  [警告] {}", setup_deps::unrunnable_line(bin, path));
+                let path = display_home_relative(Path::new(path));
+                eprintln!("  [警告] {}", setup_deps::unrunnable_line(bin, &path));
                 eprintln!("      {}", tako_control::tailscale::UNRUNNABLE_HINT);
                 continue;
             }
             match dep["found"].as_str() {
-                Some(path) => eprintln!("  [OK] {bin}: {path}"),
+                // JSON（`--json`）の found は絶対パスのまま。人向けの行だけ縮める（#2892）
+                Some(path) => {
+                    let path = display_home_relative(Path::new(path));
+                    eprintln!("  [OK] {bin}: {path}");
+                }
                 None => {
                     eprintln!("  [任意] {bin}: 見つかりません");
                     if let Some(purpose) = dep["purpose"].as_str() {
@@ -1517,6 +1675,10 @@ fn print_deps_human(action: &str, value: &serde_json::Value) {
                             eprintln!(
                                 "      いま入れる: tako setup deps install   （{command} 相当）"
                             );
+                            // #2433: UAC が出るものは、導入の前に 1 回だけ同意を聞く
+                            if dep["privilege"].as_str() == Some("elevated") {
+                                eprintln!("      導入では Windows の管理者の確認（UAC）が出ます");
+                            }
                         } else {
                             eprintln!("      導入方法: {command}");
                         }
@@ -1747,29 +1909,30 @@ fn run_sleep_guard_check(interactive: bool, answered: Option<SleepGuardValues>) 
         eprintln!("      現在の設定を維持します");
         return;
     }
-    let mut new_settings = settings;
-    match choice {
+    use tako_control::sleep_guard::{PowerCondition, SleepGuardMode};
+    // キー入力を待つ前に読んだ値へ重ねて書くと、待つ間の GUI の保存を消す。選んだ欄だけを
+    // 錠の内側で読み直した設定へ当てる（#3046）。L0 は電源の条件を変えない（修正前と同じ）
+    let (mode, power): (SleepGuardMode, Option<PowerCondition>) = match choice {
         "0" => {
-            new_settings.sleep_guard_mode = tako_control::sleep_guard::SleepGuardMode::Off;
             eprintln!("      [OK] L0: スリープ防止を無効にしました（OS 任せ）");
+            (SleepGuardMode::Off, None)
         }
         "1" => {
-            new_settings.sleep_guard_mode =
-                tako_control::sleep_guard::SleepGuardMode::WhileAgentsRunning;
-            new_settings.sleep_guard_power = tako_control::sleep_guard::PowerCondition::AcOnly;
             eprintln!("      [OK] L1: AC 接続時のみ、エージェント稼働中にスリープを防止します");
+            (
+                SleepGuardMode::WhileAgentsRunning,
+                Some(PowerCondition::AcOnly),
+            )
         }
         "2" => {
-            new_settings.sleep_guard_mode =
-                tako_control::sleep_guard::SleepGuardMode::WhileAgentsRunning;
-            new_settings.sleep_guard_power = tako_control::sleep_guard::PowerCondition::Always;
             eprintln!("      [OK] L2: バッテリー時もエージェント稼働中にスリープを防止します");
             eprintln!("      [警告] 電池消耗が速くなります。AC 接続での利用を推奨します");
+            (
+                SleepGuardMode::WhileAgentsRunning,
+                Some(PowerCondition::Always),
+            )
         }
         "3" => {
-            new_settings.sleep_guard_mode =
-                tako_control::sleep_guard::SleepGuardMode::WhileAgentsRunning;
-            new_settings.sleep_guard_power = tako_control::sleep_guard::PowerCondition::AcOnly;
             eprintln!("      [OK] L3: L1 の設定を適用しました（AC 接続時のみ防止）");
             eprintln!();
             eprintln!("      蓋閉じでの継続稼働:");
@@ -1779,13 +1942,23 @@ fn run_sleep_guard_check(interactive: bool, answered: Option<SleepGuardValues>) 
             eprintln!("        エージェント稼働中だけ自動で蓋閉じ継続を有効にします。");
             eprintln!("        解除: tako sleep-guard remove-lid-sleep");
             eprintln!("      ─────────────────────────────────────────────");
+            (
+                SleepGuardMode::WhileAgentsRunning,
+                Some(PowerCondition::AcOnly),
+            )
         }
         other => {
             eprintln!("      不明な選択: {other}。現在の設定を維持します");
             return;
         }
-    }
-    if let Err(e) = tako_control::settings::save(&new_settings) {
+    };
+    let saved = tako_control::settings::mutate(|s| {
+        s.sleep_guard_mode = mode;
+        if let Some(power) = power {
+            s.sleep_guard_power = power;
+        }
+    });
+    if let Err(e) = saved {
         eprintln!("      [警告] 設定の保存に失敗: {e}");
     }
 }
@@ -1793,8 +1966,12 @@ fn run_sleep_guard_check(interactive: bool, answered: Option<SleepGuardValues>) 
 /// FDA（フルディスクアクセス）の案内ステップ。
 /// macOS の TCC（Transparency, Consent, and Control）による「ほかのアプリからの
 /// データへのアクセス権を求められています」ダイアログを一括で消す方法を案内する。
-#[cfg(target_os = "macos")]
+/// 対象外の OS（TCC 相当が無い）では何も出さない。その判断は境界 B15 の答え
+/// `platform::fda::supported` の 1 か所が持つ（#2859。以前は呼び出しと定義が `cfg` で包まれていた）
 fn run_fda_check(interactive: bool) {
+    if !tako_control::platform::fda::supported() {
+        return;
+    }
     if tako_control::fda::is_granted() {
         eprintln!("  [OK] フルディスクアクセス: 付与済み（許可ダイアログは表示されません）");
         return;
@@ -1854,25 +2031,81 @@ fn run_setup_mcp() -> Result<(), String> {
     let scope = tako_control::dispatch::McpScope::User;
     match tako_control::dispatch::setup_mcp(&tako_bin, &scope) {
         Ok(result) => {
-            if result.repaired {
-                let old = result.old_command.as_deref().unwrap_or("(不明)");
-                eprintln!("  [修復] MCP: 登録パスが消失していたため付け替えました");
-                eprintln!("         旧: {old}");
-                eprintln!("         新: {tako_bin}");
-            } else if result.already_existed {
-                eprintln!("  MCP: 既に設定されています");
-            } else {
-                eprintln!(
-                    "  MCP: 設定を追加しました（{}）",
-                    result.target_path.display()
-                );
-            }
-            if result.legacy_cleaned {
-                eprintln!("  [掃除] 旧 settings.json の無効な MCP 設定を除去しました");
+            let home = tako_core::paths::home_dir();
+            for line in claude_mcp_lines(&result, &tako_bin, home.as_deref()) {
+                eprintln!("{line}");
             }
             Ok(())
         }
         Err(e) => Err(format!("MCP 設定の追加に失敗: {e}")),
+    }
+}
+
+/// Claude の MCP 登録の結果の行（`tako setup` の端末の出力）。
+///
+/// パスは**ほかの行と同じくホームを `~` に縮める**（#2892）。この行だけ
+/// `target_path.display()` のままで、初回起動の「セットアップを実行」の画面・録画に
+/// 実ユーザー名入りの `/Users/<名前>/.claude.json` が出ていた。縮めるのは表示だけで、
+/// 書き先（`dispatch::mcp_target_path`）と MCP / `--json` の応答の値は絶対パスのまま。
+/// ホームを引数で受けるのは、env を書き換えずにテストで行の字面を確かめるため
+fn claude_mcp_lines(
+    result: &tako_control::dispatch::SetupMcpResult,
+    tako_bin: &str,
+    home: Option<&Path>,
+) -> Vec<String> {
+    let short = |path: &str| tako_core::paths::shorten_home_with(path, home);
+    let mut lines = Vec::new();
+    if result.repaired {
+        let old = result
+            .old_command
+            .as_deref()
+            .map_or("(不明)".to_string(), short);
+        lines.push("  [修復] MCP: 登録パスが消失していたため付け替えました".to_string());
+        lines.push(format!("         旧: {old}"));
+        lines.push(format!("         新: {}", short(tako_bin)));
+    } else if result.already_existed {
+        lines.push("  MCP: 既に設定されています".to_string());
+    } else {
+        lines.push(format!(
+            "  MCP: 設定を追加しました（{}）",
+            short(&result.target_path.to_string_lossy())
+        ));
+    }
+    if result.legacy_cleaned {
+        lines.push("  [掃除] 旧 settings.json の無効な MCP 設定を除去しました".to_string());
+    }
+    // #3061: 掃除できなかった理由を捨てない（登録は済んでいるので setup は止めない）。
+    // 理由の文のパスもほかの行と同じくホームを `~` に縮める（#2892）
+    if let Some(e) = &result.legacy_clean_error {
+        lines.push(format!(
+            "  [警告] 旧 settings.json の無効な MCP 設定を除去できませんでした: {}",
+            refusal_with_short_paths(e, &short).text_in(tako_core::i18n::Lang::Ja)
+        ));
+    }
+    lines
+}
+
+/// 断りのパスの欄だけホームを `~` に縮めた写し（表示用。#2892 / #3061）。
+/// 旧 settings.json の掃除が返しうる断り（読めない・書けない・競合）だけを縮め、ほかはそのまま
+fn refusal_with_short_paths(
+    e: &tako_control::SetupRefusal,
+    short: &dyn Fn(&str) -> String,
+) -> tako_control::SetupRefusal {
+    use tako_control::SetupRefusal as S;
+    match e.clone() {
+        S::McpConfigRead { path, error } => S::McpConfigRead {
+            path: short(&path),
+            error,
+        },
+        S::McpConfigWrite { path, error } => S::McpConfigWrite {
+            path: short(&path),
+            error,
+        },
+        S::McpConfigContended { path, attempts } => S::McpConfigContended {
+            path: short(&path),
+            attempts,
+        },
+        other => other,
     }
 }
 
@@ -2074,11 +2307,8 @@ fn select_setup_agent(
             eprintln!();
             eprintln!("セットアップを進めるエージェントを選択してください:");
             for (index, agent) in agents.iter().enumerate() {
-                let auth = if agent.authenticated {
-                    "認証済み"
-                } else {
-                    "未認証"
-                };
+                // 打ち切った系統は「未認証」と言わない（#2942。`[検出]` の行と同じ欄）
+                let auth = detected_auth_label(agent, tako_core::i18n::lang());
                 eprintln!("  {}) {}（{auth}）", index + 1, agent.kind.as_str());
             }
             // 未導入の系統も見せる（選べないが「他にもある」ことは伝える。#1002）
@@ -3090,6 +3320,8 @@ fn run_config_share_link(
                 .as_str()
                 .or_else(|| result["push"]["repo"].as_str())
                 .unwrap_or("?");
+            // 応答の repo は絶対パス。表示はほかの行と同じく `~` に縮める（#2892）
+            let repo_path = display_home_relative(Path::new(repo_path));
             eprintln!("  [OK] 設定共有を配線しました: {repo_path}");
             if action == "link" {
                 eprintln!("       `tako config pull` でこのデバイスへ取り込めます");
@@ -3160,11 +3392,11 @@ fn apply_sleep_guard_answers(answered: Option<SleepGuardValues>) -> Result<(), S
     let Some((mode, power)) = answered else {
         return Ok(());
     };
-    let mut settings = tako_control::settings::load();
-    settings.sleep_guard_mode = mode;
-    settings.sleep_guard_power = power;
-    tako_control::settings::save(&settings)
-        .map_err(|e| format!("スリープ防止設定の保存に失敗: {e}"))?;
+    tako_control::settings::mutate(|s| {
+        s.sleep_guard_mode = mode;
+        s.sleep_guard_power = power;
+    })
+    .map_err(|e| format!("スリープ防止設定の保存に失敗: {e}"))?;
     Ok(())
 }
 
@@ -3200,6 +3432,11 @@ fn mark_setup_complete(
         return Ok(revision);
     }
     tako_control::setup::mutate_config(|config| {
+        // #2879: 初めて最後まで走った = 対話はまだ（このあと開ければ済んだ印へ書き直す）。
+        // 記録の無い既存の利用者（`None` のまま完了済み）には立てない = 扱いを変えない
+        if !config.setup.completed && config.setup.dialogue_done.is_none() {
+            config.setup.dialogue_done = Some(false);
+        }
         config.setup.completed = true;
         config.setup.completed_at = Some(now_iso8601());
         config.setup.applied_revision = revision;
@@ -3318,8 +3555,6 @@ pub fn run_changes(json: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// `tako setup` — メインのセットアップフロー。
-/// 通常実行と `--yes` はどちらも積極的自動化で質問ゼロ。`--answers` は検出値より優先する。
 /// 設定・データファイルのスキーマ移行を実行する（#916 の恒久原則: 手動移行はさせない）。
 ///
 /// 冪等で、移したものがあるときだけ 1 行出す（無ければ無言）。失敗しても setup 自体は
@@ -3339,6 +3574,34 @@ fn run_data_migration_stage() {
     eprintln!();
 }
 
+/// [`opens_dialogue`] が見る文脈。**この構造体の外の条件で判断を分けない**
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DialogueContext {
+    /// 選んだ系統が使える（導入済み・ログイン済み。#1501。未認証で起こすとログイン画面で止まる）
+    pub(crate) usable_agent: bool,
+    /// `--yes` / `--answers`（[`run_setup`] の `assume_yes`）
+    pub(crate) assume_yes: bool,
+    /// stdin が端末か
+    pub(crate) stdin_is_terminal: bool,
+    /// `--answers` の `launch_agent: none`（`--answers` は `assume_yes` も立てるので、いまの CLI の
+    /// 経路ではこの欄だけで結果は変わらない。互換のために残す = #2902）
+    pub(crate) launch_none: bool,
+}
+
+/// setup の最後に対話のアシスタントを開くか（Issue #295 / #322 / #391。**純粋関数**なので
+/// `--help` の説明 = `main.rs` の `help_text_parity` がここと突き合わせる。#2897）
+pub(crate) fn opens_dialogue(ctx: DialogueContext) -> bool {
+    ctx.usable_agent && !ctx.assume_yes && ctx.stdin_is_terminal && !ctx.launch_none
+}
+
+/// `tako setup` — メインのセットアップフロー。
+///
+/// 設定値は聞かず、検出値 → 前回値 → 既定値で決める（#262。個別の見直しは `--review` だけ）。
+/// 端末の通常実行で聞くのは足りないものを入れてよいかだけ（使えるエージェント CLI が無いときの
+/// 導入と、未検出の依存 = #1499）で、選んだ系統がログイン済みなら最後に対話のアシスタントを開く。
+/// `assume_yes`（`--yes` / `--answers`）は標準入力を読まず、導入を同意扱いで進め
+/// （`--answers` の `install: false` なら入れない）、対話のアシスタントも開かない。
+/// `--answers` の値は検出値より優先する。`--help` の説明（`main.rs` の `Setup`）と同じ契約（#2897）
 pub fn run_setup(assume_yes: bool, review: bool, answers: &SetupAnswers) -> Result<(), String> {
     crate::local_data_gate()?;
     eprintln!("tako セットアップ");
@@ -3348,11 +3611,20 @@ pub fn run_setup(assume_yes: bool, review: bool, answers: &SetupAnswers) -> Resu
     // 前回値をすべての質問より先に読む。破損時は既定値で上書きせず中断する。
     let config = load_config()?;
     let is_first_run = !config.setup.completed;
+    // #2879: この端末で対話をまだ済ませていない（初めての setup、またはログイン待ちで 1 回目に開けなかった）
+    let first_dialogue = is_first_run || config.setup.dialogue_done == Some(false);
     let reuse_previous = should_reuse_previous(&config, review);
     let review_mode = review;
     if assume_yes {
         eprintln!("  [default] 非対話モードで既定値を適用します");
     }
+    // #2879: 端末の setup が走っている印。初回起動のバナーは、これが生きているあいだ
+    // 「セットアップを実行 / 続ける」を出さない（走っている setup の入力へコマンド行を打たない）。
+    // 戻り・エラー・panic のどれでも落ちたときに消える（Drop）。タブを閉じて殺されたら残るが、
+    // 読み手は書いたプロセスの生死で無視する
+    let running = (!assume_yes && std::io::IsTerminal::is_terminal(&std::io::stdin()))
+        .then(|| tako_control::setup::RunningMarker::begin(RunningPhase::Setup))
+        .flatten();
     if reuse_previous {
         eprintln!("  [previous] 前回の設定を引き継ぎます");
         eprintln!();
@@ -3443,6 +3715,17 @@ pub fn run_setup(assume_yes: bool, review: bool, answers: &SetupAnswers) -> Resu
     // 選んだ系統の検出情報。**無い / 未認証でも止めない**（残り作業 1 件として脇に置く）
     let selected_agent = agents.iter().find(|agent| agent.kind == selected);
     match selected_agent {
+        // 認証の問い合わせを上限で打ち切った（#2942）。ログイン済みかもしれないので、ログインの
+        // 残り作業にせず「導入状況の確認」にする（導入の段が先に積んでいれば同じ種別として畳まれる）
+        Some(agent) if !agent.authenticated && agent.auth_unconfirmed_secs.is_some() => {
+            let secs = agent.auth_unconfirmed_secs.unwrap_or_default();
+            let line = auth_unknown_line(selected.as_str(), secs, tako_core::i18n::lang());
+            eprintln!("  [残り] {line}（この後の設定は先に進めます）");
+            remaining.push(Remaining::with_detail(
+                RemainingKind::AgentStatusUnknown,
+                vec![line],
+            ));
+        }
         Some(agent) if !agent.authenticated => {
             eprintln!(
                 "  [残り] {} は未認証です（この後の設定は先に進めます）",
@@ -3810,13 +4093,15 @@ pub fn run_setup(assume_yes: bool, review: bool, answers: &SetupAnswers) -> Resu
 
     // --- 対話エージェント起動（Issue #295 / #322 / #391）---
     // 既定: 検出フロー完了後に setup agent を対話起動し、設定変更・解説・次の一歩を対話で行う。
-    // スキップ条件: --yes / 非 TTY / --answers launch_agent=none /
+    // スキップ条件: --yes / --answers（launch_agent の値によらない。#2902）/ 非 TTY /
     // **選んだ系統が使えない**（未導入・未認証。#1501。起こしてもログイン画面で止まる）
     let usable_agent = selected_agent.filter(|agent| agent.authenticated);
-    let skip_agent = usable_agent.is_none()
-        || assume_yes
-        || !std::io::IsTerminal::is_terminal(&std::io::stdin())
-        || answers.launch_agent.as_deref().is_some_and(|v| v == "none");
+    let skip_agent = !opens_dialogue(DialogueContext {
+        usable_agent: usable_agent.is_some(),
+        assume_yes,
+        stdin_is_terminal: std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        launch_none: answers.launch_agent.as_deref() == Some("none"),
+    });
 
     // 設定共有（#513 / #793）。標準経路は状態表示だけ = 質問を増やさない（#262）
     apply_config_share(
@@ -3849,21 +4134,27 @@ pub fn run_setup(assume_yes: bool, review: bool, answers: &SetupAnswers) -> Resu
         eprintln!();
         eprintln!("対話アシスタントを起動します。設定の変更・解説・次の一歩の相談ができます。");
         eprintln!("─────────────────────────────────────────────────────");
-        let greeting = if review_mode {
-            if pending.is_empty() {
-                "最初に setup-instructions.md を読んでください。前回設定の個別見直しを始めます。変更したい項目だけ確認してください。"
-            } else {
-                "最初に setup-instructions.md と pending-changes.md を読んでください。アップデート変更と前回設定の個別見直しを始めます。"
-            }
-        } else if is_first_run {
-            "最初に setup-instructions.md を読んでください。セットアップが完了しました。設定の確認・変更、コマンドの使い方、次に何をすればよいかなど、何でも聞いてください。"
-        } else if !pending.is_empty() {
-            "最初に setup-instructions.md と pending-changes.md を読んでください。アップデート変更があります。確認と設定の調整ができます。何でも聞いてください。"
-        } else {
-            "最初に setup-instructions.md を読んでください。設定の確認・変更、コマンドの使い方、次に何をすればよいかなど、何でも聞いてください。"
-        };
+        // 文の正本は tako-control（フロー判定の合図との突き合わせはそちらのテスト。#2879）
+        let greeting = tako_control::setup::assistant_greeting(
+            review_mode,
+            !pending.is_empty(),
+            first_dialogue,
+        );
         let agent = usable_agent.expect("skip_agent が false = 使える系統が在る");
+        if let Some(running) = &running {
+            running.set_phase(RunningPhase::Dialogue);
+        }
+        let started = std::time::Instant::now();
         let status = launch_setup_agent(agent, &dir, greeting)?;
+        // #2879: 対話が済んだ印。初回起動のバナーはこれで「master を起動」へ進む。
+        // 起動してすぐ 0 以外で落ちたときは書かない（`dialogue_finished`）
+        if tako_control::setup::dialogue_finished(status.success(), started.elapsed()) {
+            if let Err(e) = tako_control::setup::mutate_config(|config| {
+                config.setup.dialogue_done = Some(true);
+            }) {
+                eprintln!("  [警告] 対話が済んだ記録を書けません: {e}");
+            }
+        }
         if !status.success() {
             eprintln!(
                 "{} が終了しました（exit code: {}）",
@@ -3924,8 +4215,12 @@ fn now_iso8601() -> String {
             if s.len() >= 24 && !s.contains('+') {
                 s
             } else if s.len() >= 24 {
-                let (head, tail) = s.split_at(s.len() - 2);
-                format!("{head}:{tail}")
+                // 外のコマンドの出力（lossy で読んだ）なので、末尾 2 バイトが文字の途中なら
+                // 手を付けずに返す（境界を確かめずに切ると panic する。#3031）
+                match s.split_at_checked(s.len() - 2) {
+                    Some((head, tail)) => format!("{head}:{tail}"),
+                    None => s,
+                }
             } else {
                 s
             }
@@ -3954,6 +4249,269 @@ fn print_context_budget_status() {
 mod tests {
     use super::*;
     use tako_control::setup::SetupConfig;
+
+    /// #2892: `tako setup` の Claude の MCP の行と `tako setup-mcp` の要約は、ほかの行と同じく
+    /// ホームを `~` に縮めて出す（前はこの 2 つだけ `/Users/<名前>/.claude.json` の絶対パスで、
+    /// 初回起動の画面・録画に実ユーザー名が出ていた）。ホームの外・ホームが引けないときは縮めない
+    #[test]
+    fn issue2892_setupのmcpの行はホームをチルダに縮める() {
+        use tako_control::dispatch::SetupMcpResult;
+        let home = Path::new("/Users/testuser");
+        let result = |target: &str, old: Option<&str>| SetupMcpResult {
+            configured: true,
+            already_existed: old.is_some(),
+            repaired: old.is_some(),
+            old_command: old.map(str::to_string),
+            target_path: PathBuf::from(target),
+            legacy_cleaned: false,
+            legacy_clean_error: None,
+        };
+        let added = |target: &str| format!("  MCP: 設定を追加しました（{target}）");
+        let bin = "/Users/testuser/Applications/tako.app/Contents/MacOS/tako";
+
+        // 1) 新規に足した行（Issue の行そのもの）
+        assert_eq!(
+            claude_mcp_lines(
+                &result("/Users/testuser/.claude.json", None),
+                bin,
+                Some(home)
+            ),
+            vec![added("~/.claude.json")],
+            "#2892: tako setup の「MCP: 設定を追加しました」の行がホームを ~ に縮めていない"
+        );
+        // 2) ホームの下の別の置き場（CLAUDE_CONFIG_DIR を向けた先など）も同じ口で縮む
+        assert_eq!(
+            claude_mcp_lines(
+                &result("/Users/testuser/.claude-alt/.claude.json", None),
+                bin,
+                Some(home)
+            ),
+            vec![added("~/.claude-alt/.claude.json")]
+        );
+        // 3) 修復の旧 / 新のコマンドも縮める
+        assert_eq!(
+            claude_mcp_lines(
+                &result(
+                    "/Users/testuser/.claude.json",
+                    Some("/Users/testuser/dev/tako/target/debug/tako")
+                ),
+                bin,
+                Some(home)
+            ),
+            vec![
+                "  [修復] MCP: 登録パスが消失していたため付け替えました".to_string(),
+                "         旧: ~/dev/tako/target/debug/tako".to_string(),
+                "         新: ~/Applications/tako.app/Contents/MacOS/tako".to_string(),
+            ],
+            "#2892: MCP の修復の行の旧 / 新がホームの絶対パスのまま"
+        );
+        // 4) 境界: ホームの外・ホームと途中だけ一致するパス・ホームが引けないときは縮めない
+        for (target, home, want) in [
+            (
+                "/opt/claude/.claude.json",
+                Some(home),
+                "/opt/claude/.claude.json",
+            ),
+            // 前方一致の対照はプレースホルダの組 alice / alice2（#927 の番犬の許可リスト）
+            (
+                "/Users/alice2/.claude.json",
+                Some(Path::new("/Users/alice")),
+                "/Users/alice2/.claude.json",
+            ),
+            (
+                "/Users/testuser/.claude.json",
+                None,
+                "/Users/testuser/.claude.json",
+            ),
+        ] {
+            assert_eq!(
+                claude_mcp_lines(&result(target, None), bin, home),
+                vec![added(want)],
+                "{target} / ホーム {home:?}"
+            );
+        }
+        // 5) Windows のホーム（区切りは元の文字のまま）
+        assert_eq!(
+            claude_mcp_lines(
+                &result(r"C:\Users\winuser\.claude.json", None),
+                r"C:\Program Files\tako\tako.exe",
+                Some(Path::new(r"C:\Users\winuser"))
+            ),
+            vec![added(r"~\.claude.json")]
+        );
+        // 5b) #3061: 旧 settings.json を掃除できなかった理由を捨てずに出し、理由の中のパスも縮める
+        let mut failed = result("/Users/testuser/.claude.json", None);
+        failed.legacy_clean_error = Some(tako_control::SetupRefusal::McpConfigWrite {
+            path: "/Users/testuser/.claude/settings.json".into(),
+            error: "Permission denied (os error 13)".into(),
+        });
+        assert_eq!(
+            claude_mcp_lines(&failed, bin, Some(home)),
+            vec![
+                added("~/.claude.json"),
+                "  [警告] 旧 settings.json の無効な MCP 設定を除去できませんでした: \
+                 ~/.claude/settings.json への書き込みに失敗: Permission denied (os error 13)"
+                    .to_string(),
+            ],
+            "#3061: 掃除の失敗が表示されないか、理由のパスがホームの絶対パスのまま"
+        );
+
+        // 6) `tako setup-mcp` の要約（claude / codex / agy の書き先と、修復の旧 / 新）
+        let resp = serde_json::json!({
+            "agents": [
+                { "agent": "claude", "configured": true, "already_existed": false,
+                  "target_path": "/Users/testuser/.claude.json", "command": bin },
+                { "agent": "codex", "configured": false, "already_existed": true,
+                  "target_path": "/Users/testuser/.codex/config.toml", "command": bin },
+                { "agent": "agy", "configured": true, "already_existed": true, "repaired": true,
+                  "old_command": "/Users/testuser/old/tako",
+                  "target_path": "/Users/testuser/.gemini/config/mcp_config.json", "command": bin },
+            ]
+        });
+        assert_eq!(
+            crate::setup_mcp_report_lines(&resp, Some(home)),
+            vec![
+                "  [設定] claude: 追加しました（~/.claude.json）".to_string(),
+                "  [OK] codex: 既に設定されています（~/.codex/config.toml）".to_string(),
+                "  [修復] agy: 登録パスが消失していたため付け替えました（~/.gemini/config/mcp_config.json）"
+                    .to_string(),
+                "         旧: ~/old/tako".to_string(),
+                "         新: ~/Applications/tako.app/Contents/MacOS/tako".to_string(),
+            ],
+            "#2892: tako setup-mcp の要約の行がホームを ~ に縮めていない"
+        );
+
+        // 7) #3061: 旧 settings.json を掃除できなかった理由を出し、文の中のパスも縮める
+        //    （ホームと途中だけ一致するパス = alice / alice2 は縮めない）
+        let resp = serde_json::json!({
+            "agents": [
+                { "agent": "claude", "configured": false, "already_existed": true,
+                  "target_path": "/Users/testuser/.claude.json", "command": bin,
+                  "legacy_clean_error": "/Users/testuser/.claude/settings.json.tako.tmp.1.0 への書き込みに失敗: Permission denied (os error 13)" },
+            ]
+        });
+        assert_eq!(
+            crate::setup_mcp_report_lines(&resp, Some(home)),
+            vec![
+                "  [OK] claude: 既に設定されています（~/.claude.json）".to_string(),
+                "         [警告] 旧 ~/.claude/settings.json の無効な MCP 設定を除去できませんでした: \
+                 ~/.claude/settings.json.tako.tmp.1.0 への書き込みに失敗: Permission denied (os error 13)"
+                    .to_string(),
+            ],
+            "#3061: 掃除の失敗が出ないか、理由のパスがホームの絶対パスのまま"
+        );
+        assert_eq!(
+            crate::shorten_home_in_text(
+                "/Users/alice2/x と /Users/alice/y",
+                Some(Path::new("/Users/alice/"))
+            ),
+            "/Users/alice2/x と ~/y"
+        );
+        assert_eq!(
+            crate::shorten_home_in_text(
+                r"C:\Users\winuser\.claude\settings.json",
+                Some(Path::new(r"C:\Users\winuser"))
+            ),
+            r"~\.claude\settings.json"
+        );
+        assert_eq!(
+            crate::shorten_home_in_text("/x", Some(Path::new("/"))),
+            "/x"
+        );
+        assert_eq!(
+            crate::shorten_home_in_text("/Users/testuser/x", None),
+            "/Users/testuser/x"
+        );
+    }
+
+    /// #2798: codex の指示ファイルの書き先は、空・空白だけの `CODEX_HOME` でも `~/.codex/AGENTS.md`
+    /// （前は空のパスへ join して**作業 dir の `AGENTS.md`** を指し、setup がそこへ書いていた）。
+    /// 空でない値（相対パスも）は手を加えない
+    #[test]
+    fn issue2798_空のcodex_homeでも指示ファイルは既定の置き場() {
+        if tako_core::run_alone!(issue2798_空のcodex_homeでも指示ファイルは既定の置き場)
+        {
+            return;
+        }
+        let scratch = tako_core::test_residue::ScratchDir::new("cli-setup-codex-home-2798");
+        let home = scratch.path().join("home");
+        let custom = scratch.path().join("custom-codex");
+        // 子の中だけ（他のテストは居ない。子は終われば消えるので戻さない = #2400）
+        std::env::set_var("HOME", &home);
+        let cases: [(&str, Option<&std::ffi::OsStr>, PathBuf); 5] = [
+            ("未設定", None, home.join(".codex")),
+            ("空文字", Some("".as_ref()), home.join(".codex")),
+            ("空白だけ", Some(" \t ".as_ref()), home.join(".codex")),
+            ("絶対パス", Some(custom.as_os_str()), custom.clone()),
+            (
+                "相対パス",
+                Some("rel/codex".as_ref()),
+                PathBuf::from("rel/codex"),
+            ),
+        ];
+        for (label, value, dir) in cases {
+            match value {
+                Some(v) => std::env::set_var(tako_control::codex_session::CODEX_HOME_ENV, v),
+                None => std::env::remove_var(tako_control::codex_session::CODEX_HOME_ENV),
+            }
+            assert_eq!(
+                instruction_path(SetupAgent::Codex),
+                Some(dir.join("AGENTS.md")),
+                "{label}"
+            );
+        }
+    }
+
+    /// #2810: `tako setup` が書く指示ファイルと、共通ルールの同期の書き先（`agents_sync`）・
+    /// 導入計画の本体の置き場が同じ codex の置き場を見る（前は後の 2 つが `~/.codex` の決め打ちで、
+    /// 空でない `CODEX_HOME` のとき setup の置き場とずれていた）。Windows の形（`D:\codex`）も見る
+    #[test]
+    fn issue2810_setupと同期と導入計画は同じcodexの置き場を見る() {
+        if tako_core::run_alone!(issue2810_setupと同期と導入計画は同じcodexの置き場を見る)
+        {
+            return;
+        }
+        let scratch = tako_core::test_residue::ScratchDir::new("cli-setup-codex-readers-2810");
+        let home = scratch.path().join("home");
+        let custom = scratch.path().join("custom-codex");
+        // 子の中だけ（他のテストは居ない。子は終われば消えるので戻さない = #2400）
+        std::env::set_var("HOME", &home);
+        let cases: [(&str, Option<&std::ffi::OsStr>, PathBuf); 5] = [
+            ("未設定", None, home.join(".codex")),
+            ("空文字", Some("".as_ref()), home.join(".codex")),
+            ("絶対パス", Some(custom.as_os_str()), custom.clone()),
+            (
+                "Windows の形",
+                Some(r"D:\codex".as_ref()),
+                r"D:\codex".into(),
+            ),
+            (
+                "相対パス",
+                Some("rel/codex".as_ref()),
+                PathBuf::from("rel/codex"),
+            ),
+        ];
+        for (label, value, dir) in cases {
+            match value {
+                Some(v) => std::env::set_var(tako_control::codex_session::CODEX_HOME_ENV, v),
+                None => std::env::remove_var(tako_control::codex_session::CODEX_HOME_ENV),
+            }
+            let setup_writes = instruction_path(SetupAgent::Codex);
+            assert_eq!(setup_writes, Some(dir.join("AGENTS.md")), "{label}: setup");
+            assert_eq!(
+                tako_control::agents_sync::AgentKind::Codex.target_path(),
+                setup_writes,
+                "{label}: 同期の書き先"
+            );
+            let plan = tako_control::setup_bootstrap::install_plan_for(AgentKind::Codex)
+                .expect("導入計画");
+            assert_eq!(
+                plan.payload,
+                Some(dir.join("packages").join("standalone")),
+                "{label}: 導入計画"
+            );
+        }
+    }
 
     /// **#1510 の受け入れ条件 3**: GUI の初回起動の自動の段（`welcome::auto_setup_answers`）は、
     /// エージェント CLI の公式インストーラも brew / winget の依存導入も**走らせない**。
@@ -4141,6 +4699,56 @@ mod tests {
         assert!(!CONFIG_DEFAULT.contains("worker_model"));
     }
 
+    /// **#2789 の受け入れ条件 1**: `--answers @<file>` と `--answers -` が、UTF-8（BOM 無し / 有り）・
+    /// BOM 付きの UTF-16LE / BE を同じ答えとして読む（CLI の読み取りの段から通す）。
+    /// 修正前は `read_to_string` が UTF-16 を読み取りの段で断り、UTF-8 の BOM は JSON の解析で落ちた
+    #[test]
+    fn issue2789_answersのファイルと標準入力は4つの符号化で同じ答えになる() {
+        let text = "{\r\n  \"selected_agent\": \"claude\",\r\n  \
+                    \"provider_plans\": { \"claude\": \"max\" },\r\n  \
+                    \"instruction_content\": \"# 日本語のルール 🎉\",\r\n  \
+                    \"install\": false,\r\n  \"launch_agent\": \"none\"\r\n}\r\n";
+        let want = serde_json::to_value(SetupAnswers::from_json(text).unwrap()).unwrap();
+        let utf16 = |bom: [u8; 2], unit: fn(u16) -> [u8; 2]| {
+            let mut out = bom.to_vec();
+            out.extend(text.encode_utf16().flat_map(unit));
+            out
+        };
+        let mut utf8_bom = vec![0xef, 0xbb, 0xbf];
+        utf8_bom.extend(text.as_bytes());
+        let tmp = tako_core::test_residue::ScratchDir::new("setup-answers-2789");
+        for (name, bytes) in [
+            ("utf8", text.as_bytes().to_vec()),
+            ("utf8-bom", utf8_bom),
+            ("utf16le", utf16([0xff, 0xfe], u16::to_le_bytes)),
+            ("utf16be", utf16([0xfe, 0xff], u16::to_be_bytes)),
+        ] {
+            let file = tmp.join(format!("{name}.json"));
+            std::fs::write(&file, &bytes).unwrap();
+            let arg = format!("@{}", file.display());
+            let mut no_stdin = std::io::empty();
+            let from_file = load_answers_from(Some(&arg), &mut no_stdin)
+                .unwrap_or_else(|e| panic!("--answers @{name}.json を読めない: {e}"));
+            let mut stdin = std::io::Cursor::new(bytes);
+            let from_stdin = load_answers_from(Some("-"), &mut stdin)
+                .unwrap_or_else(|e| panic!("--answers -（{name}）を読めない: {e}"));
+            assert_eq!(
+                serde_json::to_value(from_file).unwrap(),
+                want,
+                "@{name}.json"
+            );
+            assert_eq!(
+                serde_json::to_value(from_stdin).unwrap(),
+                want,
+                "- の {name}"
+            );
+        }
+        // 引数の JSON も同じ口を通る（先頭の BOM 文字は剥がす）
+        let mut no_stdin = std::io::empty();
+        let inline = load_answers_from(Some(&format!("\u{feff}{text}")), &mut no_stdin).unwrap();
+        assert_eq!(serde_json::to_value(inline).unwrap(), want, "引数");
+    }
+
     #[test]
     fn pending_changes_file_sync() {
         let tmp = tako_core::test_residue::ScratchDir::new("setup-pending-sync");
@@ -4176,7 +4784,7 @@ mod tests {
             // #286: tailscale を弾 6 で追加）
             assert_eq!(deps.len(), 3, "{platform:?}");
         }
-        // 永続化の器は macOS では tmux（remote / 永続化 / worker 管理が対象機能）
+        // 永続化の器は macOS では tmux（remote と永続化 = master / worker の生存が対象機能。#2792）
         let mac = setup_deps::deps(Platform::MacOs);
         let tmux = mac.iter().find(|d| d.bin == "tmux").expect("tmux が要る");
         assert!(!tmux.required);
@@ -4201,7 +4809,68 @@ mod tests {
             path: format!("/fake/{}", kind.as_str()),
             authenticated,
             plan: plan.map(str::to_string),
+            auth_unconfirmed_secs: None,
         }
+    }
+
+    // --- 認証の問い合わせの打ち切り（#2942）---
+
+    #[test]
+    fn 検出行の認証の欄は打ち切りを未認証と言わない() {
+        use tako_core::i18n::Lang;
+        let ok = detected(SetupAgent::Claude, true, Some("max"));
+        assert_eq!(detected_auth_label(&ok, Lang::Ja), "認証済み");
+        let no = detected(SetupAgent::Claude, false, None);
+        assert_eq!(detected_auth_label(&no, Lang::Ja), "未認証");
+        let mut hung = detected(SetupAgent::Claude, false, None);
+        hung.auth_unconfirmed_secs = Some(10);
+        // 環境診断と同じ文面（`HealthText::AuthUnknown`）・表示言語に従う（#2365）
+        assert_eq!(
+            detected_auth_label(&hung, Lang::Ja),
+            "認証: 不明（10 秒で応答なし）"
+        );
+        assert_eq!(
+            detected_auth_label(&hung, Lang::En),
+            "auth: unknown (no response in 10 s)"
+        );
+    }
+
+    #[test]
+    fn 導入状況の表示は認証の打ち切りを未ログインと言わない() {
+        use tako_core::i18n::Lang;
+        let hung = serde_json::json!({
+            "agent": "claude",
+            "next_step": "auth",
+            "authenticated": false,
+            "auth_unconfirmed": { "label": "claude auth status --json", "waited_secs": 4 },
+        });
+        assert_eq!(auth_step_unconfirmed_secs(&hung), Some(4));
+        assert_eq!(auth_label(&hung, Lang::Ja), "不明");
+        assert_eq!(
+            auth_unknown_line("claude", 4, Lang::Ja),
+            "claude: 認証: 不明（4 秒で応答なし）"
+        );
+        assert_eq!(
+            auth_unknown_line("claude", 4, Lang::En),
+            "claude: auth: unknown (no response in 4 s)"
+        );
+        // 確かめた答え（本当に未ログイン）は今まで通り
+        let no = serde_json::json!({
+            "agent": "claude",
+            "next_step": "auth",
+            "authenticated": false,
+            "auth_unconfirmed": null,
+        });
+        assert_eq!(auth_step_unconfirmed_secs(&no), None);
+        assert_eq!(auth_label(&no, Lang::Ja), "未ログイン");
+        // PATH の段なら段は認証で決まっていない（段の行は今まで通り・認証の欄だけ「不明」）
+        let mut path = hung.clone();
+        path["next_step"] = "path".into();
+        assert_eq!(auth_step_unconfirmed_secs(&path), None);
+        assert_eq!(auth_label(&path, Lang::Ja), "不明");
+        // 認証済みは打ち切りの欄より先に見る
+        let ok = serde_json::json!({ "next_step": "ready", "authenticated": true });
+        assert_eq!(auth_label(&ok, Lang::Ja), "済み");
     }
 
     #[test]

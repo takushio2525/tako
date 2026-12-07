@@ -80,6 +80,30 @@ pub fn find(name: &str) -> Option<String> {
     }
 }
 
+/// [`find`] と同じ探し方・同じ打ち切りの記録（persist.log へ名前ごとに 1 回）で、打ち切ったかも返す版（#2980）。
+///
+/// 答えを覚える呼び手（`remote_fs::ssh_bin` の覚え）のための口: 「見つからない」は覚えてよいが、
+/// 打ち切り（確かめられなかった）を覚えると、rc が一時的に固まっただけで以後しばらく「無い」と答えてしまう。
+/// 本文は [`find`] と同じ形（[`find`] の形は #1533 の番犬が縛っているので、委ねずに並べて置く）。
+/// Windows は PATH の走査だけ（子プロセスを起こさない）なので打ち切りは無い
+pub fn find_noting_timeout(name: &str) -> BoundedFind {
+    #[cfg(unix)]
+    {
+        let found = find_bounded(name);
+        if let Some(notice) = &found.timeout {
+            report_find_timeout(name, notice);
+        }
+        found
+    }
+    #[cfg(not(unix))]
+    {
+        BoundedFind {
+            path: imp::find(name),
+            timeout: None,
+        }
+    }
+}
+
 /// [`find`] の打ち切りを**呼び手まで運ぶ**版（#1532 / #1533）。
 ///
 /// 上限は `probe::login_shell_timeout()`（既定 5 秒・env で変えられるが外せない）。
@@ -107,6 +131,27 @@ pub fn find_bounded(name: &str) -> BoundedFind {
     {
         BoundedFind {
             path: imp::find(name),
+            timeout: None,
+        }
+    }
+}
+
+/// [`find_bounded`] の、**このプロセスが起動した後にレジストリへ足された PATH も見る**版（#2433）。
+///
+/// Windows のインストーラ（winget の portable・Git for Windows）はユーザー / マシンの環境変数 `Path`
+/// （レジストリ）へ置き場を足すが、走っているプロセス（tako の GUI・CLI）の PATH には載らない。
+/// 導入の直後に「入れたのに見つかりません」と言わないよう、新しいペインと同じ組み方（境界 B23 の
+/// [`crate::platform::user_path::pane_path`]）で PATH を組み直して探す。unix はログインシェルが
+/// profile を毎回読むので [`find_bounded`] と同じ答え
+pub fn find_fresh_bounded(name: &str) -> BoundedFind {
+    #[cfg(unix)]
+    {
+        find_bounded(name)
+    }
+    #[cfg(not(unix))]
+    {
+        BoundedFind {
+            path: imp::find_fresh(name),
             timeout: None,
         }
     }
@@ -402,6 +447,29 @@ fn pin_in_path_list(
 #[cfg(unix)]
 const SPAWNP_DEFAULT_PATH: &str = "/usr/bin:/bin";
 
+/// 見つけた後も**起こし続ける**外部コマンドの名前を、このプロセスが今それを起こしたら当たる
+/// 実行ファイルの絶対パスへ寄せる（#2484。器 = psmux の実行ファイル）。子を起こさない。
+///
+/// [`find_in_process_path`] と違って **Windows でも引く**。器のクライアントはペインを開くたびに
+/// 素の名前で起こされ、`CreateProcessW` はアプリの置き場・カレントディレクトリ・PATH を順に探す
+/// （プロセスのコマンドラインも素の名前のまま = どの実行ファイルが器を起こしたかが読めない）。
+/// Windows の腕は PATH を `PATHEXT` と組み合わせて見る（[`find`] から PATH の外の保険の置き場を
+/// 除いたもの = 素の名前で起こしたときと同じ場所）。パスを渡されたら Windows は `PATHEXT` だけ補い、
+/// unix はそのまま（`None`）。空の名前・見つからないときは `None`（呼び手は受け取った名前のまま使う）
+pub fn pin_process_path(name: &str) -> Option<String> {
+    #[cfg(unix)]
+    {
+        find_in_process_path(name)
+    }
+    #[cfg(not(unix))]
+    {
+        if name.is_empty() {
+            return None;
+        }
+        imp::find_on_process_path(name)
+    }
+}
+
 /// [`find_in_process_path`] の判定本体（env とファイルシステムを引数で受ける）
 #[cfg(unix)]
 fn find_in_path_list(
@@ -652,6 +720,30 @@ mod imp {
             &split_path_list(std::env::var_os("PATH")),
             &pathext(),
             &user_install_dirs(),
+            &|p| std::path::Path::new(p).is_file(),
+        )
+    }
+
+    /// [`super::find_fresh_bounded`] の Windows の腕（#2433）。PATH はレジストリから組み直した値
+    /// （足すものが無い・読めないときは起動時の値）で、PATH の外の保険の置き場も同じく見る
+    pub fn find_fresh(name: &str) -> Option<String> {
+        let dirs = match crate::platform::user_path::pane_path() {
+            Some((_, value)) => split_path_list(Some(value.into())),
+            None => split_path_list(std::env::var_os("PATH")),
+        };
+        super::find_in_windows_path(name, &dirs, &pathext(), &user_install_dirs(), &|p| {
+            std::path::Path::new(p).is_file()
+        })
+    }
+
+    /// [`super::pin_process_path`] の Windows の腕（#2484）。このプロセスの PATH だけを見る
+    /// （PATH の外の保険の置き場 = [`user_install_dirs`] は見ない。素の名前で起こしたときに当たる場所に揃える）
+    pub fn find_on_process_path(name: &str) -> Option<String> {
+        super::find_in_windows_path(
+            name,
+            &split_path_list(std::env::var_os("PATH")),
+            &pathext(),
+            &[],
             &|p| std::path::Path::new(p).is_file(),
         )
     }

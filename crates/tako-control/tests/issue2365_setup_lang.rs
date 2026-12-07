@@ -81,7 +81,7 @@ fn has_japanese(s: &str) -> Option<char> {
         .find(|c| matches!(*c as u32, 0x3000..=0x30FF | 0x4E00..=0x9FFF | 0xFF00..=0xFFEF))
 }
 
-/// フォルダへ書き込もうとしたときの OS のエラー文（EISDIR）
+/// フォルダを読み書きしようとしたときの OS のエラー文（EISDIR）
 const EISDIR: &str = "Is a directory (os error 21)";
 
 struct Case {
@@ -187,16 +187,19 @@ fn cases(root: &Path, json_reason: &str, yaml_reason: &str, deps_old: &str) -> V
 }
 
 /// config.yaml を外し、`~/.claude.json` をフォルダにしたときのケース
-/// （書き込みの OS のエラー = 英語の中身を包む・共通ルール同期の正本）
+/// （読み書きの OS のエラー = 英語の中身を包む・共通ルール同期の正本）
 fn second_cases(root: &Path) -> Vec<Case> {
     let claude_json = root.join("home").join(".claude.json").display().to_string();
     let missing = root.join("no-rules.md").display().to_string();
     let empty = root.join("empty-rules.md").display().to_string();
     vec![
+        // #3061 で直書きが共通の書き手（先に読む）を通るようになったので、フォルダは読みの段で断る
+        // （#3061 より前は「無いファイル」と見て書きの段で `への書き込みに失敗` だった。どちらも
+        // #2365 より前の固定文 = `McpConfigRead` / `McpConfigWrite` の日本語）
         case(
-            "setup-mcp --agent claude（~/.claude.json がフォルダ = 書けない）",
+            "setup-mcp --agent claude（~/.claude.json がフォルダ = 読めない）",
             json!({ "method": "setup_mcp", "params": { "agent": "claude" } }),
-            format!("{claude_json} への書き込みに失敗: {EISDIR}"),
+            format!("{claude_json} の読み取りに失敗: {EISDIR}"),
         ),
         case(
             "agents sync-rules（正本のパスの設定が無い）",
@@ -312,6 +315,7 @@ fn setup系の断りは表示言語に従う() {
         tako_control::setup_deps::DepInstallOptions {
             dry_run: true,
             interactive: false,
+            consent: false,
         },
     )
     .expect_err("不明な依存は断られる");

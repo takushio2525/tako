@@ -8,22 +8,29 @@
 //! ここに境界を追加する。
 
 pub mod facts;
+/// プライバシー許可の案内（境界 B15 `PermissionGuide`。macOS = TCC のフルディスクアクセス、
+/// それ以外 = 対象外。#2859）
+pub mod fda;
 /// OS のファイルのクリップボード（境界 B28。#1860）
 pub mod file_clipboard;
 #[cfg(target_os = "macos")]
 pub mod finder_reveal;
-/// 蓋を閉じたまま実行を継続する制御（境界 B9 の蓋ぶん。#697）
+/// 蓋を閉じたまま実行を継続する制御（境界 B9 の蓋ぶん。macOS = clamshell + sudoers + `pmset`、
+/// Windows = 電源プランの lid action。#697 / #2857）
 pub mod lid;
 pub mod local_endpoint;
 /// Layer 1 IPC の Windows トランスポート（named pipe。境界 B3）
 #[cfg(windows)]
 pub mod named_pipe;
 pub mod os_integration;
-/// アイドルスリープ防止（境界 B9。macOS 以外。#524）
+/// アイドルスリープ防止と電源の状態（境界 B9。macOS = IOKit、Windows = 電源要求。#524 / #2857）
 pub mod power;
 pub mod process;
 /// マシンの混み具合（境界 B25。診断専用。#1073）
 pub mod sysload;
+/// Web ビュー（wry）が URL を解釈できるか（境界 B38。macOS = wry と同じ `NSURL URLWithString:` を
+/// 先に呼ぶ、Windows = 確かめない。#2937）
+pub mod webview_url;
 
 /// テスト専用: **機械全体で 1 つしかない状態**を触るテストを直列化する錠。
 ///

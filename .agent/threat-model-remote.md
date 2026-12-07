@@ -32,8 +32,25 @@ v0.6.0〜v0.8.1 は UDS（socket 0600 + 親ディレクトリ 0700）のみで�
   ②実行ファイル名が tailscale デーモンのもの、の両方を満たすときだけ XFF を信じる。
   材料が 1 つでも欠けたら拒否（403）で、理由コードが監査ログ・診断ログ・
   `tako remote status` の `peer_verification` に残る。
+  403 の本文は `error` の文に加えて `kind`（`peer_unverified`）と理由コード `code` を返す（#2786）。
+  `error` の文が元から同じ理由を言っているので、接続元へ新しく明かす事実は無い（接続元プロセスの
+  名前・パス・pid は本文にも status にも載せない）。起動時の自己疎通はこれで「全部断られている」を
+  見分け、daemon を止めずに理由を言う
   **unix では所有者ゲートがカーネルの事実**なので、UDS 0600 が持っていた
   「別 OS ユーザーのプロセスを排除する」性質はここで戻る。
+  **macOS 27 ではソケット表（`pcblist_n`）が呼び手自身のソケットしか返さない**（#3010。
+  ad-hoc 署名の tako から引くと root の tailscaled も App Store 版の拡張も載らず、serve 経由が
+  全部 `peer_unresolved` になった。根拠は報告の症状と、同じ変化を macOS 27.2 で実測した他の
+  プロジェクトの報告の一致。手元の macOS 26.4 は全件を返す = 27 の実機では未確認）。
+  表で引けなければ Apple 署名の `/usr/bin/nettop`
+  （NetworkStatistics の特権つき・SIP で守られた絶対パスで起こす・上限 3 秒）が答える 4 つ組の
+  持ち主の pid を使い、所有者ゲートの uid はその pid の実効 uid（`PROC_PIDT_SHORTBSDINFO`。
+  別ユーザーのプロセスでも引ける）にする。どちらもカーネルが答える事実で、2 つのゲートは同じ。
+  nettop の出力は行の種類を**状態の欄**で見分ける（名前は利用者が付けられるので、行頭の語で
+  見分けると名前で接続の行を装って直前のプロセスへ接続を付け替えられる）。持ち主の分からない行・
+  同じ 4 つ組が別の pid で 2 行・pid の uid を引けない（接続の直後に消えた）はどれも拒否側。
+  App Store 版の拡張は名前に `tailscale` を含まない（`IPNExtension`）ので、名前は完全一致で足す
+  （名前のゲートは名前しか見ないので強さは同じ。別 OS ユーザーを排除するのは所有者ゲート）
   **Windows はソケットの所有ユーザーを引く手段が無い**ため所有者ゲートを強制できず
   （`local_endpoint::owner_check_kind()` が `unavailable` を返す）、名前のゲートだけが残る
   （下の「残存リスク（受容）」節）
@@ -442,6 +459,13 @@ tailnet 越しに読み出せる（`~/.ssh/id_*` や `.env` を含む）。#1079
   `GetExtendedTcpTable` で接続元 pid と実行ファイル名までは引けるが、その pid の
   トークン SID を読むには別の権限が要るため、**名前のゲートだけ**が残る。
   実行ファイルを `tailscaled.exe` と名付けた別ユーザーのプロセスは通ってしまう。
+  名前は `procinfo::image_name` で引き、`OpenProcess` で開けない接続元は在籍表の
+  `szExeFile` へ落とす（#2773）。**#2773 より前は開けない接続元を `image_unknown` で
+  断っていた**ので、非昇格から開けない別ユーザーのプロセスは偶然そこで落ちていたが、
+  同じ理由で正規の tailscaled（LocalSystem のサービス）も落ち、スマホの全リクエストが
+  403 になる恐れがあった。名前のゲートは名前しか見ないので、落とし先で強さは変わらない
+  （別ユーザーを排除する段は所有者ゲートで、その方針は #1438 で見直す）。
+  在籍表の名前で通した daemon は `peer_verification.name_from_roster_at` と persist.log に 1 回残す。
   `tako remote status` の `peer_verification.owner_check` が `unavailable` と名乗るので、
   効いていないことは実行時に読める。塞ぐには pid → トークン SID の引き当てが要り、
   Windows 実機での検証が前提になる（Windows 全体は #467 配下）。

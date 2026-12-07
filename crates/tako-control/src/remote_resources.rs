@@ -241,7 +241,7 @@ fn respond_json(request: tiny_http::Request, deps: &ResourcesDeps, status: u16, 
         resp = resp.with_header(h);
     }
     resp = resp.with_header(header(b"Cache-Control", b"no-store, private"));
-    let _ = request.respond(resp);
+    let _ = crate::remote_http_send::respond(request, resp);
 }
 
 /// `/api/resources*` の受け口。role の検査は呼び出し側（`remote.rs` の共通経路）が済ませているが、

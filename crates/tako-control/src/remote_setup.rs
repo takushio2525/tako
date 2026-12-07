@@ -12,6 +12,9 @@
 //! 6. 自己接続確認
 //! 7. スマホ側手順 + 固定 URL の QR（PNG）表示
 //!
+//! `tako remote start` を案内する前に、画面を読める器（tmux / psmux）を確かめる。無ければ start より先に
+//! 器の導入を案内する（daemon の起動門 `remote_backend_gate` と同じ判定。非対話は QR の前で止まる。#2771）
+//!
 //! dispatch + MCP `tako_remote_setup` と 1:1。
 //! 非対話は `--yes` / `--answers` で可能にし、開発不変条件を維持する。
 
@@ -319,6 +322,13 @@ pub fn run_noninteractive(answers: &RemoteSetupAnswers) -> Result<Value, crate::
         message: format!("固定 URL: {ts_url}"),
     });
 
+    // Step 4.5: 画面を読める器（#2771）。無ければ `tako remote start` は daemon の門で必ず断られるので、
+    // start の前に器の導入を案内して止まる（Tailscale の段の結果は steps に残る）
+    if let Some(step) = container_step() {
+        result.steps.push(step);
+        return Ok(serde_json::to_value(&result).unwrap());
+    }
+
     // Step 5: QR PNG 生成
     match crate::remote::generate_qr_png(&ts_url) {
         Ok(path) => {
@@ -343,6 +353,51 @@ pub fn run_noninteractive(answers: &RemoteSetupAnswers) -> Result<Value, crate::
     result.phone_instructions = Some(phone_setup_instructions(&ts_url));
 
     Ok(serde_json::to_value(&result).unwrap())
+}
+
+/// 器の段の `step`（#2771）
+const CONTAINER_STEP: &str = "container";
+
+/// 画面を読める器（tmux / psmux）の段（#2771）。判定は daemon の起動門と同じ 1 実装
+/// （[`crate::remote_backend_gate::check_current`]）で、通れば `None`。
+///
+/// 通らなければ `tako remote start` は daemon の門で必ず断られるので、start を案内する前に器を入れる
+/// 1 行を返す。1 行は依存の導入口（[`setup_deps::next_step_line`] = #1499 / #1524 の 1 実装）が作る
+/// （ここで `brew install` / `winget install` を組み立てない。#322 の最簡形もそちらが決める）。
+/// 器が見つかっているのに読めない（`TAKO_BACKEND=none`・適合しない版の psmux）ときは入れ直させない。
+/// A/B（`TAKO_2771_LEGACY=1`）は修正前と同じく段を出さない
+fn container_step() -> Option<SetupStepResult> {
+    crate::remote_backend_gate::check_current().err()?;
+    if crate::remote_backend_gate::legacy() {
+        return None;
+    }
+    let container = crate::remote_backend_gate::container_name(
+        tako_core::platform::support::Platform::current(),
+    );
+    let state = setup_deps::status_of(container);
+    if state.as_ref().is_some_and(|s| s.found.is_some()) {
+        let label = tako_core::backend::capabilities().label;
+        return Some(SetupStepResult {
+            step: CONTAINER_STEP,
+            status: "unusable",
+            message: format!(
+                "器（{container}）は見つかりましたが、いまの永続バックエンド（{label}）では画面を tako の外から\
+                 読めません。このままでは `tako remote start` が断られます"
+            ),
+        });
+    }
+    let install = state
+        .as_ref()
+        .map(setup_deps::next_step_line)
+        .unwrap_or_default();
+    Some(SetupStepResult {
+        step: CONTAINER_STEP,
+        status: "missing",
+        message: format!(
+            "画面を読める器（{container}）が見つかりません。リモートサーバーはペインの画面を tako の外から\
+             読むので、`tako remote start` の前に入れてください。{install}"
+        ),
+    })
 }
 
 /// 検出の段（`tailscale_detect`）の 1 行（MCP `tako_remote_setup` の `run`。#1816）。
@@ -638,14 +693,28 @@ pub fn run_interactive(
     writeln!(writer, "{instructions}").map_err(|e| e.to_string())?;
 
     writeln!(writer).map_err(|e| e.to_string())?;
-    writeln!(
-        writer,
-        "リモート接続を開始するには `tako remote start` を実行してください。"
-    )
-    .map_err(|e| e.to_string())?;
+    // #2771: 画面を読める器が無いと `tako remote start` は daemon の門で必ず断られるので、先に器の導入を案内する
+    let container = container_step();
+    match &container {
+        Some(step) => {
+            writeln!(writer, "{}", step.message).map_err(|e| e.to_string())?;
+            if step.status == "missing" {
+                writeln!(
+                    writer,
+                    "入れたら `tako remote start` でリモート接続を開始できます。"
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        None => writeln!(
+            writer,
+            "リモート接続を開始するには `tako remote start` を実行してください。"
+        )
+        .map_err(|e| e.to_string())?,
+    }
 
     Ok(json!({
-        "success": true,
+        "success": container.is_none(),
         "ts_net_url": ts_url,
         "qr_path": qr_path,
     }))
@@ -844,6 +913,57 @@ pub enum PhoneReadiness {
     ServeConflict,
     /// serve の状態を読めなかった
     ServeUnreadable,
+    /// remote がこの OS ではまだ使えない（対応表の [`SUMMARY_SUPPORT_KEY`] が使えない = #2768）。
+    /// Tailscale の状態は読まずに決まる（[`platform_unsupported`]）。`issue` は対応表の追跡先
+    UnsupportedPlatform {
+        platform: tako_core::platform::support::Platform,
+        issue: Option<u32>,
+    },
+}
+
+/// setup の末尾の行を Tailscale の状態で出してよいかを引く対応表のキー（#2768）。
+/// 行が案内する操作そのもの（`tako remote setup`）を引く。マトリクスのキーは MCP ツール名が正なので、
+/// 末尾の行のためのキーは足さない（`remote_autostart::SUPPORT_KEY` と同じ作法）
+pub const SUMMARY_SUPPORT_KEY: &str = "tako_remote_setup";
+
+/// remote（スマホからの接続）がその OS で使えないなら、対応表のそのマスを返す（**判定の 1 実装** =
+/// #2768 / #2776。**純粋関数**）。
+///
+/// setup の末尾の行（[`platform_unsupported`]）と依存表の Tailscale の行
+/// （`setup_deps::current_deps`）が**これだけ**を通る。別々に引くと、対応表が使えると言った日に
+/// 片方だけ「使えない」と言い続ける。**`cfg!(windows)` で判定しない**
+/// （`remote_autostart::platform_supported` と同じ理由）。使える OS は `None`。
+/// Windows は daemon の通しが未実測（#971 で Pending）
+pub fn remote_unusable(
+    platform: tako_core::platform::support::Platform,
+) -> Option<tako_core::platform::support::Support> {
+    remote_unusable_in(tako_core::platform::support::support_for(
+        platform,
+        SUMMARY_SUPPORT_KEY,
+    ))
+}
+
+/// [`remote_unusable`] の判定そのもの（**純粋関数**）。対応表のマスを差し替えるテストがここを通る
+/// （Windows が使えるようになった日の形を macOS の上でも縛る = #2776）。
+/// 対応表に無いキー（`None`）は素通し（`support::gate_in` の未登録と同じ判断）
+pub fn remote_unusable_in(
+    cell: Option<tako_core::platform::support::Support>,
+) -> Option<tako_core::platform::support::Support> {
+    cell.filter(|support| !support.is_usable())
+}
+
+/// remote がその OS で使えないなら、末尾の 1 行の中身を返す（#2768。**純粋関数**）。
+///
+/// 判定は [`remote_unusable`] の 1 実装。使える OS は `None` = 従来どおり Tailscale の状態を読む。
+/// 使えない OS で Tailscale を調べて `tako remote setup` を案内すると、案内どおりに打っても
+/// 使えないところへ利用者を送ることになる
+pub fn platform_unsupported(
+    platform: tako_core::platform::support::Platform,
+) -> Option<PhoneReadiness> {
+    remote_unusable(platform).map(|support| PhoneReadiness::UnsupportedPlatform {
+        platform,
+        issue: support.issue(),
+    })
 }
 
 /// [`check_status`] の JSON から [`PhoneReadiness`] を決める（**純粋関数**）
@@ -943,6 +1063,17 @@ pub fn phone_readiness_line(readiness: &PhoneReadiness, install_step: Option<&st
         PhoneReadiness::ServeUnreadable => {
             format!("Tailscale Serve の状態を読めませんでした。{RECHECK}")
         }
+        // 使えない OS では次に打つコマンドを添えない（打っても使えない = #2768）
+        PhoneReadiness::UnsupportedPlatform { platform, issue } => {
+            let os = match platform {
+                tako_core::platform::support::Platform::MacOs => "macOS",
+                tako_core::platform::support::Platform::Windows => "Windows",
+            };
+            match issue {
+                Some(issue) => format!("{os} ではまだ使えません（追跡: #{issue}）"),
+                None => format!("{os} では使えません"),
+            }
+        }
     };
     format!("{PHONE_LINE_HEAD}{body}")
 }
@@ -962,6 +1093,12 @@ pub fn phone_readiness_line(readiness: &PhoneReadiness, install_step: Option<&st
 /// （上限 10 秒の検出が 1 回の実行で 3 回走り、`--version` が固まる CLI で setup が 3 倍に延びていた）。
 /// `None` ならここで 1 回だけ引く
 pub fn setup_summary_lines(tailscale_dep: Option<&setup_deps::DepStatus>) -> Vec<String> {
+    // remote がこの OS で使えない（対応表の判定。Windows は #971 で Pending）なら、Tailscale を
+    // 調べずに「使えない」とだけ言う（#2768。`tako remote setup` へ案内しない・上限 10 秒の待ちも無い）
+    if let Some(readiness) = platform_unsupported(tako_core::platform::support::Platform::current())
+    {
+        return vec![phone_readiness_line(&readiness, None)];
+    }
     let fresh;
     let state = match tailscale_dep {
         Some(state) => Some(state),
@@ -1261,6 +1398,10 @@ mod tests {
             PhoneReadiness::Published { url: None },
             PhoneReadiness::ServeConflict,
             PhoneReadiness::ServeUnreadable,
+            PhoneReadiness::UnsupportedPlatform {
+                platform: tako_core::platform::support::Platform::Windows,
+                issue: Some(971),
+            },
         ];
         for readiness in all {
             let line = phone_readiness_line(&readiness, Some(INSTALL_STEP));
@@ -1283,5 +1424,99 @@ mod tests {
     fn remote_setup_answersのjsonパース() {
         let a: RemoteSetupAnswers = serde_json::from_str(r#"{"yes":true}"#).unwrap();
         assert!(a.auto_yes());
+    }
+
+    /// #2768: setup の末尾の行の gate は対応表の `tako_remote_setup` の判定そのもの。
+    /// Windows（#971 で Pending）は Tailscale を読まずに「使えない」と言い、次に打つコマンドを添えない。
+    /// macOS は gate を通り、従来どおり Tailscale の状態から 1 行を決める
+    #[test]
+    fn issue2768_末尾の行はremoteが使えないosでは状態を読まずに使えないと言う() {
+        use tako_core::platform::support::{self, Platform};
+
+        // ① 判定は対応表と同じ答え（OS ごとの分岐を別に持たない）
+        for platform in [Platform::MacOs, Platform::Windows] {
+            let declared = support::support_for(platform, SUMMARY_SUPPORT_KEY)
+                .unwrap_or_else(|| panic!("{platform:?} に {SUMMARY_SUPPORT_KEY} の宣言が無い"));
+            assert_eq!(
+                platform_unsupported(platform).is_some(),
+                !declared.is_usable(),
+                "{platform:?}: gate が対応表の判定（{}）とずれている",
+                declared.status()
+            );
+        }
+
+        // ② macOS の分岐: gate を通る = Tailscale の状態を読む従来の 1 行へ進む
+        assert_eq!(platform_unsupported(Platform::MacOs), None);
+
+        // ③ Windows の分岐: 対応表の追跡先つきで「使えない」の 1 行。案内のコマンドを添えない
+        let windows = support::support_for(Platform::Windows, SUMMARY_SUPPORT_KEY).unwrap();
+        assert!(
+            !windows.is_usable(),
+            "前提: Windows の remote は対応表で使えない（#971）。使えるようになったら ③ は外してよい"
+        );
+        let readiness = platform_unsupported(Platform::Windows).expect("Windows は gate で止まる");
+        assert_eq!(
+            readiness,
+            PhoneReadiness::UnsupportedPlatform {
+                platform: Platform::Windows,
+                issue: windows.issue(),
+            }
+        );
+        let line = phone_readiness_line(&readiness, Some(INSTALL_STEP));
+        assert_eq!(
+            line,
+            format!(
+                "{PHONE_LINE_HEAD}Windows ではまだ使えません（追跡: #{}）",
+                windows.issue().expect("Pending は追跡先を持つ")
+            )
+        );
+        for not_offered in ["tako remote setup", "tako setup deps", INSTALL_STEP] {
+            assert!(
+                !line.contains(not_offered),
+                "使えない OS で `{not_offered}` を案内している: {line}"
+            );
+        }
+
+        // ④ 追跡先が無い（Unsupported 等）ときも 1 行で言い切る
+        assert_eq!(
+            phone_readiness_line(
+                &PhoneReadiness::UnsupportedPlatform {
+                    platform: Platform::Windows,
+                    issue: None,
+                },
+                None,
+            ),
+            format!("{PHONE_LINE_HEAD}Windows では使えません")
+        );
+    }
+
+    /// #2776: 判定の 1 実装は対応表のマスの 4 状態と未登録で決まる（縮退していても使える = 出す）。
+    /// 末尾の行（`platform_unsupported`）は同じ答えを使い回す
+    #[test]
+    fn issue2776_remoteの判定は対応表のマスだけで決まる() {
+        use tako_core::platform::support::{Note, Platform, Support};
+        let note = Note::new("理由", "reason");
+        for (cell, unusable) in [
+            (Some(Support::Supported), false),
+            (Some(Support::Degraded { note }), false),
+            (Some(Support::Pending { note, issue: 971 }), true),
+            (Some(Support::Unsupported { note }), true),
+            // 対応表に無いキーは素通し（`support::gate_in` と同じ）
+            (None, false),
+        ] {
+            assert_eq!(
+                remote_unusable_in(cell).is_some(),
+                unusable,
+                "{:?} の判定がずれている",
+                cell.map(Support::status)
+            );
+        }
+        for platform in [Platform::MacOs, Platform::Windows] {
+            assert_eq!(
+                platform_unsupported(platform).is_some(),
+                remote_unusable(platform).is_some(),
+                "{platform:?}: 末尾の行が判定の 1 実装と別の答えを出している"
+            );
+        }
     }
 }

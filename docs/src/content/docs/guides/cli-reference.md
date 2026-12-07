@@ -1,12 +1,12 @@
 ---
 title: CLI リファレンス
 seoTitle: tako CLI リファレンス — コマンドの逆引き一覧
-description: tako コマンド全 97 種の逆引き一覧 — 目的・使い方・実行例・よく使うオプション
+description: tako コマンド全 98 種の逆引き一覧 — 目的・使い方・実行例・よく使うオプション
 ---
 
 `tako` CLI は、ターミナルの画面操作（ペイン分割・テキスト送信・レイアウト変更など）をコマンドとして実行するためのツールです。シェルスクリプトからの自動化にも、AI エージェントからの操作にも使われます。
 
-トップレベルのコマンドは **97 種**で、その多くがさらにサブコマンドを持ちます。ほぼすべてが同名の MCP ツールと 1:1 で対応しており（[MCP ツール一覧](/guides/mcp-tools/)）、人ができる操作は AI も同じ経路で実行できます。
+トップレベルのコマンドは **98 種**で、その多くがさらにサブコマンドを持ちます。ほぼすべてが同名の MCP ツールと 1:1 で対応しており（[MCP ツール一覧](/guides/mcp-tools/)）、人ができる操作は AI も同じ経路で実行できます。
 
 ## 共通の前提
 
@@ -23,7 +23,7 @@ tako orchestrator spawn --help
 
 ## コマンド早見表
 
-やりたいことから引くための全 97 コマンドの一覧です。詳細のあるものはリンクから飛べます。
+やりたいことから引くための全 98 コマンドの一覧です。詳細のあるものはリンクから飛べます。
 
 ### 画面を操作する
 
@@ -36,6 +36,7 @@ tako orchestrator spawn --help
 | [`links`](#tako-links) | 画面のリンク（Cmd+クリック / Windows は Ctrl+クリックで開けるもの）を列挙する |
 | [`lsp`](#tako-lsp) | 言語サーバ（LSP）の状態と起動・停止・編集中のコードの診断・定義ジャンプ・整形（編集モードで自動的に起きる） |
 | [`list`](#tako-list) | タブ・ペインの構成を JSON で得る |
+| [`events`](#tako-events) | ペインの増減・role・タブ名・ターン状態の変化を待って受け取る |
 | [`focus`](#tako-focus) | フォーカスを移す |
 | [`scroll`](#tako-scroll) | スクロールバックを動かす |
 | [`close`](#tako-close) | ペインを閉じる |
@@ -148,7 +149,7 @@ tako orchestrator spawn --help
 |---|---|
 | [`remote`](#リモートアクセス) | スマホ等からの接続サーバー |
 | [`remote-folder`](#リモートアクセス) | SSH 先のフォルダをワークスペースとして開く |
-| [`setup`](#tako-setup) | 質問ゼロの自動セットアップ |
+| [`setup`](#tako-setup) | 自動セットアップ（最後に対話のアシスタントが開く） |
 | [`setup-mcp`](#tako-setup-mcp) | MCP 登録だけ行う |
 | [`update`](#tako-update) | アプリの更新確認・実行 |
 | [`migrate`](#tako-migrate) | 設定・データファイルの形式確認と自動移行 |
@@ -170,13 +171,13 @@ tako orchestrator spawn --help
 
 ### tako setup
 
-AI 連携に必要な設定を質問ゼロでまとめて行います。claude / codex / agy の認証・プランを検出し、前回値、安全な既定値の順で不足を補い、値の由来と最終サマリを表示します。CLI が 1 つ・認証済みの標準ケースは人間の入力なしで完走します。tako アプリが起動していなくても実行できます。詳しくは[セットアップガイド](/getting-started/#3-tako-setup--質問ゼロの自動セットアップ)を参照してください。
+AI 連携に必要な設定をまとめて自動で行います。claude / codex / agy の認証・プランを検出し、前回値、安全な既定値の順で不足を補い、値の由来と最終サマリを表示します。途中で聞くのは、使えるエージェント CLI が 1 つも無いときの導入の確認と、見つからない依存を入れるかの `[y/N]` だけで、揃っていれば何も聞きません。端末で実行し、選んだエージェント CLI がログイン済みなら、最後に対話のアシスタントが開きます（`--yes` / `--answers` を付けたとき・端末が無いとき・まだログインしていないときは開かず、`tako master` などの次の一歩を案内して終わります）。tako アプリが起動していなくても実行できます。詳しくは[セットアップガイド](/getting-started/#3-tako-setup--自動セットアップと対話のアシスタント)を参照してください。
 
 ```bash
-# 自動セットアップ（標準ケースは質問ゼロ）
+# 自動セットアップ（揃っていれば質問なし。端末なら最後に対話のアシスタントが開く）
 tako setup
 
-# 標準入力を一切読まずに自動セットアップ
+# 標準入力を一切読まずに自動セットアップ（依存は確認なしで入れ、対話のアシスタントも開かない）
 tako setup --yes
 
 # 全回答を JSON、ファイル、標準入力のいずれかで指定
@@ -201,11 +202,23 @@ tako setup --reset
 
 `tako setup` は**シェル統合**（ペインの作業ディレクトリ追従・コマンドの実行状態・入力予測）のスクリプトも用意します。**どの OS も設定ファイルには何も書かず**、状態が 1 行出るだけです。macOS / Linux は tako が開くシェルへ環境変数を渡すだけで効き、Windows は tako がペインの PowerShell を開くときに読み込ませます（`$PROFILE` は書き換えず、実行ポリシーが Restricted の PC でも効き、tako の外の PowerShell には影響しません）。以前の版が `$PROFILE` に足した管理ブロックは自動の移行が取り除きます（他の行はそのまま）。用意できなかったときも setup は最後まで走り、`tako shell-integration install` を「残り」として案内します。状態だけ見たいときは `tako shell-integration` または `tako setup --check` です。
 
-`tako setup` の最後には、**スマホから使えるか**を `スマホからの接続: …` の 1 行で出します。Tailscale の導入・ログイン・証明書・公開の状態を**読むだけ**で（何も入れず何も起動しません）、その状態で次に打つコマンドを添えます。Tailscale が未導入なら `tako setup deps install`（依存チェックの段で出るものと同じ案内）、入っていて途中まで済んでいるなら `tako remote setup`、公開まで済んでいれば接続先の URL です。Tailscale が入っているのに実行できないときは「未導入」とは言わず `Tailscale を実行できませんでした` と出します。Tailscale が応答しないときは `[確認できません] tailscale status --json（10 秒応答なし）` と出して先へ進むので、setup が止まることはありません。
+`tako setup` の最後には、**スマホから使えるか**を `スマホからの接続: …` の 1 行で出します。Tailscale の導入・ログイン・証明書・公開の状態を**読むだけ**で（何も入れず何も起動しません）、その状態で次に打つコマンドを添えます。Tailscale が未導入なら `tako setup deps install`（依存チェックの段で出るものと同じ案内）、入っていて途中まで済んでいるなら `tako remote setup`、公開まで済んでいれば接続先の URL です。Tailscale が入っているのに実行できないときは「未導入」とは言わず `Tailscale を実行できませんでした` と出します。Tailscale が応答しないときは `[確認できません] tailscale status --json（10 秒応答なし）` と出して先へ進むので、setup が止まることはありません。Windows ではスマホからの接続がまだ使えないため、Tailscale は調べずに `スマホからの接続: Windows ではまだ使えません（追跡: #971）` とだけ出します（使えるようになれば、[Windows 対応状況](/windows-support/) の表の更新と同時に上の 1 行へ切り替わります）。
 
 `tako setup --check` が出す診断の項目は `tako check-health` と**同じ 1 つの実装**から出ています。人が読むなら `tako setup --check`、AI や監視から読むなら `tako check-health --json`（`diagnostics.items[].key` が安定した項目名、`diagnostics.remaining` が人の操作が要るぶん）で、どちらも同じ状態には同じ答えを返します。
 
-`--answers` は `selected_agent`、`provider_plans`、`instruction_content`、`profile`、`projects`、`orchestrator`、`sleep_guard` を受け取ります。同じ JSON は MCP `tako_setup` でも使えるため、AI に日本語で希望を伝えてセットアップを代行させられます。`projects` は指定時に全登録を置き換えます。
+`--answers` は `selected_agent`、`provider_plans`、`instruction_content`、`profile`、`projects`、`orchestrator`、`sleep_guard` を受け取ります。同じ JSON は MCP `tako_setup` でも使えるため、AI に日本語で希望を伝えてセットアップを代行させられます。`projects` は指定時に全登録を置き換えます。答えのファイルと標準入力は UTF-8（BOM の有無を問わない）と BOM 付きの UTF-16 を読めるので、Windows PowerShell の `Out-File` で書いたファイルもそのまま渡せます。
+
+### tako setup undo
+
+tako が外へ書いた連携（AI エージェントへの MCP 登録・指示ファイルへ同期した共通ルールのブロック・tako mod の skills・`tako` コマンドの PATH・Windows の WebView2 のキャッシュ）を外します。**データ（設定・レイアウト・ログ・会話の一覧）は残します**。tako を消す前に 1 回打ちます（Windows のアンインストーラーは自分で呼びます）。
+
+```bash
+tako setup undo             # 外す
+tako setup undo --dry-run   # 何を外すかだけ表示（何も変えない）
+tako setup undo --json      # 結果を JSON で（MCP の tako_setup に undo: true を渡したのと同じ）
+```
+
+外すのは tako が書いたと分かるものだけです（名前が `tako` で tako の実行ファイルを指す MCP 登録・tako の印のブロック・印つきの mod の写し）。自分で書いた本文や他の MCP 登録は残し、読めない・壊れたファイルは触らずに理由を出します。2 回打っても 2 回目は何もしません。外せなかったものがあると終了コード 1 です（残りは外し終えています）。消すもの・残すものの一覧は[アンインストール](/getting-started/#アンインストール)を見てください。
 
 ### tako setup bootstrap
 
@@ -247,11 +260,11 @@ tako setup bootstrap handoff                  # 別のエージェントへ導�
 
 インストール前には必ず「実行するコマンド・取得元・置き場所・以後の更新」を表示します。管理者権限は使わず、ホームディレクトリの中だけで完結します。
 
-「どのターミナルからも使えるようにする」のやり方は OS で違います。macOS / Linux はログインシェルの設定ファイル（zsh なら `~/.zprofile`）へ 1 ブロック追記し、Windows は**ユーザー環境変数 `Path`** へ追記します（Windows 版の公式インストーラは PATH を自動では通さず、手作業を案内して終わるためです）。どちらも `undo-path` で元に戻せます。macOS では 3 系統とも同じ場所（`~/.local/bin`）に入るので、**追記されるブロックは 1 つだけ**です。
+「どのターミナルからも使えるようにする」のやり方は OS で違います。macOS / Linux はログインシェルの設定ファイル（zsh なら `~/.zprofile`）へ 1 ブロック追記し、Windows は**ユーザー環境変数 `Path`** へ追記します（Windows 版の Claude Code の公式インストーラは PATH を自動では通さず、手作業を案内して終わることを実機で確かめています。`codex` / `agy` の Windows 版は実機で確かめていませんが、`Path` にすでに入っていれば tako は何も足しません）。どちらも `undo-path` で元に戻せます。Windows は系統ごとに置き場が違うので、tako が足すのは**入っている系統の置き場だけ**で、`undo-path` は `--agent` を付けなくても tako が足しうる置き場（tako 自身と 3 系統）を**全部外します**（`tako setup` のあとは案内どおりの 1 本で元どおりです）。公式インストーラが足した置き場も外れるので、使い続ける系統があれば `tako setup bootstrap path` で戻してください。macOS では 3 系統とも同じ場所（`~/.local/bin`）に入るので、**追記されるブロックは 1 つだけ**です。
 
 Windows では、ユーザー環境変数 `Path` の変更は**すでに開いているタブには届きません**。tako の新しいタブはユーザー環境変数を読み直してから起動するので、セットアップのあとは **tako で新しいタブを開けば**、tako を再起動しなくてもそのまま使えます。`tako setup` もこの状態を見分けて「新しいタブを開いてから打ってください」と案内します（`tako setup bootstrap status --json` では `needs_new_tab` が `true` になります）。
 
-**Windows で tako が実際にインストーラを走らせるのは `claude` だけ**です。`codex` / `agy` は状態の確認と公式コマンドの案内までで、実行は行いません（Windows 実機での確認が済んでいないためです）。表示される公式コマンドをご自身で実行すれば、そのあとの PATH 通しと状態確認は tako が引き継げます。詳しくは [Windows 対応状況](/windows-support/) をご覧ください。
+Windows でも tako は 3 つとも公式のインストーラ（PowerShell の `install.ps1`）を代わりに走らせます。管理者権限は使わず、会社や学校の PC で実行ポリシーが強制されていても止まりません。`claude` は Windows の実機で、`codex` / `agy` は CI の使い捨ての Windows で本物のインストーラを走らせて確かめています（`codex` / `agy` の Windows 実機での確認はまだです）。詳しくは [Windows 対応状況](/windows-support/) をご覧ください。
 
 :::note[うまく入らないときは別のエージェントに頼めます]
 ネットワークやプロキシの都合でインストーラが動かないことがあります。そのとき**入れようとしている系統以外**がすでに入っていれば、`tako setup` はそのエージェントへ「これを入れて」と頼むことを提案します（`tako setup bootstrap handoff` でも同じことができます）。1 つも入っていなければ、自分で実行するコマンドを表示して終わります。
@@ -268,9 +281,12 @@ tako setup deps                    # 状態確認（既定。読み取り専用�
 tako setup deps install            # 未導入のものを導入
 tako setup deps install --dep tmux # 1 つだけ導入
 tako setup deps install --dry-run  # 何を入れるかだけ表示
+tako setup deps install --yes      # 確認を省く（Windows の UAC が出るものも入れる）
 ```
 
-導入済みのものには触りません（何度実行しても同じ結果になります）。導入を代行できるのは macOS の Homebrew（`brew install`）で、Windows は打つべき `winget` のコマンドを表示します。
+導入済みのものには触りません（何度実行しても同じ結果になります）。macOS は Homebrew（`brew install`）、Windows は winget で導入します。Windows の psmux は自分のユーザーの範囲に入るのでそのまま入れ、git は Windows の管理者の確認（UAC）が出るので、端末では入れる前に 1 回だけ確認します（`--yes` で省けます。パイプ越しなど端末が無いときは入れずに `--yes` を案内します）。winget が見つからないときは、Microsoft Store の「アプリ インストーラー」を入れるか更新する案内を出します。設定画面の「セットアップ」タブの「任意の依存ツール」からもボタン 1 つで入れられます（UAC が出るものは「導入（管理者の確認あり）」と書いたボタンで、押すことが同意です）。
+
+Windows ではスマホからの接続がまだ使えないため、tailscale は一覧に出さず、psmux の用途にもリモート接続を書きません（`tako setup` の依存チェックと `tako check-health` も同じです）。使えるようになれば、[Windows 対応状況](/windows-support/) の表の更新と同時に出るようになります。
 
 Tailscale は入っているのに応答しない（`tailscale --version` が返らない・失敗する）ときは `[OK]` ではなく `[警告] tailscale: 在りますが実行できません` と出し、入れ直しは勧めません（2 つ目の Tailscale を入れると、リモート接続がつながらなくなることがあります）。Dock から起動した tako でも、ログインシェルの PATH にある Tailscale（MacPorts や nix で入れたもの）を見つけます。
 
@@ -290,8 +306,8 @@ tako setup-mcp --project         # 現在のディレクトリだけに登録（
 
 | エージェント | 書き込み先 | 手段 |
 |---|---|---|
-| claude | `~/.claude.json`（`--project` 時は `<cwd>/.mcp.json`） | `claude mcp add`（無ければ JSON を直接マージ） |
-| codex | `~/.codex/config.toml` の `[mcp_servers.tako]` | `codex mcp add` + `env_vars` の追記 |
+| claude | `~/.claude.json`（`CLAUDE_CONFIG_DIR` を設定していれば `$CLAUDE_CONFIG_DIR/.claude.json`。`--project` 時は `<cwd>/.mcp.json`） | `claude mcp add`（無ければ JSON を直接マージ） |
+| codex | `~/.codex/config.toml`（`CODEX_HOME` を設定していれば `$CODEX_HOME/config.toml`）の `[mcp_servers.tako]` | `codex mcp add` + `env_vars` の追記 |
 | agy | `~/.gemini/config/mcp_config.json` の `mcpServers.tako` | `agy mcp add` |
 
 codex / agy は各 CLI の `mcp add` に書き込みを任せています。自分で TOML / JSON を書くと CLI 側の正規化と二重にずれるため、利用者が手で `codex mcp add` を打ったのと同じ結果になる経路へ寄せてあります。何度実行しても設定は同じ内容に収束します（`--project` は codex / agy が対応していないので、明示指定すると理由を出して止まります）。
@@ -311,7 +327,7 @@ tako の MCP サーバーは、tako の中から起動されたことを環境�
 アプリのアップデートを確認・実行します。Homebrew / ZIP（macOS）・インストーラー（Windows）のどれでインストールしたかを自動判別します。Windows はインストーラーを配布元の sha256 で確かめてから無言で実行し、tako を終了して入れ替え、終わると起動し直します（ポータブル版はアプリ内では更新しません）。更新チェックは「自分の OS 向けのアセットを含む最新リリース」を探すため、他 OS 版だけが先に出ている状況で「更新はあるが入れられない」通知が出ることはありません。
 
 ```bash
-tako update status      # 配布系統・現在バージョン・PATH 上の重複 CLI を診断
+tako update             # 配布系統・現在バージョン・PATH 上の重複 CLI を診断（= tako update status）
 tako update check       # 新しいバージョンがあるか確認（更新はしない）
 tako update apply       # 更新を実行（レイアウト保存 → 更新 → 自動再起動）
 
@@ -355,6 +371,8 @@ tako split --down --cwd ~/Documents/webapp --focus
 tako send --pane 3 "echo hello"
 tako send --pane 3 --no-newline "yes"
 tako send --pane 3 --await-prompt "テストを実行して結果を教えて"
+tako send --pane 3 --key Escape
+tako send --pane 3 --attach ./screenshot.png "この画面のどこがおかしい？"
 ```
 
 | オプション | 説明 |
@@ -362,10 +380,26 @@ tako send --pane 3 --await-prompt "テストを実行して結果を教えて"
 | `--pane <ID>` | 送信先ペイン（省略時は呼び出し元） |
 | `--no-newline` | 末尾に改行を付けない |
 | `--await-prompt` | 入力欄が表示されるのを待ってから送信 |
+| `--key <名前>` | テキストの代わりに生のキーを送る（繰り返し可） |
+| `--attach <パス>` | ファイルを添付する（繰り返し可） |
 
 :::note[全画面 TUI への送達は検証付き]
 Claude Code のような全画面アプリへの送信は、貼り付け → Enter 送信 → 入力欄へ反映されたかの検証、という確認ループ付きで配送されます。長い指示文が入力欄に残ったままになる心配はありません。相手が生成中でキューに積まれた場合も検知されるので、指示が消えることはありません。
 :::
+
+`--key` はキーの名前を順に送ります。生成中の Claude Code は `--key Escape` で止まります。
+使える名前は `Enter` / `Escape` / `Tab` / `Space` / `Up` / `Down` / `Left` / `Right` / `C-c` などの
+Ctrl + 英字 / 1 文字で、知らない名前が 1 つでもあれば何も送りません。テキスト・`--attach`・
+`--await-prompt` とは一緒に使えません。
+
+`--attach` はファイルをペインの作業ディレクトリの `.tako-remote-uploads/`（スマホから添付したときと
+同じ置き場）へ写し、写した先のパスを本文の後ろへ足して送ります。Claude Code はそのパスの画像や
+ファイルを読みます。1 ファイル 20 MB まで、同じ名前のファイルは上書きせず `名前-2.png` のように
+ずらします。置き場には中身を git に載せない `.gitignore` が置かれます。
+
+選択肢ダイアログ（承認・利用上限など）が出ている間は、テキストと同じく `--key` も送りません
+（数字や Enter が選択を確定してしまうため）。ダイアログには `tako orchestrator respond` で答えます。
+MCP では `tako_send_input` の `keys: ["Escape"]` / `attachments: ["<絶対パス>"]` が同じ操作です。
 
 ### tako click
 
@@ -410,6 +444,19 @@ tako links --text "$(cat out.txt)"   # 画面の写しで判定を再現する
 
 ```bash
 tako list
+```
+
+### tako events
+
+ペインの増減（`pane_added` / `pane_closed`）・役割ラベルの変化（`role_changed`）・タブ名の変化（`tab_renamed`）・ターン状態の変化（`turn_changed` = idle / busy / permission / question。tako mod の報告から）を、番号（`seq`）の順に JSON で出します。外のスクリプトやアプリが `tako list` を何度も読み直さずに変化を知るための口で、MCP の `tako_events` と同じ応答です。
+
+応答の `cursor` を次の `--since` に渡すと、その後の変化だけを受け取れます。`--wait-ms` を付けると、該当が無いときはその長さ（上限 30000）まで待ち、変化が来た時点で返ります。`epoch`（tako の起動ごとに変わる）が変わったか `dropped` が `true` のときは、取りこぼしがあるので `tako list` で読み直してください。出来事に載るのは種類・ペイン / タブの番号・役割ラベル・タブ名だけで、画面の中身や会話の本文は載りません。
+
+```bash
+tako events                                   # いま残っている出来事を全部
+tako events --since 42 --wait-ms 20000        # 42 番より後を、来るまで最大 20 秒待つ
+tako events --kind role_changed --pane 7      # 種類とペインで絞る（どちらも繰り返し可）
+tako events --follow                          # 待ちを繰り返して 1 行 1 JSON で流し続ける
 ```
 
 ### tako focus
@@ -760,8 +807,9 @@ tako preview-copy-code
 tako preview-copy-code 2
 
 # ファイルが書き換わったら自動で反映（既定 ON）
-tako preview-reload          # 現在値
+tako preview-reload          # 現在値と、見張れていないファイル（unwatched）と理由
 tako preview-reload off
+tako preview-reload on       # ON のままでも見張り直す（消えたフォルダが戻ったとき）
 
 # デコード済み画像キャッシュの上限（既定 512 MiB、256〜8192）。上限は天井で、
 # 実際に効かせる上限は見えているプレビューの量から決まる。裏のタブ・退避中の
@@ -912,6 +960,8 @@ tako video seek 90 --pane 4   # 90 秒地点へ
 ### tako web
 
 URL をネイティブ Web ビューペイン（macOS = WKWebView）として開きます。ペイン内ではクリック・スクロール・文字入力を普通のブラウザ同様に行えます。`hide` でページを生かしたまま dock へ退避し、`show` で呼び戻せます。
+
+開ける URL は `http` / `https` / `file` / `data` / `about` です（`localhost:5173` のように scheme を省くと `http://` か `https://` を補います）。`javascript:` などそれ以外の URL や、Web ビューが解釈できない形（ポートが数字でない等）は開かずに理由を返します。開いているページで JavaScript を走らせるときは `tako web eval` を使います。
 
 ```bash
 tako web open http://localhost:5173 --right
@@ -1213,6 +1263,10 @@ tako usage --issue 2203 --by session    # その Issue の会話ごと（Issue �
 tako usage --show                       # 同じ内容を右パネルの usage ビューでも開く
 ```
 
+会話カタログに会話を載せるのは、永続化（tmux / psmux）の走査と tako mod の報告の 2 つです。永続化を切っていて
+tako mod も無い（`tako mod off`・claude の版が古い・`--bare` / `--safe-mode` で起動）と、master / solo の会話は
+`tako sessions` に載らず、worker の会話は起動したときの記録のまま会話 ID と結び付きません（macOS / Windows 共通）。
+
 `tako usage` は claude の会話記録から**使用量のメタデータだけ**（トークン数・モデル・時刻）を読んで索引を作り、
 トークン（入力・出力・キャッシュの作成と読み出し）・API 換算の金額・会話数を出します。API 換算はモデル別の単価で
 計算した目安で、サブスクリプションの請求額ではありません。会話の本文は読みません。初回は会話記録を全部読むので
@@ -1448,12 +1502,12 @@ tako limit-resume --all         # 全ペインの状態を一覧
 
 ### tako welcome
 
-初回起動時にタブバー直下へ出る案内バナーと、初回起動の導線（自動の初期設定 → 次にやること）の操作です。
+初回起動時にタブバー直下へ出る案内バナーと、初回起動の導線（セットアップを実行 → 対話のセットアップ → master を起動）の操作です。起動しただけでは何も走りません。
 
 ```bash
 tako welcome           # 表示状態と次にやること（onboarding.step.command が打つべき 1 行）
-tako welcome next      # 次にやることを進める（バナーのボタンと同じ。入れる・ログインは新しいタブで実行）
-tako welcome auto      # 自動の初期設定をもう一度（インターネットからの導入はしない）
+tako welcome next      # 次にやることを進める（バナーのボタンと同じ。setup・ログインは setup のタブで実行）
+tako welcome auto      # 対話なしの setup を走らせる（インターネットからの導入はしない）
 tako welcome show      # もう一度出す
 tako welcome hide      # その回だけ閉じる
 tako welcome dismiss   # 以後出さない
@@ -1554,7 +1608,7 @@ tako master -fast        # プロファイル指定（profiles/fast.yaml）
 tako master dev          # 旧形式のサフィックス指定（-dev と同じ）
 ```
 
-タブには担当プロジェクトの名前が付きます（`tako` / `my-site` など）。その後は master が作業の主題に合わせて付け直します（1 つのリポジトリで複数の授業を扱うなら科目名）。あなたが手で付けたタブ名は上書きしません。
+タブには担当プロジェクトの名前が付きます（`tako` / `my-site` など）。その後は master が作業の主題に合わせて付け直します（1 つのリポジトリで複数の授業を扱うなら科目名）。あなたが手で付けたタブ名は上書きしません。`--tab` で作る新しいタブは、プロファイルに作業フォルダ（`cwd`）があればそこで開きます（無ければアプリの既定のフォルダ）。
 
 ### tako solo
 
@@ -1566,7 +1620,7 @@ tako solo --tab
 tako solo -fast
 ```
 
-タブには作業しているフォルダのリポジトリ名が付きます（`my-app` など）。その後は solo が作業内容に合わせて付け直します。あなたが手で付けたタブ名は上書きしません。`--tab` で作る新しいタブは、コマンドを打ったフォルダで開きます。
+タブには作業しているフォルダのリポジトリ名が付きます（`my-app` など）。その後は solo が作業内容に合わせて付け直します。あなたが手で付けたタブ名は上書きしません。`--tab` で作る新しいタブは、プロファイルに作業フォルダ（`cwd`）があればそこ、無ければコマンドを打ったフォルダで開きます。
 
 ### tako orchestrator projects
 
@@ -1585,7 +1639,7 @@ tako orchestrator projects remove --key webapp
 
 **worker は tako の MCP だけを持って起動します。** あなたが Claude Code に登録した MCP サーバー
 （user scope。playwright や github など）は、worker 1 本ごとに数百 MB を使うので持ち込みません。
-codex の worker も同じで、`~/.codex/config.toml` に登録した MCP は持ち込みません。
+codex の worker も同じで、`~/.codex/config.toml`（`CODEX_HOME` を設定していれば `$CODEX_HOME/config.toml`）に登録した MCP は持ち込みません。
 そのリポジトリの `.mcp.json`（codex は `.codex/config.toml`）に書いた MCP は今までどおり使えます。worker にも使わせたい MCP は
 プロジェクトごとに足します。
 
@@ -1637,6 +1691,7 @@ tako orchestrator profiles show
 tako orchestrator profiles set default --model claude-opus-4-6 --effort max
 tako orchestrator profiles set default --clear-model   # claude 既定モデルに戻す
 tako orchestrator profiles set sol --master-agent codex --model gpt-5.6-sol --effort xhigh
+tako orchestrator profiles set default --agent claude --agent-effort medium   # worker の思考量
 tako orchestrator profiles set default --ctx-threshold 55   # 自動ハンドオフの閾値（50〜60）
 tako orchestrator profiles set takodev --cwd ~/dev/tako      # master をこのフォルダで起動する
 ```
@@ -1646,13 +1701,18 @@ tako orchestrator profiles set takodev --cwd ~/dev/tako      # master をこの�
 | `--master-agent` / `--clear-master-agent` | master のエージェント CLI（claude / codex。agy は master 非対応） |
 | `--model` / `--clear-model` | master のモデル指定 / 解除 |
 | `--effort` | master の思考量 |
-| `--worker-model` / `--clear-worker-model` | 子 worker 用の固定モデル / 解除 |
-| `--worker-effort` | 子 worker の思考量 |
+| `--agent` + `--agent-model` / `--agent-effort` | エージェント CLI ごとの worker のモデル / 思考量（`worker_agents.<系統>`） |
+| `--worker-model` / `--clear-worker-model` | `--worker-model-policy fixed` のときの worker のモデル / 解除 |
+| `--worker-effort` | `--worker-model-policy fixed` のときの worker の思考量 |
 | `--worker-agent` / `--clear-worker-agent` | worker の既定エージェント CLI（claude / codex / agy） |
 | `--worker-model-policy` | `inherit` / `fixed` / `delegate` |
 | `--cwd` / `--clear-cwd` | master・solo を起動するフォルダ / 解除（絶対パスか `~/` 始まり。存在しないパスはエラー） |
 | `--ctx-threshold` / `--clear-ctx-threshold` | 自動ハンドオフを始めるコンテキスト使用率（%。50〜60。既定 60） |
 | `--auto-handoff` | 閾値を超えたら tako が引き継ぎを促すか（既定 true） |
+
+worker のモデルと思考量は、spawn が「spawn の指定 → worker のアカウントの既定 → `worker_agents.<系統>` → `worker_model_policy`」の順で決めます（codex / agy へは claude の表記のアカウントの既定とポリシーを渡しません）。`tako setup` が作るプロファイルは `worker_agents.claude.effort` を持つので、worker の思考量を変えるなら `--agent claude --agent-effort <値>` を使います（`--worker-effort` / `--worker-model` は `fixed` のときだけ使われ、`worker_agents` の値が先に効きます。効かない指定は応答の `warnings` に理由と直し方が出ます）。
+
+`show` / `set` の応答の `resolved_worker_model` / `resolved_worker_effort` / `resolved_worker_agent` は、spawn がエージェントを指定せずに立てたときに実際に付く値です。`resolved_workers.<系統>` には、そのエージェントで立てたときの値と出どころ（`account` / `agent_config` / `profile_policy` / `cli_default`。spawn の応答の `model_source` / `effort_source` と同じ語）が載ります。
 
 `--cwd` を設定すると、引き継ぎ（`tako orchestrator handoff`）で立つ後任 master もそのフォルダで起動します。未設定なら**前任 master と同じフォルダ**を引き継ぎます（フックや direnv のようにフォルダに依存する設定が後任だけ効かなくなるのを防ぐため）。引き継ぎの応答には実際に使ったフォルダ（`cwd`）と決め手（`cwd_source`）が載ります。
 
@@ -1672,6 +1732,8 @@ tako orchestrator accounts show work
 tako orchestrator accounts add work --inherit
 tako orchestrator accounts remove work
 ```
+
+アカウントごとに `tako setup-mcp` を打つ必要はありません。tako が起こす claude（master / solo / worker）は、起動のたびに tako の MCP を受け取ります。`tako setup-mcp` の登録が効くのは、そのアカウントの設定ディレクトリで手で開いた claude だけです。各アカウントの状態は `tako check-health` の「Claude MCP（アカウント <名前>）」の行で確かめられます。
 
 ### tako orchestrator spawn / run
 
@@ -1931,6 +1993,8 @@ tako queue priority --pane 5 low # そのペインから出る処理の既定を
                              # 既定は 人が直接打った top・master / solo high・worker normal・ペインの外 low。
                              # 待ちが 15 分続くごとに 1 段上がる（high まで）。走っている処理は止めない
 tako queue limits            # 上限（同時数・空けておくメモリ・swap の警戒線・待ちの上限）を読む
+                             # swap は使っている量では止めず、警戒線を超えたうえで直近 2 分に 256 MB 以上
+                             # 増えているときだけ待つ（macOS の swap は一度増えるとなかなか減らないため）
 tako queue limits --max-jobs 2   # 同時に走らせる数を変える（--reset で機に合わせた既定へ）
 tako queue limits --jobserver off  # tako のペインの cargo が共有する札を配らない（既定 on。on で戻す）
                              # 札は論理 CPU 数ぶん。tako queue を通さない cargo も、並ぶと全体でこの数 + 並んだ本数までに

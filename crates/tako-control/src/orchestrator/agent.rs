@@ -16,6 +16,7 @@ use tako_core::i18n::Lang;
 use tako_core::load_issue::JsonReason;
 
 use super::{EnvPlan, EMPTY_ENV_PLAN};
+use crate::config_io::AgentConfigWrite;
 
 /// worker として起動できるエージェント CLI の種別
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -180,7 +181,7 @@ pub struct WorkerLaunch<'a> {
     pub allow_sandbox_bypass: bool,
     /// この worker の会話を Claude 公式の Remote Control へ繋ぐか
     /// （プロファイルの `remote_control`。既定 false = 繋がない。Issue #1068）。
-    /// claude 以外には相当するフラグが無いので何も付かない
+    /// claude 以外には何も付かない（codex に同名のフラグは無い。agy の `--remote-control` へ広げるかは #2835）
     pub remote_control: bool,
     /// プロファイル worker_agents.<agent>.args の追加 CLI 引数（上級者向け）
     pub extra_args: &'a [String],
@@ -195,6 +196,10 @@ pub struct WorkerLaunch<'a> {
     /// **claude だけが使う**（`--settings <path>`）。`None` は何も足さない = user scope を
     /// 全部持ち込む（#2412 前・止めるものが無い・`TAKO_2412_LEGACY=1`）
     pub mcp_settings: Option<&'a str>,
+    /// 起動の行で claude へ渡す tako の MCP の設定ファイル（`worker_mcp::prepare` が決め、materialize で書いたもの。
+    /// Issue #2912）。**claude だけが使う**（`--mcp-config=<path>` の 1 語）。`None` は何も足さない = その claude の
+    /// 設定 dir の user scope の登録に頼る（#2912 前・`TAKO_2912_LEGACY=1`・書けなかった）
+    pub mcp_config: Option<&'a str>,
     /// user 設定の MCP を止める codex の server（`worker_mcp::prepare` が決めたもの。Issue #2418）。
     /// **codex だけが使う**（`-c mcp_servers.<名>.enabled=false` + 目印 = `worker_mcp::codex_off_args`）。
     /// 空は何も足さない = user 設定を全部持ち込む（#2418 前・止めるものが無い・`TAKO_2418_LEGACY=1`）
@@ -223,6 +228,7 @@ impl Default for WorkerLaunch<'_> {
             extra_args: &[],
             tako_bin: None,
             mcp_settings: None,
+            mcp_config: None,
             mcp_codex_off: &[],
             env: &EMPTY_ENV_PLAN,
             resume: None,
@@ -381,7 +387,8 @@ pub fn build_worker_cmd_in(
     }
     // Remote Control（#1068）は claude 専用。判定は呼び出し側（dispatch）が
     // `remote_control_decision` で済ませており、ここは付けるかどうかだけを見る。
-    // **claude 以外では絶対に付けない**（codex / agy に同名フラグが無く即死する）
+    // **claude 以外では付けない**（codex は同名のフラグが無く即死する。agy の `--remote-control` は
+    // プロファイルの opt-in をそこへ広げるかが未決 = #2835）
     if launch.remote_control && launch.agent == WorkerAgent::Claude {
         cmd.push(' ');
         cmd.push_str(crate::claude_remote::REMOTE_CONTROL_FLAG);
@@ -392,6 +399,7 @@ pub fn build_worker_cmd_in(
         launch.agent,
         launch.tako_bin,
         launch.mcp_settings,
+        launch.mcp_config,
         launch.mcp_codex_off,
         dialect,
     ));
@@ -420,6 +428,7 @@ pub fn worker_mcp_args(
     agent: WorkerAgent,
     tako_bin: Option<&str>,
     mcp_settings: Option<&str>,
+    mcp_config: Option<&str>,
     mcp_codex_off: &[crate::worker_mcp::CodexOff],
     dialect: crate::launch_cmd::ShellDialect,
 ) -> String {
@@ -431,8 +440,16 @@ pub fn worker_mcp_args(
     if let (WorkerAgent::Claude, Some(path)) = (agent, mcp_settings) {
         s.push_str(&format!(" --settings {}", lc::quote(dialect, path)));
     }
-    // MCP の一時注入（#986）。**codex だけ**が `-c` で受け取れる。
-    // claude は恒久登録（`tako setup-mcp`）+ 親 env の継承で繋がり、agy は
+    // tako の MCP を起動の行で渡す（#2912）。claude だけ。設定 dir の user scope の登録に頼ると、
+    // アカウントの設定 dir（#504）に登録が無いとき tako のツールが 0 本になる。
+    // **`--mcp-config=<path>` の 1 語**にする（`--mcp-config` は値を何個でも取るので、離して書くと
+    // 後ろの語まで設定として読む = 実測）。同じ名前の user scope の `tako` は起きない（こちらが勝つ = 実測）
+    if let (WorkerAgent::Claude, Some(path)) = (agent, mcp_config) {
+        s.push(' ');
+        s.push_str(&lc::quote(dialect, &format!("--mcp-config={path}")));
+    }
+    // MCP の一時注入（#986）。codex は `-c` で受け取れる。
+    // claude は上の `--mcp-config`（#2912）+ 親 env の継承で繋がり、agy は
     // per-launch の注入手段が CLI に無い（`agy --help` に -c / --mcp-config が無い =
     // 実測 1.1.27）ので恒久登録に委ねる。詳細は `.agent/orchestrator.md`
     if let (WorkerAgent::Codex, Some(tako_bin)) = (agent, tako_bin) {
@@ -495,9 +512,37 @@ pub enum TrustWriteError {
     Write { path: String, error: String },
     /// 一時ファイルで `path` を置き換えられない
     Replace { path: String, error: String },
+    /// 置き換える直前の読み直しのたびに他の書き手（claude / codex / agy 本体）が `path` を書き換えていたので、
+    /// `attempts` 回組み直して書かずに諦めた（相手の書き込みを消さない。#3045）
+    Contended { path: String, attempts: u32 },
 }
 
 impl TrustWriteError {
+    /// 共通の書き手（[`crate::config_io::update_agent_config`]）の断りを、書き先 `path` の理由へ写す（#3045）
+    pub(crate) fn from_config_write(
+        path: &Path,
+        e: crate::config_io::AgentConfigError<TrustWriteError>,
+    ) -> Self {
+        use crate::config_io::AgentConfigError as E;
+        let shown = || path.display().to_string();
+        match e {
+            E::Edit(e) => e,
+            E::Read(error) => Self::Read {
+                path: shown(),
+                error,
+            },
+            E::TmpWrite { tmp, error } => Self::Write { path: tmp, error },
+            E::Rename(error) => Self::Replace {
+                path: shown(),
+                error,
+            },
+            E::Contended { attempts } => Self::Contended {
+                path: shown(),
+                attempts,
+            },
+        }
+    }
+
     /// 表示言語を明示しての文言（#2365）
     pub fn text_in(&self, lang: Lang) -> String {
         use Lang::{En, Ja};
@@ -548,6 +593,13 @@ impl TrustWriteError {
             (Self::Write { path, error }, En) => format!("cannot write {path}: {error}"),
             (Self::Replace { path, error }, Ja) => format!("{path} を置換できない: {error}"),
             (Self::Replace { path, error }, En) => format!("cannot replace {path}: {error}"),
+            (Self::Contended { path, attempts }, Ja) => format!(
+                "{path} は書き換える間に他の書き手が書き換え続けたので書かなかった（{attempts} 回試した）"
+            ),
+            (Self::Contended { path, attempts }, En) => format!(
+                "{path} kept being rewritten by another writer while tako was updating it, \
+                 so tako left it unchanged ({attempts} attempts)"
+            ),
         }
     }
 }
@@ -562,66 +614,83 @@ impl std::fmt::Display for TrustWriteError {
 /// いずれも best-effort: 失敗しても PromptFlow のダイアログ検出 → 承諾が
 /// フォールバックするため、呼び出し側は警告ログのみで継続する
 pub fn ensure_trusted(agent: WorkerAgent, cwd: &str) -> Result<bool, TrustWriteError> {
-    ensure_trusted_in(agent, None, cwd)
+    ensure_trusted_in(agent, &EMPTY_ENV_PLAN, cwd)
 }
 
-/// claude の config ディレクトリを明示する版（Issue #558）。
-/// アカウント指定で `CLAUDE_CONFIG_DIR` を注入して起動する場合、信頼はその
-/// config dir 配下の `.claude.json` に書かないと効かない（claude は config dir 配下を読む）。
-/// codex / agy は config dir の概念が異なるため従来どおり固定パスへ書く
+/// 起動する worker に渡る env 計画から書き先を決める版。
+/// 信頼は**起動する CLI が読む設定ファイル**へ書かないと効かない:
+/// claude は config dir 配下の `.claude.json`（アカウント指定の `CLAUDE_CONFIG_DIR`。Issue #558）、
+/// codex は `CODEX_HOME` の `config.toml`（プロファイルの env の `CODEX_HOME`。#2816）。
+/// agy は置き場を変える手段が無いので固定パスへ書く
 pub fn ensure_trusted_in(
     agent: WorkerAgent,
-    claude_config_dir: Option<&str>,
+    env: &EnvPlan,
     cwd: &str,
 ) -> Result<bool, TrustWriteError> {
     match agent {
-        WorkerAgent::Claude => crate::claude_tui::ensure_trusted_in(claude_config_dir, cwd),
-        WorkerAgent::Codex => ensure_codex_trusted(cwd),
+        WorkerAgent::Claude => {
+            crate::claude_tui::ensure_trusted_in(env.claude_config_dir().as_deref(), cwd)
+        }
+        WorkerAgent::Codex => ensure_codex_trusted(env, cwd),
         WorkerAgent::Agy => ensure_agy_trusted(cwd),
     }
 }
 
-/// codex: `~/.codex/config.toml` に `[projects."<cwd>"] trust_level = "trusted"` を追記する
-fn ensure_codex_trusted(cwd: &str) -> Result<bool, TrustWriteError> {
-    let home = crate::orchestrator::agent_config_home().ok_or(TrustWriteError::HomeUnresolved)?;
-    ensure_codex_trusted_at(&home.join(".codex/config.toml"), cwd)
+/// codex: worker が読む `config.toml` に `[projects."<cwd>"] trust_level = "trusted"` を追記する。
+///
+/// 置き場は worker の MCP の絞り込み（#2418）と同じ [`crate::worker_mcp::codex_home_for`]
+/// （env 計画の export → 明示の unset / 検証プロセスは検証用のホーム → tako の `CODEX_HOME` → `~/.codex`）。
+/// 前は `<home>/.codex/config.toml` に決め打ちしていたので、`CODEX_HOME` を立てて codex を使う
+/// 利用者では codex が読まないファイルへ書いていた（#2816）
+fn ensure_codex_trusted(env: &EnvPlan, cwd: &str) -> Result<bool, TrustWriteError> {
+    ensure_codex_trusted_with(env, tako_core::paths::is_verification_process(), cwd)
 }
 
-fn ensure_codex_trusted_at(path: &Path, cwd: &str) -> Result<bool, TrustWriteError> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            return Err(TrustWriteError::Read {
-                path: path.display().to_string(),
-                error: e.to_string(),
-            })
-        }
-    };
+/// [`ensure_codex_trusted`] の検証プロセスの判定を引数で受ける版（テストから本番の枝を通す口）。
+/// 相対の `CODEX_HOME` は **worker の cwd から**読む（codex は自分の cwd から解決する。
+/// tako の cwd から読むと別の場所を指す）
+fn ensure_codex_trusted_with(
+    env: &EnvPlan,
+    verification: bool,
+    cwd: &str,
+) -> Result<bool, TrustWriteError> {
+    let codex_home = crate::worker_mcp::codex_home_for_in(env, verification)
+        .ok_or(TrustWriteError::HomeUnresolved)?;
+    ensure_codex_trusted_at(
+        &Path::new(cwd).join(codex_home).join("config.toml"),
+        cwd,
+        &AgentConfigWrite::from_env(),
+    )
+}
+
+/// `w` は共通の書き手の書き方（本番は [`AgentConfigWrite::from_env`]。テストが A/B の腕と注入を渡す）
+fn ensure_codex_trusted_at(
+    path: &Path,
+    cwd: &str,
+    w: &AgentConfigWrite<'_>,
+) -> Result<bool, TrustWriteError> {
     let header = format!("[projects.{}]", toml_quote(cwd));
-    // セクションが既に存在すれば触らない（trusted ならスキップ、ユーザーが明示的に
-    // untrusted にした場合も尊重する。同名テーブルの重複追記は TOML エラーになるため）
-    if content.lines().any(|l| l.trim() == header) {
-        return Ok(true);
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| TrustWriteError::DirCreate(e.to_string()))?;
-    }
-    let mut updated = content;
-    if !updated.is_empty() && !updated.ends_with('\n') {
-        updated.push('\n');
-    }
-    updated.push_str(&format!("\n{header}\ntrust_level = \"trusted\"\n"));
-    // codex 本体も読み書きするファイルのため、一時ファイル + rename で原子的に置き換える
-    let tmp = path.with_extension("toml.tako-tmp");
-    std::fs::write(&tmp, &updated).map_err(|e| TrustWriteError::Write {
-        path: tmp.display().to_string(),
-        error: e.to_string(),
-    })?;
-    std::fs::rename(&tmp, path).map_err(|e| TrustWriteError::Replace {
-        path: path.display().to_string(),
-        error: e.to_string(),
-    })?;
+    // codex 本体も読み書きするファイル。固有の一時ファイル・sync_all・mode の引き継ぎ・錠・
+    // 置き換える直前の読み直しは共通の書き手の 1 実装（#3045）
+    crate::config_io::update_agent_config_with(path, w, |content| {
+        let content = content.unwrap_or_default();
+        // セクションが既に存在すれば触らない（trusted ならスキップ、ユーザーが明示的に
+        // untrusted にした場合も尊重する。同名テーブルの重複追記は TOML エラーになるため）
+        if content.lines().any(|l| l.trim() == header) {
+            return Ok(None);
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| TrustWriteError::DirCreate(e.to_string()))?;
+        }
+        let mut updated = content.to_string();
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(&format!("\n{header}\ntrust_level = \"trusted\"\n"));
+        Ok(Some(updated))
+    })
+    .map_err(|e| TrustWriteError::from_config_write(path, e))?;
     Ok(true)
 }
 
@@ -633,55 +702,54 @@ pub(crate) fn toml_quote(s: &str) -> String {
 /// agy: `~/.gemini/antigravity-cli/settings.json` の `trustedWorkspaces` 配列に cwd を追加する
 fn ensure_agy_trusted(cwd: &str) -> Result<bool, TrustWriteError> {
     let home = crate::orchestrator::agent_config_home().ok_or(TrustWriteError::HomeUnresolved)?;
-    ensure_agy_trusted_at(&home.join(".gemini/antigravity-cli/settings.json"), cwd)
+    ensure_agy_trusted_at(
+        &home.join(".gemini/antigravity-cli/settings.json"),
+        cwd,
+        &AgentConfigWrite::from_env(),
+    )
 }
 
-fn ensure_agy_trusted_at(path: &Path, cwd: &str) -> Result<bool, TrustWriteError> {
+/// `w` は共通の書き手の書き方（本番は [`AgentConfigWrite::from_env`]。テストが A/B の腕と注入を渡す）
+fn ensure_agy_trusted_at(
+    path: &Path,
+    cwd: &str,
+    w: &AgentConfigWrite<'_>,
+) -> Result<bool, TrustWriteError> {
     let shown = || path.display().to_string();
-    let mut root: serde_json::Value = match std::fs::read_to_string(path) {
-        Ok(s) => serde_json::from_str(&s).map_err(|e| TrustWriteError::Parse {
-            path: shown(),
-            reason: JsonReason::of(&e),
-        })?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(e) => {
-            return Err(TrustWriteError::Read {
+    // agy 本体も読み書きするファイル。固有の一時ファイル・sync_all・mode の引き継ぎ・錠・
+    // 置き換える直前の読み直しは共通の書き手の 1 実装（#3045）
+    crate::config_io::update_agent_config_with(path, w, |text| {
+        let mut root: serde_json::Value = match text {
+            Some(s) => serde_json::from_str(s).map_err(|e| TrustWriteError::Parse {
                 path: shown(),
-                error: e.to_string(),
-            })
+                reason: JsonReason::of(&e),
+            })?,
+            None => json!({}),
+        };
+        let obj = root
+            .as_object_mut()
+            .ok_or_else(|| TrustWriteError::TopLevelNotObject { path: shown() })?;
+        let list = obj
+            .entry("trustedWorkspaces")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(|| TrustWriteError::FieldNotArray {
+                path: shown(),
+                field: "trustedWorkspaces".to_string(),
+            })?;
+        if list.iter().any(|v| v.as_str() == Some(cwd)) {
+            return Ok(None); // 既に信頼済み（書き込み不要）
         }
-    };
-    let obj = root
-        .as_object_mut()
-        .ok_or_else(|| TrustWriteError::TopLevelNotObject { path: shown() })?;
-    let list = obj
-        .entry("trustedWorkspaces")
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
-        .ok_or_else(|| TrustWriteError::FieldNotArray {
-            path: shown(),
-            field: "trustedWorkspaces".to_string(),
-        })?;
-    if list.iter().any(|v| v.as_str() == Some(cwd)) {
-        return Ok(true); // 既に信頼済み（書き込み不要）
-    }
-    list.push(json!(cwd));
-
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| TrustWriteError::DirCreate(e.to_string()))?;
-    }
-    // agy 本体も読み書きするファイルのため、一時ファイル + rename で原子的に置き換える
-    let tmp = path.with_extension("json.tako-tmp");
-    let serialized = serde_json::to_string_pretty(&root)
-        .map_err(|e| TrustWriteError::Serialize(e.to_string()))?;
-    std::fs::write(&tmp, serialized).map_err(|e| TrustWriteError::Write {
-        path: tmp.display().to_string(),
-        error: e.to_string(),
-    })?;
-    std::fs::rename(&tmp, path).map_err(|e| TrustWriteError::Replace {
-        path: shown(),
-        error: e.to_string(),
-    })?;
+        list.push(json!(cwd));
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| TrustWriteError::DirCreate(e.to_string()))?;
+        }
+        let serialized = serde_json::to_string_pretty(&root)
+            .map_err(|e| TrustWriteError::Serialize(e.to_string()))?;
+        Ok(Some(serialized))
+    })
+    .map_err(|e| TrustWriteError::from_config_write(path, e))?;
     Ok(true)
 }
 
@@ -863,6 +931,83 @@ mod tests {
             POSIX,
         );
         assert!(cmd.ends_with("codex --search 'has space'"));
+    }
+
+    /// #2912: tako の MCP を起動の行で渡す `--mcp-config=<path>` は claude だけに 1 語で付き、
+    /// #2412 の `--settings` の後・プロファイルの args の前に置く（再開の会話 ID より前）
+    #[test]
+    fn i2912_起動の行のtakoのmcpはclaudeだけに1語で付く() {
+        let args = vec!["--permission-mode".to_string(), "auto".to_string()];
+        let deny = "/data/tako/worker-mcp/deny-0011.json";
+        let cfg = "/data/tako/worker-mcp/tako-0022.json";
+        let claude = build_worker_cmd_in(
+            &WorkerLaunch {
+                agent: WorkerAgent::Claude,
+                role: "worker:x",
+                extra_args: &args,
+                mcp_settings: Some(deny),
+                mcp_config: Some(cfg),
+                resume: Some("e16cde37-c0e0-4126-9ef4-9c6b0bfeccc4"),
+                ..Default::default()
+            },
+            POSIX,
+        );
+        assert!(
+            claude.ends_with(&format!(
+                "claude --settings {deny} '--mcp-config={cfg}' --permission-mode auto \
+                 --resume e16cde37-c0e0-4126-9ef4-9c6b0bfeccc4"
+            )),
+            "{claude}"
+        );
+        // `--mcp-config` は値を何個でも取るので、離した `--mcp-config <path>` の形を作らない（実測）
+        assert!(!claude.contains("--mcp-config "), "{claude}");
+        assert!(!claude.contains("--strict-mcp-config"), "{claude}");
+        // 空白を含む置き場（macOS の Application Support）も 1 語のまま。PowerShell も同じ
+        let spaced = "/Users/x/Library/Application Support/tako/worker-mcp/tako-1.json";
+        for dialect in [POSIX, crate::launch_cmd::ShellDialect::PowerShell] {
+            let cmd = build_worker_cmd_in(
+                &WorkerLaunch {
+                    agent: WorkerAgent::Claude,
+                    role: "worker:x",
+                    mcp_config: Some(spaced),
+                    ..Default::default()
+                },
+                dialect,
+            );
+            assert!(
+                cmd.ends_with(&format!(" '--mcp-config={spaced}'")),
+                "{dialect:?}: {cmd}"
+            );
+        }
+        // codex（`-c` の一時注入 = #986）/ agy（手段が無い）には付けない
+        for agent in [WorkerAgent::Codex, WorkerAgent::Agy] {
+            let cmd = build_worker_cmd_in(
+                &WorkerLaunch {
+                    agent,
+                    role: "worker:x",
+                    tako_bin: Some("/opt/tako"),
+                    mcp_config: Some(cfg),
+                    ..Default::default()
+                },
+                POSIX,
+            );
+            assert!(!cmd.contains("--mcp-config"), "{agent:?}: {cmd}");
+        }
+        // None は 1 バイトも足さない（#2912 前・TAKO_2912_LEGACY=1・書けなかった）
+        let base = WorkerLaunch {
+            agent: WorkerAgent::Claude,
+            role: "worker:x",
+            ..Default::default()
+        };
+        assert_eq!(
+            build_worker_cmd_in(&base, POSIX),
+            "TAKO_ORCHESTRATOR_ROLE='worker:x' claude"
+        );
+        // 復元の口（sessions::resume_mcp_args）も同じ断片
+        assert_eq!(
+            worker_mcp_args(WorkerAgent::Claude, None, None, Some(cfg), &[], POSIX),
+            format!(" '--mcp-config={cfg}'")
+        );
     }
 
     /// #2412: user scope の MCP を止める設定は claude だけに付き、プロファイルの args より前に置く
@@ -1075,14 +1220,20 @@ mod tests {
         let path = dir.join("config.toml");
         std::fs::write(&path, "[tui]\ntheme = \"dark\"\n").unwrap();
 
-        assert_eq!(ensure_codex_trusted_at(&path, "/work/proj"), Ok(true));
+        assert_eq!(
+            ensure_codex_trusted_at(&path, "/work/proj", &AgentConfigWrite::from_env()),
+            Ok(true)
+        );
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(content.contains("[tui]"), "既存セクションを保持");
         assert!(content.contains("[projects.\"/work/proj\"]"));
         assert!(content.contains("trust_level = \"trusted\""));
 
         // 冪等（重複追記しない = TOML の同名テーブル再定義エラーを起こさない）
-        assert_eq!(ensure_codex_trusted_at(&path, "/work/proj"), Ok(true));
+        assert_eq!(
+            ensure_codex_trusted_at(&path, "/work/proj", &AgentConfigWrite::from_env()),
+            Ok(true)
+        );
         let content2 = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
             content2.matches("[projects.\"/work/proj\"]").count(),
@@ -1115,7 +1266,11 @@ mod tests {
         perms.set_mode(0o500);
         std::fs::set_permissions(&dir, perms).unwrap();
 
-        let result = ensure_codex_trusted_at(&dir.join("config.toml"), "/work/proj");
+        let result = ensure_codex_trusted_at(
+            &dir.join("config.toml"),
+            "/work/proj",
+            &AgentConfigWrite::from_env(),
+        );
 
         // 判定の前に権限を戻す（失敗しても後始末が残らないように）
         let mut perms = std::fs::metadata(&dir).unwrap().permissions();
@@ -1145,10 +1300,151 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tako-codex-trust-new-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("config.toml");
-        assert_eq!(ensure_codex_trusted_at(&path, "/fresh"), Ok(true));
+        assert_eq!(
+            ensure_codex_trusted_at(&path, "/fresh", &AgentConfigWrite::from_env()),
+            Ok(true)
+        );
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(content.contains("[projects.\"/fresh\"]"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2816: worker に渡る env 計画（プロファイルの `env:`）が `CODEX_HOME` を決めていれば、信頼は
+    /// その `config.toml` へ書く。tako 自身の `CODEX_HOME` より計画が勝つ（worker の codex は計画の env で
+    /// 起動する）。前は `<home>/.codex/config.toml` に決め打ちしていたので、codex が読まないファイルへ書いていた
+    #[test]
+    fn issue2816_codexの信頼はworkerの計画のcodex_homeへ書く() {
+        if tako_core::run_alone!(issue2816_codexの信頼はworkerの計画のcodex_homeへ書く) {
+            return;
+        }
+        let scratch = tako_core::test_residue::ScratchDir::new("codex-trust-plan-2816");
+        let home = scratch.path().join("home");
+        let _home = crate::test_home::HomeGuard::set(&home);
+        let process = scratch.path().join("process-codex");
+        crate::test_home::set_codex_home(Some(process.as_os_str()));
+        let planned = scratch.path().join("profile-codex");
+        // 別の信頼の項目と設定が既にある config.toml へ足す（消さない・重ねない）
+        std::fs::create_dir_all(&planned).unwrap();
+        std::fs::write(
+            planned.join("config.toml"),
+            "model = \"m\"\n\n[projects.\"/other\"]\ntrust_level = \"trusted\"\n",
+        )
+        .unwrap();
+        let plan = EnvPlan {
+            exports: vec![("CODEX_HOME".into(), planned.display().to_string())],
+            unsets: vec![],
+        };
+
+        // spawn / handoff / git resolve が通る公開の口
+        assert_eq!(
+            ensure_trusted_in(WorkerAgent::Codex, &plan, "/work/proj"),
+            Ok(true)
+        );
+        let written = std::fs::read_to_string(planned.join("config.toml")).unwrap();
+        assert!(
+            written.contains("[projects.\"/work/proj\"]\ntrust_level = \"trusted\""),
+            "計画の CODEX_HOME の config.toml に書く: {written}"
+        );
+        assert!(
+            written.starts_with("model = \"m\"\n"),
+            "既存の設定を保つ: {written}"
+        );
+        assert_eq!(
+            written.matches("[projects.\"/other\"]").count(),
+            1,
+            "{written}"
+        );
+        // 2 回目は重ねない
+        assert_eq!(
+            ensure_trusted_in(WorkerAgent::Codex, &plan, "/work/proj"),
+            Ok(true)
+        );
+        assert_eq!(
+            std::fs::read_to_string(planned.join("config.toml")).unwrap(),
+            written
+        );
+        for other in [
+            process.join("config.toml"),
+            home.join(".codex").join("config.toml"),
+            crate::orchestrator::agent_config_home()
+                .unwrap()
+                .join(".codex")
+                .join("config.toml"),
+        ] {
+            assert!(!other.exists(), "計画以外の置き場へ書かない: {other:?}");
+        }
+        // 本番の枝（検証プロセスでない = tako の CODEX_HOME を読む）でも計画が勝つ
+        assert_eq!(
+            ensure_codex_trusted_with(&plan, false, "/work/prod"),
+            Ok(true)
+        );
+        let written = std::fs::read_to_string(planned.join("config.toml")).unwrap();
+        assert!(written.contains("[projects.\"/work/prod\"]"), "{written}");
+        assert!(
+            !process.join("config.toml").exists(),
+            "tako の CODEX_HOME へ書かない"
+        );
+        // 計画の値が空・空白だけなら決めていないと読み、tako の CODEX_HOME へ倒す（#2798 の読み方）
+        for (i, blank) in ["", " \t "].into_iter().enumerate() {
+            let plan = EnvPlan {
+                exports: vec![("CODEX_HOME".into(), blank.into())],
+                unsets: vec![],
+            };
+            let cwd = format!("/work/blank{i}");
+            assert_eq!(ensure_codex_trusted_with(&plan, false, &cwd), Ok(true));
+            let written = std::fs::read_to_string(process.join("config.toml")).unwrap();
+            assert!(
+                written.contains(&format!("[projects.\"{cwd}\"]")),
+                "{blank:?}: {written}"
+            );
+        }
+    }
+
+    /// #2816: 計画が `CODEX_HOME` を決めていなければ tako の `CODEX_HOME`（解決の正本 `codex_home`）の
+    /// `config.toml` へ書く。未設定・空・空白だけは**修正前と同じ** `<home>/.codex/config.toml`。
+    /// 相対の値は worker の cwd から読む（codex は自分の cwd から解決する）。
+    /// テストのプロセスは検証プロセス（本物の `CODEX_HOME` を読まない）なので、本番の枝は
+    /// 判定を引数で受ける `ensure_codex_trusted_with(…, false, …)` で通す
+    #[test]
+    fn issue2816_codexの信頼はtakoのcodex_homeへ書き空なら修正前と同じ() {
+        if tako_core::run_alone!(issue2816_codexの信頼はtakoのcodex_homeへ書き空なら修正前と同じ)
+        {
+            return;
+        }
+        let scratch = tako_core::test_residue::ScratchDir::new("codex-trust-env-2816");
+        let home = scratch.path().join("home");
+        let _home = crate::test_home::HomeGuard::set(&home);
+        let cwd = scratch.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let cwd_text = cwd.display().to_string();
+        let header = format!("[projects.{}]", toml_quote(&cwd_text));
+        // 修正前の書き先（`orchestrator::home_dir()` の `.codex/config.toml`）
+        let before_fix = home.join(".codex").join("config.toml");
+        for (label, value, dir) in crate::test_home::codex_home_cases(&home, scratch.path()) {
+            crate::test_home::set_codex_home(value.as_deref());
+            let want = cwd.join(&dir).join("config.toml");
+            let _ = std::fs::remove_file(&want);
+            let _ = std::fs::remove_file(&before_fix);
+            assert_eq!(
+                ensure_codex_trusted_with(&EMPTY_ENV_PLAN, false, &cwd_text),
+                Ok(true),
+                "{label}"
+            );
+            let written = std::fs::read_to_string(&want)
+                .unwrap_or_else(|e| panic!("{label}: {want:?} に書くはず: {e}"));
+            assert!(written.contains(&header), "{label}: {written}");
+            if value
+                .as_deref()
+                .is_none_or(|v| v.to_string_lossy().trim().is_empty())
+            {
+                assert_eq!(want, before_fix, "{label}: 修正前と同じ書き先");
+            } else {
+                assert!(
+                    !before_fix.exists(),
+                    "{label}: 空でない CODEX_HOME では <home>/.codex へ書かない"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1162,7 +1458,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(ensure_agy_trusted_at(&path, "/new/proj"), Ok(true));
+        assert_eq!(
+            ensure_agy_trusted_at(&path, "/new/proj", &AgentConfigWrite::from_env()),
+            Ok(true)
+        );
         let root: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(root["enableTelemetry"], false, "無関係キーを保持");
@@ -1175,7 +1474,10 @@ mod tests {
         assert_eq!(list, vec!["/existing", "/new/proj"]);
 
         // 冪等
-        assert_eq!(ensure_agy_trusted_at(&path, "/new/proj"), Ok(true));
+        assert_eq!(
+            ensure_agy_trusted_at(&path, "/new/proj", &AgentConfigWrite::from_env()),
+            Ok(true)
+        );
         let root2: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(root2["trustedWorkspaces"].as_array().unwrap().len(), 2);
@@ -1187,11 +1489,146 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tako-agy-trust-new-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("settings.json");
-        assert_eq!(ensure_agy_trusted_at(&path, "/fresh"), Ok(true));
+        assert_eq!(
+            ensure_agy_trusted_at(&path, "/fresh", &AgentConfigWrite::from_env()),
+            Ok(true)
+        );
         let root: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(root["trustedWorkspaces"][0], "/fresh");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- #3045: codex / agy の事前信頼は共通の書き手（config_io::update_agent_config）を通る ---
+
+    /// 砂場の codex の `config.toml` と agy の `settings.json`（中身・mode を置く。`None` は置かない）
+    #[cfg(unix)]
+    fn issue3045_place(
+        dir: &tako_core::test_residue::ScratchDir,
+        mode: Option<u32>,
+    ) -> [std::path::PathBuf; 2] {
+        use crate::config_io::agent_config_testing::assert_sandboxed;
+        use std::os::unix::fs::PermissionsExt;
+        let codex = dir.join("codex/config.toml");
+        let agy = dir.join("agy/settings.json");
+        for (path, body) in [(&codex, "[tui]\ntheme = \"dark\"\n"), (&agy, "{}")] {
+            assert_sandboxed(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            if let Some(mode) = mode {
+                std::fs::write(path, body).unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        }
+        [codex, agy]
+    }
+
+    #[cfg(unix)]
+    fn issue3045_mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// 受け入れ条件 3: 0600 の codex `config.toml` / agy `settings.json` は信頼を書いても 0600 のまま。
+    /// 元が無いときは 0600 で作る。腕は env（`TAKO_3045_LEGACY=1` で修正前 = umask の 0644 になりここが落ちる）
+    #[cfg(unix)]
+    #[test]
+    fn issue3045_codexとagyの0600の設定ファイルは信頼を書いても広がらない() {
+        let w = AgentConfigWrite::from_env();
+        let dir = tako_core::test_residue::ScratchDir::new("issue3045-codex-agy-mode");
+        let [codex, agy] = issue3045_place(&dir, Some(0o600));
+        assert_eq!(ensure_codex_trusted_at(&codex, "/work/proj", &w), Ok(true));
+        assert_eq!(ensure_agy_trusted_at(&agy, "/work/proj", &w), Ok(true));
+        for path in [&codex, &agy] {
+            let mode = issue3045_mode(path);
+            assert_eq!(
+                mode,
+                0o600,
+                "{}: 0600 の設定ファイルが信頼の書き込みで {mode:o} へ広がった",
+                path.display()
+            );
+        }
+        let content = std::fs::read_to_string(&codex).unwrap();
+        assert!(content.contains("[tui]") && content.contains("trust_level = \"trusted\""));
+
+        let fresh = tako_core::test_residue::ScratchDir::new("issue3045-codex-agy-fresh");
+        let [codex, agy] = issue3045_place(&fresh, None);
+        assert_eq!(ensure_codex_trusted_at(&codex, "/fresh", &w), Ok(true));
+        assert_eq!(ensure_agy_trusted_at(&agy, "/fresh", &w), Ok(true));
+        for path in [&codex, &agy] {
+            let mode = issue3045_mode(path);
+            assert_eq!(
+                mode,
+                0o600,
+                "{}: 無いところへ作った設定ファイルが {mode:o}",
+                path.display()
+            );
+        }
+    }
+
+    /// 番犬自身の検査: 修正前の腕は `std::fs::write` の形（umask しだい。手元と CI は 0644）で置き換えて広げる
+    #[cfg(unix)]
+    #[test]
+    fn issue3045_修正前の腕は0600の設定ファイルをumaskの形へ広げる() {
+        let legacy = AgentConfigWrite {
+            legacy: true,
+            ..AgentConfigWrite::default()
+        };
+        let dir = tako_core::test_residue::ScratchDir::new("issue3045-codex-agy-mode-legacy");
+        // 修正前の書き方で新しく作ったファイルの mode（= umask の形）
+        let probe = dir.join("probe");
+        crate::config_io::agent_config_testing::assert_sandboxed(&probe);
+        std::fs::write(&probe, "").unwrap();
+        let umask_mode = issue3045_mode(&probe);
+        let [codex, agy] = issue3045_place(&dir, Some(0o600));
+        assert_eq!(
+            ensure_codex_trusted_at(&codex, "/work/proj", &legacy),
+            Ok(true)
+        );
+        assert_eq!(ensure_agy_trusted_at(&agy, "/work/proj", &legacy), Ok(true));
+        for path in [&codex, &agy] {
+            assert_eq!(
+                issue3045_mode(path),
+                umask_mode,
+                "{}: 修正前の腕なのに元の mode を保った",
+                path.display()
+            );
+        }
+    }
+
+    /// 受け入れ条件 4: 既に信頼済みなら codex / agy の設定ファイルを置き換えない（時刻が変わらない）
+    #[test]
+    fn issue3045_既に信頼済みならcodexとagyの設定ファイルを置き換えない() {
+        use crate::config_io::agent_config_testing::{assert_no_tmp, assert_sandboxed};
+        let dir = tako_core::test_residue::ScratchDir::new("issue3045-codex-agy-untouched");
+        let codex = dir.join("config.toml");
+        let agy = dir.join("settings.json");
+        for path in [&codex, &agy] {
+            assert_sandboxed(path);
+        }
+        std::fs::write(&codex, "[projects.\"/done\"]\ntrust_level = \"trusted\"\n").unwrap();
+        std::fs::write(&agy, r#"{"trustedWorkspaces":["/done"]}"#).unwrap();
+        let past =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        for path in [&codex, &agy] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(past)
+                .unwrap();
+        }
+        let w = AgentConfigWrite::from_env();
+        assert_eq!(ensure_codex_trusted_at(&codex, "/done", &w), Ok(true));
+        assert_eq!(ensure_agy_trusted_at(&agy, "/done", &w), Ok(true));
+        for path in [&codex, &agy] {
+            assert_eq!(
+                std::fs::metadata(path).unwrap().modified().unwrap(),
+                past,
+                "{}: 既に信頼済みなのに置き換えた",
+                path.display()
+            );
+        }
+        assert_no_tmp(&dir);
     }
 
     /// #1068: worker の `--remote-control` は claude だけ・opt-in だけ

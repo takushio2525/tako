@@ -51,35 +51,40 @@ fn dispatch_source() -> String {
     code_view::without_comments_checked(&text, rel)
 }
 
-/// `Request::<variant>` のブロックを切り出す（他の variant のアームを誤って拾わない）
-fn request_block(source: &str, variant: &str) -> String {
-    let needle = format!("Request::{variant} {{");
+/// `fn <name>(` の本体（次の行頭の `}` まで）を切り出す
+fn fn_block(source: &str, name: &str) -> String {
+    let needle = format!("fn {name}(");
     let start = source
         .find(&needle)
-        .unwrap_or_else(|| panic!("dispatch に Request::{variant} が無い"));
+        .unwrap_or_else(|| panic!("dispatch に fn {name} が無い"));
     let rest = &source[start..];
-    // 次の `Request::` まで（= このアームの範囲）
-    let end = rest[needle.len()..]
-        .find("\n        Request::")
-        .map(|i| i + needle.len())
-        .unwrap_or(rest.len());
+    let end = rest.find("\n}\n").map(|i| i + 2).unwrap_or(rest.len());
     rest[..end].to_string()
+}
+
+/// ツールごとの action のアームの置き場。SetupDeps / SetupBootstrap は同期の腕と background の腕
+/// （`OffloadJob::SetupDeps` / `OffloadJob::SetupBootstrap`）が通る 1 関数
+/// `setup_deps_reply`（#2433）/ `setup_bootstrap_reply`（#2956）に置く
+fn action_blocks(source: &str) -> [(&'static str, String); 2] {
+    [
+        (
+            "tako_setup_bootstrap",
+            fn_block(source, "setup_bootstrap_reply"),
+        ),
+        ("tako_setup_deps", fn_block(source, "setup_deps_reply")),
+    ]
 }
 
 #[test]
 fn setupツールが広告するactionはdispatchが受理する() {
     let source = dispatch_source();
-    for (tool, variant) in [
-        ("tako_setup_bootstrap", "SetupBootstrap"),
-        ("tako_setup_deps", "SetupDeps"),
-    ] {
-        let block = request_block(&source, variant);
+    for (tool, block) in action_blocks(&source) {
         for action in advertised_actions(tool) {
             let arm = format!("\"{action}\" =>");
             assert!(
                 block.contains(&arm),
                 "{tool} は action={action:?} を広告しているが dispatch の \
-                 Request::{variant} に {arm} が無い\n\
+                 アームに {arm} が無い\n\
                  → カタログとアームのどちらかが古い（#1057 でアームを消したまま \
                  コミットして踏んだ）"
             );
@@ -92,11 +97,7 @@ fn setupツールが広告するactionはdispatchが受理する() {
 #[test]
 fn dispatchが受理するactionはカタログに載っている() {
     let source = dispatch_source();
-    for (tool, variant) in [
-        ("tako_setup_bootstrap", "SetupBootstrap"),
-        ("tako_setup_deps", "SetupDeps"),
-    ] {
-        let block = request_block(&source, variant);
+    for (tool, block) in action_blocks(&source) {
         let advertised = advertised_actions(tool);
         // アームは `"<action>" =>` の形。`other =>` は網羅の受け皿なので対象外
         for line in block.lines() {

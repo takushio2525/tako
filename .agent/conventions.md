@@ -168,7 +168,8 @@ UI 表示言語は日英切替（既定 = OS ロケール、`tako lang` / MCP `t
   3 つを同じ言語でそろえて組む（`message()` / `Display` は `i18n::lang()`）。tako-control の
   `RunError` は型を持つ（`Invalid(UiError)` / `Refused(UpdateError)` / `Lock`）。
   **言語を固定する口**: setup（`--answers` の検証・`run_setup_stage`・`--review` の対話）は枠が
-  日本語なので `text_in(Lang::Ja)`、persist.log の記録（と重複除けの鍵）・`tako migrate` の
+  日本語なので `text_in(Lang::Ja)`（`--answers` の読み取りの段 = 符号化と空の断り
+  `SetupRefusal::AnswersUnreadable` / `AnswersEmpty` は #2789 から表示言語）、persist.log の記録（と重複除けの鍵）・`tako migrate` の
   `validate_text` も日本語。`tako mod ui` の成功の応答の枠（`applies_to` / `note` / `choices` の説明・
   `hotkey`）・CLI の人向けの表示（`print_mod_ui`）・引数の読み方の断り（`cli_request` =
   `CliRequestError`）・置き場の断り（`default_path` = `UiText::NoDataDir`）・排他の断り
@@ -575,7 +576,8 @@ UI 表示言語は日英切替（既定 = OS ロケール、`tako lang` / MCP `t
   cwd 移動の後に決めていたので、日本語表示でも移行の知らせだけ英語で混ざり、断りは日本語で固定されていた）。
   断りは `Reason`（`LaunchSetupFailed` / `ProfileCwdUnreachable` / `TabNewNoPane`）と型の口
   （`*_typed` + `ConfigError::text_in`・足した口は `validate_projects_typed` / `load_solo_profile_typed` /
-  `master_launch::{load_profile_in, load_solo_in}` / `one_m_model_warning_in`）、行は `ReplyNote`、既定の断りは
+  `master_launch::{load_profile_in, load_solo_in}` / `one_m_model_warning_in`。最後のものは #2925 で
+  `profiles show` と共有の `profile_one_m_model_note` へ寄せて外した）、行は `ReplyNote`、既定の断りは
   `HostRefusal::Default*`。`profile_warnings` はのちに型で返す形へ移した（下の項。スマホの「+ master」=
   `master_launch::plan`・引き継ぎの後任はのちに移した = 下の項）。読めないプロファイルの理由（#2256 の系統）は次の節。mcp_host は起動時に設定から表示言語を決め、`tako lang` の切り替えもその場で
   反映する（GUI と同じ）。番犬は同じ `issue1762_dispatch_error_lang.rs`（`CLI_NOTE_SCOPES` と
@@ -696,7 +698,7 @@ UI 表示言語は日英切替（既定 = OS ロケール、`tako lang` / MCP `t
   （`handoff_migration` / `handoffs migrate` の `migrations`）へは `serialize_with` で表示言語の文の配列として書き出す
   （形は文字列の配列のまま）。モデルの食い違い（#1638）は `ReplyNote::{ModelMismatch, WorkerModelMismatch}`
   （`registry::model_warning` / `ModelObservation::warning`。tako-core の `model_check::mismatch_warning` は外した）。
-  spawn の事前信頼の書き込み失敗の `detail` は `orchestrator::agent::TrustWriteError`（12 種。claude / codex / agy の
+  spawn の事前信頼の書き込み失敗の `detail` は `orchestrator::agent::TrustWriteError`（13 種 = #3045 の `Contended` を含む。claude / codex / agy の
   書き手 = `claude_tui::ensure_trusted_in` / `ensure_trusted_at` / `write_claude_json` と `ensure_codex_trusted*` /
   `ensure_agy_trusted*`）で、`message` と同じ表示言語。**persist.log（実際のモデルの観測の行）・`tako migrate` の記録
   （`FileOutcome::Failed`）・stderr の診断（`launch_warning` / 引き継ぎの事前信頼の失敗）は `text_in(Lang::Ja)`** で
@@ -1047,6 +1049,18 @@ Win32 のパス正規化と `MAX_PATH` 制限を無効にする**入口指定**�
 - **「`cfg(test)` の中だけ許す」という走査は書かない**: テスト本文の文字列リテラルに
   `{` が 1 つあるだけで波括弧の対応が崩れ、そのファイルの残り全部が例外になる
   （= 本番コードの直読みを見逃す）。数え違いが「見逃す」側へ倒れる検査は番犬にならない
+- **codex の置き場（`CODEX_HOME`）も入口は 1 本**: `tako_control::codex_session::codex_home()`
+  （値だけを持つとき = env 計画の export は `codex_home_value`）。**空・空白だけは未設定と同じ**
+  `~/.codex`（Windows の PowerShell は `$null` を空文字列で渡す）。素の `var_os("CODEX_HOME")` は
+  空を置き場として join し作業 dir の `config.toml` / `AGENTS.md` / `auth.json` を見るので、
+  正本の外の素の読み出しは番犬 `issue2798_codex_home_resolution_watchdog` が file:line で落とす（#2798）
+- **codex の置き場の下のパスは `codex_home()` から組み、ホームへ `.codex` を join しない**（#2810）。
+  `home.join(".codex/AGENTS.md")` の形は空でない `CODEX_HOME`（例: `D:\codex`）を見ないので、診断・setup の
+  置き場とずれる（共通ルールの同期の書き先と導入計画の本体の置き場がこれで残っていた）。tako-core は
+  tako-control に依存できないので、tako-core の側は**解決済みの値を引数で受ける**
+  （`InstallRecipe::payload_dir_in(home, codex_home)`。根は `payload_root`）。本番コードで中身が `.codex` で
+  始まる文字列リテラルは同じ番犬が file:line で落とし、codex の置き場ではない `.codex`（プロジェクトの
+  `.codex/config.toml` など）は番犬の `ALLOWED_DOT_CODEX` に理由つきで載せる
 
 `~` 短縮を各所で組み立てると、同じ規則が**別々に劣化する**。移送前は 10 か所にあって、
 ①ホーム解決の欠け（Windows で 1 つも縮まらない）②ホーム自身の扱い（`~` を出す実装と
@@ -1058,7 +1072,7 @@ Win32 のパス正規化と `MAX_PATH` 制限を無効にする**入口指定**�
   持ち出す形（区切りを `/` へ正規化する）を作るので、表示用の短縮とは役目が違う。
   番犬の `ALLOWED_SHORTEN` に理由つきで載せてある
 
-## 文字列をバイト位置で切らない（Issue #1728 / #1746 / #1756 / #1757 / #2043 / #1790）
+## 文字列をバイト位置で切らない（Issue #1728 / #1746 / #1756 / #1757 / #2043 / #1790 / #3031）
 
 文字列の添字（`&s[..N]` / `&s[a..]`）と `s.len()` は**バイト**で数える。UTF-8 では日本語が
 1 文字 3 バイト・絵文字が 4 バイトなので、文字を数えたつもりの位置は多バイト文字の途中に
@@ -1133,6 +1147,18 @@ Win32 のパス正規化と `MAX_PATH` 制限を無効にする**入口指定**�
 `….to_vec()` / `….as_bytes()` / `[0u8; 512]` で作った・切り出しの直後が `.iter()` / `.join(` 等・
 受け手が `….as_bytes()`。起点が `enumerate()` / `position(` の添字なら行の窓と読むのはテストの窓だけ
 （本番では `s.bytes().enumerate()` の位置で文字列を切る形まで通してしまう）
+
+**`split_at` 系も同じ**（#3031）: `s.split_at(n)` / `split_at_mut(n)` / `split_off(n)` / `truncate(n)` は
+受け手が文字列なら `n` が文字の途中で panic する。#3031 は verbatim の判定 `path.split_at(prefix.len())`
+（前置きの長さで切ってから一致を見る）が、ドライブ直下が日本語のパス（`C:\作業\repo` の 8 バイト目 =
+「業」の途中）で落ちた（Windows の `canonicalize` を通る操作と worker の信頼の鍵の全部が届く）。
+切る前に境界を確かめる: 境界でなければ切らないなら `s.split_at_checked(n)?` / `s.get(..n)`、
+丸めてよいなら `s.split_at(s.floor_char_boundary(n))`。#1790 の番犬は本番の領域の `split_at` 系のうち
+**数値の長さで切る形**（数値・定数の位置・`.min(`・`len()` から引く / 割る・**受け手とは別の値の長さ**）を
+落とす（`range_index::cut_sites`）。通すのは位置の丸め・`split_at_checked`・手前 5 行以内の
+`.is_char_boundary(`・受け手を削った長さ（`s.trim_end().len()` / `s.len() - s.trim_start().len()`）・
+`Vec` / スライスの受け手（宣言の型・同じファイルの構造体のフィールドの型）・理由コメント。
+`find` / `rfind` の答えの変数で切る形（`rest.split_at(at)`）は範囲添字と同じく数えない（既知の穴）
 
 ## 一括 dismiss に食われないクリック要素の作り方（Issue #496 / #503）
 
@@ -1313,6 +1339,8 @@ ANSI コードページ**（英語版 = CP1252 / 日本語版 = CP932）とし�
 | `installer/windows/make-icon.ps1` | 開発者（`.ico` はコミット済み。`commands.md` の `pwsh -File`） | (B) |
 | `installer/windows/lib/release-assets.ps1` | 上の 3 本と `verify-assets.ps1` が dot-source・`release_assets.rs` のテストが pwsh で | (B) |
 | `installer/windows/lib/verify-assets.ps1` | CI（`shell: pwsh` で dot-source）と `release-windows.ps1`・`license_bundle_watchdog` が pwsh で | (B) |
+| `installer/windows/lib/user-path.ps1` | `verify-assets.ps1` と `scripts/windows/test-setup-windows-2767.ps1` が dot-source（CI だけ。#2767） | (B) |
+| `scripts/windows/test-setup-windows-2767.ps1` | CI の windows ジョブ（`ci.yml` の `pwsh -File`。#2767） | (B) |
 | `scripts/windows/measure-window.ps1` | 開発者の実機計測。本文の Usage が `powershell -File`（5.1）で、もともと 5.1 向けに ASCII で書いてある | (A) |
 | `scripts/windows/check-powershell51.ps1` | CI の windows ジョブが `shell: powershell`（5.1）で走らせる | (A) |
 | `crates/tako-core/shell-integration/tako.ps1` | tako がペインの PowerShell（5.1 を含む）を起こすときにテキストとして読ませる（#2432。それまでは利用者の `$PROFILE` から読んでいた）。リポジトリの写しは `include_str!` のテンプレートで ASCII（番犬あり）、書き出し時に BOM を付ける | 例外（`EXEMPT`） |
@@ -1429,10 +1457,17 @@ AppleSystemPolicy が読めずに 1 本ずつ拒否する。記録されるパ�
     素の名前のまま試すのは引けないことが「PATH に無い」を意味しないとき（Windows・A/B）だけ
     （`tailscale::try_unresolved_bare`）。起こさなかった素の名前も、動く候補が無ければ最後にログインシェルで
     引き直す（#1816 の段は変わらない）。PATH の相対エントリ・空エントリにだけ在る CLI は試さない
-  - 縛らない口: ユーザー操作で 1 回（`open` / `osascript` / Code Runner / LSP の起動）・1 日 1 回
-    （アプリ内更新の `brew`）・オプトインの送信（telemetry の `hostname` 等）・macOS で届かない落ち先
+  - **アプリ内更新の `brew` / `gh`**（#3018）: 1 日 1 回と見ていたが、本番では 6 時間おきに `tako update` が
+    叩かれていた。いまは `update_checker::update_cli` が `find_in_process_path` で引いた絶対パスを
+    上限つきの門番（`agent_probe::output_within`・10 秒）で待ち（PATH に無ければ起こさない）、適用・修復の
+    `brew` も `resolve_for_spawn` で起こす。素の名前は A/B（`TAKO_3018_LEGACY=1`）の腕（`*_legacy`）だけ
+    （番犬 `crates/tako-control/tests/issue3018_update_offload_watchdog.rs`）
+  - 縛らない口: ユーザー操作で 1 回（`open` / `osascript` / Code Runner / LSP の起動）・オプトインの送信（telemetry の `hostname` 等）・macOS で届かない落ち先
     （`agents` の `ps` は libproc が先に答える）・既に絶対パスかログインシェルで引く口（claude・ssh・
-    ffmpeg・`/bin/ps`・`/usr/bin/ditto`）。remote daemon の `hostname` はスマホの要求ごと（#2518 の範囲）。
+    ffmpeg・`/bin/ps`・`/usr/bin/ditto`）。ログインシェルで引く口を周期の経路から呼ぶなら、答え（絶対パス）を
+    覚えて毎回ログインシェルを起こさない（claude = #1968 の `stale_binary::WHICH_MEMO`・ssh / sftp = #2980 の
+    `remote_fs::SSH_BIN_MEMO`。まだ実行できる限り使い回し・600 秒で引き直し・見つからないは 60 秒。
+    #2980 はログインシェルの打ち切りを覚えない = `exe::find_noting_timeout` で見分ける）。remote daemon の `hostname` はスマホの要求ごと（#2518 の範囲）。
     起動時に 1 回だけの口（`bin_resolve` の素の名前の `--version`・`backend` の `psmux -V`）は
     install の差し替えより前に終わるので縛らない
   - **洗い出しは実測で裏を取る**: 静的な洗い出し（#2522）は「どの状態で周期に乗るか」（remote daemon の
@@ -1501,6 +1536,18 @@ Windows の `ShellExecuteW`）で、これは「URL を開く API」ではなく
   プレビューの目次 / ページ移動を同じ口へ寄せた）。番犬は `issue1399_tree_notice_watchdog`
   （UI モジュールの dispatch 呼び出しを走査し、捨てている箇所を file:line で名指す。
   `KNOWN_DISCARDED` は #1417 で**空**になった = 新しい画面で捨てたら必ず落ちる）
+- **通知欄は高さで止め、ツリーの通知はパスを縮める**（#2760）。dispatch の文面は CLI / MCP と同じ
+  （絶対パス入り）なので、ツリーの通知は `notify_ui_failure` の中で `tree_notice_text`（正本
+  `tako_core::paths::shorten_paths_in_text` = ルートからの相対・ルートの外はホームを `~`・括弧の中の
+  `A → A` は `A`）を通してから出す。**dispatch の文面のほうを縮めない**（CLI / MCP の応答の値が
+  変わる）。通知欄は `NOTICE_MAX_H`（本文 `NOTICE_MAX_LINES` 行）で止まり、超えた分は中でスクロール
+  （`notice_scroll`）。新しい種類の長い通知を足しても、ツリーの行を窓の外へ押し出さない。
+  番犬 `issue2760_tree_notice_height_watchdog`
+- **ペインの頭に積む帯は本文を全部隠さない**（#2751）。理由の文（長いパス・取得の失敗の詳細）を載せる帯は、
+  狭いペインで折り返すと高さいっぱいまで伸びる。言語サーバの帯は文の器に高さの上限
+  （`lsp_status_ui::bar_text_max_h` = ペインの高さの 1/3 まで・本文がペインの高さの半分を下回らない範囲）を置き、
+  超えた分は器の中でスクロール、**ボタンの行は器の外**（はみ出しても押せる）。文を縮めて画面と
+  `tako lsp status` の文をずらすのではなく、高さで止める。番犬 `issue2751_lsp_band_cap_watchdog`
 - **クリックの中身は `render` のクロージャから切り出す**（#1417）。合成マウスイベントは
   GPUI へ届かないことがあるので、`on_click` の中に直接書くと**押した経路をセルフテストから
   叩けない**（前後比較が取れない = #1399 で「その間の 1 行」が未検証として残った形）。
@@ -1511,6 +1558,19 @@ Windows の `ShellExecuteW`）で、これは「URL を開く API」ではなく
   通知欄にだけ出して診断には載せない
 - 「シェルを経路に置かない」（#1371）はこれとは**別の話**。あちらは URL が途中で
   切れない話で、スキームの検査にはならない。両方が要る
+
+## 起こした子は `Child` ごと捨てない（Issue #3048）
+
+std の `Child` は drop で wait しない。tako には子をまとめて刈る仕組み（`waitpid(-1)`・SIGCHLD の無視）が
+無いので、長生きするプロセス（GUI・remote daemon）が `.spawn()` の結果を捨てると、unix では終わった子が
+ゾンビ（`<defunct>`）として親の終了まで残る（境界 B8 の `open` / `osascript` がリンクの ⌘クリック・通知の
+1 回ごとに 1 つ残していた）。
+
+- 待つなら上限つきの待ち（`tako_core::probe::wait_with_timeout`）、待たずに起こすなら刈り取り係
+  （`tako_core::probe::reap_in_background`）へ渡す。境界 B8 は `os_integration::spawn_reaped` の 1 実装を通す
+- 捨てる形（`.spawn()…map(|_| ())` / `.is_ok()` / `.is_err()`・`let _ = ….spawn()`・束縛しない
+  `….spawn()?;`・`Ok(_)` で受ける `if let` / `match`）は番犬 `issue3048_spawn_reap_watchdog` が
+  file:line で名指す。捨ててよい理由があるなら `// tako:spawn-drop-ok <理由>` を同じ行か 3 行上までに書く
 
 ## 他人の設定ファイルを読むときは「属さない位置」を持つ（Issue #1400）
 
@@ -1660,7 +1720,7 @@ psmux は入力送出を持たないので、**tako-app が保持していない
 
 ## CLI の出力はパイプの切断で panic させない（Issue #1758 / #1805）
 
-**tako-core / tako-control / tako-cli の `println!` / `print!` / `eprintln!` / `eprint!` は
+**tako-core / tako-control / tako-cli / tako-app の `println!` / `print!` / `eprintln!` / `eprint!` は
 std の版ではなく、各クレートの根の `#[macro_use] mod stdio;` が定義する同名マクロを指し、
 実体はどれも `tako_core::stdio` の 1 実装（`out` / `err`）。** Rust は SIGPIPE を無視した
 状態で main に入るので、std の版は読み手が先に閉じたパイプへの書き込み（EPIPE）で panic する。
@@ -1682,8 +1742,8 @@ Windows には SIGPIPE が無く、同じ場面は `ERROR_NO_DATA` = `ErrorKind:
 - **規則はプロセスの入口が採ったときだけ効く**: `tako` の main は両方
   （`stop_quietly_on_closed_stdout` / `drop_lines_on_closed_stderr`）、`tako-mcp` は標準エラーだけ
   （ブリッジの stdout はプロトコルの通り道で、書き込みの失敗はブリッジ自身が `Result` で扱う）。
-  **GUI（tako-app）とテストのビルドは採らないので std の版と同じ**（GUI のプロセスで走る
-  ライブラリの出力は 1 バイトも変わらない・テストハーネスの出力の捕捉もそのまま効く）
+  GUI（tako-app）は別の **GUI の規則**を採る（下の節 = #2936）。**テストのビルドは採らないので
+  std の版と同じ**（テストハーネスの出力の捕捉もそのまま効く）
 - **SIGPIPE を既定へ戻す案は採らない**: Windows に効かない / 同じバイナリの
   `tako remote serve`（起動情報を読んだ親が stdio のパイプを捨てる daemon）が 1 行の出力で
   プロセスごと死ぬ / `tako mcp serve` の終わり方が「シグナル死」になる
@@ -1704,17 +1764,50 @@ codex 0.154.0 はセッションの終わりに **SIGTERM**、agy はセッシ�
 クライアントが落ちた / 殺されたとき（stdin と stdout が同時に閉じる）で、そのときは
 終了コードを読む親がもう居ない。
 
+### GUI の出力は書けない標準エラーで落とさない（Issue #2936）
+
+**tako-app の main は 2 文目（`mark_product_process` の直後）で `tako_core::stdio::adopt_gui_rule()`
+を採る。** GUI の規則は標準出力・標準エラーとも、書き込みの失敗を**種類によらず**捨てて続ける
+（GUI の stdout / stderr は診断を流すだけで、読み手が居なくても失敗ではない）。std の版が黙って
+捨てるのは「ハンドルが無い」（unix の EBADF / Windows の `ERROR_INVALID_HANDLE` = エクスプローラーから
+起こした GUI）だけで、それ以外は panic して GUI ごと落ちていた。実測（11/16・Windows）: 予約タスクから
+`Start-Process` で起こした GUI（親がすぐ終わり、受け継いだ std ハンドルが書けない別物を指した）が
+器の取り合いの警告（`backend/psmux.rs` の `wrap_spawn`）で
+`failed printing to stderr: アクセスが拒否されました。 (os error 5)` を出して落ちた。macOS でも
+stderr の読み手が先に閉じたパイプなら EPIPE で同じことが起きる。
+
+- 書けた分の出力は std の版と 1 バイトも変わらない（同じハンドル・同じ書式・同じ同期の書き込み。
+  パイプ / ファイルへ向けた出力の新旧の一致はテストが見る）
+- tako-core / tako-control の出力も GUI のプロセスでは同じ規則が効く（同じ `tako_core::stdio` を通る）
+- A/B は `TAKO_2936_LEGACY=1`（採らない = 修正前の形）
+- **比べて採らなかった案**: 起動時に stderr を検査して NUL へ向け直す案は、起動の後で壊れる場合
+  （親が後から閉じたパイプ）を守れない。全 `eprintln!` を `let _ = writeln!(…)` へ置き換える案は、
+  数が多く（tako-app だけで 1,200 か所超）後から足す行を書き方で縛るしかない。マクロの差し替えなら
+  後から足す行も宣言の順だけで同じ口を通る。stderr を自前のパイプへ差し替えて転送する案は、
+  終了の直前の行を落とし、GUI の stderr を受け継いだ子が GUI より長生きすると転送の先が消える
+- 残り: gpui ほか外部のクレートの出力は差し替えが届かない（gpui の `eprintln!` はビルド時の
+  環境変数 `TRACK_THREAD_BORROWS` を立てたときだけ、`println!` は macOS の未知の外観の 1 行だけで、
+  普段の経路には無い）
+- 番犬 `crates/tako-control/tests/issue2936_gui_stdio_watchdog.rs`: main の 2 文目・規則を採るのは
+  GUI の入口だけ・GUI のプロセスのクレートの本番コードで標準出力・標準エラーのハンドルを直に取る
+  場所の凍結表（`writeln!(io::stderr(), …).unwrap()` を名指す）・本番コードの `dbg!`。どれも
+  `file:line` で名指す
+- 実際に書けない標準エラー（読み手を閉じたパイプ・読み取り専用のハンドル = Windows の
+  `ERROR_ACCESS_DENIED`）で走り切ることは、`crates/tako-core/tests/issue2936_gui_stdio.rs`
+  （器の取り合いの警告）と tako-app の `stdio::tests`（代表の `eprintln!`）が子プロセスで見る
+  （子の補助は `tako_core::test_child::run_broken_stderr_cases`。Windows は CI の名指しの段）
+
 ### 書くときの決まり
 
 - `std::println!` / `std::eprintln!` と綴って差し替えを迂回しない（実体の `tako_core::stdio`
   だけが例外）。`#[macro_use] mod stdio;` は `tako-cli/src/main.rs`・`tako-cli/src/lib.rs`・
-  `tako-control/src/lib.rs`・`tako-core/src/lib.rs` の**最初の `mod` 宣言**に置く（マクロは
-  宣言より後ろにしか効かず、順を崩すと前にあるモジュールが黙って std の版へ戻る）。
+  `tako-control/src/lib.rs`・`tako-core/src/lib.rs`・`tako-app/src/main.rs` の**最初の `mod` 宣言**に
+  置く（マクロは宣言より後ろにしか効かず、順を崩すと前にあるモジュールが黙って std の版へ戻る）。
   `src/bin/` の実行ファイルの根は lib の差し替えが届かない別のクレートなので、素の出力マクロを
   使わない（`tako-mcp` は `writeln!` で書いて失敗を捨てる）。番犬は
   `crates/tako-cli/tests/issue1758_broken_pipe.rs` の `出力マクロの宣言が他のmodより先にある` と
   `crates/tako-cli/tests/issue1805_lib_stdio.rs` の `ライブラリ側でstdの出力マクロを名指さない`
-  （どちらも `file:line` で名指す。tako-app と `tako-lsp-fake` は対象外）
+  （どちらも `file:line` で名指す。`tako-lsp-fake` は対象外）
 - 入口のスレッド（`tako-main`）以外から標準出力へ出すなら、その join 側でも `StdoutClosed` を見る
   （見ずに `expect` するとそこで panic メッセージが出る）
 - `stdout()` を自分で握って書く経路（`mcp serve` の `writeln!`）は従来どおり `Result` で返し、
@@ -1795,8 +1888,18 @@ codex 0.154.0 はセッションの終わりに **SIGTERM**、agy はセッシ�
   （`probe::GROUP_TERM_GRACE` = 1 秒）の見張りと残りへの SIGKILL は刈り取り係
   `probe::reap_group_in_background` が持ち、**頭は判定が済むまで刈り取らない**（刈り取るとグループの番号が
   空いて別のグループへ SIGKILL を送りうる）。生き死には `kill(-pgid, 0)`（macOS は刈り取り前の頭だけだと
-  EPERM・刈り取った後は ESRCH）。番犬 `crates/tako-control/tests/issue2633_probe_group_term_watchdog.rs`、
+  EPERM・刈り取った後は ESRCH）。グループの判定・送り方・見張りの OS 差は境界 B5
+  `tako_core::platform::process`（`signal_own_group` / `await_group_or_kill` / `kill_group`。#2860）が持ち、
+  probe は A/B のゲートと猶予の値を渡して呼ぶだけ。番犬 `crates/tako-control/tests/issue2633_probe_group_term_watchdog.rs`、
   実経路 `bash scripts/measure-shutdown-hup-2633.sh`（`ONLY=c`）、A/B `TAKO_2633_LEGACY=1`
+- **待つ子は既定のシグナルマスク（空）で起こす**（#2979）。子のマスクは起こしたスレッドから受け継がれ、
+  GUI の背景の段（GCD のスレッド）は TERM / INT / HUP ほか 20 種をブロックしているので、そのまま起こすと
+  上の打ち切りの SIGTERM が届かず、いつも猶予の後の SIGKILL になる。`probe::spawn_for_wait` は境界 B5 の
+  `spawn_with_default_sigmask` の中で起こす（`spawn` の間だけスレッドのマスクを空にしてガードの drop で戻す。
+  `pre_exec` で戻すと std が fork 経路へ落ちて spawn 1 回が約 0.65 ms 重くなる）。打ち切りで TERM を受ける子
+  （`lead_own_group` で起こす子）は `spawn_for_wait` で起こし、素の `.spawn()` / `.output()` にしない。番犬
+  `crates/tako-control/tests/issue2979_child_sigmask_watchdog.rs`、実経路 `bash scripts/test-child-sigmask-2979.sh`、
+  A/B `TAKO_2979_LEGACY=1`
 - **ログインシェルの起こし方はシェル種別の表 `platform::exe::login_invocation` の 1 実装で決める**（#2577）。
   tcsh / csh は `-l` を唯一の引数としてしか受け付けず、`$SHELL -l -c …` が毎回 `Unknown option: '-l'` で
   落ちていた（探索・PATH の読み取り・CLI の子のすべて。修正前の砂場の check-health でログインシェルでだけ
@@ -1820,6 +1923,20 @@ codex 0.154.0 はセッションの終わりに **SIGTERM**、agy はセッシ�
   上限に達した回も打ち切る前に 1 回は聞く）。単体テストは時計と眠りを差し替えて
   「上限ちょうど」「踏み越えない」を固定し、判定を外す回帰が**固まらずに落ちる**よう
   聞き直しの回数に頭打ちを入れる。打ち切ったら「まだ実行中」を返し、相手（実行）は止めない
+- **大きな取得物の HTTP は「接続の上限 + 無通信の上限」で縛り、全体の時間で切らない**（#3023 / #3033）。
+  ureq 3.3.0 の段の上限は前の段の終わりから数える（`CallTimings::next_timeout` は今の段の期限と前の段の期限の
+  早いほうを使う）ので、応答の頭の上限 `timeout_recv_response` を付けると本文の受け取りも頭を受け取った時刻から
+  その秒数で切られ、本文の上限 `timeout_recv_body` は 1 回の待ちの上限にしかならない（#3033: インストーラーと
+  言語サーバの取得が、届き続けていても頭から 30 秒で切られうった）。配布物の zip・Windows のインストーラー・
+  言語サーバの取得は共有モジュール `tako_control::download_limits` の 1 実装を通す: 接続は `timeout_resolve` /
+  `timeout_connect`、接続の後の受け取り（応答の頭・本文・TLS の握手の読み）は TCP の上に被せた `IdleCap` が
+  1 回の待ちを無通信の上限（`IDLE_TIMEOUT` = 60 秒）まで縮める（`DownloadLimits::agent` / `Plan::for_download`）。
+  打ち切りの理由は `Stop`（接続できない / 受け取りが途絶えた）で分け、呼び手の断りへ秒数つきで寄せる。
+  小さな API の GET（GitHub API の JSON・remote の自己疎通）は全体の上限 `timeout_global` でよい。
+  段の上限を A/B の腕（`download_limits::legacy_agent`）の外に書く・`IdleCap` を 2 つ目に定義する・インストーラーと
+  言語サーバの取得が共有の組を通らないと、番犬 `crates/tako-control/tests/issue3033_download_body_timeout_watchdog.rs`
+  が file:line で落とす。A/B `TAKO_3033_LEGACY=1`（検証プロセスだけ・修正前の段の上限）、検証専用の秒数の上書き
+  `TAKO_3033_DOWNLOAD_TIMEOUT_SECS`、実経路 `bash scripts/test-download-timeout-3033.sh`
 
 ## テストの偽の実行ファイルは作った時点で空打ちしてから上限つきで待つ（Issue #2222）
 
@@ -1876,6 +1993,17 @@ codex 0.154.0 はセッションの終わりに **SIGTERM**、agy はセッシ�
   表に無いスクリプトは 0）。スタブでない物は `# tako:chmod-ok <理由>`。偽の言語サーバは名指しが字面で
   決まるので、番犬 `issue2228_cargo_bin_first_exec_watchdog` が「名指す e2e は空打ちを呼ぶ」「偽サーバの
   `main` の 1 文目」を縛る
+
+## テストのシェルは合図を `stty` の後に出す（Issue #2920）
+
+PTY の子に `stty raw -echo` 等を打たせ、合図（プロンプトの印 `133;A`・`…READY`）を待ってから書くテストは、
+**合図を `stty` の後に出す**（`stty raw -echo; printf '<印>'; exec cat > …`）。合図が先だと、待ちを抜けた送信が
+raw になる前の端末へ届く回に ICRNL が `\r` を `\n` に変え（エコーも混ざり）、製品の差ではなくテストの窓で
+比べたバイトが崩れる（#2920: `issue2826_プロンプトを出したシェルへは…` が CI の macOS で間欠的に落ちた・
+印と `stty` の間の `sleep 0.3` の注入で毎回落ちる）。raw にした後に届いた入力は読み手（`cat` 等）が起きるまで
+端末の入力キューに raw のまま残るので、合図の意味は変わらない。番犬 `issue2920_ready_mark_before_stty_watchdog`
+が、同じ行で合図が端末のモードを変える `stty` より前にある行を file:line で名指す（`crates/` の `.rs` と
+`scripts/` の `.sh`。意図して残す形は `tako:stty-order-ok <理由>`）
 
 ## テストの「存在しない ID」は採番器から取る（Issue #1868）
 
@@ -2131,6 +2259,15 @@ pid が生きていることを確かめても、**相手が誰かはまだ分�
   停止の Windows 実装（#1599）が先に入れば、pid を再利用した無関係なプロセスを撃つ
 - 番犬: `crates/tako-control/tests/issue1616_windows_pid_identity_watchdog.rs`
   （素通り・`#[cfg]` の腕・自前判定へ戻した形・`Unknown` の反転を `file:line` で名指す）
+- **正体の照合を実プロセスで測るテストの子は、spawn が返った後に exec し直さないものにする**
+  （#2874）。macOS の `/bin/sh` は選んだシェル（`/private/var/select/sh` = bash）へ exec し直す
+  shim で、その execve の最中（spawn から約 1 ms 後の約 0.2 ms）は args を読めない
+  （KERN_PROCARGS2 が EIO / EINVAL。`ps -o args=` は終了コード 0 のまま `(sh)` だけを返す）。
+  照合は「読めない = 確かめられない = false」と正しく答えるので、判定の `ps` がその窓に重なった回
+  だけテストが落ちる（実測: 静かな機械で 3000 回に 3 回）。`tako remote serve` に見せたい子は
+  `/bin/sleep` を `CommandExt::arg0` で起こす（`/bin/sleep`・`/bin/bash` は spawn の直後から
+  読める = 300 回とも窓 0）。本物の daemon は exec し直しを `main` の最初で済ませ、PID ファイルは
+  その後に書くので、停止の照合がこの窓に当たることはない（テストだけの問題）
 
 ### 材料が採れなかった回は「不在」ではない（Issue #1597）
 
@@ -4259,7 +4396,7 @@ write を毎回待たせる = 負荷は生成しない。道具は `scripts/lib/
 **リポジトリ全体の `.sh`** の `<( … )` / `>( … )`・背景の `&` を #1924 と同じ字句解析で読み、
 file:line で名指す（`&&` / `>&2` / `2>&1` / `&>` / `|&`・文字列とコメント・クォート付きヒアドキュメントの
 本文は名指さない。`$( … )` の中は読む）。PR の CI 待ちと merge（`wait-pr-checks.sh` / `merge-pr.sh` /
-`lib/gh-retry.sh` / `lib/pr-conflict.sh`）は 0 で、凍結表にも例外宣言にも逃がさない。既存分は
+`lib/gh-retry.sh` / `lib/pr-conflict.sh` / `lib/pr-workflow-gap.sh`）は 0 で、凍結表にも例外宣言にも逃がさない。既存分は
 `ASYNC_CHILD_ERREXIT_FROZEN` でスクリプトごとの数を凍結した（増やさない・減らしたら表も同じ数へ）。
 終わるまでの間に何も書かない（`wait` で刈り取ってから書く）と監査して確かめた箇所だけ、その行か
 直前の行に `# tako:sigchld-ok <理由>` で外せる（理由の無い宣言は無効）。
@@ -4287,6 +4424,11 @@ file:line で名指す（`&&` / `>&2` / `2>&1` / `&>` / `|&`・文字列とコ�
 | `scripts/promo/lib.sh:55` | プロセス置換 | 書かない（配列へ集めるだけ） | 無い | なし |
 | `scripts/lib/bundle-privacy.sh:78` | プロセス置換（`find -print0`） | 書かない | 有る（`grep \| wc`） | なし（NUL 区切りなので `<<<"$( … )"` へは寄せられない） |
 | `scripts/promo/lib.sh:959` | 背景（`( … ) &` の中の GUI） | — | — | なし（包むサブシェルがすぐ終わり、GUI は本体の子ではない = SIGCHLD が本体へ届かない） |
+
+### `$( … )` / `<( … )` の中の case は腕を `(` で開く（Issue #2996）
+
+3.2 は置換の中身を閉じの `)` の数だけで切り出すので、`"$(case "$x" in a*) …;; esac)"` は `a*)` で置換が閉じ、check へ ` echo 1 ;; *) …` の文字が渡る（`bash -n` も bash 5 も通す）。腕は `(a*)` / `(*)` と開くか、置換の外で判定する。
+番犬は `shell_scripts.rs` の `置換の中のcaseの腕はパターンを括弧で開く`（どの形が落ちるかの表 `CASE_SUBST_FORMS` は `置換の中のcaseの読みは実のbash32と食い違わない` が実の 3.2 と突き合わせる・例外は `# tako:bash32-ok <理由>`）。
 
 ## 変数を使う rm は空で止める（Issue #2306）
 
@@ -4418,10 +4560,13 @@ Dock のピン留めは `.app` への **file URL ブックマーク**（`com.app
   `~/.claude.json` を書き戻して `~/.claude/backups/` を積むので、単体テストからは起こさない
   （実 CLI を通す検証は統合テスト側 = 非テストビルドの lib を束ねる方が担う）。
   テストが `pwsh` 等を起こすときは `XDG_CACHE_HOME` / `LOCALAPPDATA` を一時 dir へ向ける
-- **エージェント CLI への問い合わせは `tako_control::agent_probe::run` の 1 か所を通す**（#1261）。
+- **エージェント CLI への問い合わせは `tako_control::agent_probe` の門番を通す**（#1261）。
   tako が 1 バイトも書かなくても、実 CLI は**起動しただけで自分のホームを作る**（空 HOME の実測:
   agy = `~/.gemini` 32 ファイル / codex = `~/.codex/tmp/arg0/…/.lock` / claude = `~/.claude.json`）。
-  判定は実行時（`paths::is_test_process`）で、#586 のコンソール窓抑止もこの 1 か所が当てる
+  判定は実行時（`paths::is_test_process`）で、#586 のコンソール窓抑止も門番が当てる。
+  **待ちは上限つきの `agent_probe::output_with_timeout` / `output_within`**（#1503 / #2942 / #2951。打ち切ったら
+  孫まで止めて知らせる）。上限なしの `agent_probe::run` は A/B の旧経路の腕（`if …legacy() {`）だけが使い、
+  腕の外の呼び手は番犬 `issue2951_agent_probe_unbounded_watchdog` が file:line で名指す
 
 - 番犬は `tako_control::test_write_isolation`（lib の**単体**テスト。`cfg(test)` の隔離を
   見るので統合テストには置けない）。**空の `HOME` で子プロセスを起こし、そこに
@@ -4491,9 +4636,16 @@ Dock のピン留めは `.app` への **file URL ブックマーク**（`com.app
 （`/var/folders/…/T/`）は**再起動でも消えない**ため `cargo test` 1 回につき 1 dir が
 積もっていた（実測 2026-09-11: `tako-test-data-*` 2,188 件 + `tako-agent-config-*` 784 件）。
 
-- 後始末は 2 段構え: `tako_core::test_residue::arm_self_cleanup`（`libc::atexit` =
+- 後始末は 2 段構え: `tako_core::test_residue::arm_self_cleanup`（unix の `libc::atexit` =
   正常終了と `std::process::exit` の両方で走る）+ `sweep_stale_on_start`
   （SIGKILL / abort で 1 が走らなかった回を、次のテストプロセスが回収する）
+- **Windows の `std::process::exit` は `ExitProcess` を直接呼び、CRT の `atexit` を飛ばす**（#1581）。
+  libtest は 1 本でも落ちると `process::exit(101)` で終わるので、`atexit` だけでは失敗した回の置き場が
+  全部残る（Windows CI の実測: 一巡の子が 1 本落ちた回に 3 種とも残り、子の `atexit` は 1 度も呼ばれていない）。
+  `arm_self_cleanup` は Windows で TLS コールバック（`.CRT$XLM` の `DLL_PROCESS_DETACH`）からも同じ後始末を
+  呼ぶ。**終了時の後始末を足すなら `atexit` だけに頼らない**（Windows では `main` から戻る経路でしか走らない）。
+  番犬は一巡の番犬 `test_residue::tests::テストを一巡してもtmpdirに残骸が残らない`（注入で失敗の経路を
+  毎回通す）。A/B は `TAKO_1581_LEGACY=1`（Windows では 3 種とも残る / macOS は変わらない）
 - **消してよいのは自分の pid のものと、pid が生きていないものだけ**。名前の一致で
   消すと**並行して走る別 worker の `cargo test`** を巻き込む（#625 の事故クラス）。
   pid は再利用されるので、生きていても「dir の作成時刻より後に始まったプロセス」は
@@ -4545,6 +4697,11 @@ Dock のピン留めは `.app` への **file URL ブックマーク**（`com.app
   番犬は `crates/tako-control/tests/issue2561_temp_dir_helper_watchdog.rs`（作って素の `PathBuf` / `String` を
   返す補助を、消さない呼び手か `HOME` を渡すファイルのとき、`get_or_init` の初期化子が後始末なしで
   `$TMPDIR` の下へ作るときに file:line で名指す）
+- **`temp_dir()` の下が浅いことを assert の前提にしない**（#2847）。一巡の番犬（下）の子は
+  `<TMPDIR>/tako-test-scratch-<pid>/…/t<n>` の深い TMPDIR で同じテストを回す。パス長で枝が変わる
+  決め方（`ipc_socket::plan_with` の上限など）を器の下の実パスで確かめるなら、上限を引数で
+  実パスの長さの前後に置いて両方の枝を固定する（修正前は `ipc_socket` の 1 本が子で毎回落ち、
+  置き場 `tako1441-ptr-<pid>` を残していた。番犬は個々の成否で落とさないので CI は緑のまま見えない）
 - 番犬は 2 段: `tako_core::test_residue` の
   `テストを一巡してもtmpdirに残骸が残らない`（**このテストバイナリをもう一度回して実際に数える**。
   個々のテストの成否では落とさず、残骸の件数だけを見る）と、
@@ -4623,7 +4780,7 @@ macOS の `/bin/sh`（bash 3.2）は並びの最後のコマンドを exec せ�
   `proc_pidinfo(PROC_PIDLISTFDS)` で開いている fd だけを列挙する。fd 上限は起こし方で
   256〜13 万と桁で変わるので総当たりにしない）。本体は async-signal-safe（確保しない・
   ロックを取らない）に保つ
-- **自前の `pre_exec` を書くなら、その中で呼ぶ**（`remote.rs` の `configure_daemon_child`）
+- **自前の `pre_exec` を書くなら、その中で呼ぶ**（境界 B5 の `tako_control::platform::process::configure_daemon_child`。#2860 で `remote.rs` から移した）
 - **`pre_exec` を足せない起動（alacritty の PTY）は `fd_inherit::spawn_sealed(|| …)` で包む**。
   包んでいるあいだだけ `pthread_atfork` の子ハンドラが構え、そのスレッドが起こした fork の子で
   掃除を走らせる（ほかのスレッドの fork には効かない。親の fd は書き換えない）
@@ -4820,6 +4977,36 @@ CI の macOS ランナー（image `macos-26-arm64`）には tmux が無く、実
   ②env の効き目（自分を子の役で起こし直し、必須の env + tmux 無しで落ちる / env 無しなら
   skip で通る / 台帳に名前が載る）③ci.yml の段の順と env・報告スクリプトの 0 件で落ちる形
 
+## 偽 Messages API のカードの判定は claude の遅延読み込みの既定のまま測る（Issue #2986）
+
+実物の claude を偽の Messages API（`scripts/lib/fake-messages-api.mjs`）へ向けて「tako の MCP が使えるか」を
+測る実経路スクリプトは、「Show this card: {JSON}」→ 偽 API が `…tako_show_command` を呼ぶ → `CARD-DONE` で
+判定する。claude 2.1 系（2.1.323 で実測）は**既定で MCP のツールを遅延読み込み（tool search）にし、要求の
+`tools` に載せない**。#2986 の前の偽 API は `tools` だけを見ていたので、tako の MCP が繋がっていても
+「呼べない」と判定し、修正後の腕は偽の赤・修正前の腕（呼べないはず）は偽の緑になっていた。
+
+- **偽 API の側で吸収する**（本番の既定の経路のまま測る）。実測した形（`claude -p`・tako を名乗る偽 MCP 1 本）:
+  1 回目の `tools` は `ToolSearch` と `DeferredToolPlaceholder`（`defer_loading: true`）だけで、MCP のツール名は
+  role `system` の発話の「The following deferred tools are now available via ToolSearch.」に続く 1 行 1 名の
+  一覧にだけ出る → 偽 API は一覧にだけ在れば `ToolSearch` を `select:<名前>` で呼ぶ → claude は
+  `tool_result` に `tool_reference` を返し、次の要求の `tools` にそのツール（`defer_loading: true`）が載る →
+  偽 API が呼ぶ → `CARD-DONE`。`ENABLE_TOOL_SEARCH=false` の claude は 1 回目から `tools` に載る（同じ判定で通る）
+- **スクリプトで `ENABLE_TOOL_SEARCH` を切らない**（#2912 の個別の回避は寄せた）。切ると「一覧に載るか・
+  ToolSearch で読み込めるか・読み込んだツールに権限の許可が効くか」という本番の経路を測れない
+- **形を読めなかったら「呼べない」と分ける**: 偽 API は claude の形が変わった要求（遅延読み込みが効いているのに
+  一覧の見出しか `ToolSearch` が無い・読み込ませても `tools` に載らない）の FAKE_LOG の `card_route` を
+  `shape_unknown` にして `CARD-SHAPE-UNKNOWN` と答える。画面の上では「呼べない」と見分けがつかないので、
+  カードを判定に使うスクリプトは `scripts/lib/fake-messages-api.sh` を source し、判定の節で
+  `if msg="$(fake_api_card_shape_ok "$FAKE_LOG")"; then pass "$msg"; else fail "$msg"; fi` を通す
+  （経路の内訳 `direct / search / tool_search / unavailable / shape_unknown` も 1 行で出る）
+- **claude を上げたらまず `bash scripts/test-fake-api-tool-search-2986.sh` を回す**（GUI も tako も要らない・数秒。
+  既定 / `ENABLE_TOOL_SEARCH=false` × tako の MCP あり / なしの 4 腕で経路と `CARD-DONE` を見る）
+- codex の偽 Responses API（`fake-responses-api.mjs`）は別物（codex 0.154.0 は MCP のツールを `tools` の
+  namespace で直に渡す = 遅延読み込みが無い）
+- 番犬は `crates/tako-control/tests/issue2986_fake_api_tool_search_watchdog.rs`: ①実測の形の要求を偽 API へ直に
+  送って経路を固定（既定 / 切った形 / MCP なし / 形の変化 4 通り）②共通の口の振る舞い ③カードを判定に使うのに
+  `fake_api_card_shape_ok` を通らない `.sh` と、`ENABLE_TOOL_SEARCH` を書いた `.sh` を `file:line` で名指す
+
 ## 新しい worktree は PWA のビルドから始まる（Issue #1309 / #574）
 
 `git worktree add` 直後のツリーには `web/tako-remote/dist/` が無い（`.gitignore` 対象）。
@@ -4837,6 +5024,19 @@ npm が無い / npm が失敗した環境では**1 行目に手順が出て**止
 手順を変えるときは `build.rs` の `pwa` モジュールと `build-pwa.sh` を**対で**直す
 （build.rs 側が npm を直接起こすのは、Windows の開発機に bash があるとは限らないため）。
 
+**`web/tako-remote/package-lock.json` は npm 10（CI の Node 22）と npm 11（Node 24 LTS）の
+両方の `npm ci` で通る形に保つ**（#2930）。npm 11 の `npm ci` は、peer で入る包みの任意依存が
+lock に無いと不一致（`EUSAGE` / `Missing: … from lock file`）として断り、npm 10 は見逃す
+（実測: 11.6.0 はまだ通し、11.9.0 / 11.21.x は断る）。
+以前は使っていない `geist`（Next.js 用のフォントローダー）が peer の `next` を連れてきて、
+Node 24 の機械でだけ build.rs の自動ビルドごと `cargo build` が止まっていた（node_modules も
+Next.js の分だけ膨らみ 247 MB あった。外して 60 MB）。フォントは実体を `public/fonts/` に
+同梱しているので npm の依存には入れない（版と更新の手順は `THIRD-PARTY-NOTICES.md` の Geist の節）。
+**peer に枠組み（Next.js 等）を要求する包みを PWA の依存に足さない**。CI の macOS ジョブが
+「PWA をビルド」の直後に npm 11 の `npm ci --dry-run` で lock を検査する（node_modules に
+触れない・数秒）。手元で確かめるなら `cd web/tako-remote && npx -y npm@11.21.1 ci --dry-run`
+（版は CI と同じにする。`npm@11` だと手元の古い npm 11 で範囲を満たして素通りすることがある）。
+
 ## CI 完了の判定は待ちスクリプトを通す（Issue #1333 / #1313）
 
 **PR の CI が終わったかどうかを自分で判定しない。`scripts/wait-pr-checks.sh <PR>` を使う。**
@@ -4849,10 +5049,17 @@ CI 完了前に merge され（merge 04:24:10 / Windows 完了 04:48:24）、過
 - 判定は「**期待する名前が全部そろって**、報告されているチェックが全部 completed」。
   さらに**同じ結論を 2 回連続で観測**するまで確定しない（GitHub API は replica 差で
   in_progress / completed が両方向に揺れて返る）。揺れたら 1 行出して観測をやり直す
-- 期待する名前は `.github/workflows/*.yml` のうち **pull_request で起動するものの job 名**
-  から導く（ハードコードしない。`name:` が無い job は job id）。外部連携の
+- 期待する名前は **PR の head の** `.github/workflows/*.yml` のうち **pull_request で起動するものの job 名**
+  から導く（ハードコードしない。`name:` が無い job は job id。#2883）。外部連携の
   `Cloudflare Pages` だけは導出できないので `wait-pr-checks.sh` の `EXTERNAL_CHECKS` が正。
   job を増やす・改名する・matrix を入れるときはここが追従するかを見る
+- **待つ名前を実行した木から導かない**（#2883）。PR #2862 が windows-clippy を足した後、それより前の
+  main から分かれた PR #2878 を共有ツリーから merge-pr.sh すると、その PR では走らない job を上限まで
+  待ち続けた。head を読めない（gh で引けない・origin から取れない・head に workflow が無い）ときだけ
+  実行した木に落ち、そのことを 1 行出す。**base にあって head に無い job がこの PR の CI で走っていなければ
+  既定では緑にしない（6）**。古い head が新しい品質のゲートを通らないまま main に入るからで、案内は
+  「取り込んで回し直す」と「`TAKO_WAIT_PR_CHECKS_SET=head` を付けて head の集合で判定する」の 2 つ。
+  CI に job を足した直後は、それより前に分かれた PR がこの 6 で止まるのが正しい動き
 - **`if:` で skip されたチェック（bucket = `skipping`）は完了・緑として数える**（#2084）。
   docs だけの PR では macOS / Windows の Rust ジョブが skip されるが、チェック名は登録されるので
   期待名の判定はそのまま揃う。結果には skip の本数を 1 行添える（仕組みは
@@ -4861,7 +5068,7 @@ CI 完了前に merge され（merge 04:24:10 / Windows 完了 04:48:24）、過
   `--delete-branch`）。CONFLICTING / BEHIND / BLOCKED は待たずに理由を出して止まる。
   **worker も master もこの 1 実装を呼ぶ**（手順の記憶ではなく構造で守る）
 - 終了コードは共通で **0 = 全部緑 / 1 = 失敗・拒否 / 2 = タイムアウト / 3 = 引数・gh のエラー /
-  4 = base と衝突している / 5 = GitHub API に届かない**。`merge-pr.sh` の 0 は「**merge が成立している**」で、
+  4 = base と衝突している / 5 = GitHub API に届かない / 6 = base にある job がこの PR の CI で走っていない**。`merge-pr.sh` の 0 は「**merge が成立している**」で、
   **すでに MERGED だった PR への再実行も 0**（#1430。望んだ終わり方に到達しているので
   後始末だけ確かめて終わる。merge されずに CLOSED なのは 1）
 - **届かない = 赤ではない**（#1704）。9/24 に CI 全緑の PR #1669 / #1630 で `gh pr checks` が
@@ -4957,9 +5164,33 @@ CI 完了前に merge され（merge 04:24:10 / Windows 完了 04:48:24）、過
   その先のクレートが 1 件も走らない（実測 2026-09-22 の main: tako-app の 1 件で止まり
   tako-control / tako-core は 0 件実行）。全数が採れないと 1 回の CI で 1 件しか直せない
 - ステップの順は「コンパイル検査（`--no-run`）→ 名指しの実行検査（Win32 FFI = #1282 /
-  psmux = #1314）→ **全数**」。名指しを**手前**に置くのは、全数が赤いと以降のステップが
+  psmux = #1314）→ **全数** → 警告ゲート」。名指しを**手前**に置くのは、全数が赤いと以降のステップが
   skip されて「FFI は通ったのか」が読めなくなるため。名指しのステップに
   `--workspace` を付けてはいけない（全数を 1 本に保ち、ログで責任を分ける）
+- **コンパイラの警告も 0 件に保つ**（#1537 / #1827）。Windows の cfg の内側だけで出る警告は
+  macOS の clippy（`-D warnings`）からは見えず、ゲートが無いあいだに 36 件まで積み上がった。
+  段「Windows のコンパイラの警告 0 件のゲート」が `scripts/warning-gate.sh` に
+  `cargo build --workspace` と `cargo test --workspace --no-run` の両方を通す（済んだ単位の警告を
+  再生させて数えるので数秒。build も数えるのは、統合テストの無い tako-app の非テストの bin が
+  `--no-run` では作られないため）。テストのコンパイル（`id: test-build`）が通っていれば全数が赤でも走る。
+  **`RUSTFLAGS=-D warnings` で代えない**（`.cargo/config.toml` の `+crt-static` = #587 を上書きする）。
+  手元は `scripts/check-windows.sh` が同じ 1 実装を通す。直し方の順（消す / 使う側の cfg へ寄せる /
+  理由つきの `#[cfg_attr(windows, allow(dead_code))]`）は `.agent/commands.md` の同名の行。
+  番犬 `ci_windows_test_compile.rs` の `windowsジョブがコンパイラの警告を0件に保つ`
+- **clippy の指摘も 0 件に保つ**（#2850）。Windows でだけコンパイルされる行は macOS の clippy から見えず、
+  Windows の clippy は一度も回っていなかった（着手時 13 件。うち 1 件は visual-test の宇宙にしか出ない）。
+  **windows ジョブと並走する別ジョブ `windows-clippy`**（「Windows（clippy の指摘 0 件のゲート。#2850）」）が
+  macOS ジョブの clippy と**同じ 3 つの feature 宇宙**を同じ `scripts/warning-gate.sh` に通す
+  （`-- -D warnings` は付けない = 最初に指摘の出たクレートで止まり依存先が検査されない）。
+  **windows ジョブの段にしない**: clippy は check の単位でビルドの成果物を使い回せず約 13 分かかるので、段にすると
+  windows ジョブがそのぶん伸びる（段だった PR #2862 の run で 81.5 分 = 上限 90 分の手前）。別ジョブは約 15 分で
+  windows ジョブより先に終わる。**キャッシュは持たない**（licenses ジョブと同じ。速くしても CI の待ちは縮まず、
+  clippy の単位の rust-cache 約 1.4 GiB が Actions のキャッシュの上限 10 GiB をあふれさせる）。
+  走らせる判定は macOS ジョブの lint と同じ（docs だけなら skip = #2084・定期実行では走らない）。
+  実測と直し方の順は `.agent/commands.md` の Windows のクロス検査の行。手元は `scripts/check-windows.sh` が
+  xwin の clippy で同じ 3 つを回す。番犬 `ci_windows_test_compile.rs` の
+  `windowsのclippyの指摘を並走するジョブで0件に保つ`（windows ジョブへ戻す・宇宙の足し引き・判定や
+  ツールチェーンの版のずれ・キャッシュを足すのを名指しで落とす）
 
 ### CI ランナーと実機は別物として扱う
 
@@ -5072,13 +5303,31 @@ Windows（約 30 分）を回した。macOS のランナーは同時に数本し
 - ライセンス一覧の検査（`licenses` ジョブ・ubuntu。#1851）は macOS / Windows と同じく判定で skip する。
   依存（`Cargo.*`）も `THIRD-PARTY-LICENSES.md` も docs/ と .agent/ の外なので、触れば必ず走る。
   仕組みは `.agent/release.md`「配布物に同梱するライセンス」
+- Windows の clippy のゲート（`windows-clippy` ジョブ。#2850）も同じ判定で skip し、macOS ジョブの lint と同じく
+  定期実行でも走らない（`if:` は macOS ジョブと同じ行。番犬 `ci_windows_test_compile.rs` が突き合わせる）。
+  待ちの期待するチェック名は `wait-pr-checks.sh` が ci.yml の job 名から導くので、job を足し引きしても手で
+  揃える箇所は無い（本数と名前を本物の ci.yml で突き合わせるのは `scripts/test-ci-change-scope-2084.sh` の E 節）
 - push（main）も同じ判定で skip する。docs だけのコミットは直前の main と Rust の入力が同じ
   なので、full を回しても新しく見るものが無い（docs の検査と番犬は main でも走る）
+- **外部から本物を取る段は、関わるパスを変えたときだけ走らせる**（#2791）。Windows ジョブの
+  「codex / agy の導入代行の実走検査」は chatgpt.com / antigravity.google から本物の `install.ps1` と
+  本体を取るので、毎回走らせると外部の障害・遅延で関係の無い PR まで赤になる。`changes` が
+  2 つ目の出力 `agent_install` を出し（型は `scripts/ci-change-scope.sh` の `AGENT_INSTALL`。導入代行の
+  経路・実走の検査・この判定・`ci.yml` を 1 つでも触れば true）、段は
+  `if: needs.changes.outputs.agent_install == 'true'` で skip する。上流の `install.ps1` の形の変化は
+  定期実行（`schedule`・週 1 回 月曜 03:17 JST。macOS ジョブは回さない）と手動実行（`workflow_dispatch`）で
+  拾う（どちらも常に true）。差分が取れない・想定外のイベントは rust と同じく走らせる側。偽物で見る
+  #2790 の段は外部に依らないので毎回走る。条件なしへ戻すと番犬 `issue2791_windows_agent_install_watchdog`
+  と `scripts/test-ci-change-scope-2084.sh` の F 節が落ちる。任意依存の winget の実走（#2433。
+  `scripts/windows/test-deps-install-2433.ps1 -Mode real`。psmux を入れ、Git を外して入れ直す）も同じ
+  `agent_install` に乗る（`setup_deps.rs` とその検査を `AGENT_INSTALL` に足した）。Git を外すので、PATH の git を
+  使う全数のテストの**後ろ**に置く。偽の winget で断りを見る `-Mode fake` は毎回走る（番犬 `issue2433_dep_privilege_watchdog`）
 - 検証は `bash scripts/test-ci-change-scope-2084.sh`（`changes` ジョブの最初のステップ。
   パスの境界・本物の git で作った merge コミット / 浅い clone / push の before・番犬の拾い方・
-  ci.yml の配線・待ち側が本物の ci.yml から導く期待名。`--no-renames` を外した写し・
-  配線を壊した写しで同じ検査が落ちることも見る）。判定だけ試すなら
+  ci.yml の配線・待ち側が本物の ci.yml から導く期待名・導入代行の実走の判定と配線（F 節）。
+  `--no-renames` を外した写し・配線を壊した写しで同じ検査が落ちることも見る）。判定だけ試すなら
   `git diff --name-only --no-renames origin/main... | bash scripts/ci-change-scope.sh classify`
+  （最後の 2 行が `agent_install=…` と `rust=…`）
 
 ## 設定・データファイルのスキーマ変更（Issue #916）
 
@@ -5350,6 +5599,53 @@ OS で分岐すると「macOS だけ通る道」が増えて、この等価性�
 空の `.lock` が増える（#916 の作業中に本番のデータディレクトリへ 167 個作ってしまった。
 うち 160 個は `instances/control-*.json` の分）。
 
+### 利用者のエージェントの設定ファイルは共通の書き手で書く（#3045）
+
+claude の `.claude.json`・codex の `config.toml`・agy の `settings.json` は本体も読み書きする
+**利用者のファイル**なので、tako が書くとき（事前信頼・Bypass Permissions の事前承認）は
+`config_io::update_agent_config`（テストが腕と注入を渡す口は `update_agent_config_with`）を通す。
+`std::fs::write(<固定の tmp>)` → `rename` を書き手に直書きしない（並べた spawn が同じ元の中身から組んで同じ tmp を
+奪い合い、片方の信頼が消えるか `.claude.json` が「どちらでもない中身」になる。unix は後の 1 本の rename が
+ENOENT で断られ、Windows は std の rename が開いたハンドルで置き換えるので 2 本とも成功して見える。
+fsync も mode の引き継ぎも無い）。
+
+- 組み立て（`edit`）は今の中身を受けて「書く中身」か「書かなくてよい」（`None`）を返す。読み直しで
+  組み直すときにもう一度呼ばれるので、副作用は置き場の dir を作るような冪等なものだけにする
+- `<path>.lock` の flock は使わない（本体の錠と衝突しうる名前を利用者の dir に置かない）。tako の中は
+  パスごとの錠、本体との競合は置き換える直前の読み直しで守る
+- MCP の登録で同じファイルを書くとき（codex の `env_vars`・claude CLI が無いときの直書き・旧 `settings.json` の掃除）も
+  同じ 1 実装を通す。入口は `config_io::update_mcp_config_with(path, w, legacy, edit)`（`legacy` は #3061 の A/B の
+  旧アーム = 修正前の `std::fs::write` の直書き。呼び手は `AgentConfigWrite::from_env()` と `mcp_write_legacy()` を渡す）。
+  `std::fs::write` でその場を切り詰めて直に書かない（#3061。錠も読み直しも無く、読んだ後に足された事前信頼の行や
+  本体の書き込みを消し、途中で失敗すると空か途中までの設定が残る）
+- 書き先が symlink なら共通の書き手が辿った先を置き換える（#3061。利用者の dotfiles の symlink を実体で置き換えない）。
+  呼び手が自分で `canonicalize` しない
+- 失敗は捨てずに呼び手へ返す（`let _ =` で落とさない）。断りの型へは `from_config_write`（`TrustWriteError` /
+  `SetupRefusal` / `AgentMcpError`）で写す
+- 番犬 `crates/tako-control/tests/issue3045_agent_config_write_watchdog.rs` が、6 つの書き手の素の書き込みと、
+  `config_io.rs` の外で設定の印（`.claude.json` / `hasTrustDialogAccepted` / `trust_level` / `trustedWorkspaces` /
+  `mcpServers` / `mcp_servers` ほかの文字列・`mcp_target_path(` / `config_path(agent` ほかの書き先を引く呼び出し）を
+  持つ関数の素の書き込み（`rename(` / `fs::write(` / `File::create(` / `OpenOptions`。#3061 で `rename(` から広げた）・
+  固定の tmp 名 `tako-tmp` を file:line で名指す。外すなら番犬の `ALLOWED` へ理由つきで書く
+
+### tako 自身のデータファイルは共通の書き手で書き、読んで変えて書くなら錠の内側で（#3046）
+
+settings.json / layout.json / recent.json / remote/shortcuts.json は GUI のスレッド・CLI・remote daemon・
+`tako migrate` が別々に書く。書き手に `std::fs::write(<固定の tmp>)` → `rename` や本体への直書きを置かず、
+`config_io::write_data_file` を通す（固有の tmp 名・`sync_all`。A/B の旧アームの形もここだけが持つ）。
+
+- **settings.json を読んで欄を変えて書くなら `settings::mutate(|s| …)`**（断る・書かずに済ませるなら
+  `settings::try_mutate` で `Err` を返す）。`let mut s = settings::load(); s.x = y; settings::save(&s)` と書かない
+  （間に入った別の保存を黙って消す）。`settings::save` は読まずに丸ごと置き換える口（設定画面の直接編集）だけに使う
+- recent.json / remote/shortcuts.json の書く口は `data_files::mutate_recent` / `try_mutate_remote_shortcuts`
+  （core の型に書き手を置かない。検証の置き場へ丸ごと書くのは `save_recent_to` / `save_remote_shortcuts_to`）
+- 閉包の中で同じファイルの `mutate` を呼ばない（錠を取り直して上限まで待つ）。閉包は欄の代入と検証だけにし、
+  外部プロセス・対話の入力待ちを入れない（`tako setup` の対話は入力を受けてから `mutate` で欄だけ当てる）
+- 閉包の中で `?` を使うときは戻り型を書く（`|s| -> Result<_, DispatchError> { … }`。`try_mutate` の `E` が決まらない）
+- 番犬 `crates/tako-control/tests/issue3046_data_file_writer_watchdog.rs` が、書き手の素の書き込み・固定の tmp 名・
+  錠を取る前の読み・全 crate の本番コードの「`settings::load()` の後に同じ関数の中で `settings::save(`」
+  （recent / shortcuts の同じ形も）を file:line で名指す。A/B `TAKO_3046_LEGACY=1`
+
 ### テストが本番の設定を触らないこと
 
 ユニットテストから設定ファイルの書き込み経路を呼ぶときは、隔離が
@@ -5375,6 +5671,7 @@ OS で分岐すると「macOS だけ通る道」が増えて、この等価性�
 |---|---|---|
 | 外部エージェントの設定（`.claude.json` / `config.toml` / `settings.json`） | `<temp>/tako-agent-config-<pid>/` | `orchestrator::agent_config_home()` / `claude_tui::env_config_dir()` |
 | シェル履歴 | 同上の `shell_history` | `terminal.rs` の PTY env + `backend::session_pinned_pairs` の `-e` |
+| IPC の受け口（Windows の名前付きパイプ。#2940） | `\\.\pipe\tako-<ユーザー>.<data dir の 16 桁>`（本番の固定名 `\\.\pipe\tako-<ユーザー>` を取らない） | `ipc_socket::pipe_name_plan_from_env` → `plan_pipe_name` |
 
 - **`config dir` を明示する引数（#558）は隔離しない**。テストが一時ディレクトリを
   指して書き先を確かめる経路と、アカウント指定の spawn がここに乗っている
@@ -5390,8 +5687,23 @@ OS で分岐すると「macOS だけ通る道」が増えて、この等価性�
   `HISTFILE=${ZDOTDIR:-$HOME}/.zsh_history` を**無条件で代入**する。rc の後に必ず走る
   precmd で当て直す（`shell-integration/zshenv.zsh` の `TAKO_VERIFY_HISTFILE`）
 - **テストプロセスから外部コマンドを起こさない**（#944 の `claude agents --json` と同型）。
-  `update_checker::detect_install_method_full()` の `brew` は空 HOME の実測で
+  `update_checker::detect_install_method_full()`（本体は #3018 から `detect_install_method_probed`）の `brew` は空 HOME の実測で
   `~/Library/Caches/Homebrew` に 698 ファイル作っていた
+- **検証プロセスのアプリ内更新の適用・修復は、門を通らなければ機械に触らない**（#3036。門は
+  `update_checker::machine_gate` の 1 実装・本番の GUI では常に開いている）。通す理由は操作ごと:
+  - zip の差し替え（`apply` の zip 経路・`apply-zip`）: 差し替え先が一時ディレクトリの**中**。隔離 GUI を
+    `TAKO_3023_APP_INSTALL_PATH` で一時 dir の偽の `tako.app` へ向けて起こす（#3023。検証プロセスだけが読む口 =
+    `update_checker::app_install_path()`）。付け忘れ・空・本物（`/Applications/tako.app`）・一時 dir そのものを指すと
+    取得の前に日英で断る（修正前は本物を差し替えた）
+  - `brew upgrade --cask`（`apply` の Homebrew 経路）・`brew install --cask --force`（`repair`）: GUI が PATH で引く
+    brew の実体（シンボリックリンクは辿る）が一時ディレクトリの中。偽の brew を GUI の PATH の先頭に置いて起こす。
+    本物の Homebrew・PATH に無いときは断る（修正前は repair が本物の brew を打った）
+  - Windows のインストーラー（`apply` の Windows 経路）: 偽物の口が無いので検証プロセスでは取得も起動もしない
+  - 「一時ディレクトリの中」は `claude_mod_install::write_guard` の判定（実体のパスが `temp_dir()` / `/tmp` の配下・
+    `..` を含まない）。A/B は `TAKO_3036_LEGACY=1`（本物に触るので実経路では叩かない）・番犬
+    `issue3036_verification_update_gate_watchdog`
+  - 走っている GUI が口を読んでいるかは、偽の brew の台帳に無い状態の `tako update status` の
+    `broken_brew.app_path` で確かめられる（`scripts/test-update-apply-offload-3023.sh` はそれを確かめてからだけ中身のある zip を配る）
 - **器を直に起こす e2e は検証用の env を自分で持ち込む**（`tmux -L … new-session` を
   `Command::new` で叩く形）。tako の spawn 経路を通らないので自動では届かない
 - A/B は `TAKO_1253_LEGACY=1`（旧挙動を同一バイナリで再現）。番犬は
@@ -5532,10 +5844,10 @@ tako のメインスレッドは止まっていない（同じ区間の `tako sc
 - **PTY のスレッドは閉じる知らせで抜けたときだけ、`Pty` を落とす前に `hang_up_and_drain` を通る**:
   子へ SIGHUP → 子の側が全部閉じる（macOS は EOF・Linux は EIO）まで親側を読み捨てる → 閉じる。
   読んだバイトは捨て、UI へイベントを送らない（漏れても #1857 の serial の照合と「端末の無いペイン」で捨てられる）。
-  上限（`pty_loop::HANG_UP_DRAIN_MAX` = 2 秒）を過ぎたら従来どおり閉じる。実測では SIGHUP から
+  上限（`pty_loop::HANG_UP_DRAIN_MAX` = 2 秒）を過ぎたら回線を切ってから閉じる（下の #2803）。実測では SIGHUP から
   子の側が閉じるまで 10〜25ms、閉じた器が `tmux ls` から消えるまで 25〜60ms（修正前は 630〜700ms）
-- 直接ペイン（器なし。器なしの `tako tmux open` のペインは下の #2634）・Windows（psmux = ConPTY には tty の close が無い）は
-  従来どおり `Msg::Shutdown`
+- 器なしのペインは下の #2634（`tako tmux open` のビュー）と #2803（素のペイン）。Windows（psmux = ConPTY には
+  tty の close が無い）は従来どおり `Msg::Shutdown`
 - A/B は `TAKO_2625_LEGACY=1`（ゲートは `tmux_backend::issue2625_legacy()` の 1 か所）。番犬は
   `crates/tako-control/tests/issue2625_backend_client_hangup_watchdog.rs`、閉じた後の出力を読み切ることは
   `tako_core::terminal` の単体テスト、実経路（止まり・fd・子プロセス・ゾンビ・終了と復元・直接ペイン・A/B）は
@@ -5552,6 +5864,20 @@ tako のメインスレッドは止まっていない（同じ区間の `tako sc
   サーバーが閉じるので止まらない（器 3 枚で外からの `tmux ls` 7〜9ms）。終了の経路は変えない。
   番犬は `crates/tako-control/tests/issue2634_tmux_open_hangup_watchdog.rs`、実経路（tmux open の close の器なし /
   器あり・終了と起動し直し・A/B）は `bash scripts/test-tmux-open-quit-2634.sh`
+- **器なしの素のペインも同じ順で閉じる**（#2803）: PTY 直下の子はログインシェルで、従来の閉じ方では
+  シェルが SIGHUP で終わる間際に端末へ書いた出力を誰も読まない。zsh は前景のジョブ（`bash -c '…'`・bash の入口を
+  持つ CLI）が残っていれば `zsh: warning: 1 jobs SIGHUPed` を書き、**セッションリーダーの exit は端末の出力が
+  読まれるまで待つ**（macOS）ので、シェルは exit の途中（`ps` の STAT `?Es`）で、PTY のスレッドは `Pty` の drop の
+  `wait4` で互いに待ち、プロセス 2 本・`/dev/ptmx` の fd・スレッドが GUI の終了まで残った（隔離 GUI の sample で
+  PTY のスレッドが 17/17 `wait4`。前景が zsh から直接の `sleep`・`zsh -c` だと zsh は何も書かずに終わるので起きない）。
+  `spawn_session` の同じ `if` に「`backend_session.is_none()` かつ `tmux_view_panes` に載っていない」枝を足し、判断は
+  `pty_loop::hang_up_direct_on_close()`（unix・`TAKO_2803_LEGACY=1` でない）の 1 か所。
+  **読み捨てが上限を過ぎたら、監視から外した後に回線を切る**（`PtyLoop::hang_up_line` = 親側の番号の中身を
+  `dup2` で `/dev/null` に差し替える。番号は空けない）。`trap '' HUP` のシェルは SIGHUP では終わらず、回線を切らないと
+  `Pty` の drop の wait が返らない（修正前から残っていた形）。回線断で子の側の read は EOF・write は EIO になる。
+  HUP を無視して走り続ける子（`nohup` の形）は他の端末と同じく走り続ける。UI スレッドは閉じる知らせを送るだけ。
+  GUI の終了の経路は変えない。番犬は `crates/tako-control/tests/issue2803_direct_pane_hangup_watchdog.rs`、
+  実経路（Issue の対照表・HUP を無視するシェル / ジョブ・出力し続けるジョブ・A/B）は `bash scripts/test-direct-close-2803.sh`
 
 ## 機械全体の設定を倒す記録には「所有者」を書く（Issue #1373 / #449）
 
@@ -5786,20 +6112,22 @@ GPUI の `cmd` は platform 修飾で、Windows では **Win キー**へ解決�
   `save_preview` / `quit`）を引く。両者の一致は番犬
   `案内文の打鍵表記はバインド表と一致する` が **macOS / Windows の両方**について検査する
 - **バインド表に無い「修飾 + クリック」「修飾 + Enter」**（確認スキップ・コミット確定・
-  設定の確定）は `keys::platform_modifier` / `keys::modifier_enter` を引く。
-  **非 macOS は `None`** = その案内を出さない。Win+クリック / Win+Enter は押せないので、
-  表記を Windows 風に置き換えるのではなく**案内ごと落とす**のが正しい
-  （`shortcut_hint_for` が非 macOS の platform 修飾バインドを落とすのと同じ規則）
-- **リンクを開く「修飾 + クリック」だけは例外**で、`keys::link_click` /
-  `keys::link_modifier` が**両 OS とも表記を返す**（`Option` ではない）。#763 で
-  打鍵そのものを Windows は Ctrl へ移したので、案内を落とす理由が無い。
-  下の「リンクを開く修飾キー」節を見ること
+  タスクの返答・設定の確定）は `keys::platform_modifier` / `keys::modifier_enter` /
+  `keys::modifier_click_prefix` を引く。**両 OS とも表記を返す**（macOS = `⌘` / `Cmd`・
+  Windows = `Ctrl`。`Option` ではない）。判定も同じ表の `keys::platform_modifier_active` を
+  通すので、案内どおりに押せば効く。下の「「修飾 + クリック / Enter」の修飾キー」節を見ること
+  （#1203 の時点では判定が Win キーを見ていたので Windows は `None` = 案内ごと落としていた。
+  #1601 で判定を Ctrl へ移して揃えた）
+- **リンクを開く「修飾 + クリック」**も同じ表（`keys::link_click` / `keys::link_modifier` は
+  `platform_modifier` へ委ねる名前）。下の「リンクを開く修飾キー」節を見ること
 - 判定はすべて **`Platform` を引数に取る純粋関数**。`cfg!` で分けると
   「Windows でどう見えるか」を macOS の CI で押さえられない（#515 と同じ方針）。
   そのため `key_bindings()` の表も `cfg` をやめ、`bindings_for(platform)` が
   両プラットフォームの表から選ぶ形にしてある（**張るキーの集合は不変**）
 - 番犬は 2 本立て。`crates/tako-control/tests/ui_key_notation.rs` が**直書きの混入**を
-  ソース走査で止め（規則 A = 案内文を組む場所 / 規則 B = render への直書き）、
+  ソース走査で止め（規則 A = 案内文を組む場所 / 規則 B = render への直書き / 規則 C = clap のヘルプの
+  doc comment と属性。#2854。記号の `\u{…}` エスケープ形は 3 規則とも同じ `mark_hits` で**値で読む**ので、
+  `\u{21E7}` / `\u{21e7}` / `\u{021e7}` のどの綴りでも当たる = #2867）、
   `keybindings::tests::windowsの案内文にmacosのキー表記が出ない` が
   **組み上がった文言**を Windows 構成で検査する。前者だけだと「文言は正しいが
   Windows で嘘になる」を拾えず、後者だけだと新しい直書きを未然に止められない
@@ -5823,6 +6151,66 @@ OS のシェルに食われてユーザーはリンクへ到達できない（#7
   `platform: true` を直書きすると**実装だけ Ctrl へ移って Windows のセルフテストが落ちる**
 - 番犬は `crates/tako-control/tests/issue763_link_modifier_watchdog.rs`（4 規則:
   ホバー呼び出しの実引数 / クリック判定の `if` 条件 / マウスハンドラ本体 / 合成イベント）
+
+## 「修飾 + クリック / Enter」の修飾キー（Issue #1601）
+
+キーバインド表に無い「修飾 + クリック / Enter」の操作（ペイン / タブの × の確認スキップ・
+git のコミット確定・ユーザー向けタスクの返答・設定の複数行欄の確定）は
+**`keybindings::platform_modifier_active` を通す**。`Modifiers::platform` を直読みすると
+Windows では Win キーになり、Win+クリック / Win+Enter は OS が持っていて押せない。
+
+- 判定の正本は `tako_core::platform::keys::platform_modifier_active(platform, platform_key, control)`。
+  **macOS = command のみ / Windows = control のみ**で、リンク（#763）と**同じ表**
+  （`link_modifier_active` はここへ委ねる）。`platform || control` を素で書くのは駄目
+  （macOS の Ctrl+クリックは右クリック相当）
+- 表記は同じ表の `keys::platform_modifier`（記号 / 語）・`keys::modifier_enter`
+  （`Cmd+Enter` / `Ctrl+Enter`）・`keys::modifier_click_prefix`（`⌘` / `Ctrl+`。後ろへ
+  「クリック」を続ける 1 語の頭。macOS は #1203 からの `⌘クリック` のまま）。
+  案内を組む `ui_text` の関数は修飾を `Option` で受けない（Windows で案内を落とす経路を作らない）
+- MCP `tako_confirm_close` の説明はリンクと同じ `link_click()`（実行 OS の打鍵。
+  スナップショットは `<link-click>` に伏せて比べる）
+- 番犬は `crates/tako-control/tests/issue1601_platform_modifier_watchdog.rs`（4 規則:
+  確認スキップのクリックの実引数 / `"enter"` の腕 / control を素で混ぜない / 案内は同じ表から
+  実行 OS で引く）。判定の両 OS の答えは `keys` の単体、組み上がった文言の両 OS ぶんは
+  `keybindings::tests`（`windowsの修飾操作の案内はctrlで出る` / `macosの案内文は従来の記号表記のまま`）、
+  実画面は visual-test `TAKO_VISUAL_ONLY=modifier-hints-1601`（案内の 3 画面を `1601-*.png` へ書き出し、
+  × の主修飾 / それ以外の修飾と、設定の複数行欄の素の Enter / 主修飾ではない修飾 + Enter / 主修飾 + Enter を
+  窓の実の打鍵経路で押す。実行 OS の表で組むので macOS で回せば macOS の見た目と判定）
+
+#2844 で残りの直読みも同じ表へ寄せた:
+
+- **修飾キーを押しながらのファイルのドロップ**（ターミナルへ cd・プレビューの下のターミナルへパス入力。
+  #415）も `keybindings::platform_modifier_active`（Windows は Ctrl+ドロップ）。ただし Explorer からの
+  **外部ドロップ**は、GPUI が OLE の修飾（`grfKeyState`）を捨てて `window.modifiers()` を更新しないので、
+  Windows ではドロップの間の Ctrl が届かない見込み（GPUI 側の制約・実機で未確認）
+- **入力欄の `"v"` の腕**（タスクの返答欄・git のブランチ名欄・設定窓の編集欄）は
+  `keybindings::paste_key_active`（正本 `keys::paste_key_active`）。macOS は修正前の答えのまま
+  （⌘ が立っていれば貼る）、Windows は Ctrl+V / Ctrl+Shift+V だけで、**Alt（= AltGr）と Win が
+  混ざったら当たらない**（AltGr+V の文字入力を奪わない）。素の `platform_modifier_active` へ寄せない。
+  貼り付けの主経路はバインド表の `PasteClipboard` で、GPUI はアクションを `on_key_down` より先に配り
+  伝播を止めるので、腕は表に無い組み合わせの受け皿（二重に貼らないことは `keybindings::tests` の
+  `貼り付けはバインド表の経路と二重に発火しない` が `gpui::Keymap` の照合で両 OS の表を見る）
+- **CLI のヘルプに打鍵を書くなら `keys` の表から実行 OS で引く**（`#[command(about = format!(…))]`）。
+  clap の doc comment はそのままヘルプ本文になるのに、`ui_key_notation` はコメントを落として見るので
+  `cmd+W` の直書きが素通りしていた。ペインを閉じる打鍵は `keys::close_pane`（`⌘W` / `Ctrl+Shift+W`）
+- **#2854 で `tako edit` ほかのヘルプも同じ形にした**。組み立ては tako-cli の `help_keys`（`Platform` を
+  引数で受けるので macOS の単体から Windows の文言も確かめられる）。編集の移動・削除の打鍵は
+  **編集の打鍵表 `editor_keys::TABLE`（GUI の入口が引く正本）の先頭の打鍵**を `keys::editor_key` で引く
+  （macOS = `⌥← / Home / Page Down`・`⌥⌫ / ⌘⌫` / Windows = `Ctrl+← / Home / Page Down`・
+  `Ctrl+Backspace`。Windows に行頭までの削除の打鍵は無いので出さない）。検索欄の開閉は
+  `keys::find_preview`（`⌘F` / `Ctrl+Shift+F`）、shift は `keys::shift`（`⇧` / `Shift`）。
+  doc comment は打鍵を書かない説明にして、ヘルプ本文は `#[command(about = …, long_about = …)]` /
+  `#[arg(help = …)]` で渡す（clap は明示の about / help を doc comment より優先する。本文が複数段落の
+  ときは `long_about` も明示しないと doc comment の本文が `--help` に残る）
+- 番犬は `ui_key_notation` の**規則 C**: clap の derive（`Parser` / `Subcommand` / `Args` / `ValueEnum`）を
+  付けた型の範囲を切り出し、その中の doc comment と属性の文字列に macOS の打鍵表記（`⌘ ⌥ ⌃ ⇧ ⌫ ⌦ ⎋ ⏎`・
+  エスケープ形・`cmd+` などの語形）があれば `file:line` で名指す。組み上がったヘルプは tako-cli の
+  `issue2854_editのヘルプは実行osの表の打鍵を出す` が実行 OS で見る（Windows の CI ではヘルプ全体を辿り、
+  macOS の記号が 1 つも無いことを確かめる）。打鍵と実際のバインドの一致は tako-app の
+  `cliのヘルプが案内する編集の打鍵は実際に届く` / `案内文の打鍵表記はバインド表と一致する`（`FindPreview`）
+- 番犬に規則 5（本番コードの `Modifiers::platform` の直読みは関数単位の凍結表 `KNOWN_PLATFORM_READS`
+  の外で増やさない。表に載るのは主修飾を選ばない読みだけで、理由を添える）と規則 6（`PasteClipboard` の
+  ハンドラは `propagate()` を呼ばない）を足した
 
 ## MCP カタログの説明文は AI が使える情報だけ載せる（Issue #1540）
 
@@ -5964,7 +6352,13 @@ docs の Issue 参照 17 件のうち 10 件が closed だった。
 
 内部リンクは**断片（`#見出し`）まで見る**。生成ページの見出しは件数で変わる
 （`agent-support.md` の系統別の節は「対応が 1 件でもあるか」で文言が分かれる）ので、
-手書きページからのアンカーが静かに切れる。
+手書きページからのアンカーが静かに切れる。**同じページ内の `href="#…"` も同じページの id と
+突き合わせる**（#2898。見出しを改名すると本文と目次から「3. 節」へのリンクが静かに切れる。
+以前は `/` 始まりだけを見ていて、#2889 で CI が緑のまま当たった）。空の `#` と `#_top`
+（Starlight の目次の「概要」）は数えない。id は Starlight の見出しの id も、改名した見出しの旧 id を
+残すために手で置いた `<div id="…" class="tako-anchor">` も同じに数える。dist の写しを検査するときは
+`node docs/scripts/verify-links.mjs <ディレクトリ>`、判定の境界は
+`node docs/scripts/test-verify-links.mjs`（CI の `docs` ジョブで `test-middleware.mjs` と並んで走る）が固定している。
 
 配信の設定も同じジョブで見る（#1708）。`node docs/scripts/test-middleware.mjs` は
 旧ドメイン転送（`docs/functions/_middleware.js`）が細工したホスト・ポート・パスでも

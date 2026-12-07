@@ -640,15 +640,18 @@ origin/main を std で測り、直近 5 回の中央値より閾値を超えて
 ```
 set -g @tako-pane-died-dir '<data_dir>/pane-died'
 set-hook -g pane-died {
-  if -F '#{&&:#{m:tako-*,#{session_name}},#{&&:#{==:#{window_panes},1},#{==:#{session_windows},1}}}' {
+  if -F '#{&&:#{pane_dead},#{&&:#{m:tako-*,#{session_name}},#{&&:#{==:#{window_panes},1},#{==:#{session_windows},1}}}}' {
     set -gF @tako-pane-died-name '#{session_name}.#{history_size}.#{history_limit}.#{history_bytes}.#{alternate_on}'
     capture-pane -b tako-pane-died -S - -E -
     save-buffer -b tako-pane-died '#{@tako-pane-died-dir}/#{@tako-pane-died-name}.dump'
     delete-buffer -b tako-pane-died
   }
-  kill-pane
+  if -F '#{pane_dead}' { kill-pane }
 } ; set -g remain-on-exit on ; set -gq remain-on-exit-format ''
 ```
+
+書き出しの条件の頭と `kill-pane` の門の `#{pane_dead}` は #3002 で足した（§12.2 の最後の行）。
+A/B は `TAKO_3002_LEGACY=1`（門の無い形へ戻す。走っているサーバーも `sync_conf` で戻る）
 
 - 書くのは tmux サーバー自身（`save-buffer` が書き終わってから `kill-pane` が走るので、器が消えた時点で
   書き出しは揃っている）。**子プロセスは 1 本も増えない**。tako は attach クライアントの終了で閉じるとき（`CloseOrigin::ProcessExit`）に
@@ -670,6 +673,8 @@ set-hook -g pane-died {
 | `remain-on-exit-format` の既定は、死んだときに画面を 1 行送って `Pane is dead (status 0, …)` を書き込む（履歴が 1 行増え、画面の最後の行が化ける） | `''` にする（送りも書き込みも無くなる）。tmux 3.2 には無いので `-q` |
 | 明示の `kill-session`（tako が閉じる経路）では `pane-died` は起きない | 閉じる直前の取り込み（#2018）はそのまま |
 | 同じ conf を 3 回 `source-file` してもフックは `pane-died[0]` の 1 本 | `sync_conf` の再適用で二重にならない |
+| 別の器のフックの `save-buffer` の待ちが明けた直後（同じイベントループの周回）に死んだペインの `pane-died` は **tmux が捨てる**。待ち明けで待ち行列から外れる前の項目を `cmdq_running` が「実行中のフックの項目（NOHOOKS）」と返し、3.6b の `notify_add`・3.8 の `hooks_event_cb` がイベントを入れない。そのペインは死んだまま残り、器が閉じない（#2985。3.6b のサーバーログで実測・3.8 もソース上同じ。CI の 3.8 で 2 回） | tmux 本体の不具合なので tako の側で拾う（#2985 の案 2）。器の一覧（ペインログの取り込みの `list-panes -a` = `tmux::PANE_LOG_PROBE_BATCH_ARGS`）に `#{pane_id}` / `#{pane_dead}` / `#{pane_dead_time}` を相乗りさせて死んだペインを覚え（`tmux_backend::note_dead_panes`。子プロセスは増えない）、死んでから 10 秒（`MISSED_PANE_DIED_GRACE`。フックは普段数 ms で走る）を過ぎた最初の 2 秒 tick で `reap_missed_pane_died` がフックと同じ手順を 1 回の tmux で行う（`display-message` で状態を読む → 書き出しの条件 `dump_condition` = フックと 1 実装 → 閉じる瞬間の `#{pane_dead}` の門で `kill-pane -t %N`）。拾った器は persist.log に 1 行。1 枚に試すのは 3 回まで。A/B `TAKO_2985_LEGACY=1`・注入 D の実 tmux テスト `実tmux_pane_diedが捨てられた器はtakoが猶予の後に書き出してから閉じる`・番犬 `issue2985_reap_missed_pane_died_watchdog`・実経路 `scripts/test-reap-missed-pane-died-2985.sh`。実 tmux のテストは止まった段を `TAKO_2985_STAGE` の行で名指す（この型は `HookNotRun`）。器が複数で取りこぼしが起こりうる実 tmux のテスト 2 本（`実tmux_同時に死んでも名前と中身が食い違わない` / `実tmux_書き出しが分割されて遅れても器が即座に死んでも書き終わってから読む`）は、段が `HookNotRun`（フック=有）でフックが別の器で書き出しまで走った跡（`@tako-pane-died-name`）があるときだけ製品の回収を 1 回通し（`assert_gone_or_reap` / `wait_dump_or_reap`。CI のログに `TAKO_2985_REAP_IN_TEST:` の 1 行）、回収の書き出しも同じ assert で見る。器が 1 つのテストとフックの退行（フックを外す・中身が何もしない）は回収を通さず落とす（許可表と歯止めは同じ番犬・実 tmux の注入 `実tmux_フックを外す注入は回収を許す待ちでも落ちる`） |
+| フックが走る前に自分の器が明示の kill で消えていると、tmux はいちばん最近使われたセッションの文脈でフックを走らせる = **別の生きている器を `kill-pane` し、その名前で書き出す**（3.6b で実測。3.8 もソース上 `hooks_insert` / `cmd_find_target` が同じく `cmd_find_from_nothing` へ落ちる） | 書き出しの条件の頭と `kill-pane` に門 `#{pane_dead}` を置く（#3002。`kill-pane` の門は `kill-pane` の直前 = 書き出しの待ちの間に文脈が無効になっても閉じる瞬間に確かめる。門の `if -F` は失敗しないので入れ子の失敗とは別のリストのまま）。実 tmux の番犬 `実tmux_自分の器が先に消えた後のフックは生きている器を閉じず書き出さない`（FIFO でフックを待たせて場面を決定的に作り、門なしで再現・門つきで残るのを同じテストで見る）・字面の番犬 `issue3002_pane_died_gate_watchdog`。A/B `TAKO_3002_LEGACY=1` |
 
 ### 12.3 psmux（Windows）
 

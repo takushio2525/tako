@@ -26,6 +26,10 @@ use serde_json::{json, Value};
 /// A/B: #1485 前へ戻す（「起動していた」を覚えず、GUI 起動時に何もしない）。
 /// 立てると再起動後に `running: false` のままになる = Issue の症状そのもの
 pub const LEGACY_ENV: &str = "TAKO_1485_LEGACY";
+/// A/B: #2929 前の判断の順（意図より先に OS を見る）へ戻す。
+/// 立てると記録が無くても未対応 OS（Windows）で `unsupported` になり、GUI を起動するたびに
+/// 通知欄へ赤字が出る = Issue の症状そのもの
+pub const LEGACY_2929_ENV: &str = "TAKO_2929_LEGACY";
 /// 検証用: 各試行の待ちを固定の秒数へ上書きする（下限 1 秒）。
 /// tailscaled を落として上げ直す実測を現実的な時間で回すため
 pub const BACKOFF_SECS_ENV: &str = "TAKO_1485_BACKOFF_SECS";
@@ -47,6 +51,11 @@ pub const ATTEMPTS_MAX: u32 = 5;
 /// #1485 前の挙動を再現するか
 pub fn legacy_mode() -> bool {
     std::env::var(LEGACY_ENV).is_ok_and(|v| v == "1" || v == "true" || v == "on")
+}
+
+/// #2929 前の判断の順を再現するか（[`LEGACY_2929_ENV`]。値の読み方は [`legacy_mode`] と揃える）
+pub fn legacy_2929_mode() -> bool {
+    std::env::var(LEGACY_2929_ENV).is_ok_and(|v| v == "1" || v == "true" || v == "on")
 }
 
 /// この環境で試す回数（env で上書き可能。検証用）
@@ -103,7 +112,9 @@ pub enum AutostartSkip {
     NotDesired,
     /// daemon は既に動いている（多重起動しない）
     AlreadyRunning,
-    /// この OS では daemon を起動できない（Windows は unix ソケット前提。#971）
+    /// 起動していた記録が在るのに、この OS では daemon を起動できない
+    /// （Windows は unix ソケット前提。#971）。**記録が無ければこれにはならない**
+    /// （[`NotDesired`](Self::NotDesired) が先に返る。#2929）
     Unsupported,
     /// A/B で自動復帰を切っている（`TAKO_1485_LEGACY=1`）
     Disabled,
@@ -141,7 +152,9 @@ impl AutostartSkip {
     ///
     /// **出すのは「戻すつもりだったのに戻せなかった」ときだけ**。
     /// `NotDesired` は設定どおりの正常な動きなので、GUI を起動するたびに
-    /// 「リモートは起動しません」と出すことになり邪魔にしかならない
+    /// 「リモートは起動しません」と出すことになり邪魔にしかならない。
+    /// `Unsupported` を常に出してよいのは、[`autostart_decision`] が記録の無い環境で
+    /// それを返さないから（#2929）
     pub fn is_noteworthy(self) -> bool {
         matches!(self, Self::Unsupported)
     }
@@ -161,22 +174,33 @@ pub struct AutostartInput {
     pub supported: bool,
     /// A/B（`TAKO_1485_LEGACY=1`）
     pub legacy: bool,
+    /// A/B（`TAKO_2929_LEGACY=1`）: 意図より先に OS を見る #2929 前の順
+    pub legacy_2929: bool,
 }
 
 /// daemon を立て直すか、立て直さないならなぜかを返す（#1485）。
 ///
-/// 順序は「人が読んで納得する順」= A/B → OS → 意図 → 現況。
+/// 順序は「人が読んで納得する順」= A/B → 意図 → OS → 現況。
 /// **`legacy` を最初に見る**のは、A/B を立てた検証で「立てたのに理由が
-/// `not-desired` に化ける」のを避けるため（アームの効きが読めなくなる）
+/// `not-desired` に化ける」のを避けるため（アームの効きが読めなくなる）。
+///
+/// **意図を OS より先に見る**（#2929）。`Unsupported` は通知欄へ出す理由
+/// （[`AutostartSkip::is_noteworthy`]）なので、OS を先に見ると記録の無い利用者
+/// （= リモートを一度も使っていない人）にも未対応 OS（Windows）では GUI を起動するたびに
+/// 赤字が出ていた。記録があるのに起動できないときは、今どおり `Unsupported` で知らせる
 pub fn autostart_decision(input: &AutostartInput) -> Result<(), AutostartSkip> {
     if input.legacy {
         return Err(AutostartSkip::Disabled);
     }
-    if !input.supported {
+    // A/B（`TAKO_2929_LEGACY=1`）: #2929 前の順 = 意図より先に OS を見る
+    if input.legacy_2929 && !input.supported {
         return Err(AutostartSkip::Unsupported);
     }
     if !input.desired {
         return Err(AutostartSkip::NotDesired);
+    }
+    if !input.supported {
+        return Err(AutostartSkip::Unsupported);
     }
     // 旧版のまま動いている daemon は「既に起動している」に数えない（#2518）。
     // install も GUI の再起動も daemon を入れ替えないので、ここで見送ると旧版が残り続ける。
@@ -218,6 +242,7 @@ pub fn probe() -> Result<(), AutostartSkip> {
         daemon_stale: crate::remote_generation::renewable_in_status(&status),
         supported: platform_supported(),
         legacy: legacy_mode(),
+        legacy_2929: legacy_2929_mode(),
     })
 }
 
@@ -293,6 +318,16 @@ impl LastAutostart {
             out.detail = Some(format!(
                 "旧版のまま動いていた daemon（PID {pid}）を止めて新版で起こし直しました"
             ));
+        }
+        out
+    }
+
+    /// daemon が自分で降りたので起こし直せた（#3060）。旧版の入れ替え（#2518）が重なればそちらを残す
+    pub fn recovered_from(at: u64, attempts: u32, info: &Value, exit: &DaemonExit) -> Self {
+        let mut out = Self::started_from(at, attempts, info);
+        if out.reason.is_none() {
+            out.reason = Some(REASON_RECOVERED_EXIT.to_string());
+            out.detail = Some(trim_detail(&exit.describe()));
         }
         out
     }
@@ -385,6 +420,131 @@ pub fn record_outcome(last: &LastAutostart) {
     crate::diag::persist_log(&last.log_line());
 }
 
+// --- daemon が自分で降りたときの起こし直し（#3060）------------------------------
+// GUI が daemon を立て直すのは GUI の起動時の 1 回だけ（[`autostart_decision`]）だったので、daemon が
+// 動いている途中で自分で降りる（待ち受けを諦めた = `remote_accept::GaveUp`）と、GUI を再起動するまで戻らなかった。
+// daemon は降りるときに理由（[`DaemonExit`]）を state dir へ残し、GUI の 2 秒の確認がそれを見て、
+// 起動時と同じ試行とバックオフ（[`BACKOFF_SECS`]）で起こし直す。判断は [`recover_decision`] の 1 実装
+
+/// 降りた理由の分類: 待ち受けを諦めた（`remote_accept::GaveUp`）
+pub const EXIT_REASON_ACCEPT_FAILED: &str = "accept_failed";
+
+/// 立て直しの分類: daemon が自分で降りたので起こし直した（#3060。`result` は started / failed）
+pub const REASON_RECOVERED_EXIT: &str = "recovered-exit";
+
+/// daemon が自分で降りた理由の記録（`<data_dir>/remote/tako-remote.exit`。#3060）。
+///
+/// daemon が書き、GUI（起こし直すか）と `tako remote status` の `last_exit` が読む。
+/// [`LastAutostart`] と同じく**短命な稼働状態**なので #916 の移行台帳には載せない
+/// （読めなければ「記録が無い」= 起こし直さないだけ）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonExit {
+    /// 降りた時刻（unix epoch ミリ秒。GUI が同じ記録で 2 度起こさないための見分けにも使う）
+    pub at_ms: u64,
+    /// 降りた daemon の PID
+    #[serde(default)]
+    pub pid: u32,
+    /// 分類（[`EXIT_REASON_ACCEPT_FAILED`]）
+    pub reason: String,
+    /// 止まった原因（`accept_error` / `accept_thread_gone`）
+    #[serde(default)]
+    pub cause: String,
+    /// errno の名前（`EMFILE` / `ECONNABORTED` 等）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub errno: Option<String>,
+    /// 諦めた理由（`budget` / `cannot_rearm` / `too_many_rearms`）
+    #[serde(default)]
+    pub why: String,
+    /// 連続した誤りの回数
+    #[serde(default)]
+    pub streak: u32,
+    /// 起こし直してよい降り方か（ユーザーが止めたのではない）
+    #[serde(default)]
+    pub restartable: bool,
+}
+
+impl DaemonExit {
+    /// 待ち受けを諦めて降りた記録
+    pub fn accept_failed(pid: u32, gave_up: &crate::remote_accept::GaveUp) -> Self {
+        Self {
+            at_ms: now_epoch_millis(),
+            pid,
+            reason: EXIT_REASON_ACCEPT_FAILED.to_string(),
+            cause: gave_up.cause.code().to_string(),
+            errno: gave_up.cause.errno().map(str::to_string),
+            why: gave_up.why.code().to_string(),
+            streak: gave_up.streak,
+            restartable: true,
+        }
+    }
+
+    /// 人が読む 1 行の理由（persist.log・記録の detail 用。パス・トークンは含まない）
+    pub fn describe(&self) -> String {
+        let errno = self.errno.as_deref().unwrap_or("errno なし");
+        format!(
+            "daemon が待ち受けを諦めて降りた（原因={} {errno}・諦めた理由={}・連続={}）",
+            self.cause, self.why, self.streak
+        )
+    }
+}
+
+/// いまの時刻（unix epoch ミリ秒）
+pub fn now_epoch_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// GUI の 2 秒の確認が daemon を起こし直すかの判断材料（純粋な入力。ファイル I/O は呼ぶ側が済ませる）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoverInput {
+    /// A/B（`TAKO_3060_LEGACY=1`）: 修正前の形 = 起動時の 1 回だけ立て直す
+    pub legacy: bool,
+    /// 「起動していた」の記録が在るか（`tako remote stop` で止めたなら無い）
+    pub desired: bool,
+    /// daemon が生きているか
+    pub daemon_running: bool,
+    /// 起動・自動復帰をもう走らせているか（起動ボタン・起動時の自動復帰と重ねない）
+    pub in_flight: bool,
+    /// 降りた記録の時刻（無ければ None）
+    pub exit_at_ms: Option<u64>,
+    /// 降りた記録が起こし直してよい降り方か
+    pub exit_restartable: bool,
+    /// この GUI が見張りを始めた時刻（これより前に降りた分は起動時の自動復帰が受け持つ）
+    pub watching_since_ms: u64,
+    /// この GUI が既に起こし直しに使った記録の時刻（同じ記録で 2 度起こさない）
+    pub handled_at_ms: Option<u64>,
+}
+
+/// daemon が自分で降りたので起こし直すか（#3060）。起こし直すなら、使った記録の時刻を返す
+/// （呼び手はそれを「使った」として覚える）。
+///
+/// 起こし直すのは「起動していた」の記録が在り、daemon が居ず、**この GUI が見張っている間に**
+/// daemon が起こし直してよい理由で降りた記録が在るときだけ。ユーザーの `tako remote stop` は
+/// 「起動していた」の記録を消すので起こし直さない
+pub fn recover_decision(input: &RecoverInput) -> Option<u64> {
+    if input.legacy || !input.desired || input.daemon_running || input.in_flight {
+        return None;
+    }
+    let at = input.exit_at_ms?;
+    if !input.exit_restartable || at < input.watching_since_ms || input.handled_at_ms == Some(at) {
+        return None;
+    }
+    Some(at)
+}
+
+/// 起こし直しを始めた 1 行を persist.log へ残す（意図が在る環境だけ。書式は [`LastAutostart::log_line`] と揃える）
+pub fn log_recover_start(exit: &DaemonExit) {
+    if crate::remote::read_desired().is_none() {
+        return;
+    }
+    crate::diag::persist_log(&format!(
+        "リモート自動復帰: daemon が自分で降りたので起こし直します 理由={}",
+        trim_detail(&exit.describe())
+    ));
+}
+
 /// `tako remote status` / MCP `tako_remote_status` に載せる形へ変換する（純関数）。
 ///
 /// **`running` と同じ応答に必ず載せる**（daemon が止まっていても載る）のが要点:
@@ -414,6 +574,7 @@ mod tests {
             daemon_stale: false,
             supported: true,
             legacy: false,
+            legacy_2929: false,
         }
     }
 
@@ -445,7 +606,7 @@ mod tests {
         let mut i = input(true, true);
         i.daemon_stale = true;
         assert_eq!(autostart_decision(&i), Ok(()));
-        // 意図が無い・A/B・未対応 OS は旧版でも起こさない（順序は #1485 のまま）
+        // 意図が無い・A/B・未対応 OS は旧版でも起こさない（順序は #1485 / #2929 のまま）
         i.desired = false;
         assert_eq!(autostart_decision(&i), Err(AutostartSkip::NotDesired));
         i.desired = true;
@@ -479,6 +640,76 @@ mod tests {
         let mut i = input(true, false);
         i.supported = false;
         assert_eq!(autostart_decision(&i), Err(AutostartSkip::Unsupported));
+        // 記録があるのに戻せない = 通知欄へ出す（#2929 の後も変えない）
+        assert!(autostart_decision(&i).unwrap_err().is_noteworthy());
+    }
+
+    /// #2929: 記録が無いなら未対応 OS（Windows）でも `not-desired` で黙る。
+    /// OS を先に見ていたので、リモートを一度も使っていない利用者にも GUI を起動するたびに
+    /// 「この OS ではリモート daemon を起動できません」が赤字で出ていた
+    #[test]
+    fn 記録が無ければ未対応osでも黙る() {
+        for (running, stale) in [(false, false), (true, false), (true, true)] {
+            let mut i = input(false, running);
+            i.daemon_stale = stale;
+            i.supported = false;
+            let got = autostart_decision(&i);
+            assert_eq!(
+                got,
+                Err(AutostartSkip::NotDesired),
+                "running={running} stale={stale}"
+            );
+            assert!(
+                !got.unwrap_err().is_noteworthy(),
+                "記録の無い環境の見送りを通知欄へ出している（running={running} stale={stale}）"
+            );
+        }
+    }
+
+    /// 記録の有無 × OS の 4 通りの表（#2929）。対応 OS の側は #1485 / #2518 のまま
+    #[test]
+    fn 記録とosの四通りの表() {
+        for (desired, supported, want) in [
+            (false, false, Err(AutostartSkip::NotDesired)),
+            (true, false, Err(AutostartSkip::Unsupported)),
+            (false, true, Err(AutostartSkip::NotDesired)),
+            (true, true, Ok(())),
+        ] {
+            let mut i = input(desired, false);
+            i.supported = supported;
+            assert_eq!(
+                autostart_decision(&i),
+                want,
+                "desired={desired} supported={supported}"
+            );
+        }
+    }
+
+    /// A/B（`TAKO_2929_LEGACY=1`）は「記録が無い・未対応 OS」の 1 マスだけを #2929 前の
+    /// `unsupported` へ戻し、他のどの入力の答えも変えない（アームが効く範囲を固定する）
+    #[test]
+    fn abは記録が無い未対応osの一マスだけを戻す() {
+        for bits in 0..16u8 {
+            let base = AutostartInput {
+                desired: bits & 1 != 0,
+                daemon_running: bits & 2 != 0,
+                daemon_stale: bits & 4 != 0,
+                supported: bits & 8 != 0,
+                legacy: false,
+                legacy_2929: false,
+            };
+            let armed = AutostartInput {
+                legacy_2929: true,
+                ..base
+            };
+            let (now, before) = (autostart_decision(&base), autostart_decision(&armed));
+            if !base.desired && !base.supported {
+                assert_eq!(now, Err(AutostartSkip::NotDesired), "{base:?}");
+                assert_eq!(before, Err(AutostartSkip::Unsupported), "{armed:?}");
+            } else {
+                assert_eq!(now, before, "A/B が対象外の入力の答えを変えた: {base:?}");
+            }
+        }
     }
 
     /// A/B は**いちばん先**に見る。`desired` が無い環境でアームを立てたときに
@@ -490,19 +721,24 @@ mod tests {
             (false, false, true),
             (true, true, true),
             (true, false, false),
+            (false, false, false),
         ] {
-            let i = AutostartInput {
-                desired,
-                daemon_running: running,
-                daemon_stale: false,
-                supported,
-                legacy: true,
-            };
-            assert_eq!(
-                autostart_decision(&i),
-                Err(AutostartSkip::Disabled),
-                "desired={desired} running={running} supported={supported}"
-            );
+            // #2929 の A/B を同時に立てても #1485 の A/B が先
+            for legacy_2929 in [false, true] {
+                let i = AutostartInput {
+                    desired,
+                    daemon_running: running,
+                    daemon_stale: false,
+                    supported,
+                    legacy: true,
+                    legacy_2929,
+                };
+                assert_eq!(
+                    autostart_decision(&i),
+                    Err(AutostartSkip::Disabled),
+                    "desired={desired} running={running} supported={supported} legacy_2929={legacy_2929}"
+                );
+            }
         }
     }
 
@@ -696,5 +932,94 @@ mod tests {
 
         let ok = LastAutostart::started(1, 1).log_line();
         assert!(ok.contains("結果=started"), "{ok}");
+    }
+
+    // --- daemon が自分で降りたときの起こし直し（#3060）---
+
+    fn recover(desired: bool, running: bool, exit_at: Option<u64>) -> RecoverInput {
+        RecoverInput {
+            legacy: false,
+            desired,
+            daemon_running: running,
+            in_flight: false,
+            exit_at_ms: exit_at,
+            exit_restartable: true,
+            watching_since_ms: 1_000,
+            handled_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn issue3060_見張っている間に理由つきで降りたら起こし直す() {
+        assert_eq!(
+            recover_decision(&recover(true, false, Some(5_000))),
+            Some(5_000)
+        );
+    }
+
+    /// ユーザーの `tako remote stop` は「起動していた」の記録を消すので起こし直さない
+    #[test]
+    fn issue3060_止めたdaemonは起こし直さない() {
+        assert_eq!(recover_decision(&recover(false, false, Some(5_000))), None);
+    }
+
+    #[test]
+    fn issue3060_起こし直さない形() {
+        // daemon が居る・降りた記録が無い
+        assert_eq!(recover_decision(&recover(true, true, Some(5_000))), None);
+        assert_eq!(recover_decision(&recover(true, false, None)), None);
+        // 見張りを始める前に降りた分は起動時の自動復帰が受け持つ
+        assert_eq!(recover_decision(&recover(true, false, Some(999))), None);
+        // 同じ記録で 2 度起こさない
+        let mut handled = recover(true, false, Some(5_000));
+        handled.handled_at_ms = Some(5_000);
+        assert_eq!(recover_decision(&handled), None);
+        // 次に降りた記録（時刻が違う）なら起こし直す
+        handled.exit_at_ms = Some(9_000);
+        assert_eq!(recover_decision(&handled), Some(9_000));
+        // 起動ボタン・起動時の自動復帰と重ねない
+        let mut busy = recover(true, false, Some(5_000));
+        busy.in_flight = true;
+        assert_eq!(recover_decision(&busy), None);
+        // 起こし直してよい降り方でない
+        let mut normal = recover(true, false, Some(5_000));
+        normal.exit_restartable = false;
+        assert_eq!(recover_decision(&normal), None);
+        // A/B の旧アーム（修正前 = 起動時の 1 回だけ）
+        let mut legacy = recover(true, false, Some(5_000));
+        legacy.legacy = true;
+        assert_eq!(recover_decision(&legacy), None);
+    }
+
+    #[test]
+    fn issue3060_降りた記録は理由を持ちjsonを往復する() {
+        let gave = crate::remote_accept::GaveUp {
+            cause: crate::remote_accept::Cause::AcceptError {
+                errno: "EMFILE".to_string(),
+            },
+            why: crate::remote_accept::GiveUpWhy::Budget,
+            streak: 9,
+            rearm_error: None,
+        };
+        let exit = DaemonExit::accept_failed(4242, &gave);
+        assert_eq!(exit.reason, EXIT_REASON_ACCEPT_FAILED);
+        assert_eq!(exit.errno.as_deref(), Some("EMFILE"));
+        assert_eq!(exit.why, "budget");
+        assert!(exit.restartable);
+        assert!(exit.at_ms > 0);
+        let json = serde_json::to_string(&exit).unwrap();
+        let back: DaemonExit = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, exit);
+        let line = exit.describe();
+        assert!(line.contains("EMFILE") && line.contains("budget"), "{line}");
+        // 起こし直せた記録はその理由を残す（旧版の入れ替えでなければ）
+        let last = LastAutostart::recovered_from(1, 1, &serde_json::json!({}), &exit);
+        assert_eq!(last.result, RESULT_STARTED);
+        assert_eq!(last.reason.as_deref(), Some(REASON_RECOVERED_EXIT));
+        assert!(last.detail.as_deref().is_some_and(|d| d.contains("EMFILE")));
+        // 旧版の入れ替え（#2518）が重なればそちらを残す
+        let renewed = serde_json::json!({ "renewed": { "previous_pid": 7 } });
+        let last = LastAutostart::recovered_from(1, 1, &renewed, &exit);
+        assert_eq!(last.reason.as_deref(), Some(REASON_REPLACED_GENERATION));
     }
 }

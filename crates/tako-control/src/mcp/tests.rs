@@ -1091,6 +1091,47 @@ mod tests {
         );
     }
 
+    /// #2731: `tako_events` は `Request::Events` へそのまま写る（種類の検証は dispatch の 1 か所）。
+    /// 負の値は前段で断り、`panes` は 1 つなら整数でもよい
+    #[test]
+    fn issue2731_eventsは購読の要求へ写す() {
+        let (_, requests) = run(
+            call(
+                "tako_events",
+                json!({ "since": 42, "kinds": ["role_changed"], "panes": [3, 4], "wait_ms": 20000 }),
+            ),
+            Some(7),
+            true,
+        );
+        assert_eq!(
+            requests,
+            vec![Request::Events {
+                since: Some(42),
+                kinds: vec!["role_changed".into()],
+                panes: vec![3, 4],
+                wait_ms: Some(20000),
+            }]
+        );
+        let (_, requests) = run(call("tako_events", json!({ "panes": 5 })), Some(7), true);
+        assert_eq!(
+            requests,
+            vec![Request::Events {
+                since: None,
+                kinds: Vec::new(),
+                panes: vec![5],
+                wait_ms: None,
+            }]
+        );
+        for (args, key) in [
+            (json!({ "wait_ms": -1 }), "wait_ms"),
+            (json!({ "since": -5 }), "since"),
+            (json!({ "panes": [1, -2] }), "panes"),
+        ] {
+            let err = build_request("tako_events", &args, None, None).unwrap_err();
+            assert!(says(&err, &Reason::NotNonNegInt(key.into())), "{err}");
+        }
+    }
+
     /// #1996: `tako_queue` の priority は受付番号かペインと段をそのまま `Request::Queue` へ写す
     /// （呼び出し元のペインで補わない = 受付番号と排他のまま dispatch / 受け口が判断する）
     #[test]
@@ -1901,6 +1942,87 @@ mod tests {
         assert!(matches!(requests.as_slice(), [Request::Send { .. }]));
     }
 
+    /// #2743: `keys` は生のキーの送信（`SendKeys`）へ写る。text / click / attachments /
+    /// await_prompt と同時なら Request を作らずに表示言語の理由（#2365 の `Reason`）で断る。
+    /// `attachments` は Send の欄へ載り、添付だけなら text を省ける
+    #[test]
+    fn issue2743_send_inputのkeysとattachments() {
+        let build = |args: Value| build_request("tako_send_input", &args, None, None);
+        assert_eq!(
+            build(json!({ "pane": 4, "keys": ["Escape"], "tmux_session": "w1" })),
+            Ok(Request::SendKeys {
+                pane: Some(4),
+                keys: vec!["Escape".into()],
+                tmux_session: Some("w1".into()),
+            })
+        );
+        for (bad, other) in [
+            (json!({ "pane": 4, "keys": ["Escape"], "text": "x" }), "text"),
+            (
+                json!({ "pane": 4, "keys": ["Escape"], "click": { "row": 0, "col": 0 } }),
+                "click",
+            ),
+            (
+                json!({ "pane": 4, "keys": ["Escape"], "attachments": ["/a.png"] }),
+                "attachments",
+            ),
+            (
+                json!({ "pane": 4, "keys": ["Escape"], "await_prompt": true }),
+                "await_prompt",
+            ),
+        ] {
+            assert_eq!(
+                build(bad.clone()),
+                Err(crate::dispatch::Reason::NotTogether("keys", other).to_string()),
+                "{bad}"
+            );
+        }
+        // 日英の文（表示言語に従う。同じ型の 2 つの言語）
+        let reason = crate::dispatch::Reason::NotTogether("keys", "text");
+        assert_eq!(
+            reason.text_in(tako_core::i18n::Lang::Ja),
+            "keys と text は同時に指定しない"
+        );
+        assert_eq!(
+            reason.text_in(tako_core::i18n::Lang::En),
+            "keys and text cannot be given together"
+        );
+        // 形の崩れた keys・pane なしも断る（Request を作らない）
+        for bad in [
+            json!({ "pane": 4, "keys": "Escape" }),
+            json!({ "pane": 4, "keys": [1] }),
+            json!({ "keys": ["Escape"] }),
+        ] {
+            let (_, requests) = run(call("tako_send_input", bad.clone()), None, true);
+            assert!(requests.is_empty(), "断らずに要求を作った: {bad}");
+        }
+        // click と attachments も同時には渡せない
+        assert_eq!(
+            build(json!({ "pane": 4, "click": { "row": 1, "col": 1 }, "attachments": ["/a"] })),
+            Err(crate::dispatch::Reason::NotTogether("click", "attachments").to_string())
+        );
+        // 添付だけ（text を省く）
+        assert_eq!(
+            build(json!({ "pane": 4, "attachments": ["/tmp/a.png"] })),
+            Ok(Request::Send {
+                pane: Some(4),
+                text: String::new(),
+                newline: true,
+                tmux_session: None,
+                await_prompt: false,
+                paste_guard: None,
+                attachments: vec!["/tmp/a.png".into()],
+            })
+        );
+        // text も添付も無ければ従来どおり text が要る
+        assert!(build(json!({ "pane": 4 })).is_err());
+        // keys: null は渡していないのと同じ（従来の text の送信）
+        assert!(matches!(
+            build(json!({ "pane": 4, "keys": null, "text": "ls" })),
+            Ok(Request::Send { .. })
+        ));
+    }
+
     #[test]
     fn ツールカタログは操作セットを網羅する() {
         let tools = tools();
@@ -1938,7 +2060,8 @@ mod tests {
         // #1879 の tako_mod（Claude Code の mod 連携の状態と切替）を追加して 160
         // #1694 の tako_search（ワークスペース横断検索。results / open / clear は同じツールの action）を追加して 161
         // #1993 の tako_queue（PC のメモリ・CPU と重い処理の状況）を追加して 162
-        assert_eq!(tools.len(), 162);
+        // #2731 の tako_events（変化の出来事の購読。長ポーリング）を追加して 163
+        assert_eq!(tools.len(), 163);
         for tool in &tools {
             let name = tool["name"].as_str().unwrap();
             assert!(name.starts_with("tako_"), "{name} は tako_ 接頭辞");
@@ -2974,5 +3097,46 @@ mod tests {
             validate_known_params("tako_mod", &json!({"action": "install", "dry_run": true}))
                 .is_ok()
         );
+    }
+
+    /// #2788: `tako_setup` の `undo` は片付けの要求になり（ツールは増やさない）、答えとは混ぜない
+    #[test]
+    fn tako_setup_の_undo_は片付けの要求になる() {
+        assert_eq!(
+            build_request("tako_setup", &json!({"undo": true}), None, None).unwrap(),
+            Request::SetupUndo { dry_run: None }
+        );
+        assert_eq!(
+            build_request("tako_setup", &json!({"undo": true, "dry_run": true}), None, None)
+                .unwrap(),
+            Request::SetupUndo {
+                dry_run: Some(true)
+            }
+        );
+        // 答えと一緒には受けない（名指して断る）
+        let err = build_request(
+            "tako_setup",
+            &json!({"undo": true, "selected_agent": "claude"}),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("selected_agent"), "{err}");
+        // dry_run だけ（undo なし）は断る
+        assert!(build_request("tako_setup", &json!({"dry_run": true}), None, None).is_err());
+        // undo: false は素の setup（答えに undo を載せない = SetupAnswers が知らない鍵で断らない）
+        assert_eq!(
+            build_request(
+                "tako_setup",
+                &json!({"undo": false, "selected_agent": "claude"}),
+                None,
+                None
+            )
+            .unwrap(),
+            Request::SetupRun {
+                answers: Some(json!({"selected_agent": "claude"}))
+            }
+        );
+        assert!(validate_known_params("tako_setup", &json!({"undo": true, "dry_run": true})).is_ok());
     }
 }

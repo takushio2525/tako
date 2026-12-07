@@ -609,12 +609,24 @@ pub(crate) fn is_paste_keystroke(ks: &Keystroke) -> bool {
 /// キー入力 → PTY バイト列。`csi_u` は kitty keyboard protocol（disambiguate
 /// フラグ。TUI が `CSI > 1 u` で有効化。Claude Code 等が Shift+Enter を
 /// 区別するために使う）の送出範囲。UI 層は常に ModifiedOnly 以上を渡す。
-/// それ以外のフラグ（REPORT_ALL_KEYS 等）は未対応（必要になったら拡張する）
-pub(crate) fn keystroke_to_bytes(ks: &Keystroke, csi_u: CsiUMode) -> Option<Vec<u8>> {
+/// それ以外のフラグ（REPORT_ALL_KEYS 等）は未対応（必要になったら拡張する）。
+/// `extended_keys` は送り先のペインへ CSI u が届くか（#729。`TmuxHost::pane_extended_keys`）
+pub(crate) fn keystroke_to_bytes(
+    ks: &Keystroke,
+    csi_u: CsiUMode,
+    extended_keys: bool,
+) -> Option<Vec<u8>> {
     let mods = encode_modifiers(&ks.modifiers);
+    // #729: 修飾付き Enter は AI の送信（`tako_send_input` の keys）と同じ 1 実装で組む。
+    // CSI u を運べない器（psmux）のペインでだけ ESC CR へ落ちる
+    if ks.key == "enter" && mods > 1 {
+        return Some(tako_core::backend::modified_enter_bytes(
+            mods,
+            extended_keys,
+        ));
+    }
     let csi_u_code: Option<u32> = match ks.key.as_str() {
         "escape" if csi_u == CsiUMode::Full || mods > 1 => Some(27),
-        "enter" if mods > 1 => Some(13),
         "tab" if mods > 1 => Some(9),
         "backspace" if mods > 1 => Some(127),
         _ => None,
@@ -736,6 +748,80 @@ pub fn link_modifier_active(modifiers: &Modifiers) -> bool {
         Platform::current(),
         modifiers.platform,
         modifiers.control,
+    )
+}
+
+/// 「修飾 + クリック / Enter」の主修飾キーが押されているか（Issue #1601）。
+///
+/// **キーバインド表に無い「修飾 + クリック / Enter」の判定は全部ここを通す**
+/// （ペイン / タブの × の確認スキップ・git のコミット確定・タスクの返答・設定の確定・
+/// #2844 の修飾キーを押しながらのファイルのドロップ）。
+/// `Modifiers::platform` を直接見ると Windows では Win キーになり、Win+クリック /
+/// Win+Enter は OS が持っていて実質押せない（#1601 の症状）。
+///
+/// 判定の表そのものは `tako_core::platform::keys::platform_modifier_active`（純粋関数・
+/// リンクの [`link_modifier_active`] と同じ表）で、ここは GPUI の `Modifiers` をその引数へ
+/// 落とすだけの薄い層。**分岐をここへ書かない**。番犬は
+/// `crates/tako-control/tests/issue1601_platform_modifier_watchdog.rs`
+pub fn platform_modifier_active(modifiers: &Modifiers) -> bool {
+    tako_core::platform::keys::platform_modifier_active(
+        Platform::current(),
+        modifiers.platform,
+        modifiers.control,
+    )
+}
+
+/// Web ビューのページがキー入力の宛先のあいだ、この打鍵をページへ渡すか tako が先取りするか
+/// （Issue #326 / #2948）。
+///
+/// 判定の表と規則は `tako_core::platform::keys::webview_key_route`（純粋関数・macOS の NSEvent の
+/// local monitor と Windows の WebView2 の AcceleratorKeyPressed が通る 1 実装）で、ここは
+/// 「いまの OS の tako のキーバインド表（[`key_bindings`] = GPUI へ実際に登録している表）に
+/// そのまま当たるか」を GPUI 自身の照合（`KeyBinding::match_keystrokes`）で求めて渡すだけの
+/// 薄い層。**分岐をここへ書かない**
+pub(crate) fn webview_key_route(ks: &Keystroke) -> tako_core::platform::keys::WebviewKeyRoute {
+    webview_key_route_in(Platform::current(), &key_bindings(), ks)
+}
+
+/// [`webview_key_route`] の本体（表を引数で受ける = macOS 上から Windows の表で検証できる。#1203）
+fn webview_key_route_in(
+    platform: Platform,
+    bindings: &[KeyBinding],
+    ks: &Keystroke,
+) -> tako_core::platform::keys::WebviewKeyRoute {
+    // 1 打鍵のバインドに丸ごと当たる（Some(false)）ものだけを tako の割り当てとして数える
+    let app_bound = bindings
+        .iter()
+        .any(|b| b.match_keystrokes(std::slice::from_ref(ks)) == Some(false));
+    tako_core::platform::keys::webview_key_route(
+        platform,
+        &ks.key,
+        tako_core::platform::keys::WebviewKeyMods {
+            platform_key: ks.modifiers.platform,
+            control: ks.modifiers.control,
+            alt: ks.modifiers.alt,
+            shift: ks.modifiers.shift,
+        },
+        app_bound,
+    )
+}
+
+/// アプリ内の入力欄のキー処理が「貼り付け」として受ける打鍵か（Issue #2844）。
+///
+/// **入力欄の `"v"` の腕は全部ここを通す**（タスクの返答欄・git のブランチ名欄・設定窓の
+/// 編集欄）。`"v" if modifiers.platform` と直読みすると Windows では Win+V を見る。
+/// 判定の表は `tako_core::platform::keys::paste_key_active`（純粋関数）で、ここは
+/// GPUI の `Keystroke` をその引数へ落とすだけの薄い層。**分岐をここへ書かない**。
+///
+/// 主経路はバインド表の `PasteClipboard`（[`is_paste_keystroke`] がその写し）で、ここは
+/// 表に無い組み合わせの受け皿。二重に貼らないことは `貼り付けはバインド表の経路と二重に発火しない`
+pub fn paste_key_active(ks: &Keystroke) -> bool {
+    tako_core::platform::keys::paste_key_active(
+        Platform::current(),
+        &ks.key,
+        ks.modifiers.platform,
+        ks.modifiers.control,
+        ks.modifiers.alt,
     )
 }
 
@@ -938,9 +1024,9 @@ mod tests {
         }
     }
 
-    /// 既定モード（ModifiedOnly = 全ペイン共通）でのバイト変換
+    /// 既定モード（ModifiedOnly = 全ペイン共通）・CSI u が届くペインでのバイト変換
     fn keystroke_to_bytes_default(ks: &Keystroke) -> Option<Vec<u8>> {
-        keystroke_to_bytes(ks, CsiUMode::ModifiedOnly)
+        keystroke_to_bytes(ks, CsiUMode::ModifiedOnly, true)
     }
 
     #[test]
@@ -1013,35 +1099,35 @@ mod tests {
     #[test]
     fn disambiguate有効時は修飾付きenterをcsi_uで送る() {
         assert_eq!(
-            keystroke_to_bytes(&ks_shift("enter"), CsiUMode::Full),
+            keystroke_to_bytes(&ks_shift("enter"), CsiUMode::Full, true),
             Some(b"\x1b[13;2u".to_vec())
         );
         assert_eq!(
-            keystroke_to_bytes(&ks_ctrl("enter"), CsiUMode::Full),
+            keystroke_to_bytes(&ks_ctrl("enter"), CsiUMode::Full, true),
             Some(b"\x1b[13;5u".to_vec())
         );
         assert_eq!(
-            keystroke_to_bytes(&ks_shift("tab"), CsiUMode::Full),
+            keystroke_to_bytes(&ks_shift("tab"), CsiUMode::Full, true),
             Some(b"\x1b[9;2u".to_vec())
         );
         assert_eq!(
-            keystroke_to_bytes(&ks_shift("backspace"), CsiUMode::Full),
+            keystroke_to_bytes(&ks_shift("backspace"), CsiUMode::Full, true),
             Some(b"\x1b[127;2u".to_vec())
         );
         assert_eq!(
-            keystroke_to_bytes(&ks("escape"), CsiUMode::Full),
+            keystroke_to_bytes(&ks("escape"), CsiUMode::Full, true),
             Some(b"\x1b[27u".to_vec())
         );
         assert_eq!(
-            keystroke_to_bytes(&ks("enter"), CsiUMode::Full),
+            keystroke_to_bytes(&ks("enter"), CsiUMode::Full, true),
             Some(b"\r".to_vec())
         );
         assert_eq!(
-            keystroke_to_bytes(&ks("tab"), CsiUMode::Full),
+            keystroke_to_bytes(&ks("tab"), CsiUMode::Full, true),
             Some(b"\t".to_vec())
         );
         assert_eq!(
-            keystroke_to_bytes(&ks("backspace"), CsiUMode::Full),
+            keystroke_to_bytes(&ks("backspace"), CsiUMode::Full, true),
             Some(b"\x7f".to_vec())
         );
     }
@@ -1049,21 +1135,85 @@ mod tests {
     #[test]
     fn 既定モードはesc単押しを素のescで送り修飾付きキーはcsi_uで送る() {
         assert_eq!(
-            keystroke_to_bytes(&ks("escape"), CsiUMode::ModifiedOnly),
+            keystroke_to_bytes(&ks("escape"), CsiUMode::ModifiedOnly, true),
             Some(b"\x1b".to_vec())
         );
         assert_eq!(
-            keystroke_to_bytes(&ks_shift("enter"), CsiUMode::ModifiedOnly),
+            keystroke_to_bytes(&ks_shift("enter"), CsiUMode::ModifiedOnly, true),
             Some(b"\x1b[13;2u".to_vec())
         );
         assert_eq!(
-            keystroke_to_bytes(&ks_shift("tab"), CsiUMode::ModifiedOnly),
+            keystroke_to_bytes(&ks_shift("tab"), CsiUMode::ModifiedOnly, true),
             Some(b"\x1b[9;2u".to_vec())
         );
         assert_eq!(
-            keystroke_to_bytes(&ks_shift("escape"), CsiUMode::ModifiedOnly),
+            keystroke_to_bytes(&ks_shift("escape"), CsiUMode::ModifiedOnly, true),
             Some(b"\x1b[27;2u".to_vec())
         );
+    }
+
+    /// #729: CSI u を運べない器（psmux）のペインでは、修飾付き Enter だけを ESC CR（meta-Enter）へ
+    /// 落とす。素の Enter と Enter 以外のキーはペインの器に依らない（Issue の対象は Enter だけ）
+    #[test]
+    fn issue729_csi_uを運べない器のペインでは修飾付きenterをesc_crで送る() {
+        for mode in [CsiUMode::ModifiedOnly, CsiUMode::Full] {
+            for key in [
+                ks_shift("enter"),
+                ks_ctrl("enter"),
+                ks_mods("enter", None, alt()),
+            ] {
+                assert_eq!(
+                    keystroke_to_bytes(&key, mode, false),
+                    Some(b"\x1b\r".to_vec()),
+                    "{key:?}"
+                );
+            }
+            // 境界: 素の Enter は CR のまま（ESC CR にすると送信が改行に化ける）
+            assert_eq!(
+                keystroke_to_bytes(&ks("enter"), mode, false),
+                Some(b"\r".to_vec())
+            );
+            // Enter 以外は器に依らない
+            for key in [
+                ks_shift("tab"),
+                ks_shift("backspace"),
+                ks("escape"),
+                ks_shift("up"),
+            ] {
+                assert_eq!(
+                    keystroke_to_bytes(&key, mode, false),
+                    keystroke_to_bytes(&key, mode, true),
+                    "{key:?}"
+                );
+            }
+        }
+        // 届くペイン（器なし・tmux の器）は CSI u のまま（#28）
+        assert_eq!(
+            keystroke_to_bytes(&ks_mods("enter", None, alt()), CsiUMode::ModifiedOnly, true),
+            Some(b"\x1b[13;3u".to_vec())
+        );
+    }
+
+    /// #729: GUI の打鍵と AI の送信（`tako_send_input` の keys）は修飾付き Enter を同じバイト列にする
+    /// （1 実装 = `tako_core::backend::modified_enter_bytes`。手で押すと改行できるのに AI から送ると
+    /// 無反応、という差を作らない）
+    #[test]
+    fn issue729_修飾付きenterは打鍵とkeysで同じバイト列になる() {
+        let pairs = [
+            (ks_shift("enter"), "S-Enter"),
+            (ks_ctrl("enter"), "C-Enter"),
+            (ks_mods("enter", None, alt()), "M-Enter"),
+            (ks("enter"), "Enter"),
+        ];
+        for extended_keys in [true, false] {
+            for (key, name) in &pairs {
+                assert_eq!(
+                    keystroke_to_bytes(key, CsiUMode::ModifiedOnly, extended_keys),
+                    tako_core::backend::key_name_bytes_in(name, extended_keys),
+                    "{name} extended_keys={extended_keys}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2197,6 +2347,16 @@ mod tests {
                     "tako::FindInFiles",
                     tako_core::platform::keys::find_in_files(platform),
                 ),
+                // #2844: CLI `confirm-close` のヘルプが引く
+                (
+                    "tako::ClosePane",
+                    tako_core::platform::keys::close_pane(platform),
+                ),
+                // #2854: CLI `tako edit search` のヘルプが引く
+                (
+                    "tako::FindPreview",
+                    tako_core::platform::keys::find_preview(platform),
+                ),
             ] {
                 let from_bindings = shortcut_hint_for(action, platform).unwrap_or_else(|| {
                     panic!("{platform:?}: {action} に届くバインドが 1 本も無い")
@@ -2210,32 +2370,146 @@ mod tests {
         }
     }
 
-    /// #1203: platform 修飾（macOS = command / Windows = Win キー）を直接見ている
-    /// 操作は、非 macOS では**案内を出さない**こと。
+    /// #1601: バインド表に載っていない「修飾 + クリック」「修飾 + Enter」の修飾は
+    /// **両 OS で押せる打鍵**（macOS = command / Windows = Ctrl）を案内し、判定も同じ表を見る。
     ///
-    /// `shortcut_hint_for` が非 macOS の platform 修飾バインドを落とす規則と
-    /// 同じで、こちらはバインド表に載っていない「修飾 + クリック」「修飾 + Enter」用。
-    /// Win+クリック / Win+Enter は押せないので、案内すると嘘になる。
-    ///
-    /// **リンクを開く操作はここの対象外**（#763 で Windows 側を Ctrl へ移したので、
-    /// `keys::link_modifier` は両 OS とも表記を返す）
+    /// #1203 の時点では判定が GPUI の platform 修飾（Windows = Win キー）を直接見ていたので、
+    /// Windows は案内ごと落としていた（`platform_modifier` が `None`）。#1601 で判定を
+    /// `platform_modifier_active` へ寄せ、Windows を Ctrl へ移した（リンクの #763 と同じ表）
     #[test]
-    fn platform修飾の案内は非macosでは出ない() {
+    fn platform修飾の案内は両osで押せる打鍵を出す() {
         use tako_core::platform::keys;
-        assert!(keys::platform_modifier(Platform::MacOs).is_some());
-        assert_eq!(keys::platform_modifier(Platform::Windows), None);
-        assert_eq!(keys::modifier_enter(Platform::Windows), None);
+        assert_eq!(keys::platform_modifier(Platform::Windows).symbol, "Ctrl");
+        assert_eq!(keys::modifier_enter(Platform::Windows), "Ctrl+Enter");
+        assert_eq!(keys::modifier_click_prefix(Platform::Windows), "Ctrl+");
         // macOS 側は「バインド表の ⌘ と同じ記号」であること（記号がずれると
         // 同じ画面に ⌘ と Cmd が混在する）
         let cmd_k = Keystroke::parse("cmd-k").expect("cmd-k");
         let mac = format_keystroke_for(&cmd_k, Platform::MacOs);
-        let symbol = keys::platform_modifier(Platform::MacOs)
-            .expect("macOS")
-            .symbol;
+        let symbol = keys::platform_modifier(Platform::MacOs).symbol;
         assert!(
             mac.starts_with(symbol),
             "バインド表は {mac:?} と書くのに案内の修飾記号は {symbol:?} で食い違っている"
         );
+        // Windows 側も「バインド表が Ctrl と書く綴り」と同じ（`Ctrl+Shift+P` の `Ctrl`）
+        let ctrl_k = Keystroke::parse("ctrl-shift-p").expect("ctrl-shift-p");
+        let win = format_keystroke_for(&ctrl_k, Platform::Windows);
+        let symbol = keys::platform_modifier(Platform::Windows).symbol;
+        assert!(
+            win.starts_with(&format!("{symbol}+")),
+            "バインド表は {win:?} と書くのに案内の修飾記号は {symbol:?} で食い違っている"
+        );
+    }
+
+    /// #1601: 「修飾 + Enter」の確定は入力欄のキー処理が見る（バインド表には無い）。
+    /// バインド表が同じ打鍵（macOS = `cmd-enter` / Windows = `ctrl-enter`）を握っていると
+    /// 入力欄へ届かず、案内どおりに押しても確定しない。**両 OS の表**を macOS 上から見る
+    #[test]
+    fn 修飾_enterはバインド表に奪われない() {
+        for platform in [Platform::MacOs, Platform::Windows] {
+            let spec = match platform {
+                Platform::MacOs => "cmd-enter",
+                Platform::Windows => "ctrl-enter",
+            };
+            let want = Keystroke::parse(spec).expect("enter の打鍵");
+            let taken: Vec<String> = bindings_for(platform)
+                .iter()
+                .filter(|b| {
+                    let ks = b.keystrokes();
+                    ks.len() == 1
+                        && ks[0].inner().key == want.key
+                        && ks[0].inner().modifiers == want.modifiers
+                })
+                .map(|b| b.action().name().to_string())
+                .collect();
+            assert!(
+                taken.is_empty(),
+                "{platform:?}: {spec} をバインド表が握っている（入力欄の確定へ届かない）: {taken:?}"
+            );
+        }
+    }
+
+    /// #2844: 入力欄の貼り付けの 2 経路が同じ打鍵で二重に貼らないこと。**両 OS の表**を
+    /// macOS 上から見る。
+    ///
+    /// 主経路はバインド表の `PasteClipboard`（`paste()` が入力欄へ振り分ける）、受け皿は
+    /// 入力欄のキー処理の `"v"` の腕（[`paste_key_active`]）。GPUI は表が握った打鍵の
+    /// アクションを `on_key_down` より先に配り、アクションはバブルで伝播を止める
+    /// （gpui `window.rs` の `dispatch_key_event` → `dispatch_action_on_node`。ハンドラが
+    /// `propagate()` を呼ばないことは番犬 `issue1601_platform_modifier_watchdog` の規則 6）。
+    /// だから「表が握る打鍵」と「腕が受ける打鍵」の重なりは、表の側だけが貼る。照合は
+    /// 実配送と同じ `Keymap::bindings_for_input` で、修飾 4 つの全組み合わせを見る:
+    ///
+    /// - 表が握る打鍵を腕が貼り付けと見るなら、表の側も `PasteClipboard` であること
+    ///   （別のアクションだと、入力欄でその操作が走り案内どおりに貼れない）
+    /// - 各 OS の主の貼り付け（macOS = ⌘V / Windows = Ctrl+V）は表が握り、腕も同じ打鍵を
+    ///   貼り付けと見る（表が飛ばされる経路 = GPUI の `prefer_character_input` でも 0 回にならない）
+    #[test]
+    fn 貼り付けはバインド表の経路と二重に発火しない() {
+        use tako_core::platform::keys;
+        for platform in [Platform::MacOs, Platform::Windows] {
+            let keymap = gpui::Keymap::new(bindings_for(platform));
+            let mut by_table = 0usize;
+            let mut by_arm_only = 0usize;
+            for bits in 0u8..16 {
+                let modifiers = Modifiers {
+                    platform: bits & 1 != 0,
+                    control: bits & 2 != 0,
+                    alt: bits & 4 != 0,
+                    shift: bits & 8 != 0,
+                    ..Modifiers::default()
+                };
+                let ks = Keystroke {
+                    modifiers,
+                    key: "v".into(),
+                    key_char: None,
+                };
+                let (bound, _) = keymap.bindings_for_input(std::slice::from_ref(&ks), &[]);
+                let action = bound.first().map(|b| b.action().name().to_string());
+                let arm = keys::paste_key_active(
+                    platform,
+                    &ks.key,
+                    modifiers.platform,
+                    modifiers.control,
+                    modifiers.alt,
+                );
+                match action.as_deref() {
+                    Some("tako::PasteClipboard") => by_table += 1,
+                    // 表が握らない = 腕だけが受ける（貼るなら 1 回）
+                    None => by_arm_only += usize::from(arm),
+                    Some(other) => assert!(
+                        !arm,
+                        "{platform:?}: {modifiers:?}+V を表は {other} で握るのに、入力欄の腕は\
+                         貼り付けと見ている（入力欄では表の {other} が走り、貼れない）"
+                    ),
+                }
+            }
+            let primary = match platform {
+                Platform::MacOs => "cmd-v",
+                Platform::Windows => "ctrl-v",
+            };
+            let want = Keystroke::parse(primary).expect("貼り付けの打鍵");
+            let (bound, _) = keymap.bindings_for_input(std::slice::from_ref(&want), &[]);
+            assert_eq!(
+                bound.first().map(|b| b.action().name()),
+                Some("tako::PasteClipboard"),
+                "{platform:?}: {primary} を表が PasteClipboard で握っていない"
+            );
+            assert!(
+                keys::paste_key_active(
+                    platform,
+                    &want.key,
+                    want.modifiers.platform,
+                    want.modifiers.control,
+                    want.modifiers.alt
+                ),
+                "{platform:?}: {primary} を入力欄の腕が貼り付けと見ていない"
+            );
+            assert!(by_table >= 1, "{platform:?}: 表が握る V の貼り付けが無い");
+            eprintln!(
+                "{platform:?}: V の 16 組み合わせ = 表が貼る {by_table} / 腕だけが貼る {by_arm_only}"
+            );
+        }
     }
 
     /// #1203: 打鍵を含む案内文が Windows 構成で macOS の表記を出さないこと。
@@ -2252,17 +2526,12 @@ mod tests {
             // プレビューの保存ボタン
             crate::ui_text::preview::save_with_key(keys::save_preview(platform)),
             // git パネルのコミット入力欄
-            crate::ui_text::panel::git_commit_placeholder(
-                "main",
-                keys::modifier_enter(platform).as_deref(),
-            ),
+            crate::ui_text::panel::git_commit_placeholder("main", &keys::modifier_enter(platform)),
             // 設定の「settings.json 直接編集」
             crate::ui_text::settings::advanced_edit_help(keys::platform_modifier(platform)),
+            // 確認ダイアログのスキップ案内（#1601 で Windows も Ctrl+クリックで出る）
+            crate::ui_text::dialog::close_skip_hint(&keys::modifier_click_prefix(platform)),
         ];
-        // 確認ダイアログのスキップ案内（非 macOS では行ごと出ない）
-        if let Some(m) = keys::platform_modifier(platform) {
-            out.push(crate::ui_text::dialog::close_skip_hint(m.symbol));
-        }
         // `tako ui-mode` の next_step（CLI / MCP の機械可読な案内）
         if let Some(step) = TerminalReason::ModeTerminal.next_step_for(platform) {
             out.push(step.ja().to_string());
@@ -2296,6 +2565,49 @@ mod tests {
                 texts.iter().any(|t| t.contains("Ctrl+Shift+S")),
                 "保存の実キーが案内に出ていない: {texts:?}"
             );
+            // #1601: 「修飾 + Enter / クリック」の案内も落とさず Ctrl で出る
+            assert!(
+                texts.iter().any(|t| t.contains("Ctrl+Enter")),
+                "確定の Ctrl+Enter が案内に出ていない: {texts:?}"
+            );
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.contains("Ctrl+クリック") || t.contains("Ctrl+click")),
+                "確認スキップの Ctrl+クリックが案内に出ていない: {texts:?}"
+            );
+        });
+    }
+
+    /// #1601: Windows の「修飾 + クリック / Enter」の案内の実文字列（macOS 上から組む）。
+    /// 修飾以外の文は macOS と同じ（下の `macosの案内文は従来の記号表記のまま` と対）
+    #[test]
+    fn windowsの修飾操作の案内はctrlで出る() {
+        crate::ui_text::tests_support::with_lang(tako_core::i18n::Lang::Ja, || {
+            let texts = key_hint_texts(Platform::Windows);
+            for expect in [
+                "メッセージ (Ctrl+Enter で \"main\" にコミット)",
+                "本文をクリックすると編集できる（Ctrl+Enter または 保存 で確定 / Esc で取消）",
+                "Ctrl+クリックで確認なしで閉じる",
+            ] {
+                assert!(
+                    texts.iter().any(|t| t == expect),
+                    "Windows の文言 {expect:?} が無い: {texts:?}"
+                );
+            }
+        });
+        crate::ui_text::tests_support::with_lang(tako_core::i18n::Lang::En, || {
+            let texts = key_hint_texts(Platform::Windows);
+            for expect in [
+                "Message (Ctrl+Enter to commit on \"main\")",
+                "Click the text to edit (Ctrl+Enter or Save to apply, Esc to cancel)",
+                "Ctrl+click closes without confirmation",
+            ] {
+                assert!(
+                    texts.iter().any(|t| t == expect),
+                    "Windows の英語文言 {expect:?} が無い: {texts:?}"
+                );
+            }
         });
     }
 
@@ -2469,5 +2781,255 @@ mod tests {
             skipped_shift, 6,
             "shift 付きを見なかった打鍵の数が想定と違う"
         );
+    }
+
+    /// #2854: CLI `tako edit` のヘルプが案内する編集の打鍵（`keys::editor_key`）が、**両 OS で**
+    /// 実際に編集の入口へ届いてその操作になること。
+    ///
+    /// 案内の表記から打鍵を GPUI の綴りへ戻し、(1) その OS のキーバインドが握っていない
+    /// （GPUI はバインドを入口より先に発火して伝播を止める）、(2) 編集の打鍵表で案内どおりの
+    /// 操作へ解ける、(3) `--select` が案内する shift 付きは選択を伸ばす、を見る。
+    /// Windows の行頭までの削除は打鍵が無いので、ヘルプにも出ない（`None`）ことを固定する
+    #[test]
+    fn cliのヘルプが案内する編集の打鍵は実際に届く() {
+        use tako_core::platform::editor_keys::{self, Action, EditorCommand, KeyMods};
+        use tako_core::platform::keys;
+        use tako_core::text_edit::{CursorMovement as M, DeleteMotion as D};
+        // CLI のヘルプが並べる操作（tako-cli の `help_keys`）
+        let helped = [
+            Action::Move(M::WordLeft),
+            Action::Move(M::SmartLineStart),
+            Action::Move(M::PageDown),
+            Action::Delete(D::WordBackward),
+            Action::Delete(D::ToLineStart),
+        ];
+        let mut checked = 0usize;
+        for platform in [Platform::MacOs, Platform::Windows] {
+            let bound: Vec<(String, Keystroke)> = bindings_for(platform)
+                .iter()
+                .filter(|b| b.keystrokes().len() == 1)
+                .map(|b| {
+                    (
+                        b.action().name().to_string(),
+                        b.keystrokes()[0].inner().clone(),
+                    )
+                })
+                .collect();
+            for action in helped {
+                let Some(hint) = keys::editor_key(platform, action) else {
+                    assert!(
+                        platform == Platform::Windows && action == Action::Delete(D::ToLineStart),
+                        "{platform:?}: {action:?} の案内が無い"
+                    );
+                    continue;
+                };
+                // 案内の表記を出した打鍵（表の先頭）を GPUI の綴りへ戻す
+                let chord = editor_keys::TABLE
+                    .iter()
+                    .find(|e| e.action == action)
+                    .and_then(|e| e.chords(platform).first())
+                    .expect("案内があるなら表に打鍵がある");
+                for shift in [false, true] {
+                    let spec = if shift {
+                        format!("shift-{}", chord.gpui_spec())
+                    } else {
+                        chord.gpui_spec()
+                    };
+                    let ks = Keystroke::parse(&spec).expect("表の綴りは GPUI が読める");
+                    for (name, got) in &bound {
+                        assert!(
+                            !(got.key == ks.key && got.modifiers == ks.modifiers),
+                            "{platform:?}: ヘルプが案内する {hint}（{spec}）を {name} が握っている"
+                        );
+                    }
+                    let resolved = editor_keys::resolve(
+                        platform,
+                        &ks.key,
+                        KeyMods {
+                            shift: ks.modifiers.shift,
+                            alt: ks.modifiers.alt,
+                            control: ks.modifiers.control,
+                            platform: ks.modifiers.platform,
+                        },
+                    );
+                    let want = match action {
+                        Action::Move(movement) => Some(EditorCommand::Move {
+                            movement,
+                            extend: shift,
+                        }),
+                        Action::Delete(motion) => Some(EditorCommand::Delete(motion)),
+                        _ => unreachable!("ヘルプは移動と削除だけを案内する"),
+                    };
+                    assert_eq!(
+                        resolved, want,
+                        "{platform:?}: ヘルプの {hint}（{spec}）が案内どおりの操作にならない"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        // 両 OS × 5 操作 × shift の有無 − Windows の行頭までの削除（打鍵なし）の 2
+        assert_eq!(checked, 18, "見た打鍵の数が想定と違う");
+    }
+
+    /// #2854: `keys::shift`（CLI `tako edit move --select` のヘルプ）は、バインド表の表記
+    /// （`format_keystroke_for`）が shift を書く綴りと同じ（macOS = `⇧` / Windows = `Shift`）
+    #[test]
+    fn shiftの案内はバインド表の表記と同じ綴り() {
+        use tako_core::platform::keys;
+        for (platform, spec) in [
+            (Platform::MacOs, "cmd-shift-f"),
+            (Platform::Windows, "ctrl-shift-f"),
+        ] {
+            let ks = Keystroke::parse(spec).expect(spec);
+            let label = format_keystroke_for(&ks, platform);
+            assert!(
+                label.contains(keys::shift(platform)),
+                "{platform:?}: バインド表は {label:?} と書くのに shift の案内は {:?}",
+                keys::shift(platform)
+            );
+        }
+    }
+
+    // --- Web ビューのページが宛先のあいだの打鍵（#326 / #2948） ---
+
+    fn web_route(platform: Platform, spec: &str) -> tako_core::platform::keys::WebviewKeyRoute {
+        let ks = Keystroke::parse(spec).expect(spec);
+        webview_key_route_in(platform, &bindings_for(platform), &ks)
+    }
+
+    /// 受け入れ条件 1（Windows）: 実際のバインド表で、tako の割り当ては先取り、
+    /// ページの編集系と修飾なしの文字・割り当ての無い Ctrl の打鍵はページへ
+    #[test]
+    fn windowsのwebビューはtakoの割り当てだけを先取りする() {
+        use tako_core::platform::keys::WebviewKeyRoute::{App, Page};
+        let w = Platform::Windows;
+        for spec in [
+            "ctrl-shift-t",
+            "ctrl-shift-w",
+            "ctrl-shift-p",
+            "ctrl-shift-k",
+            "ctrl-shift-d",
+            "ctrl-shift-e",
+            "ctrl-tab",
+            "ctrl-shift-tab",
+            "ctrl-1",
+            "ctrl-9",
+            "alt-left",
+            "alt-shift-right",
+            "f11",
+            "ctrl-=",
+            "ctrl--",
+            "ctrl-0",
+            "ctrl-,",
+            "ctrl-shift-n",
+            "ctrl-shift-q",
+            "ctrl-shift-b",
+            "ctrl-shift-r",
+            "ctrl-shift-g",
+            "ctrl-alt-left",
+        ] {
+            assert_eq!(web_route(w, spec), App, "{spec} は tako が先取りする");
+        }
+        for spec in [
+            // ページの編集系（tako も割り当てているが、ページを見ているときはページのもの）
+            "ctrl-v",
+            "ctrl-shift-v",
+            "shift-insert",
+            "ctrl-shift-z",
+            "ctrl-shift-c",
+            "ctrl-shift-a",
+            // tako の割り当てに無い打鍵（奪うと端末へバイトで漏れる）
+            "ctrl-c",
+            "ctrl-a",
+            "ctrl-z",
+            "ctrl-y",
+            "ctrl-x",
+            "ctrl-p",
+            "ctrl-r",
+            "ctrl-left",
+            "ctrl-backspace",
+            "ctrl-enter",
+            "alt-f4",
+            // 修飾なし・shift だけの文字
+            "t",
+            "shift-t",
+            "escape",
+        ] {
+            assert_eq!(web_route(w, spec), Page, "{spec} はページへ渡す");
+        }
+    }
+
+    /// Windows の tako の割り当てのうち、ページに残す（先取りしない）のはこの 8 本だけ。
+    /// バインドを足して表の行に当たったら、ここで気づく（黙ってページへ流さない）。
+    /// 両 OS 共通の `cmd-` の行（Windows では Win キー = OS が先に奪い届かない。#585）は数えない
+    /// （[`shortcut_hint_for`] が案内に出さないのと同じ線引き）
+    #[test]
+    fn windowsのtakoの割り当てでページに残すのはページの編集系だけ() {
+        use tako_core::platform::keys::WebviewKeyRoute::Page;
+        let w = Platform::Windows;
+        let mut kept: Vec<String> = bindings_for(w)
+            .iter()
+            .filter(|b| b.keystrokes().len() == 1)
+            .map(|b| b.keystrokes()[0].inner().clone())
+            .filter(|ks| !ks.modifiers.platform)
+            .filter(|ks| webview_key_route_in(w, &bindings_for(w), ks) == Page)
+            .map(|ks| ks.unparse())
+            .collect();
+        kept.sort();
+        kept.dedup();
+        assert_eq!(
+            kept,
+            [
+                "ctrl-shift-a",
+                "ctrl-shift-c",
+                "ctrl-shift-f",
+                "ctrl-shift-s",
+                "ctrl-shift-v",
+                "ctrl-shift-z",
+                "ctrl-v",
+                "shift-insert",
+            ]
+        );
+    }
+
+    /// 受け入れ条件 2（macOS は #326 の答えのまま）: ⌘ + 表に無いキーは tako（割り当ての
+    /// 有無を問わない）、表のキーは ⇧ が付いてもページ、⌘ なしはページ
+    #[test]
+    fn macosのwebビューは326の答えのまま() {
+        use tako_core::platform::keys::WebviewKeyRoute::{App, Page};
+        let m = Platform::MacOs;
+        for spec in [
+            "cmd-k",
+            "cmd-t",
+            "cmd-w",
+            "cmd-d",
+            "cmd-1",
+            "cmd-=",
+            "cmd-alt-left",
+            "cmd-left",
+            "cmd-y",
+        ] {
+            assert_eq!(web_route(m, spec), App, "{spec}");
+        }
+        for spec in [
+            "cmd-c",
+            "cmd-v",
+            "cmd-a",
+            "cmd-z",
+            "cmd-shift-z",
+            "cmd-shift-f",
+            "cmd-f",
+            "cmd-l",
+            "cmd-p",
+            "cmd-r",
+            "cmd-s",
+            "cmd-x",
+            "k",
+            "ctrl-c",
+            "ctrl--",
+        ] {
+            assert_eq!(web_route(m, spec), Page, "{spec}");
+        }
     }
 }

@@ -157,9 +157,11 @@ pub struct SetupAnswers {
     pub projects: Option<BTreeMap<String, crate::orchestrator::ProjectEntry>>,
     pub orchestrator: Option<SetupOrchestratorAnswers>,
     pub sleep_guard: Option<SetupSleepGuardAnswers>,
-    /// setup 完了後に起動するエージェント CLI（Issue #295）。
-    /// "claude" / "codex" / "agy" = その場で対話起動、"none" = 起動しない。
-    /// 省略時は TTY があれば対話で選択、なければ "none"
+    /// setup の最後の対話のアシスタント（Issue #295。#391 で起動の選択を外し、#2902 で説明を挙動へ合わせた）。
+    /// **`--answers` の実行は `--yes` と同じ非対話なので、値によらず対話のアシスタントは開かない**
+    /// （MCP `tako_setup` も子を `--yes --answers -` で端末なしに起こす）。開くのは端末の素の
+    /// `tako setup` だけで、系統は `selected_agent` の解決結果（この欄で選ぶ口は無い）。
+    /// 受け付ける値は "claude" / "codex" / "agy" / "none"（互換のため。読むのは "none" の判定 1 か所だけ）
     pub launch_agent: Option<String>,
     /// AI 系設定の git 共有（Issue #513）。**オプション**なので省略時は何もしない
     /// （標準 setup の質問ゼロ原則 #262 を守る）。明示指定か `--review` でだけ配線する
@@ -217,12 +219,88 @@ pub struct SetupSleepGuardAnswers {
     pub power: Option<String>,
 }
 
+/// `tako setup --answers` の読み元（読めない形の断りで名指し、直し方を選ぶ。#2789）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnswersSource {
+    /// `--answers -`
+    Stdin,
+    /// `--answers @<path>`（パスは表記のまま）
+    File(String),
+    /// `--answers '<json>'`（引数の文字列そのもの）
+    Arg,
+}
+
+impl AnswersSource {
+    /// 断りの文で名指す読み元
+    pub fn text_in(&self, lang: tako_core::i18n::Lang) -> String {
+        use tako_core::i18n::Lang::{En, Ja};
+        match (self, lang) {
+            (Self::Stdin, Ja) => "標準入力".to_string(),
+            (Self::Stdin, En) => "standard input".to_string(),
+            (Self::File(path), Ja) => format!("ファイル {path}"),
+            (Self::File(path), En) => format!("file {path}"),
+            (Self::Arg, Ja) => "--answers の引数".to_string(),
+            (Self::Arg, En) => "the --answers argument".to_string(),
+        }
+    }
+
+    /// 読めない形のときの直し方（読み元ごと。ファイルは PowerShell 5.1 / 7 のどちらでも
+    /// 読める形で書き出す 1 つのオプションを案内する = #322 の最簡形）
+    pub fn fix_in(&self, lang: tako_core::i18n::Lang) -> String {
+        use tako_core::i18n::Lang::{En, Ja};
+        match (self, lang) {
+            (Self::File(_), Ja) => {
+                "UTF-8 で保存し直してください（PowerShell なら `Out-File -Encoding utf8`）"
+                    .to_string()
+            }
+            (Self::File(_), En) => {
+                "Save it again as UTF-8 (in PowerShell: `Out-File -Encoding utf8`)".to_string()
+            }
+            (Self::Stdin, Ja) => {
+                "UTF-8 で流すか、ファイルに保存して `--answers @<ファイル>` で渡してください"
+                    .to_string()
+            }
+            (Self::Stdin, En) => {
+                "Pipe it as UTF-8, or save it to a file and pass `--answers @<file>`".to_string()
+            }
+            (Self::Arg, Ja) => "UTF-8 の JSON を渡してください".to_string(),
+            (Self::Arg, En) => "Pass the JSON as UTF-8".to_string(),
+        }
+    }
+}
+
+/// `--answers` の読み元のバイト列を JSON の文字列にする（#2789。[`SetupAnswers::from_bytes`] の型の口）。
+///
+/// 符号化は [`tako_core::text::decode_text`] の 1 実装で決める: UTF-8（BOM の有無を問わない）と
+/// BOM 付きの UTF-16LE / BE（Windows PowerShell 5.1 の `Out-File` の既定と `-Encoding utf8`）を同じ本文に
+/// し、BOM の無い UTF-16・不正な UTF-8 などは何の形と見たかと直し方で断る。0 バイト・BOM と空白だけも
+/// JSON の解析の文（`EOF while parsing`）ではなく「空」と言って断る
+pub fn decode_answers(bytes: &[u8], source: &AnswersSource) -> Result<String, SetupRefusal> {
+    let (text, _) =
+        tako_core::text::decode_text(bytes).map_err(|reason| SetupRefusal::AnswersUnreadable {
+            source: source.clone(),
+            reason,
+        })?;
+    if text.trim().is_empty() {
+        return Err(SetupRefusal::AnswersEmpty(source.clone()));
+    }
+    Ok(text)
+}
+
 impl SetupAnswers {
     pub fn from_json(input: &str) -> Result<Self, String> {
         let answers: Self =
             serde_json::from_str(input).map_err(|e| format!("setup answers JSON が不正: {e}"))?;
         answers.validate()?;
         Ok(answers)
+    }
+
+    /// `--answers` の読み元のバイト列から読む（CLI `tako setup --answers @<file>` / `-` / `<json>`。#2789）。
+    /// 読めない形と空の断りは表示言語（[`decode_answers`]）、JSON と中身の断りは [`Self::from_json`] と
+    /// 同じ（日本語 = CLI の `tako setup` の枠）
+    pub fn from_bytes(bytes: &[u8], source: &AnswersSource) -> Result<Self, String> {
+        let text = decode_answers(bytes, source).map_err(|r| r.to_string())?;
+        Self::from_json(&text)
     }
 
     /// answers の検証。断りの文は**日本語のまま**（呼び手は CLI の `tako setup` = 枠が日本語）。
@@ -444,6 +522,154 @@ pub struct SetupState {
     /// キーは claude / gpt / google。token やアカウント識別子は保存しない。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider_plans: BTreeMap<String, String>,
+    /// この端末で対話のセットアップ（setup の最後に開く対話アシスタント）を済ませたか（#2879）。
+    ///
+    /// - `None` = 記録なし（#2879 より前の版で setup した人・まだ setup していない人）。**旧ファイルには
+    ///   無い = serde の default で None** なので、移行の段は要らない。既存の利用者の扱いは変えない
+    /// - `Some(false)` = setup を最後まで走らせたが、対話はまだ（ログイン待ちで起こせなかった・
+    ///   `--yes` / MCP で走らせた）。次の対話は初回の流れ（[`assistant_greeting`] の `first_dialogue`）
+    /// - `Some(true)` = 対話を 1 回済ませた。初回起動のバナーはここで「master を起動」へ進む
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialogue_done: Option<bool>,
+}
+
+// --- 対話のセットアップ（#2879）---------------------------------------------------
+
+/// 対話アシスタントの最初のメッセージ（[`assistant_greeting`]）のうち、初回フローへ入る合図。
+/// `resources/setup/system-prompt.md` の「フロー判定」が同じ語で初回フローへ割り当てる
+/// （番犬: このモジュールの `issue2879_*` テストが両側を突き合わせる）
+pub const FIRST_FLOW_TRIGGER: &str = "初回フローを始めます";
+
+/// 対話アシスタントへ渡す最初のメッセージ（**純関数**。#2879 で tako-cli から移した）。
+///
+/// `first_dialogue` = この端末で対話をまだ済ませていない（初めての setup、または
+/// [`SetupState::dialogue_done`] が `Some(false)`）。#2879 より前は「setup が初めて最後まで走ったか」
+/// だけで決めていたので、ログイン待ちで 1 回目に対話を起こせなかった人の 2 回目は 2 回目以降の形
+/// （メニュー）になった。さらに初回の文もフロー判定の初回フローの合図を含まず、字面では 2 回目以降へ落ちた
+pub fn assistant_greeting(review: bool, has_pending: bool, first_dialogue: bool) -> &'static str {
+    if review {
+        if has_pending {
+            "最初に setup-instructions.md と pending-changes.md を読んでください。アップデート変更と前回設定の個別見直しを始めます。"
+        } else {
+            "最初に setup-instructions.md を読んでください。前回設定の個別見直しを始めます。変更したい項目だけ確認してください。"
+        }
+    } else if first_dialogue {
+        "最初に setup-instructions.md を読んでください。セットアップの検出と既定値の適用が済みました。初回フローを始めます。"
+    } else if has_pending {
+        "最初に setup-instructions.md と pending-changes.md を読んでください。アップデート変更があります。確認と設定の調整ができます。何でも聞いてください。"
+    } else {
+        "最初に setup-instructions.md を読んでください。設定の確認・変更、コマンドの使い方、次に何をすればよいかなど、何でも聞いてください。"
+    }
+}
+
+/// 対話アシスタントが「済んだ」と言えるか（**純関数**。#2879）。
+///
+/// 0 で終わったか、[`DIALOGUE_MIN_SECS`] 以上続いたなら済んだとみなす。起動してすぐ 0 以外で
+/// 落ちた（認証切れ・起動の失敗）ときは、初回起動のバナーを「master を起動」へ進めない
+pub fn dialogue_finished(success: bool, elapsed: std::time::Duration) -> bool {
+    success || elapsed >= std::time::Duration::from_secs(DIALOGUE_MIN_SECS)
+}
+
+/// [`dialogue_finished`] の下限（秒）
+pub const DIALOGUE_MIN_SECS: u64 = 30;
+
+/// 端末の `tako setup` が走っている段（#2879。走っている印 `<data_dir>/setup/running.json`）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunningPhase {
+    /// 検出・導入の確認・設定の書き出しの途中（導入の `[Y/n]` を含む）
+    Setup,
+    /// 対話アシスタントが開いている
+    Dialogue,
+}
+
+impl RunningPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Setup => "setup",
+            Self::Dialogue => "dialogue",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "setup" => Some(Self::Setup),
+            "dialogue" => Some(Self::Dialogue),
+            _ => None,
+        }
+    }
+}
+
+/// 走っている印の置き場（`<data_dir>/setup/running.json`）。**永続の設定ではない**（走っている
+/// あいだだけ在る実行時の印。書いたプロセスが死んでいれば読み手は無視する = 残っても害が無い）
+pub fn running_marker_path() -> Option<PathBuf> {
+    setup_dir().ok().map(|dir| dir.join("running.json"))
+}
+
+/// 端末の `tako setup` が走っている印（#2879）。初回起動のバナーは、これが生きているあいだ
+/// 「セットアップを実行 / 続ける」を出さない（走っている setup の入力へコマンド行を打ち込まない）。
+/// 落とす（Drop）と、自分が書いた印だけを消す
+pub struct RunningMarker {
+    path: PathBuf,
+    pid: u32,
+}
+
+impl RunningMarker {
+    /// 印を立てる。置き場が決まらない・書けないときは None（印が無くても setup は止めない）
+    pub fn begin(phase: RunningPhase) -> Option<Self> {
+        Self::begin_at(running_marker_path()?, phase)
+    }
+
+    /// [`Self::begin`] の置き場を指定する版（テスト用に公開）
+    pub fn begin_at(path: PathBuf, phase: RunningPhase) -> Option<Self> {
+        let marker = Self {
+            path,
+            pid: std::process::id(),
+        };
+        marker.write(phase).ok()?;
+        Some(marker)
+    }
+
+    /// 段を進める（対話アシスタントを開く直前に `Dialogue`）
+    pub fn set_phase(&self, phase: RunningPhase) {
+        let _ = self.write(phase);
+    }
+
+    fn write(&self, phase: RunningPhase) -> Result<(), String> {
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let body = json!({ "pid": self.pid, "phase": phase.as_str() });
+        crate::config_io::atomic_write(&self.path, &body.to_string())
+    }
+}
+
+impl Drop for RunningMarker {
+    fn drop(&mut self) {
+        // 別の setup が後から書き直していたら消さない（自分の印だけ）
+        if read_marker_at(&self.path).is_some_and(|(pid, _)| pid == self.pid) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn read_marker_at(path: &Path) -> Option<(u32, RunningPhase)> {
+    let value: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let pid = u32::try_from(value["pid"].as_u64()?).ok()?;
+    Some((pid, RunningPhase::parse(value["phase"].as_str()?)?))
+}
+
+/// いま端末の `tako setup` が走っているなら、その段（書いたプロセスが生きているときだけ）
+pub fn running_phase() -> Option<RunningPhase> {
+    running_phase_at(
+        &running_marker_path()?,
+        &tako_core::platform::process::pid_alive,
+    )
+}
+
+/// [`running_phase`] の本体（生死の判定を差し替えられる）
+pub fn running_phase_at(path: &Path, alive: &dyn Fn(u32) -> bool) -> Option<RunningPhase> {
+    let (pid, phase) = read_marker_at(path)?;
+    alive(pid).then_some(phase)
 }
 
 fn default_true() -> bool {
@@ -1200,6 +1426,105 @@ pub fn render_pending_markdown(pending: &[SetupChange], applied_revision: u32) -
 mod tests {
     use super::*;
 
+    // --- 対話のセットアップ（#2879） -----------------------------------------
+
+    /// フロー判定の食い違いを直した形を固定する: 初回の最初のメッセージは初回フローの合図を含み、
+    /// system prompt のフロー判定が同じ合図を初回フローへ割り当てる。2 回目以降の形は合図を含まない
+    #[test]
+    fn issue2879_初回の最初のメッセージは初回フローへ入る() {
+        let rule = format!("「{FIRST_FLOW_TRIGGER}」→ 初回フロー");
+        assert!(
+            SYSTEM_PROMPT.contains(&rule),
+            "resources/setup/system-prompt.md のフロー判定に {rule} が無い（初回の文が 2 回目以降へ落ちる）"
+        );
+        for pending in [false, true] {
+            let first = assistant_greeting(false, pending, true);
+            assert!(first.contains(FIRST_FLOW_TRIGGER), "{first}");
+            let again = assistant_greeting(false, pending, false);
+            assert!(!again.contains(FIRST_FLOW_TRIGGER), "{again}");
+        }
+        // --review は従来どおり（前回設定の個別見直しの合図。フロー判定がそれぞれを割り当てる）
+        let review = assistant_greeting(true, false, true);
+        assert!(
+            review.contains("前回設定の個別見直しを始めます"),
+            "{review}"
+        );
+        assert!(SYSTEM_PROMPT.contains("「前回設定の個別見直しを始めます」→ 初回フロー"));
+        let update = assistant_greeting(true, true, false);
+        assert!(update.contains("アップデート変更と前回設定の個別見直しを始めます"));
+        assert!(SYSTEM_PROMPT.contains(
+            "「アップデート変更と前回設定の個別見直しを始めます」→ アップデート追従フロー"
+        ));
+    }
+
+    #[test]
+    fn issue2879_対話が済んだかは0で終わったか一定時間続いたか() {
+        use std::time::Duration;
+        assert!(dialogue_finished(true, Duration::from_secs(1)));
+        assert!(dialogue_finished(
+            false,
+            Duration::from_secs(DIALOGUE_MIN_SECS)
+        ));
+        assert!(
+            !dialogue_finished(false, Duration::from_secs(2)),
+            "起動してすぐ 0 以外で落ちたら済んだ扱いにしない"
+        );
+    }
+
+    /// 対話が済んだ印は旧ファイル（項目が無い）を None で読み、書くときは値があるときだけ出す
+    #[test]
+    fn issue2879_対話が済んだ印はserdeの既定で旧ファイルを読める() {
+        let old = "setup:\n  completed: true\n  applied_revision: 20\n";
+        let config: SetupConfig = serde_yaml::from_str(old).expect("旧ファイルを読める");
+        assert!(config.setup.completed);
+        assert_eq!(config.setup.dialogue_done, None);
+        assert!(!serde_yaml::to_string(&config)
+            .unwrap()
+            .contains("dialogue_done"));
+        let mut done = config.clone();
+        done.setup.dialogue_done = Some(true);
+        let text = serde_yaml::to_string(&done).unwrap();
+        assert!(text.contains("dialogue_done: true"), "{text}");
+        let back: SetupConfig = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(back.setup.dialogue_done, Some(true));
+    }
+
+    /// 走っている印: 書いたプロセスが生きているあいだだけ段を返し、落とすと自分の印だけ消す
+    #[test]
+    fn issue2879_走っている印は生きている書き手のときだけ効く() {
+        let dir = tako_core::test_residue::ScratchDir::new("setup-running-2879");
+        let path = dir.path().join("setup").join("running.json");
+        assert_eq!(running_phase_at(&path, &|_| true), None, "印が無い");
+        let marker = RunningMarker::begin_at(path.clone(), RunningPhase::Setup).expect("書ける");
+        assert_eq!(
+            running_phase_at(&path, &|pid| pid == std::process::id()),
+            Some(RunningPhase::Setup)
+        );
+        marker.set_phase(RunningPhase::Dialogue);
+        assert_eq!(
+            running_phase_at(&path, &|_| true),
+            Some(RunningPhase::Dialogue)
+        );
+        assert_eq!(
+            running_phase_at(&path, &|_| false),
+            None,
+            "書き手が死んでいれば残っていても無視する"
+        );
+        drop(marker);
+        assert!(!path.exists(), "落とすと消える");
+        // 別の setup が書き直した印は消さない
+        let marker = RunningMarker::begin_at(path.clone(), RunningPhase::Setup).unwrap();
+        std::fs::write(&path, r#"{"pid":1,"phase":"setup"}"#).unwrap();
+        drop(marker);
+        assert!(path.exists(), "他人の印は消さない");
+        std::fs::write(&path, "壊れた").unwrap();
+        assert_eq!(
+            running_phase_at(&path, &|_| true),
+            None,
+            "読めなければ無い扱い"
+        );
+    }
+
     // --- setup ディレクトリの置き場（Issue #1019） ---------------------------
 
     /// 一時ディレクトリ（テスト間で衝突しない名前）
@@ -1538,6 +1863,148 @@ mod tests {
         assert!(SetupAnswers::from_json(r#"{"launch_agent":"claude"}"#).is_ok());
         assert!(SetupAnswers::from_json(r#"{"launch_agent":"none"}"#).is_ok());
         assert!(SetupAnswers::from_json(r#"{"launch_agent":"unknown"}"#).is_err());
+    }
+
+    /// #2789 の見本: 日本語・サロゲート対・CRLF（PowerShell の `ConvertTo-Json` + `Out-File` の形）
+    const ANSWERS_2789: &str = "{\r\n  \"selected_agent\": \"claude\",\r\n  \
+        \"provider_plans\": { \"claude\": \"max\" },\r\n  \
+        \"instruction_content\": \"# ルール 🎉 𠮷\",\r\n  \
+        \"projects\": { \"app\": { \"cwd\": \"~/src/アプリ\" } },\r\n  \
+        \"sleep_guard\": { \"mode\": \"while-agents-running\", \"power\": \"ac-only\" },\r\n  \
+        \"install\": false,\r\n  \"launch_agent\": \"none\"\r\n}\r\n";
+
+    /// 符号化の名前と、その形のバイト列（UTF-16 は BOM 付き = PowerShell の書き出しと同じ）
+    fn encodings_2789(text: &str) -> Vec<(&'static str, Vec<u8>)> {
+        let utf16 = |bom: [u8; 2], unit: fn(u16) -> [u8; 2]| {
+            let mut out = bom.to_vec();
+            out.extend(text.encode_utf16().flat_map(unit));
+            out
+        };
+        let mut utf8_bom = vec![0xef, 0xbb, 0xbf];
+        utf8_bom.extend(text.as_bytes());
+        vec![
+            ("UTF-8", text.as_bytes().to_vec()),
+            ("UTF-8 BOM", utf8_bom),
+            ("UTF-16LE BOM", utf16([0xff, 0xfe], u16::to_le_bytes)),
+            ("UTF-16BE BOM", utf16([0xfe, 0xff], u16::to_be_bytes)),
+        ]
+    }
+
+    /// 受け入れ条件 1（#2789）: 答えのファイルと標準入力の 4 つの符号化が、素の UTF-8 の文字列と
+    /// 同じ答えになる（修正前は UTF-8 BOM が JSON の解析の 1 文字目で、UTF-16 が読み取りの段で落ちた）
+    #[test]
+    fn issue2789_answersは4つの符号化とファイルと標準入力で同じ答えになる() {
+        let want = serde_json::to_value(SetupAnswers::from_json(ANSWERS_2789).unwrap()).unwrap();
+        assert_eq!(want["instruction_content"], "# ルール 🎉 𠮷");
+        for source in [AnswersSource::Stdin, AnswersSource::File("a.json".into())] {
+            for (name, bytes) in encodings_2789(ANSWERS_2789) {
+                let got = SetupAnswers::from_bytes(&bytes, &source)
+                    .unwrap_or_else(|e| panic!("{name}（{source:?}）を読めない: {e}"));
+                assert_eq!(
+                    serde_json::to_value(got).unwrap(),
+                    want,
+                    "{name}（{source:?}）が素の UTF-8 と違う答えになった"
+                );
+            }
+        }
+    }
+
+    /// 受け入れ条件 3（#2789）: 読めない形は何の形と見たかと直し方を日英で言う。中身の断り
+    /// （不正な selected_agent）は復号の後の検証へ届く = 4 つの符号化のどれでも同じ断りになる
+    #[test]
+    fn issue2789_読めない形と空は何の形と見たかと直し方を日英で言って断る() {
+        use tako_core::i18n::Lang;
+        use tako_core::text::TextDecodeError;
+        let file = AnswersSource::File("answers.json".into());
+        let le_no_bom: Vec<u8> = "{}".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let cases: Vec<(&str, Vec<u8>, AnswersSource, SetupRefusal)> = vec![
+            (
+                "BOM の無い UTF-16LE",
+                le_no_bom.clone(),
+                file.clone(),
+                SetupRefusal::AnswersUnreadable {
+                    source: file.clone(),
+                    reason: TextDecodeError::Utf16WithoutBom { big_endian: false },
+                },
+            ),
+            (
+                "Shift_JIS",
+                b"{\"instruction_content\":\"\x93\xfa\"}".to_vec(),
+                AnswersSource::Stdin,
+                SetupRefusal::AnswersUnreadable {
+                    source: AnswersSource::Stdin,
+                    reason: TextDecodeError::InvalidUtf8 { offset: 24 },
+                },
+            ),
+            (
+                "奇数バイトの UTF-16LE",
+                vec![0xff, 0xfe, 0x7b, 0x00, 0x7d],
+                file.clone(),
+                SetupRefusal::AnswersUnreadable {
+                    source: file.clone(),
+                    reason: TextDecodeError::Utf16OddLength {
+                        big_endian: false,
+                        len: 5,
+                    },
+                },
+            ),
+            (
+                "空ファイル",
+                Vec::new(),
+                file.clone(),
+                SetupRefusal::AnswersEmpty(file.clone()),
+            ),
+            (
+                "BOM だけ",
+                vec![0xef, 0xbb, 0xbf],
+                AnswersSource::Stdin,
+                SetupRefusal::AnswersEmpty(AnswersSource::Stdin),
+            ),
+            (
+                "UTF-16LE の BOM と改行だけ",
+                vec![0xff, 0xfe, 0x0d, 0x00, 0x0a, 0x00],
+                file.clone(),
+                SetupRefusal::AnswersEmpty(file.clone()),
+            ),
+        ];
+        for (name, bytes, source, want) in cases {
+            let got = decode_answers(&bytes, &source).expect_err(name);
+            assert_eq!(got, want, "{name}");
+            let (ja, en) = (got.text_in(Lang::Ja), got.text_in(Lang::En));
+            assert!(
+                ja.contains(&source.text_in(Lang::Ja)),
+                "{name}: 読み元を名指さない: {ja}"
+            );
+            assert!(
+                en.contains(&source.text_in(Lang::En)),
+                "{name}: 読み元を名指さない: {en}"
+            );
+            assert!(en.is_ascii(), "{name}: 英語に日本語が混ざる: {en}");
+            if let SetupRefusal::AnswersUnreadable { reason, .. } = &want {
+                assert!(
+                    ja.contains(&reason.text_in(Lang::Ja)),
+                    "{name}: 形を言わない: {ja}"
+                );
+                assert!(
+                    ja.contains(&source.fix_in(Lang::Ja)),
+                    "{name}: 直し方が無い: {ja}"
+                );
+                assert!(
+                    en.contains(&source.fix_in(Lang::En)),
+                    "{name}: 直し方が無い: {en}"
+                );
+            }
+        }
+        // BOM 無しの UTF-16 を BOM 付きにすれば通る（直し方のとおりにすれば読める）
+        let mut with_bom = vec![0xff, 0xfe];
+        with_bom.extend(&le_no_bom);
+        assert!(SetupAnswers::from_bytes(&with_bom, &file).is_ok());
+        // 中身の断りはどの符号化でも同じ（復号の後の検証へ届く）
+        let bogus = r#"{"selected_agent":"bogus"}"#;
+        for (name, bytes) in encodings_2789(bogus) {
+            let e = SetupAnswers::from_bytes(&bytes, &file).expect_err(name);
+            assert_eq!(e, SetupAnswers::from_json(bogus).unwrap_err(), "{name}");
+        }
     }
 
     #[test]

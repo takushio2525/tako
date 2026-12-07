@@ -257,6 +257,21 @@ impl TakoApp {
                     OffloadContinuation::ClosePlace(_) => None,
                     // 定義ジャンプの問い合わせからは来ない（#2663 の tako mod の着地）
                     OffloadContinuation::Mod(_) => None,
+                    // 定義ジャンプの問い合わせからは来ない（#2743 の添付つきの送信の着地）
+                    OffloadContinuation::SendAttached(_) => None,
+                    // 定義ジャンプの問い合わせからは来ない（#2961 のリモートフォルダの着地）
+                    OffloadContinuation::RemoteFolderOpened(_)
+                    | OffloadContinuation::RemoteFileFetched(_)
+                    | OffloadContinuation::RemoteFolderClose(_) => None,
+                    // 定義ジャンプの問い合わせからは来ない（#2961 のスリープ防止の着地）
+                    OffloadContinuation::SleepGuardOs(_) => None,
+                    // 定義ジャンプの問い合わせからは来ない（#3026 の SSH 先のプレビューの保存の段）
+                    OffloadContinuation::RemoteSavePlace(_)
+                    | OffloadContinuation::RemoteSavePushed(_) => None,
+                    // 定義ジャンプの問い合わせからは来ない（#3023 の更新の適用の着地）
+                    OffloadContinuation::UpdateHandOver(_) => None,
+                    // 定義ジャンプの問い合わせからは来ない（#3027 の器のペインのスクロールの着地）
+                    OffloadContinuation::MirrorScroll(_) => None,
                 };
                 self.land_lsp_goto(next, menu, cx);
             }

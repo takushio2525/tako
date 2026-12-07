@@ -333,6 +333,24 @@ pub struct BackendCapabilities {
     /// あるかを Windows 実機で確かめていない）ので false = 設定を 1 行も足さない（#974）。
     /// 器が無いときはサーバーそのものが無い（隙間も無い）ので true
     pub keeps_empty_server: bool,
+    /// **器が既定で先読みするシェル（psmux の warm）を、器の conf で止められるか**（#2484）。
+    ///
+    /// psmux は既定（`warm on`）でサーバーごとに次のペイン用のシェルを 1 本先に起こし（warm pane）、
+    /// 次の `new-session` 用の待機サーバー（`<ソケット>____warm__`）も 1 本立てる。tako は器を
+    /// `-f <conf>` で起こすので psmux は待機サーバーを**使わず**（psmux の仕様: 独自の conf では
+    /// 拾わない）、先読みは丸ごと無駄になる（Windows 実機の実測: 器 2 本で pwsh 10 本 → `warm off` で
+    /// 4 本・private 291 MB → 115 MB）。true の器へは conf に `set -g warm off` を書く。
+    /// tmux はシェルを先読みしないので false（書くと tmux が知らない設定になる）。器が無いときも false
+    pub disables_shell_prewarm: bool,
+    /// **素のペインのシェルを、器のシェルで包まずに直接起こせるか**（#2484 の段 2）。
+    ///
+    /// psmux は `new-session` に渡したコマンドを必ず `pwsh -NoLogo -Command "<コマンド>"` で包むので、
+    /// tako の素のペインのシェル（統合つきの `pwsh -NoExit -EncodedCommand …`）は**包みの pwsh の子**として
+    /// 起きていた = 器 1 本につき pwsh が 2 本。psmux 3.2 以降は `new-session … -- <プログラム> <引数>…` を
+    /// 包まずに直接起こす。true の器へは素のペインのシェルをこの形で渡す（明示のコマンドは従来どおり
+    /// 包む: 包みの pwsh が `.cmd` / `.ps1` のシムの解決と利用者の `$PROFILE` の環境を担っている）。
+    /// tmux は従来どおりシェルを渡さない（default-shell を直接ログインシェルで起こす）ので false
+    pub direct_inner_argv: bool,
     /// UI・診断・system prompt に出す名前
     pub label: &'static str,
 }
@@ -378,6 +396,9 @@ impl BackendCapabilities {
             "keeps_exit_output": self.keeps_exit_output,
             // #2741: 最後のセッションが消えても器のサーバーを残すか
             "keeps_empty_server": self.keeps_empty_server,
+            // #2484: 器の先読みのシェルを止めるか・素のペインのシェルを包まずに起こすか
+            "disables_shell_prewarm": self.disables_shell_prewarm,
+            "direct_inner_argv": self.direct_inner_argv,
             "note": self.degraded_note(),
         })
     }
@@ -774,7 +795,49 @@ pub trait DetachedAccess: DetachedCapture {
 ///
 /// 対応しないキー名は `None`（呼び出し側が「送れない」と言えるようにする。
 /// 適当なバイト列を送るとダイアログを誤操作しうるので、推測はしない）
+///
+/// `tako_send_input` の `keys`（CLI `tako send --key`。#2743）もこの語彙で、スマホの PWA の
+/// クイックキー（`Escape` / `Tab` / `C-c` / `Up` / `Down`）を含む。断りに添える一覧は [`KEY_NAMES`]
+///
+/// **修飾付き Enter（`S-Enter` 等）は `None`**: その形は送り先のペインの器で変わる（#729）ので、
+/// 器を知らない呼び手には推測で出さない。ペインが分かる呼び手は [`key_name_bytes_in`] を使う
 pub fn key_name_bytes(key: &str) -> Option<Vec<u8>> {
+    // shift+Tab（#2841）も修飾付き Enter と同じく、形が送り先のペインの器で変わる
+    if modified_enter_mods(key).is_some() || key == BACK_TAB {
+        return None;
+    }
+    key_name_bytes_in(key, true)
+}
+
+/// shift+Tab のキー名（#2841。tmux の `send-keys` と同じ綴り）
+pub const BACK_TAB: &str = "BTab";
+
+/// shift+Tab を端末へ書くバイト列（#2841。形の選び方は修飾付き Enter = [`modified_enter_bytes`] と同じ）。
+///
+/// - CSI u が届くペイン（器なし・tmux の器・Windows の ConPTY の直接ペイン）: `ESC [ 9 ; 2 u`。
+///   GUI の打鍵（tako-app の `keystroke_to_bytes`）が送るのと同じ形。claude 2.1.322 は tako の
+///   器なしのペインで `ESC [ Z` を shift+Tab と読まず（auto mode の確認が残った）、この形で読んだ（実測）
+/// - 届かない器（psmux）: xterm の CBT `ESC [ Z`（CSI u は器が内側へ通さない。tmux の器で
+///   `extended-keys` が効かないときも tmux はこの形で内側へ渡し、claude はそれを読む = 実測）
+pub fn back_tab_bytes(extended_keys: bool) -> Vec<u8> {
+    if extended_keys {
+        b"\x1b[9;2u".to_vec()
+    } else {
+        b"\x1b[Z".to_vec()
+    }
+}
+
+/// [`key_name_bytes`] の語彙の正本。`extended_keys` は送り先のペインへ CSI u が届くか
+/// （[`pane_extended_keys`]）で、修飾付き Enter の形だけがこれで変わる（#729）
+pub fn key_name_bytes_in(key: &str, extended_keys: bool) -> Option<Vec<u8>> {
+    if let Some(mods) = modified_enter_mods(key) {
+        return Some(modified_enter_bytes(mods, extended_keys));
+    }
+    // shift+Tab（#2841。claude の auto mode の確認の `shift+Tab to leave for accept edits mode` へ
+    // 答える口）。形はペインの器で変わる
+    if key == BACK_TAB {
+        return Some(back_tab_bytes(extended_keys));
+    }
     // 端末の Enter は CR（LF は「改行挿入」と解釈され送信にならない。#95）
     let seq: &[u8] = match key {
         "Enter" | "C-m" => b"\r",
@@ -785,6 +848,14 @@ pub fn key_name_bytes(key: &str) -> Option<Vec<u8>> {
         "Escape" => b"\x1b",
         "Space" => b" ",
         "Tab" => b"\t",
+        // Ctrl + 英字（`C-c` = 割り込み等。tmux の `send-keys` と同じ綴り）は制御文字 1 バイト
+        other if other.len() == 3 && other.starts_with("C-") => {
+            let c = other.as_bytes()[2];
+            if !c.is_ascii_alphabetic() {
+                return None;
+            }
+            return Some(vec![c.to_ascii_lowercase() - b'a' + 1]);
+        }
         // 1 文字の印字可能 ASCII（選択肢の番号 `1` / `y` / `n` 等）はそのまま
         other => {
             let mut chars = other.chars();
@@ -798,6 +869,129 @@ pub fn key_name_bytes(key: &str) -> Option<Vec<u8>> {
         }
     };
     Some(seq.to_vec())
+}
+
+/// 修飾付き Enter の名前（`S-Enter` / `M-Enter` / `C-Enter` と組み合わせ `C-S-Enter` 等。tmux の
+/// `send-keys` と同じ綴り）の修飾の値（xterm / kitty の 1 + shift | alt<<1 | ctrl<<2）。
+/// 修飾付き Enter でなければ `None`（`C-m` は Ctrl+M = 素の Enter のまま）
+fn modified_enter_mods(key: &str) -> Option<u8> {
+    let mut rest = key;
+    let mut bits = 0u8;
+    while let Some((bit, tail)) = [("S-", 1u8), ("M-", 2), ("C-", 4)]
+        .into_iter()
+        .find_map(|(prefix, bit)| rest.strip_prefix(prefix).map(|tail| (bit, tail)))
+    {
+        // 同じ修飾を 2 度書いた形（`S-S-Enter`）は推測しない
+        if bits & bit != 0 {
+            return None;
+        }
+        bits |= bit;
+        rest = tail;
+    }
+    (bits != 0 && rest == "Enter").then_some(1 + bits)
+}
+
+/// 修飾付き Enter を端末へ書くバイト列（#729。**GUI の打鍵と `tako_send_input` の `keys` の 1 実装**）。
+///
+/// `mods` は xterm / kitty の修飾の値（1 + shift | alt<<1 | ctrl<<2 | super<<3）。
+/// `extended_keys` は送り先のペインへ CSI u が届くか（[`pane_extended_keys`]）。
+///
+/// - 届く（器なしのペイン・tmux の器）: `ESC [ 13 ; mods u`（#28。tmux は `extended-keys` で運ぶ）
+/// - 届かない器（psmux）: `ESC CR`（meta-Enter）。psmux は CSI u も modifyOtherKeys も内側へ通さず、
+///   通す形のうち Claude Code が「送信せず改行」と読むのはこれだけ（#729 の実測表）。
+///   Shift / Ctrl / Alt の区別はここで畳まれる（区別を保って何も届かないより、改行が届く方を採る）
+///
+/// 修飾が無い（`mods <= 1`）なら素の Enter = CR
+pub fn modified_enter_bytes(mods: u8, extended_keys: bool) -> Vec<u8> {
+    if mods <= 1 {
+        return b"\r".to_vec();
+    }
+    if extended_keys {
+        format!("\x1b[13;{mods}u").into_bytes()
+    } else {
+        b"\x1b\r".to_vec()
+    }
+}
+
+/// このペインへ CSI u（拡張キー）が届くか（#729。**ペイン単位**の判定の本体 = 純関数）。
+///
+/// 器に包まれていないペイン（persist OFF・器なしの backend・Windows の ConPTY の直接ペイン）は
+/// 間に何も挟まらないので true（#729 の実測: ConPTY は CSI u をそのまま運ぶ）。
+/// 器に包まれていれば器の能力 [`BackendCapabilities::extended_keys`]（tmux = true / psmux = false）。
+/// OS では分岐しない（Windows でも器なしのペインは CSI u のまま）
+pub fn extended_keys_for_pane(caps: &BackendCapabilities, in_container: bool) -> bool {
+    !in_container || caps.extended_keys
+}
+
+/// [`extended_keys_for_pane`] の入口（A/B と注入の env を読む）。GUI の打鍵と dispatch の
+/// `SendKeys` は `tako_control::TmuxHost::pane_extended_keys` からここを通る。
+///
+/// - A/B: `TAKO_729_LEGACY=1` は器の能力を見ず常に CSI u（#729 前の形）
+/// - 注入: 検証プロセス（[`crate::paths::is_verification_process`]）だけ
+///   `TAKO_729_INJECT=no-extended-keys` で器のペインを「CSI u を運べない器」として扱う
+///   （psmux の無い macOS で、`ESC CR` へ落ちる実経路を tmux の器の上で観る）
+pub fn pane_extended_keys(caps: &BackendCapabilities, in_container: bool) -> bool {
+    if std::env::var_os("TAKO_729_LEGACY").is_some_and(|v| v == "1") {
+        return true;
+    }
+    if in_container && issue729_inject_no_extended_keys() {
+        return false;
+    }
+    extended_keys_for_pane(caps, in_container)
+}
+
+fn issue729_inject_no_extended_keys() -> bool {
+    crate::paths::is_verification_process()
+        && std::env::var("TAKO_729_INJECT").as_deref() == Ok("no-extended-keys")
+}
+
+/// [`key_name_bytes_in`] が受ける名前の一覧（知らない名前を断るときに添える。ASCII だけ）
+pub const KEY_NAMES: &str =
+    "Enter, S-Enter / C-Enter / M-Enter (newline), Escape, Tab, BTab (shift+Tab), \
+     Space, Up, Down, Left, Right, C-<a-z> (C-c ...), 1 ASCII char";
+
+/// 知らないキー名を断る理由（#2743。`tako_send_input` の `keys` / `tako send --key`）。
+/// 表示（`Display`）は表示言語に従う（#2365）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyRefusal {
+    /// 名前の列が空
+    Empty,
+    /// 語彙に無い名前
+    Unknown(String),
+}
+
+impl KeyRefusal {
+    pub fn text_in(&self, lang: crate::i18n::Lang) -> String {
+        use crate::i18n::Lang::{En, Ja};
+        match (self, lang) {
+            (Self::Empty, Ja) => "keys に送るキー名を 1 つ以上指定する".into(),
+            (Self::Empty, En) => "give keys at least one key name".into(),
+            (Self::Unknown(key), Ja) => {
+                format!("知らないキー名: {key:?}（使えるのは {KEY_NAMES}）")
+            }
+            (Self::Unknown(key), En) => {
+                format!("unknown key name: {key:?} (known: {KEY_NAMES})")
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for KeyRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text_in(crate::i18n::lang()))
+    }
+}
+
+/// キー名の列を、書く順のバイト列へ直す（#2743）。1 つでも知らない名前があれば何も返さない
+/// （途中まで送ってから断ると、送った分だけ画面が動いてしまう）。
+/// `extended_keys` は送り先のペインへ CSI u が届くか（#729。[`key_name_bytes_in`]）
+pub fn keys_to_bytes(keys: &[String], extended_keys: bool) -> Result<Vec<Vec<u8>>, KeyRefusal> {
+    if keys.is_empty() {
+        return Err(KeyRefusal::Empty);
+    }
+    keys.iter()
+        .map(|k| key_name_bytes_in(k, extended_keys).ok_or_else(|| KeyRefusal::Unknown(k.clone())))
+        .collect()
 }
 
 // --- 本番 spawn 経路の配線（#519 M1） --------------------------------------
@@ -846,6 +1040,20 @@ pub(crate) fn compose_inner_command(
         return crate::tmux_backend::container_command_line(command);
     }
     psmux::inner_command(command)
+}
+
+/// 素のペインのシェルを、器のシェルで包まずに起こさせる形（#2484 の段 2。**純関数**）。
+///
+/// `--` の後ろへプログラムと引数を**1 語ずつそのまま**並べる。器（psmux 3.2 以降）はこれを
+/// 1 本の文字列へ連結せず、そのまま `CreateProcess` へ渡す（3.3.7 のソース: `build_raw_command`）。
+/// 引数は Windows のコマンドラインとして器のクライアント → サーバーへ 1 語ずつ引用されて運ばれるので、
+/// [`compose_inner_command`] のような器の単語分割に合わせた引用も、第 1 語を 1 語にする手当て（#881）も要らない
+pub(crate) fn direct_inner_argv(command: &crate::terminal::SpawnCommand) -> Vec<String> {
+    let mut argv = Vec::with_capacity(command.args.len() + 2);
+    argv.push("--".to_string());
+    argv.push(command.program.clone());
+    argv.extend(command.args.iter().cloned());
+    argv
 }
 
 /// [`wrap_spawn_for_pane`] の結果
@@ -957,7 +1165,33 @@ pub enum Binary {
 /// 見つかったバイナリ（プロセス内で 1 回だけ解決してキャッシュする）
 pub fn binary() -> &'static Binary {
     static BINARY: OnceLock<Binary> = OnceLock::new();
-    BINARY.get_or_init(detect_binary)
+    BINARY.get_or_init(resolve_binary)
+}
+
+/// 器になれるバイナリを見つけ、psmux なら起こす形（絶対パス）へ寄せる（#2484。A/B
+/// `TAKO_2484_LEGACY=1` は見つけた名前のまま）。[`binary`] が 1 回だけ呼ぶ
+fn resolve_binary() -> Binary {
+    let found = detect_binary();
+    if psmux::issue2484_legacy() {
+        return found;
+    }
+    pin_psmux_path(found, crate::platform::exe::pin_process_path)
+}
+
+/// 見つけた psmux の実行ファイルを、起こす形（絶対パス）へ寄せる（#2484。**純関数**）。
+///
+/// 器の操作（`list-sessions` 等）も器のクライアント（ペインを開くたび）も、この `bin` を起こし続ける。
+/// 素の名前（PATH で見つけた `psmux`）のままだと起こすたびに探し直し、プロセスのコマンドラインにも
+/// 素の名前しか残らない。`TAKO_PSMUX_BIN` で渡されたパスは Windows なら `PATHEXT` だけ補う。
+/// 引けなければ受け取った名前のまま（従来と同じ起こし方）。tmux は `tmux::tmux_bin` が自分で寄せる
+fn pin_psmux_path(found: Binary, pin: impl Fn(&str) -> Option<String>) -> Binary {
+    match found {
+        Binary::Psmux { bin, version } => Binary::Psmux {
+            bin: pin(&bin).unwrap_or(bin),
+            version,
+        },
+        other => other,
+    }
 }
 
 fn detect_binary() -> Binary {
@@ -1593,6 +1827,58 @@ mod tests {
         }
     }
 
+    /// #2484: 見つけた psmux は起こす形（絶対パス）へ寄せる。引けなければ名前のまま、tmux は触らない
+    #[test]
+    fn issue2484_psmuxの実行ファイルは絶対パスへ寄せる() {
+        let pinned = pin_psmux_path(psmux_bin(), |name| {
+            (name == "tmux").then(|| "C:\\psmux\\tmux.exe".to_string())
+        });
+        assert_eq!(
+            pinned,
+            Binary::Psmux {
+                bin: "C:\\psmux\\tmux.exe".into(),
+                version: "3.3.7".into(),
+            }
+        );
+        assert_eq!(
+            pin_psmux_path(psmux_bin(), |_| None),
+            psmux_bin(),
+            "引けなければ名前のまま"
+        );
+        assert_eq!(
+            pin_psmux_path(tmux_bin(), |_| Some("/elsewhere/tmux".into())),
+            tmux_bin(),
+            "tmux は tmux::tmux_bin が自分で寄せるので触らない"
+        );
+        assert_eq!(
+            pin_psmux_path(Binary::Absent, |_| Some("x".into())),
+            Binary::Absent
+        );
+    }
+
+    /// #2484 の段 2: 素のペインのシェルは `--` の後ろへ 1 語ずつ（空白入りのプログラムも括らない）
+    #[test]
+    fn issue2484_直接起こす形はダブルダッシュの後ろのargv() {
+        let shell = crate::terminal::SpawnCommand {
+            program: "C:\\Program Files\\PowerShell\\7\\pwsh.exe".into(),
+            args: vec![
+                "-NoExit".into(),
+                "-EncodedCommand".into(),
+                "QQBCAA==".into(),
+            ],
+        };
+        assert_eq!(
+            direct_inner_argv(&shell),
+            vec![
+                "--",
+                "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+                "-NoExit",
+                "-EncodedCommand",
+                "QQBCAA=="
+            ]
+        );
+    }
+
     #[test]
     fn 環境変数noneはバイナリの有無によらず器なしへ倒れる() {
         for env in ["none", "NONE", " none ", "null", "off"] {
@@ -1721,6 +2007,8 @@ mod tests {
             suppresses_copy_mode_indicator: true,
             keeps_exit_output: true,
             keeps_empty_server: true,
+            disables_shell_prewarm: false,
+            direct_inner_argv: false,
             label: "tmux",
         };
         assert!(with_container.degraded_note().is_none());
@@ -1738,6 +2026,8 @@ mod tests {
             suppresses_copy_mode_indicator: true,
             keeps_exit_output: true,
             keeps_empty_server: true,
+            disables_shell_prewarm: false,
+            direct_inner_argv: false,
             label: "none",
         };
         let note = without.degraded_note().expect("縮退の説明が要る");
@@ -1761,6 +2051,8 @@ mod tests {
             suppresses_copy_mode_indicator: true,
             keeps_exit_output: true,
             keeps_empty_server: true,
+            disables_shell_prewarm: false,
+            direct_inner_argv: false,
             label: "none",
         };
         let v = caps.describe();
@@ -1783,6 +2075,8 @@ mod tests {
             suppresses_copy_mode_indicator: true,
             keeps_exit_output: true,
             keeps_empty_server: true,
+            disables_shell_prewarm: false,
+            direct_inner_argv: false,
             label: "tmux",
         };
         assert_eq!(tmux.describe()["scrollback"], "backend");
@@ -1806,6 +2100,8 @@ mod tests {
             suppresses_copy_mode_indicator: false,
             keeps_exit_output: false,
             keeps_empty_server: false,
+            disables_shell_prewarm: false,
+            direct_inner_argv: false,
             label: "psmux",
         };
         let v = psmux.describe();
@@ -1858,6 +2154,8 @@ mod tests {
                 suppresses_copy_mode_indicator: true,
                 keeps_exit_output: true,
                 keeps_empty_server: true,
+                disables_shell_prewarm: false,
+                direct_inner_argv: false,
                 label: "session-host",
             }
         }
@@ -2083,6 +2381,8 @@ mod tests {
             suppresses_copy_mode_indicator: true,
             keeps_exit_output: true,
             keeps_empty_server: true,
+            disables_shell_prewarm: false,
+            direct_inner_argv: false,
             label: "session-host",
         };
         assert!(b1.full_restore());
@@ -2157,6 +2457,8 @@ mod tests {
                 suppresses_copy_mode_indicator: true,
                 keeps_exit_output: true,
                 keeps_empty_server: true,
+                disables_shell_prewarm: false,
+                direct_inner_argv: false,
                 label: "capture-only",
             }
         }
@@ -2292,5 +2594,155 @@ mod tests {
         assert_eq!(super::key_name_bytes("PageDown"), None);
         assert_eq!(super::key_name_bytes(""), None);
         assert_eq!(super::key_name_bytes("あ"), None);
+    }
+
+    /// #2743: PWA のクイックキーの語彙（Escape / Tab / C-c / Up / Down）が全部落ちる。
+    /// Ctrl + 英字は制御文字 1 バイト（`C-m` は従来どおり Enter と同じ CR）
+    #[test]
+    fn issue2743_ctrlキーと列の変換() {
+        assert_eq!(
+            super::key_name_bytes("Escape").as_deref(),
+            Some(&b"\x1b"[..])
+        );
+        assert_eq!(super::key_name_bytes("C-c").as_deref(), Some(&b"\x03"[..]));
+        assert_eq!(super::key_name_bytes("C-C").as_deref(), Some(&b"\x03"[..]));
+        assert_eq!(super::key_name_bytes("C-m").as_deref(), Some(&b"\r"[..]));
+        assert_eq!(super::key_name_bytes("C-1"), None);
+        assert_eq!(super::key_name_bytes("C-cc"), None);
+        for pwa in ["Escape", "Tab", "C-c", "Up", "Down"] {
+            assert!(super::key_name_bytes(pwa).is_some(), "{pwa}");
+        }
+        // #2841: shift+Tab は修飾付き Enter と同じく器で形が変わる（CSI u が届くなら GUI の打鍵と同じ
+        // `ESC [ 9 ; 2 u`・届かない器 = psmux は xterm の CBT）。器を知らない口は推測で出さない
+        assert_eq!(super::key_name_bytes("BTab"), None);
+        assert_eq!(
+            super::key_name_bytes_in("BTab", true).as_deref(),
+            Some(&b"\x1b[9;2u"[..])
+        );
+        assert_eq!(
+            super::key_name_bytes_in("BTab", false).as_deref(),
+            Some(&b"\x1b[Z"[..])
+        );
+        assert_eq!(
+            super::keys_to_bytes(&["BTab".to_string()], true),
+            Ok(vec![b"\x1b[9;2u".to_vec()])
+        );
+        assert!(super::KEY_NAMES.contains("BTab"));
+        let keys = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            super::keys_to_bytes(&keys(&["Escape", "Enter"]), true),
+            Ok(vec![b"\x1b".to_vec(), b"\r".to_vec()])
+        );
+        assert_eq!(
+            super::keys_to_bytes(&[], true),
+            Err(super::KeyRefusal::Empty)
+        );
+        assert_eq!(
+            super::keys_to_bytes(&keys(&["Escape", "Esc"]), true),
+            Err(super::KeyRefusal::Unknown("Esc".into()))
+        );
+        let ja = super::KeyRefusal::Unknown("Esc".into()).text_in(crate::i18n::Lang::Ja);
+        let en = super::KeyRefusal::Unknown("Esc".into()).text_in(crate::i18n::Lang::En);
+        assert!(ja.starts_with("知らないキー名: \"Esc\""), "{ja}");
+        assert!(en.starts_with("unknown key name: \"Esc\""), "{en}");
+    }
+
+    /// #729: 修飾付き Enter の形は「送り先のペインへ CSI u が届くか」だけで決まる。
+    /// 届かない器（psmux）のペインだけ ESC CR（meta-Enter）へ落とし、Shift / Ctrl / Alt を畳む
+    #[test]
+    fn issue729_修飾付きenterは器がcsi_uを運べないときだけesc_crへ落ちる() {
+        // 届く（器なし・tmux の器）: CSI u のまま（#28）
+        assert_eq!(super::modified_enter_bytes(2, true), b"\x1b[13;2u");
+        assert_eq!(super::modified_enter_bytes(3, true), b"\x1b[13;3u");
+        assert_eq!(super::modified_enter_bytes(5, true), b"\x1b[13;5u");
+        // 届かない器: どの修飾も ESC CR
+        for mods in [2, 3, 5, 6, 7] {
+            assert_eq!(
+                super::modified_enter_bytes(mods, false),
+                b"\x1b\r",
+                "mods={mods}"
+            );
+        }
+        // 境界: 修飾なしは器に依らず素の CR（Enter を ESC CR にすると送信が改行に化ける）
+        assert_eq!(super::modified_enter_bytes(1, false), b"\r");
+        assert_eq!(super::modified_enter_bytes(1, true), b"\r");
+    }
+
+    /// #729: 判定はペイン単位。器に包まれたペインだけが器の能力に従い、器なしのペインは
+    /// どの backend でも CSI u のまま（Windows の ConPTY の直接ペインを巻き添えにしない）。
+    /// 能力は本番の backend の実装から引く
+    #[test]
+    fn issue729_csi_uが届くかはそのペインの器で決まる() {
+        let tmux = super::tmux::TmuxBackend::new().capabilities();
+        let psmux = super::psmux::PsmuxBackend::with_parts(
+            "psmux".into(),
+            "3.3.7".into(),
+            "t729".into(),
+            std::path::PathBuf::from("unused-729"),
+        )
+        .capabilities();
+        let none = super::null::NullBackend.capabilities();
+        assert!(
+            !psmux.extended_keys,
+            "psmux は CSI u を運べない（#974 の実測）"
+        );
+        assert!(!super::extended_keys_for_pane(&psmux, true), "psmux の器");
+        assert!(
+            super::extended_keys_for_pane(&psmux, false),
+            "psmux 環境の器なしのペイン"
+        );
+        assert!(super::extended_keys_for_pane(&tmux, true), "tmux の器");
+        assert!(super::extended_keys_for_pane(&tmux, false));
+        assert!(super::extended_keys_for_pane(&none, true));
+        assert!(super::extended_keys_for_pane(&none, false));
+        // env の入口は本体と同じ答え（テストのプロセスは A/B も注入も立てていない）
+        for (caps, in_container) in [(&psmux, true), (&psmux, false), (&tmux, true)] {
+            assert_eq!(
+                super::pane_extended_keys(caps, in_container),
+                super::extended_keys_for_pane(caps, in_container)
+            );
+        }
+    }
+
+    /// #729: `tako_send_input` の keys の修飾付き Enter の名前（tmux の `send-keys` と同じ綴り）
+    #[test]
+    fn issue729_keysの修飾付きenterの名前() {
+        let csi_u = |k: &str| super::key_name_bytes_in(k, true);
+        let legacy = |k: &str| super::key_name_bytes_in(k, false);
+        assert_eq!(csi_u("S-Enter").as_deref(), Some(&b"\x1b[13;2u"[..]));
+        assert_eq!(csi_u("M-Enter").as_deref(), Some(&b"\x1b[13;3u"[..]));
+        assert_eq!(csi_u("C-Enter").as_deref(), Some(&b"\x1b[13;5u"[..]));
+        assert_eq!(csi_u("C-S-Enter").as_deref(), Some(&b"\x1b[13;6u"[..]));
+        assert_eq!(csi_u("S-C-Enter").as_deref(), Some(&b"\x1b[13;6u"[..]));
+        for k in ["S-Enter", "M-Enter", "C-Enter", "C-S-Enter"] {
+            assert_eq!(legacy(k).as_deref(), Some(&b"\x1b\r"[..]), "{k}");
+        }
+        // 境界: 修飾なしの Enter と `C-m` は器に依らず CR、他のキーも器に依らない
+        for k in ["Enter", "C-m"] {
+            assert_eq!(legacy(k).as_deref(), Some(&b"\r"[..]), "{k}");
+            assert_eq!(csi_u(k).as_deref(), Some(&b"\r"[..]), "{k}");
+        }
+        assert_eq!(legacy("Escape"), csi_u("Escape"));
+        assert_eq!(legacy("C-c"), csi_u("C-c"));
+        // 推測しない形
+        for k in ["S-S-Enter", "S-", "X-Enter", "S-Tab", "s-Enter", "S-Enterx"] {
+            assert_eq!(csi_u(k), None, "{k}");
+        }
+        // 器を知らない呼び手（ダイアログの応答）には修飾付き Enter を出さない
+        assert_eq!(super::key_name_bytes("S-Enter"), None);
+        assert_eq!(super::key_name_bytes("C-Enter"), None);
+        assert_eq!(super::key_name_bytes("Enter").as_deref(), Some(&b"\r"[..]));
+        // 列の変換もペインの判定を通す。名前の検証は器に依らない
+        let keys = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            super::keys_to_bytes(&keys(&["S-Enter", "Enter"]), false),
+            Ok(vec![b"\x1b\r".to_vec(), b"\r".to_vec()])
+        );
+        assert_eq!(
+            super::keys_to_bytes(&keys(&["S-Enter", "Enter"]), true),
+            Ok(vec![b"\x1b[13;2u".to_vec(), b"\r".to_vec()])
+        );
+        assert!(super::KEY_NAMES.is_ascii());
+        assert!(super::KEY_NAMES.contains("S-Enter"));
     }
 }

@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
+use crate::config_io::AgentConfigWrite;
 use crate::orchestrator::agent::TrustWriteError;
 
 // --- 画面状態の検出（純関数） ---
@@ -51,6 +52,11 @@ pub enum DialogKind {
     UsageLimit,
     /// plan モードの実行確認（`Would you like to proceed?`）
     PlanConfirm,
+    /// auto mode の安全確認がこのセッションで使えないときの確認（#2841。
+    /// `Auto mode can't check actions in this session`）。選択カーソルも番号も無く、
+    /// 確定キーの案内（`Enter to stay in auto mode · shift+Tab to leave … · Esc to cancel`）の
+    /// キーで答える。`ChoiceDialog::answer_keys` が選択肢ごとのキーを持つ
+    AutoModeUnchecked,
     /// それ以外の選択（`/model` のモデル選択・`/mcp` の一覧・AskUserQuestion 等）
     Select,
 }
@@ -64,8 +70,24 @@ impl DialogKind {
             Self::Bypass => "bypass",
             Self::UsageLimit => "usage_limit",
             Self::PlanConfirm => "plan_confirm",
+            Self::AutoModeUnchecked => "auto_mode_unchecked",
             Self::Select => "select",
         }
+    }
+
+    /// [`Self::as_str`] の逆（watch が応答の JSON の `kind` から種別へ戻す。知らない slug は None）
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        [
+            Self::Permission,
+            Self::Trust,
+            Self::Bypass,
+            Self::UsageLimit,
+            Self::PlanConfirm,
+            Self::AutoModeUnchecked,
+            Self::Select,
+        ]
+        .into_iter()
+        .find(|k| k.as_str() == slug)
     }
 
     /// master 向けの推奨アクション（worker_status / watch の JSON にそのまま載せる）
@@ -82,6 +104,15 @@ impl DialogKind {
     /// tako が自動で承諾する種別か（master が触ってはいけないもの）
     pub fn auto_accepted(self) -> bool {
         matches!(self, Self::Trust | Self::Bypass)
+    }
+
+    /// master へ添える案内（原因と答え方。#2841）。案内の無い種別は None。
+    /// `choice_dialog.note`（worker_status / read / respond の下見）と watch の `note:` の行が同じ文を使う
+    pub fn note(self) -> Option<crate::ReplyNote> {
+        match self {
+            Self::AutoModeUnchecked => Some(crate::ReplyNote::DialogAutoModeUnchecked),
+            _ => None,
+        }
     }
 }
 
@@ -100,8 +131,14 @@ pub struct ChoiceDialog {
     pub numbered: bool,
     /// 選択カーソルが画面に描かれているか（#1143）。
     /// **false = ダイアログがペインより高くてカーソル行が画面外**（`highlighted` も None）。
-    /// 番号キーでは確定できるので respond は動く
+    /// 番号キーでは確定できるので respond は動く。
+    /// キーの案内で答えるダイアログ（`answer_keys` が Some）では**案内の行が描かれているか**
+    /// （false = ペインより高くて案内が画面外。選択肢は実測の既定の並び = #2841）
     pub cursor_visible: bool,
+    /// 選択肢ごとの確定キー（#2841。`options` と同じ長さ・同じ順。キー名は
+    /// `tako_core::backend::key_name_bytes` の語彙で、案内の綴りを落とせない選択肢は None）。
+    /// **None = 番号キーか矢印 + Enter で答える従来の形**。Some のとき respond はそのキーを 1 つ送る
+    pub answer_keys: Option<Vec<Option<String>>>,
 }
 
 impl ChoiceDialog {
@@ -119,13 +156,22 @@ impl ChoiceDialog {
             // #1143 / #2302: 1 つでもラベルが `…` で切り詰められているか、説明との境目が
             // 読めないか（true なら master は**番号で** respond する）
             "labels_truncated": self.labels_truncated(),
-            "options": self.options.iter().map(|o| json!({
-                "number": o.number,
-                "label": o.label,
-                "highlighted": o.highlighted,
-                // #1143 / #2302: 元のラベルを画面から確定できない（ラベル一致で選ばない）
-                "label_truncated": o.label_truncated,
-            })).collect::<Vec<_>>(),
+            "options": self.options.iter().enumerate().map(|(i, o)| {
+                let mut option = json!({
+                    "number": o.number,
+                    "label": o.label,
+                    "highlighted": o.highlighted,
+                    // #1143 / #2302: 元のラベルを画面から確定できない（ラベル一致で選ばない）
+                    "label_truncated": o.label_truncated,
+                });
+                // #2841: キーの案内で答えるダイアログだけ、その選択肢を確定するキー（null = 送れない綴り）
+                if let Some(keys) = &self.answer_keys {
+                    option["key"] = json!(keys.get(i).cloned().flatten());
+                }
+                option
+            }).collect::<Vec<_>>(),
+            // #2841: 種別ごとの案内（原因と答え方。null = 案内の無い種別）。表示言語は組んだその場
+            "note": self.kind.note().map(String::from),
         })
     }
 
@@ -147,6 +193,11 @@ impl ChoiceDialog {
 /// usage limit の対処選択・`/model`・`/mcp`・plan 確認・AskUserQuestion を
 /// **同じ形**で拾えるようにする（実採取画面は `tako_core::dialog` のテスト参照）
 pub fn detect_choice_dialog(lines: &[String]) -> Option<ChoiceDialog> {
+    // #2841: 選択肢の並びを持たない（キーの案内で答える）auto mode の確認を先に見る。
+    // 錨は文言（見出しの行・案内の動詞）なので、並びの構造検知より先に見ても他の画面を奪わない
+    if let Some(dialog) = auto_mode_unchecked_dialog(lines) {
+        return Some(dialog);
+    }
     let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
     let list = tako_core::dialog::detect_choice_list(&refs)?;
     let kind = classify_dialog(lines, &list);
@@ -157,7 +208,167 @@ pub fn detect_choice_dialog(lines: &[String]) -> Option<ChoiceDialog> {
         highlighted: list.highlighted,
         numbered: list.numbered,
         cursor_visible: list.cursor_row.is_some(),
+        answer_keys: None,
     })
+}
+
+/// auto mode の確認の見出しの行（#2841。claude 2.1.319 / 2.1.322 の実採取。trim して**完全一致**）。
+///
+/// 同じ文で始まる行がほかに 2 つある: 答えた後に会話へ残る `⏺ Auto mode can't check actions in this
+/// session. Its safety check …`（記号つき・句点で続く）と、auto mode に留まった後の操作ごとの承認
+/// ダイアログの `Auto mode can't check actions in this session, so this one needs your approval`
+/// （kind=permission で並びの検知が拾う）。どちらも完全一致しないので、見出しだけを錨にできる
+pub const AUTO_MODE_UNCHECKED_TITLE: &str = "Auto mode can't check actions in this session";
+
+/// auto mode の確認の確定キーの案内に必ず入る動詞（`Enter to stay in auto mode · …`）
+const AUTO_MODE_UNCHECKED_STAY: &str = "stay in auto mode";
+
+/// 案内の行にだけ現れる字面（本文の `You can stay in auto mode …` には `to` が付かない）
+const AUTO_MODE_UNCHECKED_HINT_MARK: &str = "to stay in auto mode";
+
+/// 案内の行が画面外のとき（ダイアログがペインより高い = 80 桁 × 16 行で実測）に使う選択肢の並び。
+/// claude 2.1.322 の実測（案内 `Enter to stay in auto mode · shift+Tab to leave for accept edits mode
+/// and stop · Esc to cancel`。偽の Messages API で 110 / 80 / 60 桁を採った）。案内が見えていれば
+/// **画面の案内が正**で、こちらは使わない
+const AUTO_MODE_UNCHECKED_MEASURED: [(&str, &str); 3] = [
+    ("Enter", "stay in auto mode"),
+    ("shift+Tab", "leave for accept edits mode and stop"),
+    ("Esc", "cancel"),
+];
+
+/// `TAKO_2841_LEGACY=1` で #2841 前（auto mode の確認を検知しない）へ戻す（A/B 用）
+fn legacy_2841() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| std::env::var("TAKO_2841_LEGACY").is_ok_and(|v| v == "1"))
+}
+
+/// auto mode の安全確認が使えないときの確認を検知する（#2841）。
+///
+/// claude 2.1.319 / 2.1.322 は auto mode の安全確認（サーバー側の分類器）がこのセッションで
+/// 届かないと、確認が要る最初の操作で次の画面を出して入力欄を奪う（偽の Messages API =
+/// `ANTHROPIC_BASE_URL` のゲートウェイ経由で再現。実採取は tests/fixtures/issue2841-*）:
+///
+/// ```text
+/// ──────────────────────────────────────────────
+///   Auto mode can't check actions in this session
+///
+///   Auto mode's safety check runs on the server. Your requests go through
+///   127.0.0.1:51034, and the check isn't getting through.
+///   …（auto mode に留まる / accept edits へ移る の説明）…
+///
+///   Enter to stay in auto mode · shift+Tab to leave for accept edits mode and stop · Esc to cancel
+/// ```
+///
+/// 選択カーソルも番号も無いので並びの構造検知（`tako_core::dialog`）には載らない（入力欄も
+/// 無いので、修正前は状態照会が waiting へ上がらず watch も `WORKER_DIALOG` を出せなかった）。
+/// 錨は 2 つで、どちらか 1 つあればよい:
+///
+/// - 見出しの行（[`AUTO_MODE_UNCHECKED_TITLE`] と完全一致）の**真上が罫線**（ダイアログの箱の上端）
+/// - 下端の段落（最後の空行より下）が `stay in auto mode` を含む確定キーの案内
+///
+/// 錨より下に入力欄（プロンプト行）が描かれていれば採らない（答えた後・会話の本文）。
+/// 選択肢は案内の行から読む（[`tako_core::dialog::parse_key_hint_choices`]）。ペインより高くて
+/// 案内が画面外なら（見出しだけ見える）実測の並び [`AUTO_MODE_UNCHECKED_MEASURED`] を使い、
+/// `cursor_visible: false` で申告する。既定の答え（Enter で確定するもの）を `highlighted` にする
+fn auto_mode_unchecked_dialog(lines: &[String]) -> Option<ChoiceDialog> {
+    if legacy_2841() {
+        return None;
+    }
+    let end = lines.iter().rposition(|l| !l.trim().is_empty())? + 1;
+    let title_row = lines[..end]
+        .iter()
+        .rposition(|l| l.trim() == AUTO_MODE_UNCHECKED_TITLE)
+        .filter(|&row| row > 0 && tako_core::dialog::is_rule_line(&lines[row - 1]));
+    // 下端の段落 = 最後の空行より下（狭いペインで折り返された案内は空白でつないで読む）
+    let hint_start = lines[..end]
+        .iter()
+        .rposition(|l| l.trim().is_empty())
+        .map_or(0, |row| row + 1);
+    let hint_text = lines[hint_start..end]
+        .iter()
+        .map(|l| l.trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let hint = tako_core::dialog::parse_key_hint_choices(&hint_text)
+        .filter(|choices| choices.iter().any(|c| c.action == AUTO_MODE_UNCHECKED_STAY));
+    let anchor = match (title_row, hint.is_some()) {
+        (Some(row), _) => row,
+        (None, true) => hint_start,
+        (None, false) => return None,
+    };
+    // 見出しだけで採るのは**案内が画面の下へ切れている**ときだけ。案内の文が見出しより下に描かれて
+    // いるのに下端の段落が案内でなければ、ダイアログの後ろに何かが続いている（確認の表示中に claude が
+    // 終わってシェルへ戻った画面の残り等。シェルのプロンプトは入力欄の記号ではないので下の検査を抜ける）
+    if hint.is_none()
+        && lines[anchor..end]
+            .iter()
+            .any(|l| l.contains(AUTO_MODE_UNCHECKED_HINT_MARK))
+    {
+        return None;
+    }
+    // 錨より下に入力欄があれば、それは答えた後の会話（ダイアログは入力欄を奪う）
+    if lines[anchor..end]
+        .iter()
+        .any(|l| prompt_content(l).is_some())
+    {
+        return None;
+    }
+    let cursor_visible = hint.is_some();
+    let choices: Vec<(String, Option<String>)> = match hint {
+        Some(choices) => choices.into_iter().map(|c| (c.action, c.key)).collect(),
+        None => AUTO_MODE_UNCHECKED_MEASURED
+            .iter()
+            .map(|(key, action)| (action.to_string(), tako_core::dialog::hint_key_name(key)))
+            .collect(),
+    };
+    // 既定の答え = Enter で確定する選択肢
+    let highlighted = choices
+        .iter()
+        .position(|(_, key)| key.as_deref() == Some("Enter"));
+    let options = choices
+        .iter()
+        .enumerate()
+        .map(|(i, (label, _))| tako_core::dialog::ChoiceOption {
+            number: None,
+            label: label.clone(),
+            highlighted: Some(i) == highlighted,
+            label_truncated: false,
+        })
+        .collect();
+    Some(ChoiceDialog {
+        kind: DialogKind::AutoModeUnchecked,
+        title: auto_mode_unchecked_title(lines, title_row, hint_start),
+        options,
+        highlighted,
+        numbered: false,
+        cursor_visible,
+        answer_keys: Some(choices.into_iter().map(|(_, key)| key).collect()),
+    })
+}
+
+/// auto mode の確認の本文のうち master に要る部分 = 見出しと、その次の段落（原因。#2841）。
+///
+/// 原因の段落は理由ごとに変わる（ゲートウェイ経由 / 実験的 beta の無効化 / 組織の方針 /
+/// サーバー側の停止 など。2.1.322 のバイナリ内の文）ので画面から写す。続く「留まる / 移る」の
+/// 説明は `note`（[`DialogKind::note`]）が答え方として持つので載せない。見出しが画面外なら見出しの文だけ
+fn auto_mode_unchecked_title(
+    lines: &[String],
+    title_row: Option<usize>,
+    hint_start: usize,
+) -> String {
+    let Some(row) = title_row else {
+        return AUTO_MODE_UNCHECKED_TITLE.to_string();
+    };
+    let cause: Vec<&str> = lines[row + 1..hint_start.max(row + 1)]
+        .iter()
+        .map(|l| l.trim())
+        .skip_while(|l| l.is_empty())
+        .take_while(|l| !l.is_empty())
+        .collect();
+    match cause.is_empty() {
+        true => AUTO_MODE_UNCHECKED_TITLE.to_string(),
+        false => format!("{AUTO_MODE_UNCHECKED_TITLE} {}", cause.join(" ")),
+    }
 }
 
 /// ダイアログの種別を文言で分類する。判定順は「復帰手段が特殊なものから」
@@ -273,6 +484,10 @@ pub fn detect_permission_dialog(lines: &[String]) -> Option<PermissionDialog> {
 /// **入力欄判定・送達フロー・worker 状態がすべて同じ関数を通る**のが要点で、
 /// 片方だけ古い判定を使っていると `/mcp` の一覧行が入力欄に見える（#748 の観測 1）
 pub fn is_choice_dialog(lines: &[String]) -> bool {
+    // #2841: 並びを持たない auto mode の確認も入力欄を奪うダイアログ（`detect_choice_dialog` と同値に保つ）
+    if auto_mode_unchecked_dialog(lines).is_some() {
+        return true;
+    }
     let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
     tako_core::dialog::is_choice_dialog(&refs)
 }
@@ -880,105 +1095,181 @@ pub fn ensure_bypass_accepted_in(config_dir: Option<&str>) -> Result<bool, Strin
 }
 
 fn ensure_bypass_accepted_at(path: &Path) -> Result<bool, String> {
-    let mut root: serde_json::Value = match std::fs::read_to_string(path) {
-        Ok(s) => serde_json::from_str(&s).map_err(|e| {
-            format!(
-                "{} を解釈できない: {}",
-                path.display(),
-                tako_core::load_issue::json_error_reason(&e)
-            )
-        })?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(e) => return Err(format!("{} を読めない: {e}", path.display())),
-    };
-    let obj = root
-        .as_object_mut()
-        .ok_or_else(|| format!("{} のトップレベルがオブジェクトでない", path.display()))?;
-    if obj
-        .get("bypassPermissionsModeAccepted")
-        .and_then(|v| v.as_bool())
-        == Some(true)
-    {
-        return Ok(true);
-    }
-    obj.insert("bypassPermissionsModeAccepted".into(), json!(true));
+    ensure_bypass_accepted_with(path, &AgentConfigWrite::from_env())
+}
 
-    write_claude_json(path, &root).map_err(|e| e.text_in(tako_core::i18n::Lang::Ja))?;
+/// [`ensure_bypass_accepted_at`] の書き方（A/B の腕と注入）を引数で受ける版（#3045）。
+/// 断りの文は日本語（stderr の診断だけに載る）
+fn ensure_bypass_accepted_with(path: &Path, w: &AgentConfigWrite<'_>) -> Result<bool, String> {
+    write_claude_json(path, w, |root| {
+        let obj = root
+            .as_object_mut()
+            .ok_or_else(|| TrustWriteError::TopLevelNotObject {
+                path: path.display().to_string(),
+            })?;
+        if obj
+            .get("bypassPermissionsModeAccepted")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            return Ok(false);
+        }
+        obj.insert("bypassPermissionsModeAccepted".into(), json!(true));
+        Ok(true)
+    })
+    .map_err(|e| e.text_in(tako_core::i18n::Lang::Ja))?;
     Ok(true)
+}
+
+/// #1886 の A/B（同一バイナリで修正前 = Windows でも作業 dir の文字列をそのまま鍵にする）
+pub const TRUST_KEY_LEGACY_ENV: &str = "TAKO_1886_LEGACY";
+
+/// claude が `.claude.json` の `projects` の鍵に使う作業 dir の形（#1886）。
+///
+/// Windows の claude は作業 dir の `\` を `/` にした形を鍵にする（CI のランナーで claude 2.1.319 が自分で書いた鍵は
+/// `C:/Users/…/work`、tako が書いていた鍵は同じパスの `C:\Users\…\work` で、違いは区切りだけだった）。
+/// `\` 区切りの鍵は信頼済みと読まれず、信頼の確認が出て、確認が通るまで hooks module（tako mod）も読まれない。
+/// unix はそのまま。判定は [`claude_project_key_in`]（OS と A/B を引数で受ける = macOS でも Windows の形を検査できる）。
+///
+/// #2843: 作業 dir が 8.3 の短い形（`C:\Users\<利用者名の頭>~1\…`）のときは長い形へ戻した鍵を返す（境界 B34
+/// `long_path::long_form`）。事前信頼が書く鍵の組は [`claude_project_keys`]（長い形の鍵が先頭 = この関数の答え）
+pub fn claude_project_key(cwd: &str) -> String {
+    claude_project_keys(cwd).swap_remove(0)
+}
+
+/// 事前信頼で書く鍵の組（#2843）。
+///
+/// claude は作業 dir を正規化せず、**自分のプロセスの作業 dir の形**で鍵を引く（Windows CI の実測 = 短い形の cwd の
+/// ConPTY から直に起こした claude は短い形の鍵、ペインの PowerShell 5.1 から打った claude は長い形の鍵で信頼を書いた。
+/// PowerShell は位置を長い形にする）。worker の spawn・handoff・git resolve はペインのシェルへ起動コマンドを打つので
+/// 既定のシェル（PowerShell）では長い形、位置を正規化しないシェル（cmd.exe）や直起動では渡した形になる。
+/// どちらで起こされても確認が出ないよう、長い形の鍵を先頭に、渡された形の鍵が違えばそれも並べる。
+/// 戻せないパス（存在しない・8.3 の名前が無いボリューム）と長い形の作業 dir は #1886 の答えの 1 本のまま。
+/// A/B は `TAKO_2843_LEGACY=1`（長い形へ戻さない = 渡された形の 1 本）と `TAKO_1886_LEGACY=1`（文字列そのまま）
+pub fn claude_project_keys(cwd: &str) -> Vec<String> {
+    let legacy = std::env::var_os(TRUST_KEY_LEGACY_ENV).is_some_and(|v| !v.is_empty());
+    if legacy {
+        // #1886 の修正前の腕は作業 dir の文字列そのまま（短い形も戻さない）
+        return vec![cwd.to_string()];
+    }
+    let long = tako_core::platform::long_path::long_form(cwd);
+    claude_project_keys_in(cwd, &long, cfg!(windows))
+}
+
+/// [`claude_project_keys`] の本体（純関数。`long` は長い形へ戻した作業 dir = 戻せなければ `cwd` と同じ）
+pub fn claude_project_keys_in(cwd: &str, long: &str, windows: bool) -> Vec<String> {
+    let primary = claude_project_key_in(long, windows, false);
+    let given = claude_project_key_in(cwd, windows, false);
+    if given == primary {
+        vec![primary]
+    } else {
+        vec![primary, given]
+    }
+}
+
+/// [`claude_project_key`] の形の本体。Windows は verbatim の前置き（`\\?\`）を剥がしてから `\` を `/` にする
+/// （claude の作業 dir は前置きを持たない）
+pub fn claude_project_key_in(cwd: &str, windows: bool, legacy: bool) -> String {
+    if !windows || legacy {
+        return cwd.to_string();
+    }
+    tako_core::platform::path::strip_verbatim_str(cwd).replace('\\', "/")
 }
 
 fn ensure_trusted_at(path: &Path, cwd: &str) -> Result<bool, TrustWriteError> {
-    let shown = || path.display().to_string();
-    let mut root: serde_json::Value = match std::fs::read_to_string(path) {
-        Ok(s) => serde_json::from_str(&s).map_err(|e| TrustWriteError::Parse {
-            path: shown(),
-            reason: tako_core::load_issue::JsonReason::of(&e),
-        })?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(e) => {
-            return Err(TrustWriteError::Read {
-                path: shown(),
-                error: e.to_string(),
-            })
-        }
-    };
-    let obj = root
-        .as_object_mut()
-        .ok_or_else(|| TrustWriteError::TopLevelNotObject { path: shown() })?;
-    let projects = obj
-        .entry("projects")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or_else(|| TrustWriteError::FieldNotObject {
-            path: shown(),
-            field: "projects".to_string(),
-        })?;
-    let entry = projects
-        .entry(cwd.to_string())
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or_else(|| TrustWriteError::FieldNotObject {
-            path: shown(),
-            field: format!("projects.{cwd}"),
-        })?;
-    if entry
-        .get("hasTrustDialogAccepted")
-        .and_then(|v| v.as_bool())
-        == Some(true)
-    {
-        return Ok(true); // 既に信頼済み（書き込み不要）
-    }
-    entry.insert("hasTrustDialogAccepted".into(), json!(true));
+    ensure_keys_trusted_at(path, &claude_project_keys(cwd))
+}
 
-    write_claude_json(path, &root)?;
+/// 鍵の組（[`claude_project_keys`]）をすべて信頼済みにする。どれも済んでいれば書かない
+fn ensure_keys_trusted_at(path: &Path, keys: &[String]) -> Result<bool, TrustWriteError> {
+    ensure_keys_trusted_with(path, keys, &AgentConfigWrite::from_env())
+}
+
+/// [`ensure_keys_trusted_at`] の書き方（A/B の腕と注入）を引数で受ける版（#3045）
+fn ensure_keys_trusted_with(
+    path: &Path,
+    keys: &[String],
+    w: &AgentConfigWrite<'_>,
+) -> Result<bool, TrustWriteError> {
+    let shown = || path.display().to_string();
+    write_claude_json(path, w, |root| {
+        let obj = root
+            .as_object_mut()
+            .ok_or_else(|| TrustWriteError::TopLevelNotObject { path: shown() })?;
+        let projects = obj
+            .entry("projects")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| TrustWriteError::FieldNotObject {
+                path: shown(),
+                field: "projects".to_string(),
+            })?;
+        let mut changed = false;
+        for key in keys {
+            let entry = projects
+                .entry(key.clone())
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| TrustWriteError::FieldNotObject {
+                    path: shown(),
+                    field: format!("projects.{key}"),
+                })?;
+            if entry
+                .get("hasTrustDialogAccepted")
+                .and_then(|v| v.as_bool())
+                == Some(true)
+            {
+                continue; // 既に信頼済み
+            }
+            entry.insert("hasTrustDialogAccepted".into(), json!(true));
+            changed = true;
+        }
+        // どの鍵も既に信頼済みなら false（書き込み不要）
+        Ok(changed)
+    })?;
     Ok(true)
 }
 
-/// `.claude.json` を原子的に置き換える（claude 本体も読み書きするファイルなので
-/// 一時ファイル + rename）。**置き場が無ければ作る**。
+/// `.claude.json` を読み、`edit` で直して置き換える（read-modify-write）。`edit` は直したら `true`、
+/// 直すものが無ければ `false`（= 書かない）を返す。無いファイルは `{}` から組む。
+/// **置き場が無ければ作る**（書くと決まったときだけ）。
 ///
 /// 実ユーザーの `~/.claude` は claude 自身が作るので普段は在るが、まっさらな環境
 /// （claude を一度も起動していない / config dir を明示した初回）では**無い**。
 /// 作らないと rename が NotFound で落ち、事前信頼が黙って効かない
-/// （#944 の検証で判明。codex / agy の `ensure_*_trusted_at` は元から作っていた）
-fn write_claude_json(path: &Path, root: &serde_json::Value) -> Result<(), TrustWriteError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| TrustWriteError::DirCreateAt {
-            dir: parent.display().to_string(),
-            error: e.to_string(),
-        })?;
-    }
-    let tmp = path.with_extension("json.tako-tmp");
-    let serialized = serde_json::to_string_pretty(root)
-        .map_err(|e| TrustWriteError::Serialize(e.to_string()))?;
-    std::fs::write(&tmp, serialized).map_err(|e| TrustWriteError::Write {
-        path: tmp.display().to_string(),
-        error: e.to_string(),
-    })?;
-    std::fs::rename(&tmp, path).map_err(|e| TrustWriteError::Replace {
-        path: path.display().to_string(),
-        error: e.to_string(),
+/// （#944 の検証で判明。codex / agy の `ensure_*_trusted_at` は元から作っていた）。
+///
+/// claude 本体も読み書きするファイルなので、書き込み（書き込みごとに固有の一時ファイル・sync_all・
+/// mode の引き継ぎ・tako の中の錠・置き換える直前の読み直し）は共通の書き手
+/// [`crate::config_io::update_agent_config`] の 1 実装を通す（#3045。前は固定の tmp 名・錠なし・
+/// fsync なしで、並べた spawn が同じ `.claude.json` を壊しえた）
+fn write_claude_json(
+    path: &Path,
+    w: &AgentConfigWrite<'_>,
+    mut edit: impl FnMut(&mut serde_json::Value) -> Result<bool, TrustWriteError>,
+) -> Result<bool, TrustWriteError> {
+    crate::config_io::update_agent_config_with(path, w, |text| {
+        let mut root: serde_json::Value = match text {
+            Some(s) => serde_json::from_str(s).map_err(|e| TrustWriteError::Parse {
+                path: path.display().to_string(),
+                reason: tako_core::load_issue::JsonReason::of(&e),
+            })?,
+            None => json!({}),
+        };
+        if !edit(&mut root)? {
+            return Ok(None);
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| TrustWriteError::DirCreateAt {
+                dir: parent.display().to_string(),
+                error: e.to_string(),
+            })?;
+        }
+        let serialized = serde_json::to_string_pretty(&root)
+            .map_err(|e| TrustWriteError::Serialize(e.to_string()))?;
+        Ok(Some(serialized))
     })
+    .map_err(|e| TrustWriteError::from_config_write(path, e))
 }
 
 // --- tmux 経由の送達確認つき配送 ---
@@ -1615,6 +1906,197 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #1886: Windows の claude は作業 dir の `\` を `/` にした形を `projects` の鍵にする（CI のランナーで
+    /// claude 2.1.319 が書いた鍵との突き合わせ）。verbatim の前置きは剥がす。unix と A/B はそのまま
+    #[test]
+    fn issue1886_windowsの事前信頼の鍵はclaudeの形に寄せる() {
+        let cwd = r"C:\Users\winuser\tako 1886 データ\work";
+        assert_eq!(
+            claude_project_key_in(cwd, true, false),
+            "C:/Users/winuser/tako 1886 データ/work"
+        );
+        assert_eq!(
+            claude_project_key_in(r"\\?\C:\Users\winuser\work", true, false),
+            "C:/Users/winuser/work"
+        );
+        assert_eq!(
+            claude_project_key_in("C:/Users/winuser/work", true, false),
+            "C:/Users/winuser/work",
+            "既に / 区切りならそのまま"
+        );
+        assert_eq!(
+            claude_project_key_in(cwd, true, true),
+            cwd,
+            "A/B は修正前の形"
+        );
+        assert_eq!(
+            claude_project_key_in("/work/proj", false, false),
+            "/work/proj"
+        );
+        // 書き込みの鍵は claude_project_key の 1 本（unix ではテストの鍵そのまま = 既存のテストの前提）
+        assert_eq!(claude_project_key("/work/proj"), "/work/proj");
+    }
+
+    /// #3031 の c: ドライブ直下のフォルダ名が多バイト文字の作業 dir でも信頼の鍵の計算が落ちない
+    /// （修正前は verbatim の判定が 8 バイト目 = 「発」の途中で `split_at` して panic した）
+    #[test]
+    fn issue3031_ドライブ直下が日本語の作業dirでも信頼の鍵を作れる() {
+        let cases: &[(&str, &str)] = &[
+            (r"D:\開発\app", "D:/開発/app"),
+            (r"\\?\D:\開発\app", "D:/開発/app"),
+            // 最初に見つけたファズの入力（8 バイト目が「❯」の途中）
+            ("size:~/❯-p 22", "size:~/❯-p 22"),
+        ];
+        for (cwd, want) in cases {
+            let got = std::panic::catch_unwind(|| claude_project_key_in(cwd, true, false));
+            assert_eq!(got.as_deref().ok(), Some(*want), "{cwd:?}");
+            let keys = std::panic::catch_unwind(|| claude_project_keys_in(cwd, cwd, true));
+            assert_eq!(keys.ok(), Some(vec![want.to_string()]), "{cwd:?}");
+        }
+    }
+
+    /// `TAKO_3031_LEGACY` を立てて、panic しても必ず戻す（#2400 の作法）
+    struct Legacy3031Env;
+
+    impl Legacy3031Env {
+        fn set() -> Self {
+            tako_core::test_child::assert_alone("Legacy3031Env::set");
+            // SAFETY: 子のプロセスにはこのテストしか居ない（上の assert_alone）
+            unsafe { std::env::set_var("TAKO_3031_LEGACY", "1") };
+            Self
+        }
+    }
+
+    impl Drop for Legacy3031Env {
+        fn drop(&mut self) {
+            // tako:env-write-ok 戻すだけ（作る側の set が assert_alone で子の中を確かめている）
+            // SAFETY: 同上
+            unsafe { std::env::remove_var("TAKO_3031_LEGACY") };
+        }
+    }
+
+    /// #3031 の c の A/B: `TAKO_3031_LEGACY=1`（修正前の `split_at`）では同じ作業 dir の鍵の計算が
+    /// panic する = 上のテストの入力は修正前を実際に落とす。ASCII だけの作業 dir は旧アームでも同じ鍵
+    #[test]
+    fn issue3031_legacy_envでは信頼の鍵の計算が文字の途中で落ちる() {
+        // env を書き換えるので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(issue3031_legacy_envでは信頼の鍵の計算が文字の途中で落ちる)
+        {
+            return;
+        }
+        let ascii = r"\\?\C:\Users\winuser\work";
+        let now = claude_project_key_in(ascii, true, false);
+        let _legacy = Legacy3031Env::set();
+        for cwd in [r"D:\開発\app", "size:~/❯-p 22"] {
+            let got = std::panic::catch_unwind(|| claude_project_key_in(cwd, true, false));
+            assert!(
+                got.is_err(),
+                "旧アームで {cwd:?} が panic しない（注入が効いていない）"
+            );
+        }
+        assert_eq!(claude_project_key_in(ascii, true, false), now);
+    }
+
+    /// #2843: 短い形を長い形へ戻す段（境界 B34）を足しても、`~` を含まない作業 dir の鍵は #1886 の答えのまま。
+    /// unix は `~` を含んでも変えない（短い形が実機で長い形の鍵になることは
+    /// `tests/issue2843_short_path_trust_windows.rs` が Windows で確かめる）
+    #[test]
+    fn issue2843_長い形の作業dirの鍵は1886の答えのまま() {
+        for cwd in [
+            r"C:\Users\winuser\tako 1886 データ\work",
+            r"\\?\C:\Users\winuser\work",
+            "C:/Users/winuser/work",
+            "/work/proj",
+        ] {
+            assert_eq!(
+                claude_project_key(cwd),
+                claude_project_key_in(cwd, cfg!(windows), false),
+                "{cwd}"
+            );
+        }
+        if !cfg!(windows) {
+            for cwd in ["/home/testuser/a~1/work", "/work/LONGFO~1"] {
+                assert_eq!(claude_project_key(cwd), cwd);
+                assert_eq!(claude_project_keys(cwd), vec![cwd.to_string()]);
+            }
+        }
+    }
+
+    /// #2843: 短い形の作業 dir は長い形の鍵を先頭に、渡された形の鍵も並べる（claude は自分のプロセスの作業 dir の
+    /// 形で引く = シェル経由は長い形・直起動は渡した形）。戻せない・戻す必要が無いときは 1 本
+    #[test]
+    fn issue2843_短い形は長い形の鍵と渡された形の鍵の両方を書く() {
+        let short = r"C:\work\LONGFO~1\proj";
+        let long = r"C:\work\long folder\proj";
+        assert_eq!(
+            claude_project_keys_in(short, long, true),
+            vec![
+                "C:/work/long folder/proj".to_string(),
+                "C:/work/LONGFO~1/proj".to_string()
+            ]
+        );
+        // `/` 区切り・verbatim の短い形も渡された形の鍵は claude の形（`/` 区切り・前置きなし）
+        assert_eq!(
+            claude_project_keys_in("C:/work/LONGFO~1/proj", long, true)[1],
+            "C:/work/LONGFO~1/proj"
+        );
+        assert_eq!(
+            claude_project_keys_in(r"\\?\C:\work\LONGFO~1\proj", long, true)[1],
+            "C:/work/LONGFO~1/proj"
+        );
+        // 戻せない（OS が答えない = long は入力のまま）・長い形・区切りだけ違う形は 1 本
+        assert_eq!(
+            claude_project_keys_in(short, short, true),
+            vec!["C:/work/LONGFO~1/proj".to_string()]
+        );
+        assert_eq!(
+            claude_project_keys_in(long, long, true),
+            vec!["C:/work/long folder/proj".to_string()]
+        );
+        assert_eq!(
+            claude_project_keys_in("C:/work/long folder/proj", long, true),
+            vec!["C:/work/long folder/proj".to_string()]
+        );
+        // unix は渡された形の 1 本
+        assert_eq!(
+            claude_project_keys_in("/work/proj", "/work/proj", false),
+            vec!["/work/proj".to_string()]
+        );
+    }
+
+    /// #2843: 鍵が 2 本のとき、両方を信頼済みにし、両方とも済んでいれば書かない
+    #[test]
+    fn issue2843_事前信頼は鍵の組をすべて信頼済みにする() {
+        let scratch = tako_core::test_residue::ScratchDir::new("issue2843-trust");
+        let path = scratch.path().join(".claude.json");
+        std::fs::write(
+            &path,
+            r#"{"projects":{"/b":{"hasTrustDialogAccepted":true,"history":[1]}}}"#,
+        )
+        .unwrap();
+        // 鍵の組そのものは OS で決まる（unix では 1 本）ので、書き込みの段へは 2 本の組を外から与える
+        let keys = vec!["/a".to_string(), "/b".to_string(), "/c".to_string()];
+        ensure_keys_trusted_at(&path, &keys).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let root: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for key in &keys {
+            assert_eq!(
+                root["projects"][key]["hasTrustDialogAccepted"], true,
+                "{key}"
+            );
+        }
+        assert_eq!(
+            root["projects"]["/b"]["history"],
+            json!([1]),
+            "既存の鍵を保つ"
+        );
+        // どの鍵も済んでいれば書かない（中身を詰めた形に置き換えても、そのまま残る）
+        let compact = serde_json::to_string(&root).unwrap();
+        std::fs::write(&path, &compact).unwrap();
+        ensure_keys_trusted_at(&path, &keys).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), compact);
+    }
+
     #[test]
     fn ensure_trustedは新規エントリを追加し既存キーを保持する() {
         let dir = std::env::temp_dir().join(format!("tako-trust-test-{}", std::process::id()));
@@ -1753,6 +2235,153 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(root["bypassPermissionsModeAccepted"], true);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- #3045: `.claude.json` の書き込みは共通の書き手（config_io::update_agent_config）を通る ---
+
+    use crate::config_io::agent_config_testing::{assert_no_tmp, assert_sandboxed, Rendezvous};
+    use tako_core::test_residue::ScratchDir;
+
+    /// 受け入れ条件 1（claude）: master が worker を並べて spawn すると、2 本の記録の段が同じ `.claude.json` へ
+    /// 同時に事前信頼を書く。長い鍵と短い鍵（中身の大きさが違う）を窓で出会わせても、両方の信頼が残る。
+    /// 腕は env（`TAKO_3045_LEGACY=1` で修正前 = 片方が ENOENT か片方の鍵が消えてここが落ちる）
+    #[test]
+    fn issue3045_並べたspawnの事前信頼が同じclaude_jsonを壊さない() {
+        let dir = ScratchDir::new("issue3045-claude-concurrent");
+        let path = dir.join(".claude.json");
+        assert_sandboxed(&path);
+        std::fs::write(&path, r#"{"installMethod":"brew","projects":{}}"#).unwrap();
+        let long_key = format!("/work/{}", "long-".repeat(4000));
+        let short_key = "/w".to_string();
+        let env = AgentConfigWrite::from_env();
+        let meet = Rendezvous::new(Duration::from_millis(500));
+        let hook = || meet.meet();
+        let results: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = [&long_key, &short_key]
+                .into_iter()
+                .map(|key| {
+                    let (path, hook, legacy) = (&path, &hook, env.legacy);
+                    s.spawn(move || {
+                        let w = AgentConfigWrite {
+                            legacy,
+                            delay: None,
+                            hook: Some(hook),
+                        };
+                        ensure_keys_trusted_with(path, std::slice::from_ref(key), &w)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(
+            results.iter().all(|r| r.is_ok()),
+            "並べた事前信頼の片方が断られた: {results:?}"
+        );
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap())
+                .expect(".claude.json が JSON として読める");
+        for key in [&long_key, &short_key] {
+            assert_eq!(
+                root["projects"][key.as_str()]["hasTrustDialogAccepted"],
+                true,
+                "並べた片方の信頼（鍵 {} 文字）が消えた",
+                key.len()
+            );
+        }
+        assert_eq!(root["installMethod"], "brew", "無関係のキーを保つ");
+        assert_no_tmp(&dir);
+    }
+
+    /// 受け入れ条件 2（claude）: 事前信頼を読んだ後・置き換える前に claude 本体が足したプロジェクトを消さない
+    #[test]
+    fn issue3045_事前信頼の書き込みがclaude本体の書き込みを消さない() {
+        let dir = ScratchDir::new("issue3045-claude-lost-update");
+        let path = dir.join(".claude.json");
+        assert_sandboxed(&path);
+        std::fs::write(&path, r#"{"projects":{}}"#).unwrap();
+        let fired = std::sync::atomic::AtomicBool::new(false);
+        let claude_writes = || {
+            if fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let mut root: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            root["projects"]["/claude/own"] = json!({"allowedTools": ["Bash"]});
+            std::fs::write(&path, serde_json::to_string(&root).unwrap()).unwrap();
+        };
+        let env = AgentConfigWrite::from_env();
+        let w = AgentConfigWrite {
+            legacy: env.legacy,
+            delay: env.delay,
+            hook: Some(&claude_writes),
+        };
+        assert_eq!(
+            ensure_keys_trusted_with(&path, &["/tako/worker".to_string()], &w),
+            Ok(true)
+        );
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            root["projects"]["/tako/worker"]["hasTrustDialogAccepted"],
+            true
+        );
+        assert_eq!(
+            root["projects"]["/claude/own"]["allowedTools"],
+            json!(["Bash"]),
+            "claude 本体が窓で書いたプロジェクトが消えた（lost update）: {root}"
+        );
+    }
+
+    /// 受け入れ条件 4（claude）: 既に信頼済み・既に承認済みなら `.claude.json` を置き換えない
+    #[test]
+    fn issue3045_既に信頼済みならclaude_jsonを置き換えない() {
+        let dir = ScratchDir::new("issue3045-claude-untouched");
+        let path = dir.join(".claude.json");
+        assert_sandboxed(&path);
+        std::fs::write(
+            &path,
+            r#"{"bypassPermissionsModeAccepted":true,"projects":{"/done":{"hasTrustDialogAccepted":true}}}"#,
+        )
+        .unwrap();
+        let past = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        let w = AgentConfigWrite::from_env();
+        assert_eq!(
+            ensure_keys_trusted_with(&path, &["/done".to_string()], &w),
+            Ok(true)
+        );
+        assert_eq!(ensure_bypass_accepted_with(&path, &w), Ok(true));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            past,
+            "既に信頼済み・承認済みなのに .claude.json を置き換えた"
+        );
+        assert_no_tmp(&dir);
+    }
+
+    /// 受け入れ条件 3（claude・unix）: 0600 の `.claude.json` は事前信頼と Bypass の承認を書いても 0600 のまま
+    #[cfg(unix)]
+    #[test]
+    fn issue3045_0600のclaude_jsonは書いても0600のまま() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = ScratchDir::new("issue3045-claude-mode");
+        let path = dir.join(".claude.json");
+        assert_sandboxed(&path);
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let w = AgentConfigWrite::from_env();
+        assert_eq!(
+            ensure_keys_trusted_with(&path, &["/work".to_string()], &w),
+            Ok(true)
+        );
+        assert_eq!(ensure_bypass_accepted_with(&path, &w), Ok(true));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, ".claude.json が {mode:o} へ広がった");
     }
 
     // --- codex / agy の実採取画面（Issue #120。0.144.1 / 1.1.0 の tmux capture-pane より） ---

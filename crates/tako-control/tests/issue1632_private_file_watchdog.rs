@@ -21,7 +21,7 @@
 //!    QR の保存が絞りを通ることも見る
 //! 3. [`秘密を含む残りの書き手が境界を通る`]（#2581）— IPC の接続情報 control.json と `instances/`
 //!    （`discovery::write_to`）・IPC / MCP の常設トークン（`load_or_create_token_at`）・usage の鍵の塩
-//!    （`load_or_create_salt`）・`remote_shortcuts.json`（`ShortcutsFile::save_to`）・スマホから
+//!    （`load_or_create_salt`）・`remote_shortcuts.json`（`data_files::write_remote_shortcuts`。#3046）・スマホから
 //!    受け取ったファイル（`save_received_file`）・ペインの最後の出力の置き場（`ensure_pane_died_dir`）が
 //!    境界を呼び、`#[cfg]` の腕へ戻っていない
 //! 4. [`境界の外で本人だけのmodeを当てない`]（#2581）— **これから足される書き手**も広く見る。
@@ -97,8 +97,9 @@ const SECRET_WRITERS: &[SecretWriter] = &[
         what: "usage の鍵の塩（machine_id）",
     },
     SecretWriter {
-        rel: "crates/tako-core/src/remote_shortcuts.rs",
-        signature: "\n    pub fn save_to(",
+        // 書き手は #3046 で core の `ShortcutsFile::save_to` から `data_files` へ移った（共通の書き手 + 錠）
+        rel: "crates/tako-control/src/data_files.rs",
+        signature: "\nfn write_remote_shortcuts(",
         calls: &["private_file::restrict_dir(", "private_file::restrict("],
         forbidden: CFG_OR_RAW_MODE,
         what: "remote/remote_shortcuts.json（管理トークンと同じ置き場）",
@@ -113,9 +114,30 @@ const SECRET_WRITERS: &[SecretWriter] = &[
     SecretWriter {
         rel: "crates/tako-control/src/remote.rs",
         signature: "\nfn handle_upload(",
+        calls: &["store_upload("],
+        forbidden: CFG_OR_RAW_MODE,
+        what: "スマホからの受け取り（書くのは store_upload を通した添付の 1 実装。#3055）",
+    },
+    SecretWriter {
+        rel: "crates/tako-control/src/remote.rs",
+        signature: "\nfn store_upload(",
+        calls: &["tako_core::uploads::stage_bytes("],
+        forbidden: RAW_WRITES,
+        what: "スマホからの受け取りの書き手（CLI / MCP の添付と同じ uploads の 1 実装。#3055）",
+    },
+    SecretWriter {
+        rel: "crates/tako-control/src/remote.rs",
+        signature: "\nfn store_upload_legacy(",
         calls: &["save_received_file("],
         forbidden: CFG_OR_RAW_MODE,
-        what: "スマホからの受け取り（書くのは save_received_file の 1 か所）",
+        what: "スマホからの受け取りの修正前の書き方（#3055 の A/B の腕）",
+    },
+    SecretWriter {
+        rel: "crates/tako-core/src/uploads.rs",
+        signature: "\nfn write_new(",
+        calls: &["private_file::create_new("],
+        forbidden: RAW_WRITES,
+        what: "添付の写し（スマホの添付とファイルの添付の書き手。#2743 / #3055）",
     },
     SecretWriter {
         rel: "crates/tako-core/src/tmux_backend.rs",
@@ -548,19 +570,19 @@ pub(crate) fn write_to(path: &Path, info: &ControlInfo) -> io::Result<()> {
     );
     assert_eq!(found[0].1, "load_or_create_salt");
 
-    // ④ 受け取りが素の OpenOptions へ戻る
+    // ④ 受け取りが素の OpenOptions へ戻る（#3055 から書くのは store_upload）
     let remote = code(REMOTE);
     let upload = remote.replacen(
-        "    if let Err(e) = save_received_file(&target_path, &file_data) {",
-        "    let _ = std::fs::OpenOptions::new().write(true).open(&target_path);\n    if let Err(e) = save_received_file(&target_path, &file_data) {",
+        "    let staged = tako_core::uploads::stage_bytes(cwd, file_name, data)",
+        "    let _ = std::fs::OpenOptions::new().write(true).open(&upload_dir);\n    let staged = tako_core::uploads::stage_bytes(cwd, file_name, data)",
         1,
     );
     assert_ne!(
         upload, remote,
-        "④ の足場（handle_upload の書き込み）が見つからない"
+        "④ の足場（store_upload の書き込み）が見つからない"
     );
     assert!(
-        fails(&|| check_secret_writer(&upload, writer(REMOTE, "\nfn handle_upload("))),
+        fails(&|| check_secret_writer(&upload, writer(REMOTE, "\nfn store_upload("))),
         "④ 受け取りの素の OpenOptions を見逃した"
     );
 

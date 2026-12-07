@@ -110,6 +110,8 @@ samples 85 pressure {'2': 36, '1': 49} available min/max 6.1 8.1 compressed 11.4
 圧縮が 11〜15 GB を持っている。macOS は swap の前に圧縮で耐えるので、**warn は「危ない」ではなく
 「余裕が無い」の合図**。事故（swap 6.8 / 8 GB・8.4 / 9.2 GB）はこの先で起きている。
 → 閾値は「warn で止める」ではなく「warn で 1 件ずつ・critical か swap の増加で止める」にする（§4.3）。
+S2（#1994）は swap を使用の**絶対量**で実装していたので、一度膨らんだ swap が戻らない機で止まり続けた。
+#3015 で「増加で止める」へ実装を揃えた（§9.9）。
 
 ### 1.5 cargo の進み（ETA の材料）
 
@@ -292,7 +294,7 @@ tako-control の調停役（シングルトン。tako-app の起動時に立つ�
 | 空きメモリの予約（`reserve_gb`） | `max(2, RAM × 10%)` → 36 GB で 3.6 GB | 空き 6.1〜8.1 GB の運転で、もう 1 件入れて予約が残るか |
 | 1 件の見込みメモリ | 過去の記録（同じコマンドの直近 5 回の最大 → 同じ形の直近 10 回の最大 = #2254 の §4.9）。無ければ区分の既定（build 3.5 GB・test 7 GB・browser 2 GB・node 1 GB・gui 1 GB・その他 1 GB） | 区分の既定は S2 で tako 自身の `cargo build` / `cargo test --workspace` の木の最大メモリを実測して決め直した（§4.7）。記録は #2254 で入った |
 | メモリ圧 | normal = 上の条件どおり / **warn = 実行中が 0 件のときだけ 1 件** / critical = 新規を止める（走っているものは止めない） | §1.4: warn は普段の 42%。止めると何も走らない |
-| swap | 使用 2 GB 以上で warn 扱い | 事故は swap 6.8 GB・8.4 GB。普段は 0 |
+| swap | 使用が警戒線（`swap_guard_gb`・既定 2 GB）以上で、**かつ直近 120 秒に 256 MB 以上増えた**ら warn 扱い（#3015。§9.9） | 事故は swap 6.8 GB・8.4 GB まで膨らんだ。macOS の swap はページを読み戻すまで減らないので、使用の量では「普段は 0」の前提が崩れた機（12/05 の本番は swap 10 GB・空き 67%）で止まり続ける。止める合図は「いま増えている」 |
 | tako の外の重い処理 | **1 件 = 1 枠として数える**（判断点 §11-4） | 数えないと外のビルド + 3 件で溢れる |
 | 最低限の前進 | 管理下の実行中が 0 件で critical でなければ、メモリの条件が欠けても先頭を入れる | 外の負荷だけで永久に待たないため |
 
@@ -587,7 +589,7 @@ S2 の「先頭が入れなければ後ろも待つ」は、先頭が**同じ ta
 |---|---|---|---|
 | 空き 20 GB・normal | 3（同時数の上限） | 5 | 64 秒 |
 | 空き 8 GB・normal（普段の運転 = §1.4） | 1（空きの予約） | 7 | 126 秒 |
-| 空き 8 GB・swap 7.4 GB（11/03 の本番の値） | 1（swap の警戒線） | 7 | 127 秒 |
+| 空き 8 GB・swap 7.4 GB（11/03 の本番の値） | 1（swap の警戒線。#3015 以後は swap が増えていなければ止める理由は空きの予約） | 7 | 127 秒 |
 
 順番待ちが吸収するので**復帰の時差は要らない**（別 Issue にしない）。時差を付けても後ろの待ちが前へずれるだけで、
 同時に走る本数はこの表と同じ。代わりに残るのは待ちの長さ（8 本 × 1 件の所要時間）で、全体テスト（15 分前後）が
@@ -604,7 +606,7 @@ S2 の「先頭が入れなければ後ろも待つ」は、先頭が**同じ ta
 | 項目 | 決めたこと | 理由 |
 |---|---|---|
 | 判断 | **重い処理と同じ `admit`**（`tako_core::queue::admit_launches` が入力を組んで呼ぶ）。違いは入力だけ: ①**最低限の前進なし**（`AdmitInput::min_progress = false`）②同時数の上限なし ③実行中 = 立ち上がり中の agent（まだ使っていない見込みを空きから引く）④復元は列（`RESTORE_LANE`）で 1 本ずつ | 方針を 2 か所に書かない。①は重い処理との唯一の本質的な違い: 重い処理は終われば空くが、常駐は終わらないので逼迫中に 1 本ずつでも足すと戻らない |
-| 待つ条件 | メモリ圧 warn / critical・swap が警戒線（既定 2 GB）以上・空き − 立ち上がり中のまだ使っていない見込み − この agent の見込み < 予約（既定 max(2 GB, RAM の 10%)） | §4.3 の 2・4・6 と同じ段・同じ設定（`settings.json` の `resources`）。warn は普段の運転の 42%（§1.4）なので待ちは頻繁に起きうる = ユーザーの判断で受け入れた。#2412（worker を tako の MCP だけで起動）で 1 本の常駐が減ると warn の時間も減る |
+| 待つ条件 | メモリ圧 warn / critical・swap が警戒線（既定 2 GB）以上で直近 120 秒に 256 MB 以上増えている（#3015。§9.9。以前は使用の量だけ）・空き − 立ち上がり中のまだ使っていない見込み − この agent の見込み < 予約（既定 max(2 GB, RAM の 10%)） | §4.3 の 2・4・6 と同じ段・同じ設定（`settings.json` の `resources`）。warn は普段の運転の 42%（§1.4）なので待ちは頻繁に起きうる = ユーザーの判断で受け入れた。#2412（worker を tako の MCP だけで起動）で 1 本の常駐が減ると warn の時間も減る |
 | 置き場 | `tako_control::launch_gate`（プロセスに 1 つ）。入口は `request` で問い、待つなら**起こし方（起動コマンドと依頼文 / 復元の resume の行）を預けてすぐ答える**。GUI の 500 ms tick（`tick`）が覚え（機の値・ペインのメモリ）を読んで判断し、入れた件を**待たずに起こすときと同じ手順**で起こす | MCP の呼び出しを固めない（spawn は 1 秒以内に返る）。UI スレッドは覚えを読むだけ（番犬 `issue1993_resources_ui_thread_watchdog` の ⑨⑩） |
 | 見せ方 | spawn / `sessions resume` / `git resolve` の応答に `launch_gate`（`state` waiting / starting・`code` / `reason`・`position` / `waiting`・`waited_s`・`start_now`）。worker の状態は `launch_waiting`（素のシェルのプロンプトを idle = 完了と読ませない・未達 / 突然死 / 起動失敗 / 停滞の事象を出さない）。`workers` の `launch` は `waiting` + `launch_gate`。`run_status` は `launch_waiting`、起こした後は `starting`（完了待ちのスレッドが読み直すまでの間も、正本の起動待ちが立ち上がり中と言えば起動待ちを残さない = #2426）。`tako queue` の `launches` 節（待ち・立ち上がり中）。persist.log に待ち・起動・上書き・閉じた件の 1 行 | master が待ちを追える（spawn の応答 → `workers` / `worker_status` / `run_status` / `tako_queue`）。新しい MCP ツールは足さない |
 | 完了待ち | watch / run / supervisor の共通の `wait_for_worker` は `launch_waiting` の間は完了と読まず、**時間切れの時計を止める**（起きてから `timeout` を数える）。起きた直後は spawn 直後と同じ初期待ちを置く。spawn が待ちを返した run は初期待ちを**先に寝ず**、待っている間も間隔ごとに読み、起きたのを見たら進捗を `starting` へ直してから初期待ちを置く。待っている間に閉じられた（gone）は起きたと読まない（#2426） | 待った時間で run が timeout にならない。待ちは失敗ではない。先に寝ると、起きた後も閉じた後も初期待ちの 20 秒は進捗が起動待ちのまま残り、起きた直後の待ちも初期待ちの残りへ縮む（#2426 の e2e ④） |
@@ -678,6 +680,29 @@ MCP の子が起きない構成:                          1.1s 2 本 353 MB → 
 | 読みの経路 | `workers` は background の `finish_workers_list` が `resources::pane_resident` の覚えを読む。fleet ビューは 2 秒 tick で同じ覚えを写し（新しい走査が来たときだけ・計測区間 `periodic_prep:pane_resident`）、描画は写しを読むだけ。`tako panel` の応答の `fleet` に描いている値。spawn の応答は UI スレッドの `spawn_launch` が覚えと起動待ち・調停役の錠を読むだけ | 3 経路（CLI / MCP / GUI）が同じ走査の値を出す。番犬 `issue1993_resources_ui_thread_watchdog` の 9 番 |
 | 手順書 | guide `spawning` に「Machine headroom」、guide `worker-prompt` の Constraints の雛形に `tako queue` と背景実行の 1 項、base prompt の `spawning-workers` に 1 文（約 120 B） | master の system prompt の tako 部分 18.5 KB を守る（詳細は guide） |
 | MCP | 既存ツールの応答だけ（spawn / run / workers / panel）。カタログの増分 0 B | 残りは約 7 KB |
+
+### 9.9 swap は使用の量ではなく増加で止める（#3015）
+
+**症状**: 11/29〜12/05 の本番で、起動待ち 51 件のうち 33 件が理由 `swap`。明けた 31 件のうち 29 件は
+`tako queue start` の上書きでしか起きず、打ち忘れた 5 ペインは 10975 秒（約 3 時間）待った（後から来た
+順番 6/6 が上書きで先に起き、並びも崩れた）。機は swap の使用 約 10 GB（全体 11 GB）・空き 67%。
+**原因**: 判定が `swap_used_mb >= swap_guard_mb` の絶対量だった。macOS の swap はページを読み戻すまで
+減らないので、一度 2 GB を超えた機ではメモリに余裕があっても理由 `swap` が立ちっぱなしになり、
+最低限の前進が無い agent の起動（§9.6）は上書きまで永久に待つ。§1.4 の「swap の増加で止める」と食い違っていた。
+
+| 項目 | 決めたこと | 理由 |
+|---|---|---|
+| 判定 | **使用が警戒線（`swap_guard_gb`）以上 かつ 直近 120 秒の増加が 256 MB 以上** → `WaitReason::SwapGrowth`（コード `swap_growth`）。重い処理と agent の起動の両方（同じ `admit` の段 4） | 止める合図は「いま swap へ追い出している」。高止まりでも平らなら進める。警戒線は「これ未満の swap は見ない」の意味で残す（設定の意味が変わらない = 旧ファイルも移行も要らない） |
+| 増加の数え方 | 窓（120 秒）の中で**最も少なかった観測から最後の観測まで**の差（減っていれば 0。同じ値なら新しい方 = 増えた間を短く見る）。観測は機全体の採取のたび（背景の 2 秒ごと + 接続のスレッドの採り直し）で、純関数 `tako_core::resources::SwapTrend`・時計は `tako_control::resources::SwapWatch` の 1 本 | 窓の端の値との差だと、窓の中で一度減ってから増えた分（= いま追い出している分）を見落とす。窓の中の山を見ると、読み戻しで減った後も窓が明けるまで止まり続ける |
+| 窓 120 秒・量 256 MB | 128 MB/分より速い増え方で止まる。高止まりの機は 0 MB で止まらない | 下の実測 ① で高止まりの機の 15 分は**増減 0 MB**（2 秒ごと 450 回すべて同じ値）。事故の増え方は時刻の記録が残っていない（unified log に swapfile の記録が無い）ので、事故の到達量（0 → 6.8 GB / 8.4 GB）を 1 時間より速く積む増え方（≥ 113 MB/分）を止められる量にした。agent 1 本の見込み（640 MB）を丸ごと追い出す増え方も 1 回で止まる。窓は「増えなくなってから明けるまで」の長さでもあるので、立ち上がりの窓（20 秒）の 6 本ぶんに留めた |
+| 比べる前の値が無い | 最初の観測は増加 0（= swap では止めない） | GUI を起動した直後の復元は 1 本ずつ（§9.6 の列）なので、2 本目を決める 20 秒後には 10 回の観測がある。空きの予約・メモリ圧の段はその間も効く |
+| 機の値が採れない / 推移が無い | 増加は `None` = swap では止めない（CLI 単独の `tako queue` は推移を持たないので増加を出さない） | 判断するのは推移を持つ GUI（と `tako queue serve`）だけ |
+| 見せ方 | 待つ理由の文「swap が N 秒で X MB 増えた（使用 Y GB・増加が止まるまで …）」（`tako queue` の待ち・起動待ちの行・spawn の `launch_gate.reason`・帯 #2425・persist.log の `[launch-gate] 待ち … 詳細=`）。機の `swap_growth`（`grew_mb` / `span_s` / `observed_s` / `window_s`）、上限の `swap_growth_mb` / `swap_growth_window_s`、spawn の応答の `machine.swap_growth_mb` | 「なぜ待つか」を量と秒数で読める（受け入れ条件 3）。MCP は既存の応答の欄だけ（カタログ +0 B） |
+| A/B | `TAKO_3015_LEGACY=1`（GUI / `tako queue serve` の env）で修正前の絶対量（`Limits::swap_growth_mb = None` = 理由 `swap`）。門は `tako_control::queue::effective_limits` の 1 か所 | 番犬 `issue3015_swap_growth_watchdog` が、上限の実効値を組む口がこの 1 か所を通ること・判定が増加を見ることを縛る |
+| 注入 | `TAKO_2413_INJECT` / `TAKO_QUEUE_INJECT` の `swap_used_mb` を書き換えると、読み直した時刻ごとの値の推移から増加を数える（本物の推移とは混ぜない）。窓は `swap_window_secs` で縮められる | 負荷を生成せずに「高止まり」と「短時間に数 GB 増える」の両方を実経路で踏める |
+
+実測 ①（2026-12-06 01:28〜01:43・本番の機・`sysctl vm.swapusage` を 2 秒ごとに 450 回読むだけ）:
+`used = 10064.50M` が 450 回すべて同じ（全体 11264.00M）。同じ時刻の `memory_pressure` の空き 56%。
 
 ## 10. Windows と MATRIX（論点 9）
 

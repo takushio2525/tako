@@ -134,6 +134,10 @@ role / title の設定・取得自体はセルフテスト（`tako title / role 
 - [ ] 「ブラウザで開く」で既定ブラウザに該当 URL が開き、チップが消える
 - [ ] 「×」で消え、同じサーバーが動いている間は再提案されない（再起動で再提案）
 - [ ] `tako portdetect off` でチップ・list の listen_ports が消え、再起動後も OFF が維持される
+- [ ] **Windows（psmux の器）**: 器つきのペインで tako を閉じて起こし直し（器へ再 attach）、そのペインで dev サーバーを
+      起こしても `tako list` の `listen_ports` に載りチップが出る（#2935。新しく分割したペイン・器なしのペインも今どおり。
+      器の内部ポートは出ない = #724）。器の単体の確認は `cargo test -p tako-core --test psmux_backend -- issue2935 --nocapture`
+      （`TAKO_2935_LEGACY=1` で取りこぼす旧い形）
 
 ## 集約センター（FR-2.10）
 
@@ -538,6 +542,60 @@ tako-app で見る。修正前の形は同じバイナリで `TAKO_724_LEGACY=1`
 - [ ] 印（`<data_dir>\webview-guard.json`）を手で置いて起動 → その Web ビューは自動で開かず「保留」
   （ペインに理由と「開く」）。「開く」で開き、印が消える
 
+### Windows で Web ビューの中身が見え、打鍵がターミナルへ戻る（#2429 / #2430）
+
+隔離インスタンスで行う。修正前の形は同じバイナリで `TAKO_2429_LEGACY=1`（中身が暗い）/
+`TAKO_2430_LEGACY=1`（打鍵がページへ流れ続ける）。合成を切ったかは persist.log の「描画の合成（#2429）」の行と、
+トップレベルの拡張スタイルに `WS_EX_NOREDIRECTIONBITMAP`（`0x00200000`）が無いことで見る。
+
+- [ ] `tako web open https://example.com` → ペインに Example Domain の中身が見える（背景色のまま暗くない）。
+  dock からの復帰・target=_blank で開いたものも見える
+- [ ] ページの本文をクリック → 実キーで打つとページへ入る → ターミナルのペインをクリック → 実キーで打つと
+  **ターミナルに入る**（ページには増えない）。`tako focus` / タブ切替でも同じ
+- [ ] 窓のリサイズ（枠をつかんで動かす・最大化 ⇔ 元に戻す）で、描画がちらつかない・Web ビューが追従する。
+  窓の枠と影は修正前と同じ
+
+### Windows でページが宛先のあいだも tako のショートカットが効く（#2948）
+
+どの打鍵を先取りするかの判定（macOS の #326 と同じ 1 実装）は単体（両 OS の CI）で固定済み。残るのは
+WebView2 の `AcceleratorKeyPressed` を通る実キーの到達。隔離インスタンスで、keydown を記録するページ
+（`window.__keys` に `e.key` を積む）を `tako web open file:///…/page.html` で開いて行う。修正前の形は
+同じバイナリで `TAKO_2948_LEGACY=1`（Ctrl+Shift+T がページに飲まれ、タブは増えない）。
+
+- [ ] ページの本文を実マウスでクリック → 実キーで Ctrl+Shift+T → **新しいタブが開く**（`tako list` の
+  タブが 1 つ増える）。ページの記録（`tako web eval` / `eval-result` で読む）に `T` が載らない。宛先は
+  tako へ戻る（続けて打った文字はページに入らない）
+- [ ] 同じくページをクリック → Ctrl+Shift+P → パレットが開く。Ctrl+Tab → 次のタブ。Alt+← → 隣のペインへ
+- [ ] ページの入力欄で Ctrl+C / Ctrl+V / Ctrl+A / Ctrl+Z / Ctrl+Shift+Z / Shift+Insert → **ページで効く**
+  （tako の貼り付け・取り消しは起きない）。Ctrl+← / Ctrl+Backspace もページで効く（ターミナルへ流れない）
+
+### Windows の器（psmux）のペインで Shift+Enter が改行になる（#729）
+
+器のペインの修飾付き Enter を `ESC CR` へ落とす判定と符号化は単体（両 OS の CI）、macOS の tmux の器で
+CSI u のまま届くこと・注入（`TAKO_729_INJECT=no-extended-keys`）で `1b 0d` になることは実経路で
+確認済み。残るのは本物の psmux（3.3.7）での到達と claude の解釈。修正前の形は同じバイナリで
+`TAKO_729_LEGACY=1`（常に CSI u = 何も届かない）。
+
+- [ ] persist ON（器 = psmux）のペインで claude を起こし、`AAA` → Shift+Enter → `BBB` → 2 行に分かれて
+  入力欄に残る（送信もクリアもされない）。Ctrl+Enter・Alt+Enter も同じ
+- [ ] 同じペインへ `tako send --pane <N> --key S-Enter` → 改行が入る（AI の送信も同じ形）
+- [ ] persist OFF の直接ペイン（ConPTY）の claude で Shift+Enter → 改行（CSI u のまま届く）
+- [ ] 器のペインの素の PowerShell で Enter → 従来どおりコマンドが実行される（素の Enter は CR のまま）
+
+### Windows の claude を keys で止め、添付を読ませる（#2824 / #937）
+
+器なしのペイン（ConPTY）へ送った `keys` が VT 入力の子に unix と同じバイト列で届くこと・添付が Windows の
+パスのまま本文へ入ること・長いパスでも本人だけの DACL が当たることは Windows CI の実 ConPTY で確認済み
+（FR-2.2.2 追補 4）。残るのは本物の claude の解釈。
+
+- [ ] persist OFF の直接ペインで claude に長い出力を頼み、生成中に `tako send --pane <N> --key Escape` →
+  生成が止まる（`Interrupted` が出る）。MCP `tako_send_input` の `keys: ["Escape"]` も同じ
+- [ ] 同じペインへ `tako send --pane <N> --attach C:\…\shot.png "これは何？"` → 置き場
+  `<cwd>\.tako-remote-uploads\shot.png` に写り、claude が画像を読んで答える
+- [ ] 器（psmux）のペインで同じ 2 つ → 止まる・読める（器のペインの Escape の到達は CI では未実測）
+- [ ] 素の PowerShell（キーイベントで読む子）へ `--key S-Enter` → 何も起きない（ConPTY が CSI u を落とす =
+  FR-2.2.2 追補 4 の既知の形）。`--key Escape --key 1` は Alt+1 として読まれうる
+
 ## sleep-guard 状態チップ + 詳細ポップオーバー（#440、2026-07-22）
 
 チップ文言の選択ロジック・ポップオーバー文言の組み立て・絵文字ゼロは unit test で
@@ -586,7 +644,21 @@ unit test + 実 claude e2e（`claude_tui_e2e`）で機械検証済み。GUI 側�
       入力欄が隠れない**。バナーを閉じると TUI が新しい行数へ描き直される
 - [ ] バナー表示中にペイン内の文字をドラッグ選択して、掴んだ位置と選択範囲が一致する
 
-## 初回起動の導線（#1510、2026-10-28）
+## 初回起動の導線: ボタン → setup → 対話（#2879、2026-11-10）
+
+段の判定・ボタンの中身・遷移・起動時に何も走らせないことは単体テスト（`welcome` / `setup` の `issue2879_*`）と
+番犬 `issue2879_no_setup_on_launch_watchdog`、`scripts/test-first-run-2879.sh`（隔離 GUI・偽の claude と curl）で機械検証済み。
+**Windows 実機の通し**と**本物の claude での対話の中身**（初回フローの Step 1〜4 を辿るか）は次で確認する。
+本物の HOME で試すと本当に setup が走るので、新しいユーザーアカウントか、`TAKO_FIRST_RUN=1` + 一時の HOME の隔離 GUI で行う。
+
+- [ ] 初回起動で「次にやること: 初期設定をします…」と「セットアップを実行」が出て、**押すまで** HOME（`~/.claude/CLAUDE.md`・`~/.claude.json`・PATH の設定ファイル）も data dir の `setup/`・`orchestrator/` も増えない
+- [ ] 「セットアップを実行」で `setup` タブが開き `tako setup` が走る。そのあいだバナーは「setup のタブでセットアップを進めています」+「タブを開く」
+- [ ] claude がログイン済み: setup の最後に対話アシスタントが開き、バナーは「対話のセットアップ中です」。対話が初回フロー（Step 1 グローバル指示ファイル → Step 2 オーケストレーション設定 → Step 3 プロジェクト登録 → Step 3.5 設定共有 = GitHub）で進む。閉じると「master を起動」
+- [ ] claude が無い: setup が導入の `[Y/n]` を聞き、入った後は「ログイン」→ 済むと「セットアップを続ける」→ 同じタブで `tako setup` → 対話 → 「master を起動」
+- [ ] 「あとで」で閉じても次の起動でまた出る。「今後表示しない」なら出ない。「master を起動」の後の起動では出ない。settings.json がある既存の利用者には出ない
+- [ ] Windows: ボタンの行が PowerShell で実行される形になり、setup → ログイン → 続ける → 対話 → master まで通る
+
+## 初回起動の導線（#1510、2026-10-28。#2879 からは A/B `TAKO_2879_LEGACY=1` の形）
 
 自動の段・段の判定・ボタンの中身・遷移は単体テスト（`welcome` / tako-cli の `issue1510_*`）と
 `scripts/test-first-run-1510.sh`（隔離 GUI の実経路。偽のインストーラ・偽の claude）で機械検証済み。
@@ -739,7 +811,7 @@ Enter 素通しの楽観 echo・会話末尾の作業中インジケータは、
       読みが**欄の中の打っている位置に**下線付きで出る。候補ウィンドウが**欄のキャレットのすぐ下**に出る
 - [ ] 変換して確定すると欄に入る。長い文を打つと欄の幅で折り返し、欄が伸びる（8 行で止まり、以降は欄の中で
       スクロールする）。末尾で変換しても読みとキャレットが欄の中に見える
-- [ ] 判断を選んで「返す」（または ⌘Enter）→ **押した瞬間に欄が空**になり、やりとりの末尾に「送信中」が出て、
+- [ ] 判断を選んで「返す」（または ⌘Enter・Windows は Ctrl+Enter）→ **押した瞬間に欄が空**になり、やりとりの末尾に「送信中」が出て、
       すぐ時刻つきの返答に置き換わる
 - [ ] 承認 / 却下で返した項目は一覧から消える。「完了も見る」で開くと、やりとりが古い順に時刻つきで読める
       （`tako todo show <id>` の `返答 HH:MM [pc] …` の行と同じ並び）
@@ -1206,6 +1278,10 @@ Windows CI のテスト（`crates/tako-control/src/ipc.rs` の `windows_tests::i
       tako の前に出て対象のファイルが選ばれている（tako の後ろ・別のデスクトップに出ない）
 - [ ] ファイルツリーの右クリック →「Finder で表示」と、`tako file reveal <ファイル>` でも同じく前に出る
 - [ ] `TAKO_2247_LEGACY=1` で起動した tako では（Finder が前に出ないなら）修正前の形が再現する
+- [ ] （#3014、2026-12-06）上の入口で続けて数回押しても tako が落ちない（`<data_dir>/panic.log` に
+      `RefCell already borrowed` が増えない）。修正前は AppKit の Services の入れ子のイベントループで GUI ごと
+      落ちていた。注入による再現（修正前は落ち・修正後は落ちない）は `scripts/test-reveal-nested-3014.sh` で
+      機械検証済み（本物の Finder は呼んでいない）
 
 ## codex の worker も tako の MCP だけで起動する（#2418、2026-10-27）
 
@@ -1221,3 +1297,17 @@ Windows CI のテスト（`crates/tako-control/src/ipc.rs` の `windows_tests::i
       `tako_show_command` が呼べて CARD-DONE が返る
 - [ ] 本番で codex の worker を 1 本 spawn し、応答の `mcp.denied` に `~/.codex/config.toml` の MCP（tako 以外）が並び、
       `ps` でその codex の子孫に止めた MCP が居ない
+
+## Web ビューへ渡す URL の検査（#2937、2026-11-16）
+
+規則（形・scheme の表・正規化）は `web_url` の単体テストと番犬（`issue2937_webview_url_guard_watchdog`）で、macOS の
+NSURL の解釈（境界 B38）は `platform::webview_url` の単体テストで、実経路（CLI の新旧の腕・visual-test の dock と
+アドレスバー）は `bash scripts/test-webview-url-2937.sh` で見る。WebView2 は B38 で確かめないので、Windows の実機で次を確かめる:
+
+- [ ] `tako web open 'javascript:alert(2937)'` → 非 0 で終わり「javascript: の URL は Web ビューで開かない…」と
+      `tako web eval` の案内が返る。GUI は生きている（`tako web list` が答える）
+- [ ] `tako web open 'https://example.com:abc'` → GUI は落ちず、理由つきで返る（WebView2 の `Navigate` の Err =
+      「URL 読み込み失敗」か生成失敗の理由。macOS の「URL を解釈できない」とは文が違ってよい）
+- [ ] `tako web open http://localhost:5173`・`about:blank`・`data:text/html,ok`・`file:///C:/…/x.html` は修正前と同じく開く
+- [ ] dock の URL 欄とアドレスバーで `javascript:alert(1)` + Enter → 欄の下（アドレスバーは開いたままの本文）に
+      理由が出て、Web ビューは増えない・URL は変わらない

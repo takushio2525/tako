@@ -39,19 +39,79 @@ function isToolResult(content) {
   return Array.isArray(content) && content.some(part => part?.type === 'tool_result')
 }
 
-// 「Show this card: {JSON}」の JSON と、呼ぶツールの名前（要求の tools から探す = MCP の登録名に依らない）
-function cardCall(body, text) {
+// 「Show this card: {JSON}」の JSON（無い・読めないなら undefined）
+function cardInput(text) {
   const at = text.indexOf('Show this card: ')
-  if (at < 0) return null
-  let input
+  if (at < 0) return undefined
   try {
-    input = JSON.parse(text.slice(at + 'Show this card: '.length).trim())
+    return JSON.parse(text.slice(at + 'Show this card: '.length).trim())
   } catch {
-    return null
+    return undefined
   }
+}
+
+// #2986: claude の MCP ツールの遅延読み込み（tool search）。2.1.323 の実測の形:
+//   - 要求の tools に MCP のツールは載らず、代わりに `ToolSearch`（input: query / max_results）が載る
+//   - ツールの名前は発話の本文の DEFERRED_HEADER の行に続く 1 行 1 名の一覧（空行まで）にだけ出る
+//   - `ToolSearch` を `select:<名前>` で呼ぶと、次の要求から tools にそのツールが載る
+// `ENABLE_TOOL_SEARCH=false` の claude は最初から tools に載せる（その形も同じ判定で通る）。
+// claude の版が変わってこの形を読めなくなったら、「呼べない」と区別できるよう card_route を
+// shape_unknown にして CARD-SHAPE-UNKNOWN と答える（スクリプトは scripts/lib/fake-messages-api.sh の
+// fake_api_card_shape_ok で FAIL にする。黙って「呼べない」に倒すと修正前の腕が偽の緑になる）。
+const DEFERRED_HEADER = 'The following deferred tools are now available via ToolSearch.'
+const TOOL_SEARCH = 'ToolSearch'
+const SHOW_COMMAND = /tako_show_command$/
+
+// 発話と system の本文に出た遅延読み込みの一覧（seen = 見出しが 1 度でも出たか・names = 一覧の名前）
+function deferredTools(body) {
+  const messages = Array.isArray(body?.messages) ? body.messages : []
+  const texts = [...messages.map(m => textOf(m?.content)), textOf(body?.system)]
+  const names = []
+  let seen = false
+  for (const text of texts) {
+    for (let at = text.indexOf(DEFERRED_HEADER); at >= 0; at = text.indexOf(DEFERRED_HEADER, at + 1)) {
+      seen = true
+      for (const line of text.slice(at).split('\n').slice(1)) {
+        if (line.trim() === '') break
+        names.push(line.trim())
+      }
+    }
+  }
+  return { seen, names }
+}
+
+// カードを出す次の一手。route: direct（tools に在る）/ search（一覧にだけ在る = 先に ToolSearch）/
+// tool_search（ToolSearch の後に tools へ載った）/ unavailable（どこにも無い = 呼べない）/ shape_unknown
+function cardStep(body, input, afterSearch) {
   const tools = Array.isArray(body?.tools) ? body.tools : []
-  const tool = tools.find(t => typeof t?.name === 'string' && /tako_show_command$/.test(t.name))
-  return tool === undefined ? null : { name: tool.name, input }
+  const tool = tools.find(t => typeof t?.name === 'string' && SHOW_COMMAND.test(t.name))
+  if (tool !== undefined) return { route: afterSearch ? 'tool_search' : 'direct', call: { name: tool.name, input } }
+  // ToolSearch で読み込ませたのに tools に載らない = 読み込みの形が変わった
+  if (afterSearch) return { route: 'shape_unknown', call: null }
+  const searchable = tools.some(t => t?.name === TOOL_SEARCH)
+  // 遅延読み込みが効いている印（ToolSearch か、`defer_loading: true` の tools = 2.1.323 は DeferredToolPlaceholder）
+  const deferring = searchable || tools.some(t => t?.defer_loading === true)
+  const { seen, names } = deferredTools(body)
+  const deferred = names.find(name => SHOW_COMMAND.test(name))
+  if (deferred !== undefined) {
+    return searchable
+      ? { route: 'search', call: { name: TOOL_SEARCH, input: { query: `select:${deferred}`, max_results: 1 } } }
+      : { route: 'shape_unknown', call: null }
+  }
+  // 遅延読み込みが効いているのに ToolSearch か一覧の見出しが無い = 書き方が変わった
+  // （組み込みの遅延ツール（CronCreate ほか）があるので、効いていれば一覧は常に出る）
+  if (deferring && !(searchable && seen)) return { route: 'shape_unknown', call: null }
+  return { route: 'unavailable', call: null }
+}
+
+// ToolSearch の結果の番で、さかのぼって最後の「Show this card」の JSON
+function pendingCardInput(messages) {
+  for (const m of [...messages].reverse()) {
+    if (m?.role !== 'user') continue
+    const input = cardInput(textOf(m?.content))
+    if (input !== undefined) return input
+  }
+  return undefined
 }
 
 // 「Run this command: <cmd>」の Bash 呼び出し（要求の tools に Bash があるときだけ）
@@ -95,10 +155,16 @@ function answer(body) {
   const lines = /Reply with (\d+) numbered lines/.exec(text)
   const count = lines ? Math.min(500, Math.max(1, Number(lines[1]))) : 0
   const echo = /Echo verbatim: (.+)$/m.exec(text)
-  const call = summarize || isToolResult(last?.content) ? null : (cardCall(body, text) ?? bashCall(body, text))
+  const toolResult = isToolResult(last?.content)
+  const afterSearch = toolResult && lastToolName(messages) === TOOL_SEARCH
+  const requested = summarize ? undefined : afterSearch ? pendingCardInput(messages) : toolResult ? undefined : cardInput(text)
+  const card = requested === undefined ? null : cardStep(body, requested, afterSearch)
+  const call = summarize || (toolResult && !afterSearch) ? null : (card?.call ?? (toolResult ? null : bashCall(body, text)))
   const reply = summarize
     ? 'SUMMARY-1962: the conversation so far was a short check.'
-    : isToolResult(last?.content)
+    : card?.route === 'shape_unknown'
+      ? 'CARD-SHAPE-UNKNOWN (#2986: the fake API could not read how this claude loads MCP tools)'
+    : toolResult && !afterSearch
       ? lastToolName(messages) === 'Bash'
         ? 'RUN-DONE'
         : 'CARD-DONE'
@@ -112,7 +178,7 @@ function answer(body) {
             ? CODE_REPLY
             : 'ok'
   const marked = mark ? text.includes(mark) : null
-  return { reply, summarize, call, marked }
+  return { reply, summarize, call, marked, cardRoute: card?.route ?? null }
 }
 
 const server = http.createServer((req, res) => {
@@ -138,8 +204,8 @@ const server = http.createServer((req, res) => {
       res.end('{}')
       return
     }
-    const { reply, summarize, call, marked } = answer(body)
-    if (log) fs.appendFileSync(log, `${JSON.stringify({ path, stream: body.stream === true, summarize, tool: call?.name ?? null, marked })}\n`)
+    const { reply, summarize, call, marked, cardRoute } = answer(body)
+    if (log) fs.appendFileSync(log, `${JSON.stringify({ path, stream: body.stream === true, summarize, tool: call?.name ?? null, marked, card_route: cardRoute })}\n`)
     const model = typeof body.model === 'string' ? body.model : 'claude-haiku-fake'
     const usage = { input_tokens: inputTokens, output_tokens: 5, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
     const message = { id: `msg_${Date.now()}`, type: 'message', role: 'assistant', model, stop_sequence: null }

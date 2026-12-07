@@ -431,6 +431,10 @@ pub enum Request {
     /// `"human"` = 貼り付けの確認の段に従う（確認の段なら送らずに `sent: false` と伏せ字を返す）、
     /// `"confirmed"` = 人が確かめた（送る）。無ければ AI・スクリプトの送信として扱い、
     /// 止めずに送って応答に `paste_guard`（規則名と伏せ字）を付けるだけ
+    ///
+    /// `attachments`（Issue #2743）は送る前にペインの作業ディレクトリの添付の置き場
+    /// （`tako_core::uploads`。スマホの添付と同じ）へ写すファイル（絶対パス）。写した先の
+    /// パスを `text` の後ろへ足して送り、応答の `attachments` に写した先を載せる
     Send {
         pane: Option<u64>,
         text: String,
@@ -442,6 +446,18 @@ pub enum Request {
         await_prompt: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         paste_guard: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<String>,
+    },
+    /// ペインへ生のキーを名前で送る（Issue #2743。MCP は `tako_send_input` の `keys`、
+    /// CLI は `tako send --key`）。語彙は `tako_core::backend::key_name_bytes` の 1 か所
+    /// （スマホのクイックキーと同じ）。1 つでも知らない名前があれば何も送らない。
+    /// 選択肢ダイアログの表示中は `Send` と同じく断る（Escape も含む。応答は respond で）
+    SendKeys {
+        pane: Option<u64>,
+        keys: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tmux_session: Option<String>,
     },
     /// ペインの画面内容取得（FR-2.2.5）。`lines` は末尾からの行数制限。
     /// `tmux_session` 指定時はペインが見つからなくても tmux session 経由で読む
@@ -785,6 +801,22 @@ pub enum Request {
         /// `priority` の段（#1996）
         #[serde(default, skip_serializing_if = "Option::is_none")]
         priority: Option<String>,
+    },
+    /// 変化の出来事の購読（FR-2.45 / #2731。長ポーリング）。`since` より後の出来事を返し、
+    /// 該当が無ければ `wait_ms`（既定 0・上限 `tako_core::events::MAX_WAIT_MS`）まで待ってから
+    /// 空で返す。`kinds` / `panes` は絞り込み（空 = すべて。知らない種類は断る）。
+    ///
+    /// **dispatch ではなく受け口（`ipc::submit`）が答える**（待つのは接続のスレッド。UI スレッドを
+    /// 通らない = `events::answer`）。UI スレッドの dispatch へ来たら待たずに返す
+    Events {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        kinds: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        panes: Vec<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_ms: Option<u64>,
     },
     /// ジャンプ履歴（戻る / 進む。FR-3.29 / #1677 / #1007 S0-d）。`action`:
     /// - "list"（既定）: 履歴の全項目と現在位置
@@ -2001,6 +2033,10 @@ pub enum Request {
         /// install で実行せず計画だけ返す
         #[serde(default)]
         dry_run: Option<bool>,
+        /// 管理者の確認（Windows の UAC）が出うる導入への利用者の同意（#2433）。
+        /// true のときだけ起こす（省略 = 同意なし = 起こさず `consent_required` に載せる）
+        #[serde(default)]
+        consent: Option<bool>,
     },
     /// 利用可能なモデル一覧の照会（Issue #1002。**読み取り専用**）。
     /// `agent` 省略で全系統。取得手段は各 CLI の一覧コマンド（codex = `codex debug models` /
@@ -2014,6 +2050,14 @@ pub enum Request {
     SetupRun {
         #[serde(default)]
         answers: Option<serde_json::Value>,
+    },
+    /// tako が外へ書いた連携（agent への MCP 登録・指示ファイルの同期ブロック・mod の skills・PATH ほか）を
+    /// 外し、data dir は残す（Issue #2788。CLI `tako setup undo`・MCP `tako_setup` の `undo`）。
+    /// 処理はプロセス内で完結する（GUI の状態に触らない）
+    SetupUndo {
+        /// 外さずに「何を外すか」だけを返す
+        #[serde(default)]
+        dry_run: Option<bool>,
     },
     /// エージェント共通ルールの同期（Issue #136）。
     /// `action` = "sync"（同期実行）/ "status"（状態確認）
@@ -3006,6 +3050,8 @@ pub fn changes_layout(request: &Request) -> bool {
         | Request::CheckHealth
         // 受け口が答えるので UI の loop へは来ないが、意味としては読み取り（#1993）
         | Request::Queue { .. }
+        // 受け口が答える（#2731。長ポーリングの待ちも接続のスレッド）
+        | Request::Events { .. }
         | Request::WindowList
         | Request::MenuList
         | Request::BackgroundList
@@ -3050,6 +3096,8 @@ pub fn changes_layout(request: &Request) -> bool {
         // ホバー（#1681）は答えを返すか、`show` でカード（重ね物）を出すだけ（ペインの寸法は不変）
         | Request::LspHover { .. }
         | Request::Send { .. }
+        // 生のキー（#2743）も内側アプリへバイト列を渡すだけ
+        | Request::SendKeys { .. }
         // クリック（#1961）は内側アプリへ報告のバイト列を渡すだけ（ペインの寸法は不変）
         | Request::PaneClick { .. }
         | Request::Scroll { .. }
@@ -3114,6 +3162,7 @@ pub fn changes_layout(request: &Request) -> bool {
         | Request::SetupDeps { .. }
         | Request::SetupModels { .. }
         | Request::SetupRun { .. }
+        | Request::SetupUndo { .. }
         | Request::RemoteStart {}
         | Request::RemoteStop { .. }
         | Request::RemoteSetup { .. }
@@ -3488,6 +3537,7 @@ mod tests {
                 tmux_session: None,
                 await_prompt: false,
                 paste_guard: None,
+                attachments: Vec::new(),
             }
         );
     }
@@ -3513,6 +3563,7 @@ mod tests {
             tmux_session: None,
             await_prompt: false,
             paste_guard: None,
+            attachments: Vec::new(),
         };
         assert_eq!(send.kind_name(), "Send");
         // #2046: 判定を試す本文（鍵らしき文字）も種別名の外へ出ない
@@ -3532,6 +3583,10 @@ mod tests {
         assert_eq!(Request::SetupChanges.kind_name(), "SetupChanges");
         assert_eq!(Request::SetupRun { answers: None }.kind_name(), "SetupRun");
         assert_eq!(
+            Request::SetupUndo { dry_run: None }.kind_name(),
+            "SetupUndo"
+        );
+        assert_eq!(
             Request::SetupModels { agent: None }.kind_name(),
             "SetupModels"
         );
@@ -3550,6 +3605,7 @@ mod tests {
                 action: None,
                 dep: None,
                 dry_run: None,
+                consent: None,
             }
             .kind_name(),
             "SetupDeps"
@@ -3796,6 +3852,7 @@ mod tests {
                 tmux_session: None,
                 await_prompt: false,
                 paste_guard: None,
+                attachments: Vec::new(),
             },
             Request::Scroll {
                 pane: None,

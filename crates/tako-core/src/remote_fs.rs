@@ -31,6 +31,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::i18n::Lang;
 use crate::platform::support::Note;
@@ -57,6 +59,58 @@ pub const SERVER_ALIVE_COUNT_MAX: u32 = 3;
 
 /// symlink の実体がディレクトリかを確かめる件数の上限（1 ディレクトリあたり）
 const MAX_SYMLINK_PROBES: usize = 64;
+
+/// ssh / sftp の待ちの既定の上限（#2973）。接続を張る ssh（ControlMaster = `-N -f`）と sftp のバッチ
+/// （多重化の無い Windows では sftp が自分で接続を張る）に掛ける。
+///
+/// 根拠: TCP の接続は [`CONNECT_TIMEOUT_SECS`]（10 秒）で ssh 自身が切る。鍵交換・認証で相手が黙ったときの
+/// 見切りは keepalive（[`SERVER_ALIVE_INTERVAL_SECS`] × [`SERVER_ALIVE_COUNT_MAX`] ≒ 15 秒）が持つ。
+/// その和 25 秒に余裕 5 秒。**ssh が自分で切れない形**（ProxyCommand・認証エージェント・ラッパーが返らない・
+/// 多重化の master が応答しない）はここで tako が切る。#2973 より前は上限が無く、`tako_remote_folder` の
+/// MCP は応答の安全網（300 秒）まで返らなかった
+pub const DEFAULT_REMOTE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// [`DEFAULT_REMOTE_TIMEOUT`] を上書きする env（秒）。0 / 不正 / 空は既定へ落ちる（= 外せない。
+/// `probe::parse_timeout_secs` の 1 実装）。遅い回線で伸ばす・検証で縮める口
+pub const REMOTE_TIMEOUT_ENV: &str = "TAKO_REMOTE_TIMEOUT_SECS";
+
+/// `ssh -O check` / `ssh -O exit` の上限（#2973）。手元の多重化のソケットへの往復だけで、相手まで行かない。
+/// 実測（macOS・OpenSSH・置き場の無いソケットへの `-O check`）は 0.01 秒の桁。ssh の設定の
+/// `Match exec` が重いときの余裕を見て 5 秒（[`remote_timeout`] がこれより短ければそちら）
+pub const MUX_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 転送（`get` / `put`）を含む sftp のバッチに足す時間の見込み = この速さを下回る回線は打ち切る（#2973）。
+/// 64 KiB/s（≒ 0.5 Mbps）。プレビューの上限 [`MAX_PREVIEW_BYTES`]（8 MiB）なら 128 秒が足される
+pub const MIN_TRANSFER_BYTES_PER_SEC: u64 = 64 * 1024;
+
+/// #2973 の A/B の env（`1` = 修正前と同じく ssh / sftp を上限なしの `wait_with_output` で待つ）
+pub const ISSUE2973_LEGACY_ENV: &str = "TAKO_2973_LEGACY";
+
+/// #2973 の A/B が立っているか（**門はここ 1 か所**。値を覚えない）
+pub fn issue2973_legacy() -> bool {
+    matches!(
+        std::env::var(ISSUE2973_LEGACY_ENV).ok().as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// 接続を張る ssh と sftp のバッチの上限（[`DEFAULT_REMOTE_TIMEOUT`]・env [`REMOTE_TIMEOUT_ENV`]）
+pub fn remote_timeout() -> Duration {
+    crate::probe::parse_timeout_secs(
+        std::env::var(REMOTE_TIMEOUT_ENV).ok().as_deref(),
+        DEFAULT_REMOTE_TIMEOUT,
+    )
+}
+
+/// `ssh -O check` / `-O exit` の上限（[`MUX_CONTROL_TIMEOUT`] と [`remote_timeout`] の短いほう）
+pub fn mux_control_timeout() -> Duration {
+    remote_timeout().min(MUX_CONTROL_TIMEOUT)
+}
+
+/// `bytes` を転送する sftp のバッチの上限（[`remote_timeout`] + `bytes` を [`MIN_TRANSFER_BYTES_PER_SEC`] で送る時間）
+pub fn transfer_timeout(bytes: u64) -> Duration {
+    remote_timeout() + Duration::from_secs(bytes.div_ceil(MIN_TRANSFER_BYTES_PER_SEC))
+}
 
 // --- リモートの位置 ---------------------------------------------------------
 
@@ -237,6 +291,10 @@ pub enum RemoteErrorKind {
     TooLarge,
     /// **開いた時点とリモートの実体が食い違っている**（#966。書き戻しを止めた）
     Conflict,
+    /// ssh / sftp（**手元のクライアント**）が上限の時間内に返らなかったので打ち切った（#2973）。
+    /// ネットワークの相手が黙った形（[`RemoteErrorKind::Timeout`]）は ssh 自身が切るので、ここへ来るのは
+    /// ssh が自分で切れない形（ProxyCommand・認証エージェント・多重化の master が応答しない）
+    NoResponse,
     /// 応答が読めない・想定外の失敗
     Other,
 }
@@ -258,6 +316,7 @@ impl RemoteErrorKind {
         RemoteErrorKind::NotDirectory,
         RemoteErrorKind::TooLarge,
         RemoteErrorKind::Conflict,
+        RemoteErrorKind::NoResponse,
         RemoteErrorKind::Other,
     ];
 
@@ -311,6 +370,10 @@ impl RemoteErrorKind {
             RemoteErrorKind::Conflict => Note::new(
                 "開いたときからリモート側が変わっています（上書きしませんでした）",
                 "The remote file changed since you opened it (nothing was overwritten)",
+            ),
+            RemoteErrorKind::NoResponse => Note::new(
+                "ssh / sftp が上限の時間内に応答しませんでした（待つのを打ち切りました）",
+                "ssh / sftp did not respond within the time limit (tako stopped waiting)",
             ),
             RemoteErrorKind::Other => Note::new("接続に失敗しました", "The connection failed"),
         }
@@ -367,6 +430,10 @@ impl RemoteErrorKind {
                 "リモートを読み直して編集をやり直すか、こちらの内容で上書きしてよければ強制保存してください（編集内容はローカルに残っています）",
                 "Reload the remote file and redo your edit, or force-save to overwrite it with your version (your edit is kept locally)",
             ),
+            RemoteErrorKind::NoResponse => Note::new(
+                "同じ ssh / sftp を端末で手で実行して、何を待って止まるか（ProxyCommand・認証エージェント・接続の共有（ControlMaster））を確かめてください",
+                "Run the same ssh / sftp by hand in a terminal to see what it waits on (ProxyCommand, the auth agent, or the shared connection (ControlMaster))",
+            ),
             RemoteErrorKind::Other => Note::new(
                 "下の詳細を確認してください",
                 "Check the details below",
@@ -390,6 +457,7 @@ impl RemoteErrorKind {
             RemoteErrorKind::NotDirectory => "not_directory",
             RemoteErrorKind::TooLarge => "too_large",
             RemoteErrorKind::Conflict => "conflict",
+            RemoteErrorKind::NoResponse => "no_response",
             RemoteErrorKind::Other => "other",
         }
     }
@@ -809,18 +877,105 @@ pub fn split_batch_sections(stdout: &str) -> Vec<(String, String)> {
 
 // --- 子プロセス -------------------------------------------------------------
 
-/// `ssh` の実体（見つからなければ None）
+/// `ssh` の実体（見つからなければ None）。答えは [`SSH_BIN_MEMO`] で覚える（#2980）
 pub fn ssh_bin() -> Option<String> {
-    resolve_bin("ssh")
+    resolve_bin("ssh", &SSH_BIN_MEMO)
 }
 
-/// `sftp` の実体
+/// `sftp` の実体。答えは [`SFTP_BIN_MEMO`] で覚える（#2980）
 pub fn sftp_bin() -> Option<String> {
-    resolve_bin("sftp")
+    resolve_bin("sftp", &SFTP_BIN_MEMO)
 }
 
-fn resolve_bin(name: &str) -> Option<String> {
-    crate::platform::exe::find(name)
+/// #2980 の A/B の env（`1` = 修正前と同じく、呼ばれるたびにログインシェルで引き直す）
+pub const ISSUE2980_LEGACY_ENV: &str = "TAKO_2980_LEGACY";
+
+/// #2980 の A/B が立っているか（**門はここ 1 か所**。値を覚えない）
+pub fn issue2980_legacy() -> bool {
+    matches!(
+        std::env::var(ISSUE2980_LEGACY_ENV).ok().as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// ssh の実体の覚え（#2980）。
+///
+/// unix の [`crate::platform::exe::find`] は覚えを持たず、呼ばれるたびにログインシェル
+/// （`$SHELL -l -c 'command -v ssh'` = 利用者の rc を毎回読む）を起こす。リモートフォルダを出している間は
+/// 自動復帰の見張り（2 秒 tick ごと・ホストごとの `liveness`）とツリーの読み（`ensure_master`）が
+/// ここを通るので、#2976 の実経路の約 25 秒の窓でログインシェルが 18 本起きていた。
+/// 失効の決め方は claude の保険の探索の覚え（#1968 の `stale_binary::WHICH_MEMO`）と同じ: 見つかった
+/// パスは**まだ実行できる限り**（使うたびに stat 1 回）使い回し、[`BIN_HIT_TTL`] ごとに引き直す
+/// （ログインシェルの PATH の変化を拾う）。見つからなかった答えは [`BIN_MISS_TTL`] だけ覚える
+/// （後から入れた ssh を拾うまでの最長）。打ち切り（確かめられなかった）は覚えない
+static SSH_BIN_MEMO: Mutex<Option<BinMemo>> = Mutex::new(None);
+
+/// sftp の実体の覚え（#2980。扱いは [`SSH_BIN_MEMO`] と同じ）
+static SFTP_BIN_MEMO: Mutex<Option<BinMemo>> = Mutex::new(None);
+
+/// 見つかったパスを引き直す間隔（ログインシェルの PATH の手前へ別の ssh が入った = 入れ直しを拾う）
+pub const BIN_HIT_TTL: Duration = Duration::from_secs(600);
+/// 見つからなかった答えを覚える長さ（入れたばかりの ssh を拾うまでの最長）
+pub const BIN_MISS_TTL: Duration = Duration::from_secs(60);
+
+/// 引いた答えと、引いた時刻（#2980）
+struct BinMemo {
+    at: Instant,
+    found: Option<String>,
+}
+
+/// 実体を覚えを通して引く（#2980）。A/B の旧経路は覚えを通さずに毎回引く（= 修正前）
+fn resolve_bin(name: &str, memo: &Mutex<Option<BinMemo>>) -> Option<String> {
+    if issue2980_legacy() {
+        return crate::platform::exe::find(name);
+    }
+    memoized_bin(
+        memo,
+        Instant::now(),
+        |path| crate::platform::exe::is_executable_file(Path::new(path)),
+        || crate::platform::exe::find_noting_timeout(name),
+    )
+}
+
+/// 覚えを通して引く（純粋な判定。テストで時計・在るかの確かめ・探索を差し替える。#2980）。
+///
+/// - 覚えたパスが [`BIN_HIT_TTL`] より新しく、まだ実行できる（`still_valid`）→ 引かずに返す
+/// - 覚えた「見つからない」が [`BIN_MISS_TTL`] より新しい → 引かずに `None`
+/// - それ以外は引く。見つかった / 見つからなかったは覚え直す。**打ち切り（確かめられなかった）は覚えない**
+///   = 次の呼び手が引き直す（修正前と同じ）。このとき前に覚えたパスがまだ実行できるなら、それを返して
+///   次に引き直すのは [`BIN_HIT_TTL`] の後にする（rc が固まっている間に毎回打ち切りを待たない）
+///
+/// 引いている間もロックを持つ = 同時に呼ばれてもログインシェルは 1 本だけ
+fn memoized_bin(
+    memo: &Mutex<Option<BinMemo>>,
+    now: Instant,
+    still_valid: impl Fn(&str) -> bool,
+    find: impl FnOnce() -> crate::platform::exe::BoundedFind,
+) -> Option<String> {
+    let mut memo = memo.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(held) = memo.as_ref() {
+        let age = now.saturating_duration_since(held.at);
+        match &held.found {
+            Some(path) if age < BIN_HIT_TTL && still_valid(path) => return Some(path.clone()),
+            None if age < BIN_MISS_TTL => return None,
+            _ => {}
+        }
+    }
+    let found = find();
+    if found.timeout.is_some() {
+        if let Some(held) = memo.as_mut() {
+            if let Some(path) = held.found.clone().filter(|p| still_valid(p)) {
+                held.at = now;
+                return Some(path);
+            }
+        }
+        return None;
+    }
+    *memo = Some(BinMemo {
+        at: now,
+        found: found.path.clone(),
+    });
+    found.path
 }
 
 /// ControlMaster のソケット置き場（`<data_dir>/ssh/`）
@@ -828,32 +983,96 @@ pub fn control_dir() -> Option<PathBuf> {
     crate::paths::data_dir().map(|d| d.join("ssh"))
 }
 
-/// unix domain socket のパス長上限（macOS の `sun_path` は 104 バイト）に対する安全域。
-/// これを超えるなら短い置き場（temp）へ逃がす
-const MAX_SOCKET_PATH: usize = 92;
+/// OpenSSH の master が ControlPath の後ろへ足す一時の接尾辞のバイト数（`.` + 16 文字。#2855）。
+///
+/// master は ControlPath へ直接 bind しない。`<ControlPath>.<16 文字>` へ bind してから
+/// link で据える（openssh-portable `mux.c` の `muxserver_listen`: `char rbuf[16+1]` /
+/// `xasprintf(&options.control_path, "%s.%s", orig_control_path, rbuf)`）。この一時パスが
+/// `sun_path` に収まらないと `unix_listener` が `ENAMETOOLONG` を返し、`EINVAL` /
+/// `EADDRINUSE` ではないので `cleanup_exit(255)` になる。つまり**ログインの後に ssh ごと落ちる**
+/// （多重化なしへは縮退しない）。ControlPath そのものが `sun_path` 以上なら、繋ぐ前に
+/// `fatal("ControlPath too long …")`（同 `muxclient`）
+pub const OPENSSH_MUX_TEMP_SUFFIX: usize = 17;
 
-/// ホストごとの ControlPath（純粋関数）。
+/// ControlPath に使える最大バイト数（macOS 86・Linux 90。#2855）。
+///
+/// #2855 より前は安全域 92 を使っていて、87〜92 バイトの ControlPath は
+/// [`OPENSSH_MUX_TEMP_SUFFIX`] を足すと `sun_path` を超えていた
+pub const fn control_path_limit() -> usize {
+    crate::platform::unix_socket::max_path_bytes() - OPENSSH_MUX_TEMP_SUFFIX
+}
+
+/// ホストごとの ControlPath（`None` = どこにも置けない = 多重化なしで繋ぐ。#2855）。
+///
+/// 決め方は境界 B35 の [`crate::platform::unix_socket::place_with`]（IPC の受け口と同じ 1 実装）:
+///
+/// 1. `<data_dir>/ssh/<16 桁>.sock` が [`control_path_limit`] に収まればそこ。macOS の既定
+///    （`~/Library/Application Support/tako/ssh/<16 桁>.sock` = 66 + ユーザー名のバイト数）は
+///    ユーザー名が 20 バイトまでならここ
+/// 2. 収まらなければ `<$TMPDIR>/tako-ssh-<16 桁>.sock` → `/tmp/tako-ssh-<16 桁>.sock` のうち、
+///    上限に収まり、置き場に書ける最初の 1 つ（ソケットを作るのは ssh なので、書けない置き場を
+///    渡すとログインの後に exit 255 で落ちる = #1040 と同じ形）
+/// 3. どれも使えなければ `None`。ControlPath を渡さずに繋ぐ（認証は操作ごとになるが、繋がる）
 ///
 /// ホスト名をハッシュへ落とすのは、`user@host:port` の記号がそのままパスへ出るのを
 /// 避けるためと、長いホスト名でソケットのパス長上限を割らないため。
-///
-/// `<data_dir>` 側が上限を割る場合は temp へ逃がす: macOS の既定
-/// （`~/Library/Application Support/tako/ssh/<16 桁>.sock` = 80 バイト）でも余裕が
-/// 少なく、ユーザー名が長いと超える
-pub fn control_path_in(data_dir: Option<&Path>, host: &str) -> PathBuf {
-    let name = format!("{}.sock", short_hash(host));
-    if let Some(dir) = data_dir {
-        let candidate = dir.join("ssh").join(&name);
-        if candidate.to_string_lossy().len() <= MAX_SOCKET_PATH {
-            return candidate;
-        }
-    }
-    std::env::temp_dir().join(format!("tako-ssh-{name}"))
+/// 中身は [`control_path_with`]（純関数）
+pub fn control_path_in(data_dir: Option<&Path>, host: &str) -> Option<PathBuf> {
+    control_path_with(
+        data_dir,
+        &std::env::temp_dir(),
+        control_path_limit_here(),
+        host,
+        &crate::platform::unix_socket::dir_accepts_socket,
+    )
 }
 
-/// ホストごとの ControlPath
+/// 実行中のプラットフォームで ControlPath に掛ける上限。
+///
+/// 多重化の無いプラットフォーム（Windows。#1090）は ControlPath を ssh へ 1 つも渡さないので、
+/// `sun_path` も OpenSSH の一時の接尾辞も効かない = 上限を掛けない（第一候補のまま = #2855 の前と
+/// 同じ答え）。そこでの答えを読むのは「ソケットが在るか」を見る側だけで、ソケットは作られない
+fn control_path_limit_here() -> usize {
+    use crate::platform::{ssh_client::multiplexing, support::Platform};
+    if multiplexing(Platform::current()) {
+        control_path_limit()
+    } else {
+        usize::MAX
+    }
+}
+
+/// [`control_path_in`] の中身（**純関数**。`$TMPDIR`・上限・短い置き場の可否を引数で受けるので、
+/// 深い `$TMPDIR` や書けない置き場を実ファイルなしで検査できる）
+pub fn control_path_with(
+    data_dir: Option<&Path>,
+    temp_dir: &Path,
+    limit: usize,
+    host: &str,
+    short_dir_usable: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let name = format!("{}.sock", short_hash(host));
+    crate::platform::unix_socket::place_with(
+        data_dir.map(|dir| dir.join("ssh").join(&name)),
+        &format!("tako-ssh-{name}"),
+        temp_dir,
+        limit,
+        short_dir_usable,
+    )
+    .into_usable()
+}
+
+/// ホストごとの ControlPath（`None` の意味は [`control_path_in`]）
 pub fn control_path(host: &str) -> Option<PathBuf> {
-    Some(control_path_in(crate::paths::data_dir().as_deref(), host))
+    control_path_in(crate::paths::data_dir().as_deref(), host)
+}
+
+/// このホストへの ssh で接続多重化（ControlMaster）を使うか（#1090 の能力 + #2855 の置き場）。
+///
+/// 能力があっても ControlPath の置き場がどこにも取れなければ使わない。そのときは
+/// ControlPath を渡さずに繋ぐので、多重化の無いプラットフォームと同じ縮退になる
+/// （[`liveness`] は `Unknown`・ペインの成功の出口は `ssh_progress` の規則 ⑥）
+pub fn multiplexing_for(host: &str) -> bool {
+    crate::platform::ssh_client::multiplexing_available() && control_path(host).is_some()
 }
 
 /// ControlPath の置き場（`<data_dir>/ssh/`）を用意する（#1040）。
@@ -925,15 +1144,24 @@ fn common_opts(host: &str, batch: bool) -> Vec<String> {
 /// 能力を引数にしてあるので **macOS 上から Windows 側の形を検証できる**
 /// （`platform::support` / `platform::dpi` と同じ作法）
 pub(crate) fn common_opts_with(host: &str, batch: bool, multiplexing: bool) -> Vec<String> {
-    let mut opts = Vec::new();
     let control = if multiplexing {
         control_path(host)
     } else {
         None
     };
+    common_opts_for(control.as_deref(), batch)
+}
+
+/// `-o` の組み立て（ControlPath を引数で受ける**純関数**）。
+///
+/// ControlPath が無い（多重化の無いプラットフォーム・置き場がどこにも取れないホスト = #2855）なら
+/// `ControlPath` / `ControlMaster` / `ControlPersist` を 1 つも渡さない = 多重化なしで繋ぐ。
+/// 待ち上限と keepalive は多重化と無関係なので常に渡す
+fn common_opts_for(control: Option<&Path>, batch: bool) -> Vec<String> {
+    let mut opts = Vec::new();
     if let Some(cp) = control {
         opts.push("-o".into());
-        opts.push(control_path_option(&cp));
+        opts.push(control_path_option(cp));
         opts.push("-o".into());
         opts.push("ControlMaster=auto".into());
         opts.push("-o".into());
@@ -969,9 +1197,33 @@ pub fn ssh_pane_argv(host: &str, extra: &[String]) -> Vec<String> {
     )
 }
 
+/// [`ssh_pane_argv`] の ssh の実体を呼び手が渡す版（#2961）。
+///
+/// [`ssh_bin`] は unix でログインシェルの `command -v ssh`（上限 5 秒・覚えなし）を起こすので、
+/// GUI の UI スレッドで組む呼び手は background で引いた答えをここへ渡す。`None` は素の `ssh`
+/// （起こすときに PATH で引く = [`ssh_pane_argv`] が見つけられなかったときと同じ形）
+pub fn ssh_pane_argv_using(ssh: Option<String>, host: &str, extra: &[String]) -> Vec<String> {
+    ssh_pane_argv_from(
+        ssh,
+        host,
+        extra,
+        crate::platform::ssh_client::multiplexing_available(),
+    )
+}
+
 /// [`ssh_pane_argv`] の中身（多重化の可否を引数で受ける**純粋関数**）
 pub(crate) fn ssh_pane_argv_with(host: &str, extra: &[String], multiplexing: bool) -> Vec<String> {
-    let mut argv = vec![ssh_bin().unwrap_or_else(|| "ssh".into())];
+    ssh_pane_argv_from(ssh_bin(), host, extra, multiplexing)
+}
+
+/// argv の組み立て（ssh の実体と多重化の可否を引数で受ける。子プロセスを起こさない）
+fn ssh_pane_argv_from(
+    ssh: Option<String>,
+    host: &str,
+    extra: &[String],
+    multiplexing: bool,
+) -> Vec<String> {
+    let mut argv = vec![ssh.unwrap_or_else(|| "ssh".into())];
     argv.extend(common_opts_with(host, false, multiplexing));
     argv.extend(extra.iter().cloned());
     argv.push(host.to_string());
@@ -1253,7 +1505,52 @@ fn is_shell_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn spawn_capture(bin: &str, args: &[String], stdin_text: Option<&str>) -> std::io::Result<Output> {
+/// ssh / sftp の起動・待ちの失敗（#2973）
+#[derive(Debug)]
+enum CaptureError {
+    /// 起こせない（実行ファイルが無い等）・待ちそのものに失敗した
+    Spawn(String),
+    /// 上限の時間内に返らなかったので打ち切った（子と孫は止めた）。`label` はパスを含まない名札（#927）
+    TimedOut {
+        label: &'static str,
+        waited_secs: u64,
+    },
+}
+
+impl CaptureError {
+    /// 分類済みの失敗へ（起こせない = [`RemoteErrorKind::ClientMissing`]・打ち切り = [`RemoteErrorKind::NoResponse`]）
+    fn into_remote(self, target: &str, bin: &str) -> RemoteError {
+        match self {
+            CaptureError::Spawn(e) => RemoteError::new(
+                RemoteErrorKind::ClientMissing,
+                target,
+                format!("{bin}: {e}"),
+            ),
+            CaptureError::TimedOut { label, waited_secs } => RemoteError::new(
+                RemoteErrorKind::NoResponse,
+                target,
+                format!("{label} ({waited_secs} s)"),
+            ),
+        }
+    }
+}
+
+/// ssh / sftp を起こし、**上限つきで**待つ（#2973。`budget` は呼び手が待つものごとに決める =
+/// [`remote_timeout`] / [`mux_control_timeout`] / [`transfer_timeout`]）。
+///
+/// 待ちは `probe::wait_with_timeout` の 1 実装（子が終わった後のパイプの読み切りにも予算が掛かる）。
+/// 子には自分のプロセスグループを率いさせるので、打ち切ると ProxyCommand・ラッパーが起こした孫まで止まる
+/// （unix。Windows は待ちの 1 実装の入れ物 = Job Object が止める = #2462）。接続を張る ssh（`-N -f`）は
+/// 認証の後に自分で `setsid` して離れる（OpenSSH の `daemon(3)`）ので、張れた master は打ち切りの巻き添えに
+/// ならない。sftp のバッチは別スレッドで書き込む（読まない子へ書き込みが詰まっても上限が効く）。
+/// A/B（[`ISSUE2973_LEGACY_ENV`]）は修正前の上限なしの `wait_with_output`
+fn spawn_capture(
+    bin: &str,
+    args: &[String],
+    stdin_text: Option<&str>,
+    budget: Duration,
+    label: &'static str,
+) -> Result<Output, CaptureError> {
     let mut cmd = Command::new(bin);
     cmd.args(args)
         .stdin(if stdin_text.is_some() {
@@ -1265,22 +1562,58 @@ fn spawn_capture(bin: &str, args: &[String], stdin_text: Option<&str>) -> std::i
         .stderr(Stdio::piped());
     // Windows でコンソールウィンドウを出さない（#586 と同じ理由）
     crate::platform::process::no_console_window(&mut cmd);
-    let mut child = cmd.spawn()?;
+    if issue2973_legacy() {
+        let spawn = |e: std::io::Error| CaptureError::Spawn(e.to_string());
+        let mut child = cmd.spawn().map_err(spawn)?;
+        if let Some(text) = stdin_text {
+            use std::io::Write;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+        }
+        let out = child.wait_with_output().map_err(spawn)?;
+        return Ok(Output {
+            status_ok: out.status.success(),
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        });
+    }
+    crate::platform::process::lead_own_group(&mut cmd);
+    let mut spawned =
+        crate::probe::spawn_for_wait(&mut cmd).map_err(|e| CaptureError::Spawn(e.to_string()))?;
     if let Some(text) = stdin_text {
-        use std::io::Write;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
+        if let Some(mut stdin) = spawned.child.stdin.take() {
+            let text = text.to_string();
+            // 作れない（資源切れ）ときは書き込みを諦める = 閉じた標準入力で sftp がすぐ失敗する
+            let _ = std::thread::Builder::new()
+                .name("tako-sftp-batch".into())
+                .spawn(move || {
+                    use std::io::Write;
+                    let _ = stdin.write_all(text.as_bytes());
+                });
         }
     }
-    let out = child.wait_with_output()?;
-    Ok(Output {
-        status_ok: out.status.success(),
-        code: out.status.code(),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    })
+    match crate::probe::wait_with_timeout(spawned, label, budget) {
+        crate::probe::Outcome::Done {
+            status,
+            stdout,
+            stderr,
+        } => Ok(Output {
+            status_ok: status.success(),
+            code: status.code(),
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        }),
+        crate::probe::Outcome::TimedOut { waited, .. } => Err(CaptureError::TimedOut {
+            label,
+            waited_secs: waited.as_secs(),
+        }),
+        crate::probe::Outcome::Failed { reason, .. } => Err(CaptureError::Spawn(reason)),
+    }
 }
 
+#[derive(Debug)]
 struct Output {
     status_ok: bool,
     code: Option<i32>,
@@ -1333,15 +1666,23 @@ fn first_lines(text: &str, n: usize) -> String {
 /// [`liveness`] を使うこと: そちらは「判定できない」を `Unknown` として返すので、
 /// 切断と取り違えて再接続を撃ち続ける形にならない（#1090）
 pub fn master_alive(host: &str) -> bool {
+    matches!(master_check(host), Ok(true))
+}
+
+/// `ssh -O check` の答え（[`master_alive`] の本体）。**`Err` は上限で返らなかったときだけ**（#2973。
+/// [`RemoteErrorKind::NoResponse`] = 理由と次の一手つき）。起こせない・非ゼロ終了は「生きていない」
+fn master_check(host: &str) -> Result<bool, RemoteError> {
     if !crate::platform::ssh_client::multiplexing_available() {
-        return false;
+        return Ok(false);
     }
-    let Some(ssh) = ssh_bin() else { return false };
+    let Some(ssh) = ssh_bin() else {
+        return Ok(false);
+    };
     let Some(cp) = control_path(host) else {
-        return false;
+        return Ok(false);
     };
     if !cp.exists() {
-        return false;
+        return Ok(false);
     }
     let args = vec![
         "-O".to_string(),
@@ -1350,9 +1691,11 @@ pub fn master_alive(host: &str) -> bool {
         control_path_option(&cp),
         host.to_string(),
     ];
-    spawn_capture(&ssh, &args, None)
-        .map(|o| o.status_ok)
-        .unwrap_or(false)
+    match spawn_capture(&ssh, &args, None, mux_control_timeout(), "ssh -O check") {
+        Ok(out) => Ok(out.status_ok),
+        Err(CaptureError::Spawn(_)) => Ok(false),
+        Err(e) => Err(e.into_remote(host, &ssh)),
+    }
 }
 
 /// ホストへの接続が「いま使えるか」（#1090）。
@@ -1368,7 +1711,7 @@ pub enum Liveness {
     Live,
     /// 接続が死んでいる（ソケットが無い / 応答しない）
     Dead,
-    /// 判定できない（多重化が無いので見るべきソケットが無い）
+    /// 判定できない（多重化が無い・ControlPath の置き場が無いので見るべきソケットが無い）
     Unknown,
 }
 
@@ -1383,28 +1726,49 @@ impl Liveness {
     }
 }
 
-/// ホストへの接続の生死（[`Liveness`] の doc を参照）
+/// ホストへの接続の生死（[`Liveness`] の doc を参照）。
+///
+/// ControlPath の置き場が無いホスト（#2855）も、多重化の無いプラットフォームと同じく
+/// `Unknown`。`Dead` で埋めると自動再接続（#1040）が撃ち続ける。
+///
+/// **ソケットの stat 1 回ではない**: unix は ssh の実体をログインシェルの `command -v ssh` で引き
+/// （上限 `login_shell_timeout`）、ソケットが在れば `ssh -O check` を起こして上限 `mux_control_timeout`
+/// まで待つ。GUI の UI スレッドから呼ばない（自動再接続の見張りは背景の段で呼ぶ = #2976）
 pub fn liveness(host: &str) -> Liveness {
-    if !crate::platform::ssh_client::multiplexing_available() {
-        return Liveness::Unknown;
+    liveness_checked(host).unwrap_or(Liveness::Dead)
+}
+
+/// [`liveness`] に**打ち切りの理由**を添えた口（#2973）。`ssh -O check` が上限で返らなかったときだけ
+/// `Err`（[`RemoteErrorKind::NoResponse`]）。[`liveness`] はそれを `Dead` と読む（応答しない master は
+/// 張り直す = 自動再接続 #1040 の回復の形）。`tako_remote_folder` の `list` は理由を応答へ載せる
+pub fn liveness_checked(host: &str) -> Result<Liveness, RemoteError> {
+    if !multiplexing_for(host) {
+        return Ok(Liveness::Unknown);
     }
-    if master_alive(host) {
+    Ok(if master_check(host)? {
         Liveness::Live
     } else {
         Liveness::Dead
-    }
+    })
 }
 
 /// ControlMaster を落とす（`ssh -O exit`）。閉じるときに呼ぶ。
-/// 多重化が無いプラットフォームでは落とす器が無いので何もしない（#1090）
-pub fn close_master(host: &str) {
+/// 多重化が無いプラットフォームでは落とす器が無いので何もしない（#1090）。
+///
+/// 落とせなかった（起こせない・非ゼロ終了）は従来どおり黙る（`ControlPersist` の後に master は自分で消える）。
+/// **`ssh -O exit` が上限で返らなかったときだけ** `Err`（#2973。[`RemoteErrorKind::NoResponse`]）
+pub fn close_master(host: &str) -> Result<(), RemoteError> {
     if !crate::platform::ssh_client::multiplexing_available() {
-        return;
+        return Ok(());
     }
-    let Some(ssh) = ssh_bin() else { return };
-    let Some(cp) = control_path(host) else { return };
+    let Some(ssh) = ssh_bin() else {
+        return Ok(());
+    };
+    let Some(cp) = control_path(host) else {
+        return Ok(());
+    };
     if !cp.exists() {
-        return;
+        return Ok(());
     }
     let args = vec![
         "-O".to_string(),
@@ -1413,7 +1777,10 @@ pub fn close_master(host: &str) {
         control_path_option(&cp),
         host.to_string(),
     ];
-    let _ = spawn_capture(&ssh, &args, None);
+    match spawn_capture(&ssh, &args, None, mux_control_timeout(), "ssh -O exit") {
+        Err(e @ CaptureError::TimedOut { .. }) => Err(e.into_remote(host, &ssh)),
+        _ => Ok(()),
+    }
 }
 
 /// ControlMaster を確立する（既に生きていれば何もしない）。
@@ -1424,8 +1791,9 @@ pub fn ensure_master(host: &str) -> Result<(), RemoteError> {
     // 多重化が無いプラットフォームでは束ねる器を作らない（#1090）。
     // **失敗検知が消えるわけではない**: 直後に走る sftp / ssh 自身が同じ分類済み
     // エラー（[`RemoteError`]）を返すので、「フォルダを開く前に失敗を捕まえる」
-    // という #919 の契約はそのまま成立する。違うのは「認証が 1 回で済むか」だけ
-    if !crate::platform::ssh_client::multiplexing_available() {
+    // という #919 の契約はそのまま成立する。違うのは「認証が 1 回で済むか」だけ。
+    // ControlPath の置き場がどこにも取れないホストも同じ扱い（#2855）
+    if !multiplexing_for(host) {
         return Ok(());
     }
     if master_alive(host) {
@@ -1439,11 +1807,8 @@ pub fn ensure_master(host: &str) -> Result<(), RemoteError> {
         ));
     };
     let Some(cp) = control_path(host) else {
-        return Err(RemoteError::new(
-            RemoteErrorKind::Other,
-            host,
-            "data_dir を解決できない",
-        ));
+        // 上の判定の後に置き場が使えなくなった（`$TMPDIR` が消えた等）。多重化なしで続ける
+        return Ok(());
     };
     if let Err(e) = ensure_control_dir(host) {
         return Err(RemoteError::new(
@@ -1480,17 +1845,26 @@ pub fn ensure_master(host: &str) -> Result<(), RemoteError> {
         "-f".to_string(),
     ];
     args.push(host.to_string());
-    let out = spawn_capture(&ssh, &args, None).map_err(|e| {
-        RemoteError::new(RemoteErrorKind::ClientMissing, host, format!("{ssh}: {e}"))
-    })?;
+    let out = spawn_capture(&ssh, &args, None, remote_timeout(), "ssh -N -f")
+        .map_err(|e| e.into_remote(host, &ssh))?;
     if !out.status_ok {
         return Err(RemoteError::new(out.classify(), host, out.diagnosis()));
     }
     Ok(())
 }
 
-/// sftp のバッチを 1 回走らせる
+/// sftp のバッチを 1 回走らせる（転送を含まない = 上限は [`remote_timeout`]）
 fn sftp_batch(host: &str, target: &str, commands: &[String]) -> Result<Output, RemoteError> {
+    sftp_batch_within(host, target, commands, remote_timeout())
+}
+
+/// sftp のバッチを 1 回走らせる（上限を呼び手が決める = 転送は [`transfer_timeout`]。#2973）
+fn sftp_batch_within(
+    host: &str,
+    target: &str,
+    commands: &[String],
+    budget: Duration,
+) -> Result<Output, RemoteError> {
     let Some(sftp) = sftp_bin() else {
         return Err(RemoteError::new(
             RemoteErrorKind::ClientMissing,
@@ -1503,13 +1877,8 @@ fn sftp_batch(host: &str, target: &str, commands: &[String]) -> Result<Output, R
     args.push("-".into());
     args.push(host.to_string());
     let script = batch_script(commands);
-    spawn_capture(&sftp, &args, Some(&script)).map_err(|e| {
-        RemoteError::new(
-            RemoteErrorKind::ClientMissing,
-            target,
-            format!("{sftp}: {e}"),
-        )
-    })
+    spawn_capture(&sftp, &args, Some(&script), budget, "sftp -b -")
+        .map_err(|e| e.into_remote(target, &sftp))
 }
 
 /// 接続を確立し、リモートのホームディレクトリ（sftp の初期 cwd）を返す。
@@ -1642,7 +2011,9 @@ pub fn fetch_file(
         quote_sftp_arg(path),
         quote_sftp_arg(&local.to_string_lossy())
     );
-    let out = sftp_batch(host, &target, &[cmd])?;
+    // 転送の上限は大きさから（素性が読めなければ上限いっぱい。#2973）
+    let bytes = stat.as_ref().map_or(max_bytes, |s| s.size.min(max_bytes));
+    let out = sftp_batch_within(host, &target, &[cmd], transfer_timeout(bytes))?;
     if !out.status_ok || !local.exists() {
         return Err(RemoteError::new(out.classify(), target, out.diagnosis()));
     }
@@ -1967,7 +2338,12 @@ pub fn save_file(
         commands.push(format!("chmod {octal} {}", quote_sftp_arg(path)));
     }
     commands.push(format!("ls -la {}", quote_sftp_arg(path)));
-    let out = sftp_batch(host, &target, &commands);
+    let out = sftp_batch_within(
+        host,
+        &target,
+        &commands,
+        transfer_timeout(bytes.len() as u64),
+    );
     let _ = std::fs::remove_file(&local);
     let out = out?;
     if !out.status_ok {
@@ -1995,6 +2371,135 @@ pub fn save_file(
     })
 }
 
+// --- 同じリモートファイルへの書き戻しの順番（#3026） ------------------------------
+//
+// 書き戻し（[`save_file`]）は ssh / sftp を待つので UI スレッドの外で走る。GUI の ⌘S・自動保存（背景の押し出し）と
+// CLI / MCP の保存（#3026 で背景の段へ移した）が同じファイルへ重なると、2 本の転送が並んで走り、
+// **新しい本文の書き戻しが先に終わったとき古い本文が後から被さる**（競合検知の基準 = 開いた時点の記録も
+// 同じ取り合いになり、先に書いた側の変更を「外での変更」と読む）。
+//
+// そこで同じ（ホスト, パス）への書き戻しは**札の順に 1 本ずつ**走らせる。札は押し出す本文を写したのと
+// 同じ時点（UI スレッド）で取るので、札の順 = 本文の新しさの順。最後に書かれるのは常に最後に写した本文になる
+
+/// 前の札が 1 歩も進まないまま、ここまで待ったら諦める（漏れた札で後ろが永久に待たないための保険）。
+/// 前の書き戻し 1 本の上限（接続・素性・取得・転送・後片付けのバッチ）の和なので、正常な前の札では届かない
+fn push_turn_stall_budget() -> Duration {
+    remote_timeout() * 4 + transfer_timeout(MAX_PREVIEW_BYTES) * 2
+}
+
+/// 1 つのファイルの札の行列（`next` = 次に配る番号・`serving` = 書いてよい番号・`done_early` = 順番より先に
+/// 落とされた札）
+#[derive(Default)]
+struct PushLane {
+    next: u64,
+    serving: u64,
+    done_early: std::collections::BTreeSet<u64>,
+}
+
+/// 札の行列の置き場（ファイルごとの行列と、番が進んだことを知らせる合図）
+type PushLanes = (
+    Mutex<std::collections::HashMap<(String, String), PushLane>>,
+    std::sync::Condvar,
+);
+
+fn push_lanes() -> &'static PushLanes {
+    static LANES: std::sync::OnceLock<PushLanes> = std::sync::OnceLock::new();
+    LANES.get_or_init(Default::default)
+}
+
+/// 同じリモートファイルへの書き戻しの順番札（#3026）。[`push_ticket`] で取り、[`PushTicket::wait_turn`] で
+/// 自分の番を待ってから [`save_file`] を呼ぶ。**札を落とした（書き終えた・使わずに捨てた）ところで次の札の番になる**
+#[derive(Debug)]
+pub struct PushTicket {
+    key: (String, String),
+    seq: u64,
+}
+
+/// 札を取る（**UI スレッドで、押し出す本文を写すのと同じ時点で**呼ぶ。待たない・I/O しない）
+pub fn push_ticket(host: &str, path: &str) -> PushTicket {
+    let key = (host.to_string(), path.to_string());
+    let (lanes, _) = push_lanes();
+    let mut lanes = lanes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lane = lanes.entry(key.clone()).or_default();
+    let seq = lane.next;
+    lane.next += 1;
+    PushTicket { key, seq }
+}
+
+impl PushTicket {
+    /// 自分の番（前の札がすべて落とされた）まで待つ（**UI スレッドで呼ばない**）。前の札が
+    /// [`push_turn_stall_budget`] のあいだ 1 歩も進まなければ [`RemoteErrorKind::NoResponse`] で諦める
+    pub fn wait_turn(&self) -> Result<(), RemoteError> {
+        self.wait_turn_within(push_turn_stall_budget())
+    }
+
+    /// [`Self::wait_turn`] の上限を呼び手が決める形（単体テストが短い上限で諦めを確かめる）
+    pub fn wait_turn_within(&self, stall: Duration) -> Result<(), RemoteError> {
+        let (lanes, turn) = push_lanes();
+        let mut guard = lanes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut last_serving = None;
+        let mut deadline = Instant::now() + stall;
+        loop {
+            let Some(lane) = guard.get(&self.key) else {
+                // 自分の札が生きている間は行列が消えない（消えていたら番を待つ相手もいない）
+                return Ok(());
+            };
+            if lane.serving == self.seq {
+                return Ok(());
+            }
+            // 前の札が進んだら待ちの上限を数え直す（行列が長いだけで諦めない）
+            if last_serving != Some(lane.serving) {
+                last_serving = Some(lane.serving);
+                deadline = Instant::now() + stall;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(RemoteError::new(
+                    RemoteErrorKind::NoResponse,
+                    format!("{}:{}", self.key.0, self.key.1),
+                    format!(
+                        "同じファイルへの前の書き戻しが {} 秒進まない（順番を待つのを諦めた）",
+                        stall.as_secs()
+                    ),
+                ));
+            }
+            guard = turn
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+impl Drop for PushTicket {
+    fn drop(&mut self) {
+        let (lanes, turn) = push_lanes();
+        let mut lanes = lanes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(lane) = lanes.get_mut(&self.key) {
+            if lane.serving == self.seq {
+                lane.serving += 1;
+                while lane.done_early.remove(&lane.serving) {
+                    lane.serving += 1;
+                }
+            } else {
+                // 順番より先に落とされた（使わずに捨てた）札は、番が来たところで飛ばす
+                lane.done_early.insert(self.seq);
+            }
+            if lane.serving == lane.next {
+                lanes.remove(&self.key);
+            }
+        }
+        drop(lanes);
+        turn.notify_all();
+    }
+}
+
 /// リモートの現在の内容を一時ファイルへ落とす（競合検知用。キャッシュは汚さない）
 fn fetch_to_temp(host: &str, path: &str) -> Result<PathBuf, RemoteError> {
     let target = format!("{host}:{path}");
@@ -2007,7 +2512,8 @@ fn fetch_to_temp(host: &str, path: &str) -> Result<PathBuf, RemoteError> {
     })?;
     let local = dir.join(format!("cur-{}", temp_token()));
     let _ = std::fs::remove_file(&local);
-    let out = sftp_batch(
+    // 大きさは分からない（競合を見るための取得）ので、プレビューの上限ぶんの転送を見込む（#2973）
+    let out = sftp_batch_within(
         host,
         &target,
         &[format!(
@@ -2015,6 +2521,7 @@ fn fetch_to_temp(host: &str, path: &str) -> Result<PathBuf, RemoteError> {
             quote_sftp_arg(path),
             quote_sftp_arg(&local.to_string_lossy())
         )],
+        transfer_timeout(MAX_PREVIEW_BYTES),
     )?;
     if !out.status_ok || !local.exists() {
         return Err(RemoteError::new(out.classify(), target, out.diagnosis()));
@@ -2222,6 +2729,234 @@ pub fn is_cached_remote(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- #2980: ssh / sftp の実体の覚え（純粋な判定。時計・在るかの確かめ・探索を差し替える） ----
+
+    use crate::platform::exe::BoundedFind;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const SSH_PATH: &str = "/opt/fake/bin/ssh";
+
+    fn found(path: Option<&str>) -> BoundedFind {
+        BoundedFind {
+            path: path.map(str::to_string),
+            timeout: None,
+        }
+    }
+
+    fn timed_out() -> BoundedFind {
+        BoundedFind {
+            path: None,
+            timeout: Some(crate::probe::TimeoutNotice {
+                label: "sh -l -c command -v ssh".to_string(),
+                waited_secs: 5,
+            }),
+        }
+    }
+
+    /// 探索の回数を数えながら `answer` を返す探索
+    fn counting<'a>(
+        calls: &'a AtomicUsize,
+        answer: impl Fn() -> BoundedFind + 'a,
+    ) -> impl FnOnce() -> BoundedFind + 'a {
+        move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            answer()
+        }
+    }
+
+    #[test]
+    fn issue2980_見つかったパスは実行できる限り引き直さない() {
+        let memo = Mutex::new(None);
+        let calls = AtomicUsize::new(0);
+        let t0 = Instant::now();
+        let valid = |_: &str| true;
+        assert_eq!(
+            memoized_bin(&memo, t0, valid, counting(&calls, || found(Some(SSH_PATH)))),
+            Some(SSH_PATH.to_string())
+        );
+        // 2 秒 tick を 299 回（≒ 10 分の手前まで）呼んでも引かない
+        for tick in 1..300u64 {
+            let now = t0 + Duration::from_secs(tick * 2);
+            assert_eq!(
+                memoized_bin(
+                    &memo,
+                    now,
+                    valid,
+                    counting(&calls, || found(Some(SSH_PATH)))
+                ),
+                Some(SSH_PATH.to_string())
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "引いたのは最初の 1 回だけ");
+        // BIN_HIT_TTL を過ぎたら引き直す（ログインシェルの PATH の変化を拾う）
+        let later = t0 + BIN_HIT_TTL;
+        assert_eq!(
+            memoized_bin(
+                &memo,
+                later,
+                valid,
+                counting(&calls, || found(Some("/usr/bin/ssh")))
+            ),
+            Some("/usr/bin/ssh".to_string()),
+            "引き直した答えへ替わる"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn issue2980_覚えたパスが消えたらその場で引き直す() {
+        let memo = Mutex::new(None);
+        let calls = AtomicUsize::new(0);
+        let t0 = Instant::now();
+        memoized_bin(
+            &memo,
+            t0,
+            |_| true,
+            counting(&calls, || found(Some(SSH_PATH))),
+        );
+        // ssh を消した（stat が通らない）→ 次の呼び出しで引き直す。消えたままなら「見つからない」
+        let gone = |p: &str| p != SSH_PATH;
+        let now = t0 + Duration::from_secs(2);
+        assert_eq!(
+            memoized_bin(&memo, now, gone, counting(&calls, || found(None))),
+            None
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "消えたのでその場で引き直した"
+        );
+    }
+
+    #[test]
+    fn issue2980_見つからない答えは_miss_ttl_だけ覚えて入れ直しを拾う() {
+        let memo = Mutex::new(None);
+        let calls = AtomicUsize::new(0);
+        let t0 = Instant::now();
+        let valid = |_: &str| true;
+        assert_eq!(
+            memoized_bin(&memo, t0, valid, counting(&calls, || found(None))),
+            None
+        );
+        // BIN_MISS_TTL の内は引かない（2 秒 tick ごとにログインシェルを起こさない）
+        let mut tick = 1u64;
+        while Duration::from_secs(tick * 2) < BIN_MISS_TTL {
+            let now = t0 + Duration::from_secs(tick * 2);
+            assert_eq!(
+                memoized_bin(
+                    &memo,
+                    now,
+                    valid,
+                    counting(&calls, || found(Some(SSH_PATH)))
+                ),
+                None
+            );
+            tick += 1;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // 過ぎたら引き直し、入れ直した ssh を拾う
+        assert_eq!(
+            memoized_bin(
+                &memo,
+                t0 + BIN_MISS_TTL,
+                valid,
+                counting(&calls, || found(Some(SSH_PATH)))
+            ),
+            Some(SSH_PATH.to_string())
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn issue2980_打ち切りは覚えず次の呼び手が引き直す() {
+        let memo = Mutex::new(None);
+        let calls = AtomicUsize::new(0);
+        let t0 = Instant::now();
+        let valid = |_: &str| true;
+        assert_eq!(
+            memoized_bin(&memo, t0, valid, counting(&calls, timed_out)),
+            None
+        );
+        // 覚えていないので、次の呼び出しは引き直す（修正前と同じ）
+        assert_eq!(
+            memoized_bin(
+                &memo,
+                t0 + Duration::from_secs(2),
+                valid,
+                counting(&calls, || found(Some(SSH_PATH)))
+            ),
+            Some(SSH_PATH.to_string())
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn issue2980_引き直しが打ち切られたら持っていたパスを使い続ける() {
+        let memo = Mutex::new(None);
+        let calls = AtomicUsize::new(0);
+        let t0 = Instant::now();
+        let valid = |_: &str| true;
+        memoized_bin(&memo, t0, valid, counting(&calls, || found(Some(SSH_PATH))));
+        // HIT_TTL を過ぎて引き直したが打ち切られた → 持っていた（まだ実行できる）パスを返す
+        let t1 = t0 + BIN_HIT_TTL;
+        assert_eq!(
+            memoized_bin(&memo, t1, valid, counting(&calls, timed_out)),
+            Some(SSH_PATH.to_string())
+        );
+        // 次に引き直すのは、そこから HIT_TTL の後（rc が固まっている間に毎回打ち切りを待たない）
+        assert_eq!(
+            memoized_bin(
+                &memo,
+                t1 + Duration::from_secs(2),
+                valid,
+                counting(&calls, timed_out)
+            ),
+            Some(SSH_PATH.to_string())
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // 持っていたパスも消えていれば「見つからない」（覚えは書き換えない = 次も引き直す）
+        let gone = |p: &str| p != SSH_PATH;
+        assert_eq!(
+            memoized_bin(&memo, t1 + BIN_HIT_TTL, gone, counting(&calls, timed_out)),
+            None
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn issue2980_同時に呼ばれてもログインシェルは1本だけ() {
+        let memo = std::sync::Arc::new(Mutex::new(None));
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (memo, calls, start) = (memo.clone(), calls.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    memoized_bin(
+                        &memo,
+                        Instant::now(),
+                        |_| true,
+                        || {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            // ログインシェルの代役（引いている間に他の呼び手が来る）
+                            std::thread::sleep(Duration::from_millis(50));
+                            found(Some(SSH_PATH))
+                        },
+                    )
+                })
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().expect("呼び手"), Some(SSH_PATH.to_string()));
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "引いている間はロックを持つ"
+        );
+    }
 
     #[test]
     fn 引用符で包むと空白と_glob_が_literal_になる() {
@@ -2912,19 +3647,203 @@ drwx******    1 -        -           49152 Aug 23 22:34 dev
         assert!(legacy.contains("ARGS=-l\n"), "{legacy}");
     }
 
+    /// 実行中の `$TMPDIR` で決まる答え。**`$TMPDIR` の深さに依らず**、OpenSSH の一時の接尾辞を
+    /// 足しても `sun_path` に収まる（#2855。一巡の番犬の子 = 深い `$TMPDIR` でも走る）
     #[test]
     fn ホストごとに_controlpath_が分かれる() {
-        let a = control_path("alpha");
-        let b = control_path("beta");
+        let limit = control_path_limit_here();
+        let a = control_path("alpha").expect("`/tmp` か `$TMPDIR` には置ける");
+        let b = control_path("beta").expect("`/tmp` か `$TMPDIR` には置ける");
         assert_ne!(a, b);
-        // ソケットのパス長（macOS は約 104 バイト）に収まる短さ
-        if let Some(p) = a {
+        for p in [&a, &b] {
+            let bytes = crate::platform::unix_socket::path_bytes(p);
             assert!(
-                p.display().to_string().len() <= MAX_SOCKET_PATH,
+                bytes <= limit,
+                "ControlPath が {bytes} バイトで上限 {limit} を超える（$TMPDIR {} バイト）: {}",
+                crate::platform::unix_socket::path_bytes(&std::env::temp_dir()),
+                p.display()
+            );
+        }
+        assert_eq!(short_hash("alpha").len(), 16);
+    }
+
+    /// macOS の上限（`sun_path` 104 − 終端 1 − OpenSSH の一時の接尾辞 17）
+    const MAC_LIMIT: usize =
+        crate::platform::unix_socket::SUN_PATH_BSD - 1 - OPENSSH_MUX_TEMP_SUFFIX;
+
+    fn usable(_: &Path) -> bool {
+        true
+    }
+
+    fn unusable(_: &Path) -> bool {
+        false
+    }
+
+    /// 長さ `bytes` の `$TMPDIR` 相当（存在しなくてよい = 純関数へ渡すだけ）
+    fn tmp_of(bytes: usize) -> PathBuf {
+        PathBuf::from(format!("/{}", "d".repeat(bytes - 1)))
+    }
+
+    #[test]
+    fn controlpath_の上限は_openssh_の一時の接尾辞のぶんを残す() {
+        // master は `<ControlPath>.<16 文字>` へ bind してから link する（mux.c の muxserver_listen）
+        assert_eq!(OPENSSH_MUX_TEMP_SUFFIX, ".".len() + 16);
+        assert_eq!(MAC_LIMIT, 86);
+        assert_eq!(
+            control_path_limit() + OPENSSH_MUX_TEMP_SUFFIX,
+            crate::platform::unix_socket::max_path_bytes()
+        );
+        // 第一候補は上限ちょうどまで使い、1 バイト超えたら短い置き場へ倒す
+        let name_len = "/ssh/".len() + 16 + ".sock".len();
+        let at = tmp_of(MAC_LIMIT - name_len);
+        let cp = control_path_with(Some(&at), &tmp_of(20), MAC_LIMIT, "win", &usable)
+            .expect("上限ちょうどは置ける");
+        assert_eq!(crate::platform::unix_socket::path_bytes(&cp), MAC_LIMIT);
+        assert!(cp.starts_with(&at), "{}", cp.display());
+        let over = tmp_of(MAC_LIMIT - name_len + 1);
+        let cp = control_path_with(Some(&over), &tmp_of(20), MAC_LIMIT, "win", &usable)
+            .expect("短い置き場へ倒せる");
+        assert!(cp.starts_with(tmp_of(20)), "{}", cp.display());
+    }
+
+    #[test]
+    fn 深い_tmpdir_でも上限に収まる置き場へ倒す() {
+        for tmp_bytes in [75, 94, 113, 300] {
+            let tmp = tmp_of(tmp_bytes);
+            let data = tmp.join("tako-test-data-12345");
+            // #2855 の前の答え（`$TMPDIR` へ長さを見ずに逃がす）は sun_path そのものを超えていた
+            let legacy = tmp.join(format!("tako-ssh-{}.sock", short_hash("alpha")));
+            assert!(
+                crate::platform::unix_socket::path_bytes(&legacy)
+                    > crate::platform::unix_socket::SUN_PATH_BSD - 1,
+                "前提: $TMPDIR {tmp_bytes} バイトの旧い答えは上限を超える"
+            );
+            let a = control_path_with(Some(&data), &tmp, MAC_LIMIT, "alpha", &usable)
+                .expect("`/tmp` へ倒せる");
+            let b = control_path_with(Some(&data), &tmp, MAC_LIMIT, "beta", &usable)
+                .expect("`/tmp` へ倒せる");
+            assert_eq!(a.parent(), Some(Path::new("/tmp")), "{}", a.display());
+            assert_ne!(a, b);
+            for p in [&a, &b] {
+                assert!(crate::platform::unix_socket::path_bytes(p) <= MAC_LIMIT);
+            }
+        }
+    }
+
+    #[test]
+    fn 書けない短い置き場は飛ばし_どこにも置けなければ多重化なし() {
+        let long = PathBuf::from(format!("/tmp/{}", "x".repeat(120)));
+        let shallow = tmp_of(20);
+        // `$TMPDIR` に書けなければ `/tmp`
+        let only_tmp = |dir: &Path| dir == Path::new("/tmp");
+        let cp = control_path_with(Some(&long), &shallow, MAC_LIMIT, "win", &only_tmp)
+            .expect("`/tmp` へ倒せる");
+        assert_eq!(cp.parent(), Some(Path::new("/tmp")), "{}", cp.display());
+        // どちらにも書けない
+        assert_eq!(
+            control_path_with(Some(&long), &shallow, MAC_LIMIT, "win", &unusable),
+            None
+        );
+        // `/tmp` にも収まらない上限（`/tmp/tako-ssh-<16 桁>.sock` = 35 バイト）
+        assert_eq!(
+            control_path_with(Some(&long), &shallow, 34, "win", &usable),
+            None
+        );
+        // 第一候補は呼び手（ensure_control_dir）が作る dir なので、短い置き場の可否は見ない
+        let home = PathBuf::from("/Users/testuser/Library/Application Support/tako");
+        assert!(control_path_with(Some(&home), &shallow, MAC_LIMIT, "win", &unusable).is_some());
+    }
+
+    #[test]
+    fn ホスト名が長くても記号を含んでも長さは変わらない() {
+        let tmp = tmp_of(94);
+        let data = tmp.join("tako-test-data-12345");
+        let hosts = [
+            "win".to_string(),
+            "testuser@example.com:2222".to_string(),
+            format!("{}.example.com", "h".repeat(300)),
+            "ホスト 名;$(rm -rf x)\"'`".to_string(),
+        ];
+        let paths: Vec<PathBuf> = hosts
+            .iter()
+            .map(|h| {
+                control_path_with(Some(&data), &tmp, MAC_LIMIT, h, &usable)
+                    .expect("`/tmp` へ倒せる")
+            })
+            .collect();
+        for p in &paths {
+            assert_eq!(
+                crate::platform::unix_socket::path_bytes(p),
+                "/tmp/tako-ssh-".len() + 16 + ".sock".len(),
                 "{}",
                 p.display()
             );
-            assert_eq!(short_hash("alpha").len(), 16);
+            assert!(p.to_string_lossy().is_ascii(), "{}", p.display());
+        }
+        let unique: std::collections::BTreeSet<&PathBuf> = paths.iter().collect();
+        assert_eq!(unique.len(), paths.len(), "{paths:?}");
+    }
+
+    /// 置き場が取れないとき（`None`）は ControlPath を渡さない = 多重化なしで繋ぐ（#2855）。
+    /// 置き場の 1 実装（[`control_path`]）と、`-o` を組む側・生死の判定が同じ答えを見ている
+    #[test]
+    fn 置き場が無いホストは多重化なしの形と判定になる() {
+        let src = include_str!("remote_fs.rs");
+        let production = src.split("#[cfg(test)]\nmod tests {").next().unwrap_or(src);
+        // 生死の判定は置き場まで見る（能力だけを見ると `Dead` で埋めて自動再接続が撃ち続ける）。
+        // #2973 から `liveness` は打ち切りの理由つきの `liveness_checked` へ委ねる（判定はそちらの 1 実装）
+        let liveness_body = production
+            .split_once("pub fn liveness(host: &str) -> Liveness {")
+            .map(|(_, rest)| rest.split("\n}\n").next().unwrap_or(""))
+            .unwrap_or("");
+        assert!(
+            liveness_body.contains("liveness_checked(host)"),
+            "liveness が liveness_checked へ委ねていない: {liveness_body}"
+        );
+        let checked_body = production
+            .split_once("pub fn liveness_checked(host: &str) -> Result<Liveness, RemoteError> {")
+            .map(|(_, rest)| rest.split("\n}\n").next().unwrap_or(""))
+            .unwrap_or("");
+        assert!(
+            checked_body.contains("if !multiplexing_for(host) {"),
+            "liveness_checked が置き場の有無を見ていない: {checked_body}"
+        );
+        let ensure_body = production
+            .split_once("pub fn ensure_master(host: &str) -> Result<(), RemoteError> {")
+            .map(|(_, rest)| rest.split("\n}\n").next().unwrap_or(""))
+            .unwrap_or("");
+        assert!(
+            ensure_body.contains("if !multiplexing_for(host) {"),
+            "ensure_master が置き場の有無を見ていない: {ensure_body}"
+        );
+        // `-o` を組む側は置き場の 1 実装（`control_path`）の答えを使う
+        let opts_body = production
+            .split_once("pub(crate) fn common_opts_with(")
+            .map(|(_, rest)| rest.split("\n}\n").next().unwrap_or(""))
+            .unwrap_or("");
+        assert!(
+            opts_body.contains("control_path(host)")
+                && opts_body.contains("common_opts_for(control.as_deref(), batch)"),
+            "common_opts_with が置き場の答えで -o を組んでいない: {opts_body}"
+        );
+        // 置き場が無ければ多重化の -o を 1 つも渡さない。待ち上限と keepalive は残る
+        for batch in [false, true] {
+            let none = common_opts_for(None, batch).join(" ");
+            assert!(!none.contains("Control"), "{none}");
+            assert!(
+                none.contains(&format!("ConnectTimeout={CONNECT_TIMEOUT_SECS}")),
+                "{none}"
+            );
+            assert_eq!(none.contains("BatchMode=yes"), batch, "{none}");
+            let cp = PathBuf::from("/tmp/tako-ssh-0123456789abcdef.sock");
+            let some = common_opts_for(Some(&cp), batch).join(" ");
+            for want in [
+                control_path_option(&cp),
+                "ControlMaster=auto".to_string(),
+                format!("ControlPersist={CONTROL_PERSIST_SECS}"),
+            ] {
+                assert!(some.contains(&want), "{want} が無い: {some}");
+            }
         }
     }
 
@@ -2934,7 +3853,7 @@ drwx******    1 -        -           49152 Aug 23 22:34 dev
         // OpenSSH が `keyword controlpath extra arguments at end of line` で全操作を
         // 失敗させる（実測。#833 と同型の罠）
         let dir = PathBuf::from("/Users/u/Library/Application Support/tako");
-        let cp = control_path_in(Some(&dir), "win");
+        let cp = control_path_in(Some(&dir), "win").expect("既定の data_dir は上限に収まる");
         assert!(cp.to_string_lossy().contains(' '), "{}", cp.display());
         let opt = control_path_option(&cp);
         assert!(opt.starts_with("ControlPath=\""), "{opt}");
@@ -2950,8 +3869,11 @@ drwx******    1 -        -           49152 Aug 23 22:34 dev
     fn 長すぎる_data_dir_では短い置き場へ逃がす() {
         // unix domain socket のパス長上限を割ると bind に失敗して接続できない
         let long = PathBuf::from(format!("/tmp/{}", "x".repeat(120)));
-        let cp = control_path_in(Some(&long), "win");
+        let tmp = tmp_of(48);
+        let cp = control_path_with(Some(&long), &tmp, MAC_LIMIT, "win", &usable)
+            .expect("`$TMPDIR` へ倒せる");
         assert!(!cp.starts_with(&long), "{}", cp.display());
+        assert_eq!(cp.parent(), Some(tmp.as_path()), "{}", cp.display());
         assert!(
             cp.file_name()
                 .map(|n| n.to_string_lossy().starts_with("tako-ssh-"))
@@ -2960,7 +3882,27 @@ drwx******    1 -        -           49152 Aug 23 22:34 dev
             cp.display()
         );
         // data_dir が解決できないときも同じ逃げ場
-        assert_eq!(control_path_in(None, "win"), cp);
+        assert_eq!(
+            control_path_with(None, &tmp, MAC_LIMIT, "win", &usable),
+            Some(cp)
+        );
+    }
+
+    /// 多重化の無いプラットフォーム（Windows）は ControlPath を渡さないので上限を掛けない
+    /// （#2855 の前と同じ = 第一候補のまま）。macOS 上からも宣言の形を確かめる
+    #[test]
+    fn 多重化の無いプラットフォームでは_controlpath_の上限を掛けない() {
+        use crate::platform::{ssh_client::multiplexing, support::Platform};
+        let expected = if multiplexing(Platform::current()) {
+            control_path_limit()
+        } else {
+            usize::MAX
+        };
+        assert_eq!(control_path_limit_here(), expected);
+        let long = PathBuf::from(format!("/tmp/{}", "x".repeat(120)));
+        let cp = control_path_with(Some(&long), &tmp_of(48), usize::MAX, "win", &unusable)
+            .expect("上限が無ければ第一候補");
+        assert!(cp.starts_with(&long), "{}", cp.display());
     }
 
     #[test]
@@ -3007,14 +3949,148 @@ drwx******    1 -        -           49152 Aug 23 22:34 dev
                 RemoteErrorKind::NotDirectory => "not_directory",
                 RemoteErrorKind::TooLarge => "too_large",
                 RemoteErrorKind::Conflict => "conflict",
+                RemoteErrorKind::NoResponse => "no_response",
                 RemoteErrorKind::Other => "other",
             };
             assert_eq!(tag, kind.as_str(), "as_str と全列挙が食い違う: {kind:?}");
         }
         assert_eq!(
             RemoteErrorKind::ALL.len(),
-            14,
+            15,
             "種別を足したら ALL にも足す（網羅テストが回らなくなる）"
+        );
+    }
+
+    /// #2973: 上限は待つものごとに決まる（相手まで行かない `ssh -O` は短く、転送は大きさから）
+    #[test]
+    fn issue2973_上限は待つものごとに決まる() {
+        // 既定の根拠: ssh 自身が切る接続（10 秒）+ keepalive の見切り（5 × 3 秒）+ 余裕 5 秒
+        assert_eq!(
+            DEFAULT_REMOTE_TIMEOUT,
+            Duration::from_secs(
+                u64::from(CONNECT_TIMEOUT_SECS)
+                    + u64::from(SERVER_ALIVE_INTERVAL_SECS * SERVER_ALIVE_COUNT_MAX)
+                    + 5
+            )
+        );
+        assert!(mux_control_timeout() <= MUX_CONTROL_TIMEOUT);
+        assert!(mux_control_timeout() <= remote_timeout());
+        assert_eq!(transfer_timeout(0), remote_timeout());
+        assert_eq!(
+            transfer_timeout(1),
+            remote_timeout() + Duration::from_secs(1)
+        );
+        // プレビューの上限（8 MiB）を 64 KiB/s で送る時間 = 128 秒
+        assert_eq!(
+            transfer_timeout(MAX_PREVIEW_BYTES),
+            remote_timeout() + Duration::from_secs(128)
+        );
+        // 0 / 不正 / 空は既定へ落ちる（= 外せない。probe と同じ 1 実装）
+        for raw in [Some("0"), Some("x"), Some(""), None] {
+            assert_eq!(
+                crate::probe::parse_timeout_secs(raw, DEFAULT_REMOTE_TIMEOUT),
+                DEFAULT_REMOTE_TIMEOUT,
+                "{raw:?}"
+            );
+        }
+    }
+
+    /// #2973: 返らない ssh / sftp は上限で打ち切り、子と孫を止めて「応答なし」（理由と次の一手）を返す
+    #[cfg(unix)]
+    #[test]
+    fn issue2973_返らないクライアントは上限で打ち切り孫まで止める() {
+        let scratch = crate::test_residue::ScratchDir::new("remote-fs-2973");
+        let pid_file = scratch.path().join("grandchild.pid");
+        // 孫（`sleep`）を抱えて自分も返らない = ProxyCommand・ラッパーが返らない形
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+        let args = vec!["-c".to_string(), script];
+        let err = spawn_capture(
+            "/bin/sh",
+            &args,
+            None,
+            Duration::from_millis(300),
+            "ssh -O check",
+        )
+        .expect_err("上限で打ち切る");
+        assert!(
+            matches!(
+                err,
+                CaptureError::TimedOut {
+                    label: "ssh -O check",
+                    waited_secs: 0
+                }
+            ),
+            "{err:?}"
+        );
+        let remote = err.into_remote("host-a", "/usr/bin/ssh");
+        assert_eq!(remote.kind, RemoteErrorKind::NoResponse);
+        assert_eq!(remote.kind.as_str(), "no_response");
+        assert_eq!(remote.detail, "ssh -O check (0 s)");
+        let ja = remote.report_in(Lang::Ja);
+        let en = remote.report_in(Lang::En);
+        assert!(
+            ja.contains("host-a: ssh / sftp が上限の時間内に応答しませんでした"),
+            "{ja}"
+        );
+        assert!(ja.contains("手で実行"), "次の一手が無い: {ja}");
+        assert!(en.contains("did not respond within the time limit"), "{en}");
+        assert!(en.contains("by hand"), "次の一手が無い: {en}");
+        // 名札にも詳細にも実行ファイルのパスを載せない（#927）
+        assert!(!remote.detail.contains("/usr/bin"), "{}", remote.detail);
+
+        // 孫はグループへの TERM（猶予の後は KILL）で消える
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("孫の pid が書かれている")
+            .trim()
+            .parse()
+            .expect("pid");
+        let mut gone = false;
+        for _ in 0..50 {
+            // SAFETY: シグナル 0 は存在の確かめだけでプロセスにもメモリにも触れない
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(gone, "打ち切った ssh の孫（pid {pid}）が残っている");
+    }
+
+    /// #2973: sftp のバッチは標準入力で渡る（書き込みを別スレッドへ出しても中身は変わらない）
+    #[cfg(unix)]
+    #[test]
+    fn issue2973_sftpのバッチは標準入力で渡る() {
+        let args = vec!["-c".to_string(), "cat".to_string()];
+        let out = spawn_capture(
+            "/bin/sh",
+            &args,
+            Some("pwd\nls -la \"/tmp\"\n"),
+            Duration::from_secs(30),
+            "sftp -b -",
+        )
+        .expect("返る");
+        assert!(out.status_ok);
+        assert_eq!(out.stdout, "pwd\nls -la \"/tmp\"\n");
+    }
+
+    /// #2973: 起こせないクライアントは従来どおり「見つからない」（応答なしと混ぜない）
+    #[test]
+    fn issue2973_起こせないクライアントは見つからないと言う() {
+        let err = spawn_capture(
+            "/nonexistent-2973/ssh",
+            &[],
+            None,
+            Duration::from_secs(5),
+            "ssh -N -f",
+        )
+        .expect_err("起こせない");
+        assert!(matches!(err, CaptureError::Spawn(_)), "{err:?}");
+        let remote = err.into_remote("host-a", "/nonexistent-2973/ssh");
+        assert_eq!(remote.kind, RemoteErrorKind::ClientMissing);
+        assert!(
+            remote.detail.starts_with("/nonexistent-2973/ssh: "),
+            "{}",
+            remote.detail
         );
     }
 
@@ -3160,5 +4236,88 @@ drwx******    1 -        -           49152 Aug 23 22:34 dev
         let b = temp_token();
         assert_ne!(a, b, "同じ名前が 2 回出た: {a}");
         assert!(a.starts_with(&format!("{}-", std::process::id())), "{a}");
+    }
+
+    /// 札の行列（テストごとに別のファイル名 = 並んで走るテストの行列と混ざらない）
+    fn lane_len(host: &str, path: &str) -> Option<(u64, u64)> {
+        let (lanes, _) = push_lanes();
+        let lanes = lanes.lock().unwrap();
+        lanes
+            .get(&(host.to_string(), path.to_string()))
+            .map(|l| (l.serving, l.next))
+    }
+
+    /// #3026: 同じファイルへの書き戻しは札を取った順に 1 本ずつ（後から取った札が先に待ち始めても追い越さない）
+    #[test]
+    fn issue3026_同じファイルの書き戻しは札の順に走る() {
+        let host = "issue3026-order";
+        let path = "/srv/a.txt";
+        let tickets: Vec<PushTicket> = (0..4).map(|_| push_ticket(host, path)).collect();
+        let order = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let mut handles = Vec::new();
+        // 後ろの札から先に待たせる（スレッドの起きる順に頼らない）
+        for (i, ticket) in tickets.into_iter().enumerate().rev() {
+            let order = order.clone();
+            handles.push(std::thread::spawn(move || {
+                ticket.wait_turn().expect("番が来る");
+                order.lock().unwrap().push(i);
+                // 書き戻しの間（札を持っている間）に次の札が入り込まないことを見る窓
+                std::thread::sleep(Duration::from_millis(20));
+                drop(ticket);
+            }));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), vec![0, 1, 2, 3]);
+        assert_eq!(lane_len(host, path), None, "済んだ行列が残っている");
+    }
+
+    /// #3026: 使わずに捨てた札（転送の前に落とされたジョブ）で後ろが待ち続けない
+    #[test]
+    fn issue3026_使わずに捨てた札は飛ばす() {
+        let host = "issue3026-skip";
+        let path = "/srv/b.txt";
+        let first = push_ticket(host, path);
+        let second = push_ticket(host, path);
+        let third = push_ticket(host, path);
+        // 順番より先に 2 枚目を捨てる → 1 枚目が済めば 3 枚目の番
+        drop(second);
+        assert_eq!(lane_len(host, path), Some((0, 3)));
+        let waiter = std::thread::spawn(move || {
+            third
+                .wait_turn_within(Duration::from_secs(5))
+                .map(|()| third)
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        first.wait_turn().expect("先頭はすぐ番");
+        drop(first);
+        let third = waiter.join().unwrap().expect("捨てた札を飛ばして番が来る");
+        drop(third);
+        assert_eq!(lane_len(host, path), None);
+        // 別のファイルの札は互いに待たない
+        let x = push_ticket(host, "/srv/x.txt");
+        let y = push_ticket(host, "/srv/y.txt");
+        y.wait_turn_within(Duration::from_millis(1))
+            .expect("別のファイルの札は待たない");
+        drop((x, y));
+    }
+
+    /// #3026: 前の札が進まないまま上限を過ぎたら諦める（漏れた札で後ろが永久に待たない）
+    #[test]
+    fn issue3026_前の札が進まなければ上限で諦める() {
+        let host = "issue3026-stall";
+        let path = "/srv/c.txt";
+        let stuck = push_ticket(host, path);
+        let next = push_ticket(host, path);
+        let err = next
+            .wait_turn_within(Duration::from_millis(150))
+            .expect_err("前が進まないので諦める");
+        assert_eq!(err.kind, RemoteErrorKind::NoResponse);
+        assert!(err.detail.contains("前の書き戻し"), "{}", err.detail);
+        drop(next);
+        drop(stuck);
+        assert_eq!(lane_len(host, path), None);
     }
 }

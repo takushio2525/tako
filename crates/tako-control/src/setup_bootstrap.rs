@@ -192,6 +192,9 @@ pub struct InstallPlan {
     pub auto_updates: bool,
     /// 以後どう更新されるかの 1 行（人が読む側。出どころは [`InstallRecipe::update_note`]）
     pub update_note: &'static str,
+    /// この系統がコマンドを走らせるシェルの 1 行（出どころは [`InstallRecipe::shell_note`]。
+    /// いまは Windows の claude だけ = Git for Windows が無くても動く。#2433）
+    pub shell_note: Option<&'static str>,
     /// tako が実行を代行できるか。false = 手順を案内するだけ
     pub can_run: bool,
 }
@@ -211,6 +214,9 @@ impl InstallPlan {
             out.push(format!("本体の置き場所: {}", display_path(payload)));
         }
         out.push(format!("以後の更新: {}", self.update_note));
+        if let Some(note) = self.shell_note {
+            out.push(note.to_string());
+        }
         out.push(privilege_line(self.platform));
         out
     }
@@ -236,6 +242,7 @@ impl InstallPlan {
             "payload": self.payload.as_ref().map(|p| p.display().to_string()),
             "auto_updates": self.auto_updates,
             "update_note": self.update_note,
+            "shell_note": self.shell_note,
             "can_run": self.can_run,
             "lines": self.lines(),
         })
@@ -273,7 +280,8 @@ pub struct BootstrapState {
     pub step: Step,
     pub plan: InstallPlan,
     /// 認証の問い合わせを上限で打ち切った（= 未認証ではなく**確かめられなかった**。#2255）。
-    /// 上限を持つのは環境診断の経路（[`status_all_within`]）だけで、setup の経路は常に `None`
+    /// #2942 から環境診断の外（`tako setup bootstrap`・MCP `tako_setup_bootstrap`・`tako setup`）も
+    /// 上限つきで聞くので、どの経路でも立ちうる（`None` なのは A/B の旧経路 `TAKO_2942_LEGACY=1` だけ）
     pub auth_timeout: Option<tako_core::probe::TimeoutNotice>,
     /// 実行ファイルの検出（ログインシェルの `command -v`）を上限で打ち切った（#1533）。
     /// 立っていて `binary` が無ければ、未導入ではなく**導入済みかを確かめられなかった**
@@ -304,6 +312,15 @@ impl BootstrapState {
             Step::Path => self.path_timeout.as_ref().or(self.locate_timeout.as_ref()),
             Step::Auth | Step::Ready => None,
         }
+    }
+
+    /// 段が「ログイン」なのは、認証の問い合わせを上限で打ち切ったせいか（#2255 / #2942）。
+    /// `Some` なら未ログインではなく**確かめられなかった**ので、呼び手はログインへ人を送らない。
+    /// 文面は環境診断と同じ `HealthText::AuthUnknown`（「認証: 不明（N 秒で応答なし）」）
+    pub fn auth_unconfirmed(&self) -> Option<&tako_core::probe::TimeoutNotice> {
+        (self.step == Step::Auth)
+            .then_some(self.auth_timeout.as_ref())
+            .flatten()
     }
 
     /// このタブでは引けないが、tako の新しいタブなら引ける（#2428）。
@@ -340,6 +357,9 @@ impl BootstrapState {
             "next_step_description": self.step_description(),
             // #1532 / #1533: 段がログインシェルの打ち切りで決まっている（null = 確かめた答え）
             "next_step_unconfirmed": self.step_unconfirmed().map(timeout_json),
+            // #2255 / #2942: 認証の問い合わせを上限で打ち切った（`authenticated: false` は未ログインでは
+            // なく**確かめられなかった**。null = 確かめた答え）。形は `next_step_unconfirmed` と同じ
+            "auth_unconfirmed": self.auth_timeout.as_ref().map(timeout_json),
             "install_plan": self.plan.to_json(),
             "deps": deps_json(),
             "homebrew": homebrew_json(),
@@ -512,13 +532,25 @@ pub fn install_plan_for(agent: AgentKind) -> Result<InstallPlan, String> {
 
 /// [`install_plan_for`] の型の口（#2365）
 fn install_plan_for_typed(agent: AgentKind) -> Result<InstallPlan, SetupRefusal> {
-    let home = home_dir_typed()?;
-    Ok(plan_from(&recipe_for(agent), &home))
+    let (home, codex_home) = plan_roots()?;
+    Ok(plan_from(&recipe_for(agent), &home, &codex_home))
 }
 
-/// 手順 + home から計画を組む（**環境変数を読まない純粋関数**なので、
-/// 隔離 HOME のテストがそのまま書ける）
-pub fn plan_from(r: &InstallRecipe, home: &Path) -> InstallPlan {
+/// [`plan_from`] へ渡す 2 つの根（ホーム・codex の置き場）。
+///
+/// codex の置き場は**解決の正本** `codex_session::codex_home` から取る（#2810。前は導入計画だけが
+/// `~/.codex` を決め打ちし、空でない `CODEX_HOME` のとき診断・setup が見る置き場とずれていた）。
+/// 正本はホームが決まれば必ず置き場を返すので、`None` はホームが決まらないときだけ
+fn plan_roots() -> Result<(PathBuf, PathBuf), SetupRefusal> {
+    let home = home_dir_typed()?;
+    let codex_home =
+        crate::codex_session::codex_home().ok_or(SetupRefusal::BootstrapHomeUnresolved)?;
+    Ok((home, codex_home))
+}
+
+/// 手順 + home + codex の置き場から計画を組む（**環境変数を読まない純粋関数**なので、
+/// 隔離 HOME のテストがそのまま書ける）。`codex_home` は解決済みの値（[`plan_roots`]）
+pub fn plan_from(r: &InstallRecipe, home: &Path, codex_home: &Path) -> InstallPlan {
     InstallPlan {
         agent: r.agent.as_str(),
         product: r.agent.product(),
@@ -526,9 +558,10 @@ pub fn plan_from(r: &InstallRecipe, home: &Path) -> InstallPlan {
         official_command: r.source.official_command.to_string(),
         source_url: r.source.url.to_string(),
         launcher: r.launcher_path_in(home),
-        payload: r.payload_dir_in(home),
+        payload: r.payload_dir_in(home, codex_home),
         auto_updates: r.auto_updates,
         update_note: r.update_note,
+        shell_note: r.shell_note,
         can_run: r.tako_can_run,
     }
 }
@@ -557,16 +590,8 @@ pub fn installed_launcher_for(agent: AgentKind) -> Option<String> {
     is_executable(&launcher).then(|| launcher.display().to_string())
 }
 
-#[cfg(unix)]
-fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-}
-
-#[cfg(not(unix))]
-fn is_executable(path: &Path) -> bool {
-    path.is_file()
-}
+/// 置いたランチャを実行できるか（境界 B37。unix は実行ビット・Windows は通常ファイルかだけ）
+use tako_core::platform::fs_meta::is_executable;
 
 /// 認証を確かめるために叩く引数（**3 系統の正本はここ 1 箇所**。#989）。
 ///
@@ -599,15 +624,35 @@ pub struct AuthState {
 /// 認証済みか。**メールアドレスや組織名は読み捨てる**（診断ログへ個人情報を出さないため）。
 ///
 /// claude だけ exit code では判断できない（未ログインでも 0 を返しうるので
-/// `loggedIn` を見る）。他の 2 系統は exit code が判定そのもの
+/// `loggedIn` を見る）。他の 2 系統は exit code が判定そのもの。
+/// 問い合わせは上限つき（[`auth_state_bounded`]。打ち切ったら false = 確かめられなかった）
 pub fn is_authenticated_for(agent: AgentKind, binary: &str) -> bool {
-    auth_state_for(agent, binary).authenticated
+    auth_state_bounded(agent, binary).0.authenticated
 }
 
-/// 認証の有無とプラン名（上限なしで待つ = setup の経路。出力の解釈は `auth_state_from` の 1 か所）。
+/// 認証の有無とプラン名を**上限つきで**問い合わせる（環境診断の外の既定の口。#2942）。
 ///
-/// 環境診断（`tako check-health` / `tako setup --check`）からは呼ばない。返らない CLI が
-/// 1 つあると診断ごと固まる（#2255）ので、あちらは [`auth_state_within`] を通す
+/// 上限は環境診断と同じ `probe::auth_probe_timeout()`（既定 10 秒・env `TAKO_AUTH_PROBE_TIMEOUT_SECS`）。
+/// 打ち切ったら子を孫ごと止めて、戻り値の 2 つ目に知らせを入れる（未認証ではなく**確かめられなかった**）。
+/// `tako setup bootstrap status` / `status-all`・MCP `tako_setup_bootstrap`・`tako setup` の検出と
+/// 導入の段はみなここを通る（#2942 前は上限なしの [`auth_state_for`] で、返らない claude で
+/// 何も出さずに固まった）。A/B の旧経路（`TAKO_2942_LEGACY=1`）だけ上限なしで待つ
+pub fn auth_state_bounded(
+    agent: AgentKind,
+    binary: &str,
+) -> (AuthState, Option<tako_core::probe::TimeoutNotice>) {
+    if tako_core::probe::issue2942_legacy() {
+        return (auth_state_for(agent, binary), None);
+    }
+    auth_state_within(agent, binary, tako_core::probe::auth_probe_timeout())
+}
+
+/// 認証の有無とプラン名を**上限なしで**待つ（出力の解釈は `auth_state_from` の 1 か所）。
+///
+/// **A/B の旧経路の腕（`TAKO_2255_LEGACY=1` / `TAKO_2942_LEGACY=1`）だけが呼ぶ**。返らない CLI が
+/// 1 つあると呼び手ごと固まる（環境診断 = #2255・`tako setup bootstrap` = #2942）。既定の口は
+/// [`auth_state_bounded`] / [`auth_state_within`]。番犬
+/// `crates/tako-control/tests/issue2942_bootstrap_auth_probe_watchdog.rs` が A/B の腕の外の呼び手を名指す
 pub fn auth_state_for(agent: AgentKind, binary: &str) -> AuthState {
     // #1261: 問い合わせの起動は正本の門番を通す。テストプロセスでは 1 つも起こさない
     // （実 CLI は起動しただけで `~/.gemini` / `~/.codex/tmp` / `~/.claude.json` を作る）
@@ -619,7 +664,7 @@ pub fn auth_state_for(agent: AgentKind, binary: &str) -> AuthState {
     auth_state_from(agent, output)
 }
 
-/// [`auth_state_for`] の**待ちに上限を持つ**版（環境診断の経路。#2255）。
+/// [`auth_state_for`] の**待ちに上限を持つ**版（上限を呼び手が決める。#2255 / #2942）。
 ///
 /// 上限を超えたら子を kill して「確かめられなかった」を返す（戻り値の 2 つ目。未認証とは区別する）。
 /// 門番（#1261）と打ち切りの知らせ（#1503）は `agent_probe::output_within` が持つ
@@ -695,9 +740,8 @@ pub fn normalize_plan(plan: &str) -> String {
 /// Codex の OAuth JWT payload に含まれる ChatGPT plan claim をローカルで読む。
 /// token 自体・account ID・メールアドレスは戻り値にもログにも出さない。
 pub fn codex_plan_from_auth_file() -> Option<String> {
-    let home = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| tako_core::paths::home_dir().map(|h| h.join(".codex")))?;
+    // 空・空白だけの `CODEX_HOME` は未設定と同じ（#2798。前は作業 dir の auth.json を読んでいた）
+    let home = crate::codex_session::codex_home()?;
     codex_plan_from_auth_file_at(&home.join("auth.json"))
 }
 
@@ -840,18 +884,19 @@ fn unknown_shell_refusal(home: &Path, dirs: &[PathBuf]) -> SetupRefusal {
     }
 }
 
-/// いまの導入状況を調べる（読み取りだけ。副作用なし）。認証の問い合わせは上限なしで待つ
-/// （setup の経路。環境診断は [`status_for_within`]）
+/// いまの導入状況を調べる（読み取りだけ。副作用なし）。認証の問い合わせは上限つき
+/// （[`auth_state_bounded`] = 環境診断と同じ上限。#2942）で、打ち切ったら
+/// [`BootstrapState::auth_timeout`] が立つ
 pub fn status_for(agent: AgentKind) -> Result<BootstrapState, String> {
     status_for_typed(agent).map_err(SetupRefusal::into_ja)
 }
 
 /// [`status_for`] の型の口（断りを表示言語で返す dispatch の `tako_setup_bootstrap` が使う。#2365）
 pub fn status_for_typed(agent: AgentKind) -> Result<BootstrapState, SetupRefusal> {
-    status_with(agent, |binary| (auth_state_for(agent, binary), None))
+    status_with(agent, |binary| auth_state_bounded(agent, binary))
 }
 
-/// [`status_for`] の認証の問い合わせを `budget` で打ち切る版（環境診断の経路。#2255）
+/// [`status_for`] の認証の問い合わせを `budget` で打ち切る版（上限を呼び手が決める。#2255）
 pub fn status_for_within(
     agent: AgentKind,
     budget: std::time::Duration,
@@ -866,9 +911,9 @@ fn status_with(
     agent: AgentKind,
     auth: impl FnOnce(&str) -> (AuthState, Option<tako_core::probe::TimeoutNotice>),
 ) -> Result<BootstrapState, SetupRefusal> {
-    let home = home_dir_typed()?;
+    let (home, codex_home) = plan_roots()?;
     let r = recipe_for(agent);
-    let plan = plan_from(&r, &home);
+    let plan = plan_from(&r, &home, &codex_home);
     // [`resolve_binary_for`] と同じ順（PATH → インストーラの置き場所）。PATH の探索の答えは
     // PATH の判定でもう一度使う（同じ問い合わせのログインシェルを 2 度起こさない。#1533）
     let found = tako_core::platform::exe::find_bounded(agent.as_str());
@@ -948,15 +993,35 @@ pub fn choose_target(states: &[(AgentKind, Result<BootstrapState, String>)]) -> 
 /// 3 系統ぶんの導入状況（**面倒を見る系統だけ**。`TAKO_989_LEGACY=1` なら claude だけ）。
 ///
 /// 読めなかった系統は落とさず理由つきで並べる（無言で消えると
-/// 「なぜ出てこないのか」が追えない）
+/// 「なぜ出てこないのか」が追えない）。
+///
+/// 認証の問い合わせは環境診断と同じ上限で、**系統を並べて**聞く（[`status_all_within`]。#2942）。
+/// 返らない CLI があっても全体は上限 1 回ぶんで返る。A/B の旧経路（`TAKO_2942_LEGACY=1`）だけ
+/// 修正前の形（[`status_all_legacy`] = 上限なしで 1 系統ずつ）
 pub fn status_all() -> Vec<(AgentKind, Result<BootstrapState, String>)> {
+    if tako_core::probe::issue2942_legacy() {
+        return status_all_legacy();
+    }
+    status_all_within(tako_core::probe::auth_probe_timeout())
+}
+
+/// 認証の問い合わせを**上限なしで 1 系統ずつ**待つ導入状況（#2255 / #2942 の前の形）。
+///
+/// **A/B の旧経路の腕だけが呼ぶ**（環境診断の `TAKO_2255_LEGACY=1` と、[`status_all`] の
+/// `TAKO_2942_LEGACY=1`）。返らない CLI が 1 つあると呼び手ごと固まる
+pub fn status_all_legacy() -> Vec<(AgentKind, Result<BootstrapState, String>)> {
     bootstrap_agents()
         .into_iter()
-        .map(|agent| (agent, status_for(agent)))
+        .map(|agent| {
+            let state = status_with(agent, |binary| (auth_state_for(agent, binary), None))
+                .map_err(SetupRefusal::into_ja);
+            (agent, state)
+        })
         .collect()
 }
 
-/// [`status_all`] の環境診断版（#2255）: 認証の問い合わせを `budget` で打ち切り、**系統を並べて**聞く。
+/// 3 系統ぶんの導入状況の、上限を呼び手が決める版（環境診断 = #2255。[`status_all`] もここを通る = #2942）:
+/// 認証の問い合わせを `budget` で打ち切り、**系統を並べて**聞く。
 ///
 /// 1 系統ずつ待つと、返らない CLI が 3 つあれば上限の 3 倍待つ。並べれば全部が返らなくても
 /// 認証の確認の全体は `budget`（+ 起動と後始末）で終わる。並びは [`bootstrap_agents`] のまま返す
@@ -1291,30 +1356,23 @@ pub struct InstallOptions {
 /// 取得したインストーラを実行する。
 ///
 /// 端末があるときは出力をそのまま流す（インストーラは進捗と TUI を出す）。
-/// GUI 内 dispatch から呼ばれたときは端末が無いので捕捉し、失敗時の診断へ回す
-fn run_installer(
+/// GUI 内 dispatch から呼ばれたときは端末が無いので捕捉し、失敗時の診断へ回す。
+///
+/// CLI（`tako setup bootstrap install`）と MCP（`tako_setup_bootstrap`）はどちらも [`install_for_typed`] から
+/// ここを通るので、断りの文（[`SetupRefusal::InstallerFailed`] の `log`）はこの 1 実装が組む。公開しているのは
+/// Windows の CI の検査（#2822 の `issue2822_install_ansi_windows`）が取得を挟まずに偽の `install.ps1` で
+/// 同じ文を確かめるため（取得元は外部なので、その段は #2791 と同じ条件でだけ走らせる）
+pub fn run_installer(
     agent: AgentKind,
     script: &Path,
     interactive: bool,
 ) -> Result<String, SetupRefusal> {
     let r = recipe_for(agent);
-    let runner = r.runner;
-    // インタプリタと引数はプラットフォーム境界（B17）が持つデータから組む。
+    // インタプリタ・引数・env はプラットフォーム境界（B17）の 1 実装が組む（#2790。Windows は
+    // 実行ポリシーの対象外の形 = 本文をテキストで読む `-EncodedCommand`）。
     // ここに `bash` / `powershell` を書かない = 経路の取り違えが起きない
-    let shell = runner
-        .candidates
-        .iter()
-        .find_map(|name| tako_core::platform::exe::find(name))
-        .unwrap_or_else(|| runner.fallback.to_string());
-    let mut command = std::process::Command::new(&shell);
-    // #586: GUI プロセスから到達するのでコンソールウィンドウを出させない
-    tako_core::platform::process::no_console_window(&mut command);
-    command.args(runner.args_for(script));
-    // インストーラの対話プロンプトを黙らせる env（codex の `Start Codex now?` 対策）。
-    // **手順の側が持つデータ**なので、ここに系統名を書かない
-    for (key, value) in r.installer_env {
-        command.env(key, value);
-    }
+    let mut command = r.installer_command(script);
+    let shell = command.get_program().to_string_lossy().into_owned();
     let (status, log) = if interactive {
         let status = command
             .stdin(std::process::Stdio::inherit())
@@ -1334,8 +1392,17 @@ fn run_installer(
                 program: shell.clone(),
                 error: e.to_string(),
             })?;
-        let mut log = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        // PowerShell は捕捉された出力の改行を CRLF で書く。断りの文・応答へは LF で載せる（#2828。
+        // bash / sh のインストーラは借用のまま = 1 バイトも変えない）
+        let stdout_raw = String::from_utf8_lossy(&output.stdout);
+        let mut log = tako_core::platform::shell::powershell_captured_text(&shell, &stdout_raw)
+            .trim()
+            .to_string();
+        let stderr_raw = String::from_utf8_lossy(&output.stderr);
+        // Windows PowerShell 5.1 は `-EncodedCommand` + stderr の捕捉で進捗・警告・エラーを CLIXML で書く
+        // （#2790）。断りの文へ XML のまま載せないよう平文へ戻す（CLIXML でなければ素通り）
+        let stderr_plain = tako_core::platform::shell::powershell_stderr_text(&stderr_raw);
+        let stderr = tako_core::platform::shell::powershell_captured_text(&shell, &stderr_plain);
         if !stderr.trim().is_empty() {
             if !log.is_empty() {
                 log.push('\n');
@@ -1373,13 +1440,135 @@ fn run_installer(
 /// 「tako 自身の CLI → エージェント CLI のランチャー」で、重複は
 /// [`shell_profile::ensure_dirs_on_path_in`] が落とす。
 /// **macOS は 3 系統とも `~/.local/bin` で tako の symlink 先も同じ**なので、
-/// 実際に並ぶのは 1 個 = ブロックの中身は #1502 前と変わらない
+/// 実際に並ぶのは 1 個 = ブロックの中身は #1502 前と変わらない。
+/// **Windows（ユーザー環境変数 Path）は [`user_path_dirs`] を通す**（系統ごとに置き場が違い、
+/// 1 エントリずつ足し引きする。#2775）
 fn desired_path_dirs(home: &Path, tako: Option<&tako_cli_path::Placement>) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = tako.map(|p| p.dir.clone()).into_iter().collect();
     for agent in bootstrap_agents() {
         dirs.push(recipe_for(agent).launcher_dir_in(home));
     }
     dirs
+}
+
+/// Windows のユーザー環境変数 Path への操作（[`user_path_dirs_for`] の引数。#2775）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UserPathOp {
+    /// `tako setup` の tako CLI の段（系統を名指さない）
+    SetupStage,
+    /// `tako setup bootstrap path`（名指した系統）
+    Path(AgentKind),
+    /// `tako setup bootstrap undo-path`（名指した系統。#2775 からは外す範囲に効かない = 旧アームだけが読む）
+    Undo(AgentKind),
+}
+
+/// 1 系統ぶんのランチャーの置き場と、そこにランチャーが在るか
+#[derive(Debug, Clone)]
+struct LauncherSlot {
+    agent: AgentKind,
+    dir: PathBuf,
+    installed: bool,
+}
+
+/// Windows のユーザー環境変数 Path で tako が足す / 外す置き場（**足す側と外す側の正本**。#2775）。
+///
+/// - undo-path: tako の置き場と**全系統**のランチャーの置き場（`--agent` に依らない）。
+///   unix の undo-path がマーカーブロックごと外すのと同じ意味で、setup が足した分は案内どおりの
+///   1 本（`tako setup bootstrap undo-path`）で全部外れる。#2775 前の setup の段が足した
+///   入っていない系統の置き場（残骸）もここで外れる
+/// - setup の段・path: tako の置き場と、path で名指した系統と、**ランチャーが置き場に在る系統**の
+///   置き場。入っていない系統の置き場は足さない（在りもしないディレクトリを利用者の Path に並べない。
+///   後から入れた系統は setup の 2 回目・`tako setup bootstrap path` が足す）。path は undo-path の逆 =
+///   外した後の path で、入っている系統の置き場も戻る
+///
+/// `legacy`（`TAKO_2775_LEGACY=1`）は #2775 前: setup の段は全系統、path / undo-path は名指した系統と
+/// tako の置き場だけ（setup が足した codex / agy の置き場が既定の undo-path で残った）。
+/// **純粋関数**（置き場と導入済みかを引数で受ける）なので macOS の `cargo test` から Windows の表で縛れる
+fn user_path_dirs_for(
+    tako_dir: Option<&Path>,
+    slots: &[LauncherSlot],
+    op: UserPathOp,
+    legacy: bool,
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |dir: &Path| {
+        if !dirs.iter().any(|d| d == dir) {
+            dirs.push(dir.to_path_buf());
+        }
+    };
+    let named = |agent: AgentKind| slots.iter().find(|s| s.agent == agent);
+    match (op, legacy) {
+        (UserPathOp::Path(agent) | UserPathOp::Undo(agent), true) => {
+            if let Some(slot) = named(agent) {
+                push(&slot.dir);
+            }
+            if let Some(dir) = tako_dir {
+                push(dir);
+            }
+        }
+        (UserPathOp::SetupStage, true) | (UserPathOp::Undo(_), false) => {
+            if let Some(dir) = tako_dir {
+                push(dir);
+            }
+            for slot in slots {
+                push(&slot.dir);
+            }
+        }
+        (UserPathOp::Path(agent), false) => {
+            // 名指した系統を先頭に置く（#2775 前と同じ並び。入っていなくても名指しなら足す）
+            if let Some(slot) = named(agent) {
+                push(&slot.dir);
+            }
+            if let Some(dir) = tako_dir {
+                push(dir);
+            }
+            for slot in slots.iter().filter(|s| s.installed) {
+                push(&slot.dir);
+            }
+        }
+        (UserPathOp::SetupStage, false) => {
+            if let Some(dir) = tako_dir {
+                push(dir);
+            }
+            for slot in slots.iter().filter(|s| s.installed) {
+                push(&slot.dir);
+            }
+        }
+    }
+    dirs
+}
+
+/// [`user_path_dirs_for`] をこのホームの導入状況で引く（Windows の Path を触る 3 つの口が通る 1 本）
+fn user_path_dirs(
+    home: &Path,
+    tako: Option<&tako_cli_path::Placement>,
+    op: UserPathOp,
+) -> Vec<PathBuf> {
+    let mut agents = bootstrap_agents();
+    // 名指した系統は `TAKO_989_LEGACY=1`（claude だけ）でも表に載せる（#2775 前も名指しの置き場は触った）
+    if let UserPathOp::Path(agent) | UserPathOp::Undo(agent) = op {
+        if !agents.contains(&agent) {
+            agents.push(agent);
+        }
+    }
+    let slots: Vec<LauncherSlot> = agents
+        .into_iter()
+        .map(|agent| {
+            let r = recipe_for(agent);
+            LauncherSlot {
+                agent,
+                dir: r.launcher_dir_in(home),
+                installed: is_executable(&r.launcher_path_in(home)),
+            }
+        })
+        .collect();
+    user_path_dirs_for(tako.map(|p| p.dir.as_path()), &slots, op, legacy_2775())
+}
+
+/// `TAKO_2775_LEGACY=1` で #2775 前（Windows の setup の段は入っていない系統の置き場まで足し、
+/// undo-path は名指した系統と tako の置き場だけを外す）へ戻す。**同一バイナリで A/B が取れる**
+fn legacy_2775() -> bool {
+    std::env::var_os("TAKO_2775_LEGACY").is_some()
 }
 
 /// tako CLI の設置計画（解決できなければ `None` = 従来どおりエージェントぶんだけ通す）
@@ -1534,8 +1723,14 @@ fn ensure_tako_cli_path_inner() -> Result<Value, CliPathError> {
         ));
     };
     let link_change = ensure_tako_cli_link(&plan).map_err(CliPathError::Refusal)?;
-    let path = ensure_dirs_on_path(&home, &desired_path_dirs(&home, Some(&plan)))
-        .map_err(CliPathError::Refusal)?;
+    // #2775: Windows はユーザー環境変数 Path へ 1 エントリずつ足すので、入っていない系統の置き場は足さない
+    // （unix はブロック 1 組に毎回全部を書く = 部分集合を渡すと前回の分が消える）
+    let dirs = if user_path::is_supported() {
+        user_path_dirs(&home, Some(&plan), UserPathOp::SetupStage)
+    } else {
+        desired_path_dirs(&home, Some(&plan))
+    };
+    let path = ensure_dirs_on_path(&home, &dirs).map_err(CliPathError::Refusal)?;
     Ok(json!({
         "link_change": link_change.as_str(),
         "path": path,
@@ -1553,6 +1748,10 @@ pub fn run_tako_cli_path_stage() -> String {
     }
     let before = tako_cli_path_json();
     match ensure_tako_cli_path_inner() {
+        // #2959: 検証プロセスはユーザー環境変数 Path に触っていない（「設置しました」と言わない）
+        Ok(value) if !value["path"]["skipped"].is_null() => {
+            tako_cli_stage_skipped_line(&value["path"], tako_core::i18n::lang())
+        }
         Ok(value) => {
             let after = &value["tako_cli"];
             let dir = after["dir_display"].as_str().unwrap_or("?");
@@ -1601,6 +1800,29 @@ pub fn run_tako_cli_path_stage() -> String {
             e.into_ja()
         ),
     }
+}
+
+/// tako CLI の段で検証プロセスがユーザー環境変数 Path を飛ばしたときの行（**純粋関数**。#2959）。
+/// `path` は [`ensure_user_path_dirs`] の応答（`note` が [`UserPathSkipText::Add`] の全文）。
+/// 1 行目に段の名前と印、2 行目から後は段の行の字下げ（9 桁）にそろえる
+fn tako_cli_stage_skipped_line(path: &Value, lang: tako_core::i18n::Lang) -> String {
+    use tako_core::i18n::Lang::{En, Ja};
+    let fallback = UserPathSkipText::Add { dirs: Vec::new() }.text_in(lang);
+    let note = path["note"].as_str().unwrap_or(&fallback);
+    let head = match lang {
+        Ja => "tako CLI の PATH",
+        En => "tako CLI on PATH",
+    };
+    let mut lines = note.lines();
+    let mut out = format!(
+        "  {} {head}: {}",
+        UserPathSkipText::tag_in(lang),
+        lines.next().unwrap_or_default()
+    );
+    for line in lines {
+        out.push_str(&format!("\n         {line}"));
+    }
+    out
 }
 
 /// `tako setup --check` の 1 行（#1502）。**判定は [`tako_cli_path_json`] の 1 実装**。
@@ -1928,7 +2150,7 @@ pub fn ensure_path_for_typed(agent: AgentKind) -> Result<Value, SetupRefusal> {
         None => tako_cli_path::LinkChange::Unchanged,
     };
     if user_path::is_supported() {
-        return ensure_user_path(agent, &dir, plan.as_ref(), link_change);
+        return ensure_user_path(agent, &home, &dir, plan.as_ref(), link_change);
     }
     let path = ensure_dirs_on_path(&home, &desired_path_dirs(&home, plan.as_ref()))?;
     let verified = path["verified"].as_bool().unwrap_or(false);
@@ -1963,24 +2185,20 @@ pub fn ensure_path_for_typed(agent: AgentKind) -> Result<Value, SetupRefusal> {
 /// Windows のユーザー PATH（`HKCU\Environment\Path`）へ通す（冪等。境界 B23）。
 ///
 /// **末尾へ足す**ので、ユーザーが自分で並べた優先順位は動かない。
-/// 書いたあと**読み直して確かめる**（「書いたはず」で終わらせない）
+/// 書いたあと**読み直して確かめる**（「書いたはず」で終わらせない）。
+/// 足すのは名指した系統・tako 自身の CLI（#1502）・ランチャーが在るほかの系統の置き場
+/// （undo-path の逆。並びと範囲の正本は [`user_path_dirs_for`]。#2775）
 fn ensure_user_path(
     agent: AgentKind,
+    home: &Path,
     dir: &Path,
     tako: Option<&tako_cli_path::Placement>,
     link_change: tako_cli_path::LinkChange,
 ) -> Result<Value, SetupRefusal> {
-    let mut dirs = vec![dir.to_path_buf()];
-    // #1502: tako 自身の CLI のディレクトリも同じ経路で足す（**末尾へ追記**なので
-    // ユーザーが並べた優先順位は動かない）
-    if let Some(plan) = tako {
-        if !dirs.contains(&plan.dir) {
-            dirs.push(plan.dir.clone());
-        }
-    }
+    let dirs = user_path_dirs(home, tako, UserPathOp::Path(agent));
     let path = ensure_user_path_dirs(&dirs)?;
     let verified = path["verified"].as_bool().unwrap_or(false);
-    Ok(json!({
+    let mut value = json!({
         "agent": agent.as_str(),
         "shell": path["shell"],
         // 書き先は「ファイル」ではないので、人へはレジストリのキーを見せる
@@ -1996,7 +2214,14 @@ fn ensure_user_path(
         "tako_cli_link_change": link_change.as_str(),
         "tako_cli": tako_cli_path_json(),
         "note": user_path_note(agent, verified, user_path::rereads_for_new_panes()),
-    }))
+    });
+    // #2959: 検証プロセスは書いていない。注記は「書かなかった」知らせに差し替える
+    // （本番の応答は欄も値も #2959 前のまま）
+    if !path["skipped"].is_null() {
+        value["skipped"] = path["skipped"].clone();
+        value["note"] = path["note"].clone();
+    }
+    Ok(value)
 }
 
 /// Windows の PATH 段の注記（**純粋関数**。読み直すかを引数で受ける）。
@@ -2024,21 +2249,61 @@ fn user_path_note(agent: AgentKind, verified: bool, rereads: bool) -> String {
 /// ユーザー環境変数 `Path` へ `dirs` を**1 エントリずつ末尾追記**する（境界 B23）。
 ///
 /// unix と違いマーカーが無いので「ブロックごと書き直す」ができず、
-/// エントリ単位の追記になる。既に在るものは触らない（冪等）
+/// エントリ単位の追記になる。既に在るものは触らない（冪等）。
+/// **検証プロセスは本物のレジストリを読みも書きもしない**（#2959。門は [`user_path::skip_for_verification`]）
 fn ensure_user_path_dirs(dirs: &[PathBuf]) -> Result<Value, SetupRefusal> {
     let process_path = std::env::var("PATH").unwrap_or_default();
+    ensure_user_path_dirs_with(
+        dirs,
+        &process_path,
+        user_path::skip_for_verification(),
+        &user_path::Registry,
+        tako_core::i18n::lang(),
+    )
+}
+
+/// [`ensure_user_path_dirs`] の中身（読み書きの口・門の答え・表示言語を引数で受ける。#2959）。
+///
+/// `skip` なら `store` には**一度も触らず**、通す対象の置き場と理由（[`UserPathSkipText::Add`]）を返す。
+/// `skip` でないときの読み書きと応答は #2959 前とバイト単位で同じ（単体テストで縛る）
+fn ensure_user_path_dirs_with(
+    dirs: &[PathBuf],
+    process_path: &str,
+    skip: bool,
+    store: &dyn user_path::Store,
+    lang: tako_core::i18n::Lang,
+) -> Result<Value, SetupRefusal> {
+    if skip {
+        let process_has = dirs
+            .iter()
+            .all(|entry| user_path::contains_entry(process_path, entry));
+        let dirs_display: Vec<String> = dirs.iter().map(|d| display_path(d)).collect();
+        return Ok(json!({
+            "shell": "windows-user-path",
+            "profile": "HKCU\\Environment\\Path",
+            "profile_display": "ユーザー環境変数 Path",
+            "dirs": dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>(),
+            "dirs_display": dirs_display,
+            "change": USER_PATH_SKIPPED,
+            "wrote": false,
+            // このプロセスの PATH に全部あれば、このタブからは引ける（新しいタブは確かめていない）
+            "verified": process_has,
+            "skipped": USER_PATH_SKIP_REASON,
+            "note": UserPathSkipText::Add { dirs: dirs_display.clone() }.text_in(lang),
+        }));
+    }
     let mut change = PathChange::AlreadyOnPath;
     let mut process_has = true;
     for entry in dirs {
-        process_has &= user_path::contains_entry(&process_path, entry);
-        let current = user_path::read_typed()?;
+        process_has &= user_path::contains_entry(process_path, entry);
+        let current = store.read()?;
         // レジストリに既に在る = 新しいターミナルからは引ける
         if let Some(next) = user_path::append_entry(&current.raw, entry) {
-            user_path::write_typed(&user_path::UserPathValue {
+            store.write(&user_path::UserPathValue {
                 raw: next,
                 kind: current.kind.clone(),
             })?;
-            let after = user_path::read_typed()?;
+            let after = store.read()?;
             if !user_path::contains_entry(&after.raw, entry) {
                 return Err(SetupRefusal::UserPathNotReflected {
                     dir: display_path(entry),
@@ -2079,12 +2344,7 @@ pub fn undo_path_for_typed(agent: AgentKind) -> Result<Value, SetupRefusal> {
         None => tako_cli_path::LinkChange::Absent,
     };
     if user_path::is_supported() {
-        return undo_user_path(
-            agent,
-            &recipe_for(agent).launcher_dir_in(&home),
-            plan.as_ref(),
-            link_change,
-        );
+        return undo_user_path(agent, &home, plan.as_ref(), link_change);
     }
     let (shell, _) = shell_target();
     let shell = shell.ok_or(SetupRefusal::ShellProfileUnknownForUndo)?;
@@ -2109,8 +2369,14 @@ pub fn undo_path_for_typed(agent: AgentKind) -> Result<Value, SetupRefusal> {
     Ok(value)
 }
 
-/// Windows のユーザー PATH からランチャーの置き場所のエントリを取り除く。
+/// Windows のユーザー PATH から tako が受け持つ置き場のエントリを取り除く。
 /// **他のエントリは 1 つも触らない**（純粋関数側のテストで固定してある）。
+///
+/// 外すのは tako の置き場と**全系統**のランチャーの置き場（`agent` に依らない。#2775）。
+/// setup の段は系統ごとに違う置き場を足すので、名指した系統だけを外すと案内どおりの
+/// `tako setup bootstrap undo-path`（既定は claude）で codex / agy の分が残った。
+/// unix の undo-path もマーカーブロックごと外す = `--agent` に依らないので、意味がそろう。
+/// 実際に外したエントリは応答の `removed_dirs` に並べる
 ///
 /// ## unix との非対称（意図的）
 ///
@@ -2119,39 +2385,143 @@ pub fn undo_path_for_typed(agent: AgentKind) -> Result<Value, SetupRefusal> {
 /// **誰が入れたかに関係なくランチャーの置き場所のエントリを外す**
 /// （公式インストーラが入れた分も対象）。`undo-path` は AI / 利用者が
 /// 明示的に叩くコマンドで、外した結果は `tako setup bootstrap path` で戻せるので
+/// （path は入っている系統の置き場も足し直す = undo-path の逆。#2775）
 /// この非対称は受け入れる。目印のための状態ファイルは作らない
 /// （#513 の共有カタログへ分類が要るものを、可逆な 1 操作のために増やさない）
+///
+/// **検証プロセスは本物のレジストリを読みも書きもしない**（#2959。足す側と同じ門）
 fn undo_user_path(
     agent: AgentKind,
-    dir: &Path,
+    home: &Path,
     tako: Option<&tako_cli_path::Placement>,
     link_change: tako_cli_path::LinkChange,
 ) -> Result<Value, SetupRefusal> {
-    let mut dirs = vec![dir.to_path_buf()];
-    if let Some(plan) = tako {
-        if !dirs.contains(&plan.dir) {
-            dirs.push(plan.dir.clone());
-        }
+    let dirs = user_path_dirs(home, tako, UserPathOp::Undo(agent));
+    undo_user_path_dirs_with(
+        agent,
+        &dirs,
+        link_change,
+        user_path::skip_for_verification(),
+        &user_path::Registry,
+        tako_core::i18n::lang(),
+    )
+}
+
+/// [`undo_user_path`] の中身（読み書きの口・門の答え・表示言語を引数で受ける。#2959）。
+///
+/// `skip` なら `store` には**一度も触らず**、外す対象の置き場と理由（[`UserPathSkipText::Remove`]）を返す。
+/// `skip` でないときの読み書きと応答（欄の並びも）は #2959 前とバイト単位で同じ（単体テストで縛る）
+fn undo_user_path_dirs_with(
+    agent: AgentKind,
+    dirs: &[PathBuf],
+    link_change: tako_cli_path::LinkChange,
+    skip: bool,
+    store: &dyn user_path::Store,
+    lang: tako_core::i18n::Lang,
+) -> Result<Value, SetupRefusal> {
+    if skip {
+        return Ok(json!({
+            "agent": agent.as_str(),
+            "shell": "windows-user-path",
+            "profile": "HKCU\\Environment\\Path",
+            "dirs": dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>(),
+            "removed_dirs": Vec::<String>::new(),
+            "change": USER_PATH_SKIPPED,
+            "tako_cli_link_change": link_change.as_str(),
+            "skipped": USER_PATH_SKIP_REASON,
+            "note": UserPathSkipText::Remove {
+                dirs: dirs.iter().map(|d| display_path(d)).collect(),
+            }
+            .text_in(lang),
+        }));
     }
-    let mut change = PathChange::Absent;
-    for entry in &dirs {
-        let current = user_path::read_typed()?;
+    let mut removed: Vec<&PathBuf> = Vec::new();
+    for entry in dirs {
+        let current = store.read()?;
         if let Some(next) = user_path::remove_entry(&current.raw, entry) {
-            user_path::write_typed(&user_path::UserPathValue {
+            store.write(&user_path::UserPathValue {
                 raw: next,
                 kind: current.kind.clone(),
             })?;
-            change = PathChange::Removed;
+            removed.push(entry);
         }
     }
+    let change = if removed.is_empty() {
+        PathChange::Absent
+    } else {
+        PathChange::Removed
+    };
     Ok(json!({
         "agent": agent.as_str(),
         "shell": "windows-user-path",
         "profile": "HKCU\\Environment\\Path",
         "dirs": dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>(),
+        "removed_dirs": removed.iter().map(|d| d.display().to_string()).collect::<Vec<_>>(),
         "change": change.as_str(),
         "tako_cli_link_change": link_change.as_str(),
     }))
+}
+
+/// 検証プロセスがユーザー環境変数 Path に触らずに飛ばしたときの `change`（#2959）
+pub const USER_PATH_SKIPPED: &str = "skipped";
+
+/// 飛ばした理由（応答の `skipped`。#2959）
+pub const USER_PATH_SKIP_REASON: &str = "verification_process";
+
+/// 検証プロセスがユーザー環境変数 Path（利用者全体のレジストリ）に触らずに飛ばした知らせ（#2959）。
+///
+/// 日英の対はこの (バリアント, 言語) の網羅 match の 1 か所。`dirs` は表示の形（`~` 短縮）で、
+/// PATH の値そのものは載せない。1 行目が理由（`tako setup` の残り作業の要点に載る）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserPathSkipText {
+    /// 通す段（setup の [2/3]・tako CLI の段・`tako setup bootstrap path`）
+    Add { dirs: Vec<String> },
+    /// 外す段（`tako setup bootstrap undo-path`）
+    Remove { dirs: Vec<String> },
+}
+
+impl UserPathSkipText {
+    pub fn text_in(&self, lang: tako_core::i18n::Lang) -> String {
+        use tako_core::i18n::Lang::{En, Ja};
+        match (self, lang) {
+            (Self::Add { dirs }, Ja) => format!(
+                "検証用の起動（TAKO_ISOLATED・セルフテスト・テスト）なので、利用者全体のレジストリの\
+                 ユーザー環境変数 Path へは書きません（読みもしません。#2959）。\n\
+                 通す対象の置き場: {}\n\
+                 この検証で先の段へ進めるなら、この置き場を tako を起こす前の PATH に足してください",
+                dirs.join("; ")
+            ),
+            (Self::Add { dirs }, En) => format!(
+                "This is a verification run (TAKO_ISOLATED, a self-test, or a test), so tako does not \
+                 write the user Path variable, a registry value for the whole user account \
+                 (it does not read it either; #2959).\n\
+                 Folders this step would put on Path: {}\n\
+                 To get past this step in the verification, add these folders to PATH before starting tako",
+                dirs.join("; ")
+            ),
+            (Self::Remove { dirs }, Ja) => format!(
+                "検証用の起動（TAKO_ISOLATED・セルフテスト・テスト）なので、利用者全体のレジストリの\
+                 ユーザー環境変数 Path からは外しません（読みもしません。#2959）。\n\
+                 外す対象の置き場: {}",
+                dirs.join("; ")
+            ),
+            (Self::Remove { dirs }, En) => format!(
+                "This is a verification run (TAKO_ISOLATED, a self-test, or a test), so tako does not \
+                 remove anything from the user Path variable, a registry value for the whole user \
+                 account (it does not read it either; #2959).\n\
+                 Folders this step would take off Path: {}",
+                dirs.join("; ")
+            ),
+        }
+    }
+
+    /// `tako setup` の行の頭に付ける印（`[スキップ]` / `[skipped]`）
+    pub fn tag_in(lang: tako_core::i18n::Lang) -> &'static str {
+        match lang {
+            tako_core::i18n::Lang::Ja => "[スキップ]",
+            tako_core::i18n::Lang::En => "[skipped]",
+        }
+    }
 }
 
 // --- 自動導入が通らなかったときの引き継ぎ（#1057）---
@@ -2353,6 +2723,127 @@ fn homebrew_json() -> Value {
 mod tests {
     use super::*;
 
+    /// #2798: codex のプランの読み取りは、空・空白だけの `CODEX_HOME` でも `~/.codex/auth.json` を読む
+    /// （前は空のパスへ join して作業 dir の `auth.json` を読み、ログイン済みでもプランが空だった）
+    #[test]
+    fn issue2798_空のcodex_homeでも既定の置き場の認証ファイルを読む() {
+        if tako_core::run_alone!(issue2798_空のcodex_homeでも既定の置き場の認証ファイルを読む)
+        {
+            return;
+        }
+        let scratch = tako_core::test_residue::ScratchDir::new("bootstrap-codex-home-2798");
+        let home = scratch.path().join("home");
+        let _home = crate::test_home::HomeGuard::set(&home);
+        let api_login = r#"{"OPENAI_API_KEY":"test-key-2798"}"#;
+        let put = |dir: &Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("auth.json"), api_login).unwrap();
+        };
+        for (label, value, dir) in crate::test_home::codex_home_cases(&home, scratch.path()) {
+            crate::test_home::set_codex_home(value.as_deref());
+            if dir.is_absolute() {
+                put(&dir);
+                assert_eq!(
+                    codex_plan_from_auth_file().as_deref(),
+                    Some("api"),
+                    "{label}"
+                );
+                std::fs::remove_file(dir.join("auth.json")).unwrap();
+            } else {
+                // 相対パスは値のまま（作業 dir の下）を読む = 既定の置き場へは倒さない。
+                // 作業 dir へは書かないので、既定の置き場にだけ置いて読まないことを見る
+                put(&home.join(".codex"));
+                assert_eq!(codex_plan_from_auth_file(), None, "{label}");
+                std::fs::remove_file(home.join(".codex").join("auth.json")).unwrap();
+            }
+        }
+    }
+
+    /// #2810: 共通ルールの同期の書き先（`agents_sync`）と導入計画の本体の置き場が、診断の
+    /// `instruction_path` と同じ codex の置き場（解決の正本 `codex_home`）を見る。前は 2 つだけが
+    /// `~/.codex` を決め打ちし、空でない `CODEX_HOME` のときに診断・setup の置き場とずれていた。
+    /// 未設定・空・空白だけは修正前と同じ置き場（`~/.codex`）。Windows の形（`D:\codex`）と末尾の区切りも見る
+    #[test]
+    fn issue2810_同期の書き先と導入計画は診断と同じcodexの置き場を見る() {
+        if tako_core::run_alone!(issue2810_同期の書き先と導入計画は診断と同じcodexの置き場を見る)
+        {
+            return;
+        }
+        let scratch = tako_core::test_residue::ScratchDir::new("codex-home-readers-2810");
+        let home = scratch.path().join("home");
+        let _home = crate::test_home::HomeGuard::set(&home);
+        let mut cases = crate::test_home::codex_home_cases(&home, scratch.path());
+        // 末尾に区切りの付いた値・Windows の形（unix では 1 つの相対の名前として値のまま読まれる）
+        let mut trailing = scratch.path().join("trailing-codex").into_os_string();
+        trailing.push(std::path::MAIN_SEPARATOR_STR);
+        for (label, value) in [
+            ("末尾に区切り", trailing),
+            ("Windows の形", r"D:\codex".into()),
+            ("Windows の形・末尾に区切り", r"D:\codex\".into()),
+        ] {
+            cases.push((label, Some(value.clone()), PathBuf::from(value)));
+        }
+        let codex = crate::agents_sync::AgentKind::Codex;
+        let standalone = |dir: &Path| dir.join("packages").join("standalone");
+        for (label, value, dir) in cases {
+            crate::test_home::set_codex_home(value.as_deref());
+            // 診断・setup が見る置き場（解決の正本）
+            assert_eq!(
+                crate::codex_session::codex_home(),
+                Some(dir.clone()),
+                "{label}"
+            );
+            let diagnosed = crate::diagnostics::instruction_path(AgentKind::Codex);
+            assert_eq!(diagnosed, Some(dir.join("AGENTS.md")), "{label}: 診断");
+            // 同期の書き先は診断と同じファイル
+            assert_eq!(codex.target_path(), diagnosed, "{label}: 同期の書き先");
+            // 導入計画（この OS の手順）の本体は同じ置き場の下
+            let plan = install_plan_for(AgentKind::Codex).expect("導入計画");
+            assert_eq!(plan.payload, Some(standalone(&dir)), "{label}: 導入計画");
+            // 両 OS の手順とも同じ根を使う（計画の根は `plan_roots` の 1 実装）
+            let (h, c) = plan_roots().expect("根");
+            assert_eq!(
+                (h.as_path(), c.as_path()),
+                (home.as_path(), dir.as_path()),
+                "{label}: 計画の根"
+            );
+            for platform in [Platform::MacOs, Platform::Windows] {
+                let r = agent_install::recipe(platform, AgentKind::Codex);
+                assert_eq!(
+                    plan_from(&r, &h, &c).payload,
+                    Some(standalone(&dir)),
+                    "{label}: {platform:?}"
+                );
+            }
+            // ランチャーと claude の置き場は codex の置き場に引きずられない
+            assert!(plan.launcher.starts_with(&home), "{label}");
+            let claude = install_plan_for(AgentKind::Claude).expect("claude の計画");
+            assert!(
+                claude
+                    .payload
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with(&home)),
+                "{label}: claude の本体はホームの下"
+            );
+            // 未設定・空・空白だけは修正前の置き場（`~/.codex` の決め打ちと同じ）
+            if value
+                .as_deref()
+                .is_none_or(|v| v.to_string_lossy().trim().is_empty())
+            {
+                assert_eq!(
+                    codex.target_path(),
+                    Some(home.join(".codex/AGENTS.md")),
+                    "{label}: 修正前と同じ書き先"
+                );
+                assert_eq!(
+                    plan.payload,
+                    Some(home.join(".codex").join("packages").join("standalone")),
+                    "{label}: 修正前と同じ本体の置き場"
+                );
+            }
+        }
+    }
+
     /// #2550: 種別の分からない `$SHELL` を zsh と見なさない（空・未設定のときだけ OS の既定）
     #[test]
     fn 種別の分からないシェルはzshと見なさず空と未設定だけ既定を仮定する() {
@@ -2503,8 +2994,13 @@ mod tests {
         plan_of(platform, AgentKind::Claude, home)
     }
 
+    /// codex の置き場は既定（`<home>/.codex`）。空でない `CODEX_HOME` の形は #2810 のテストが見る
     fn plan_of(platform: Platform, agent: AgentKind, home: &Path) -> InstallPlan {
-        plan_from(&agent_install::recipe(platform, agent), home)
+        plan_from(
+            &agent_install::recipe(platform, agent),
+            home,
+            &home.join(".codex"),
+        )
     }
 
     /// 権限の呼び名がプラットフォームで変わること（#925）。
@@ -2854,6 +3350,50 @@ mod tests {
         }
     }
 
+    /// Windows の claude の計画は「Git for Windows は要りません」を行と JSON の両方で知らせる（#2433）。
+    /// 出どころは手順の `shell_note` 1 か所で、macOS と他の系統の計画には出ない
+    #[test]
+    fn issue2433_windowsのclaudeの計画はgitが要らないことを行とjsonで知らせる() {
+        let home = Path::new("/tmp/h");
+        let win = plan_of(Platform::Windows, AgentKind::Claude, home);
+        let note = agent_install::recipe(Platform::Windows, AgentKind::Claude)
+            .shell_note
+            .expect("Windows の claude の手順にシェルの 1 行が無い");
+        let lines = win.lines();
+        assert!(
+            lines.iter().any(|l| l == note),
+            "計画の行にシェルの 1 行が無い: {lines:?}"
+        );
+        // 権限の行より前（「何をどこに入れるか」の並びの中）に出る
+        let at_note = lines.iter().position(|l| l == note).unwrap();
+        let at_privilege = lines
+            .iter()
+            .position(|l| *l == privilege_line(Platform::Windows))
+            .expect("権限の行が無い");
+        assert!(at_note < at_privilege, "{lines:?}");
+        let json = win.to_json();
+        assert_eq!(json["shell_note"], note, "{json}");
+        assert!(json["lines"].as_array().unwrap().iter().any(|l| l == note));
+
+        // 1 行を持つのは Windows の claude だけ（他の系統・macOS の計画の行と JSON には出ない）
+        let mut with_note = Vec::new();
+        for platform in [Platform::MacOs, Platform::Windows] {
+            for agent in AgentKind::ALL {
+                let plan = plan_of(platform, agent, home);
+                let in_lines = plan.lines().iter().any(|l| l.contains("Git for Windows"));
+                assert_eq!(
+                    in_lines,
+                    !plan.to_json()["shell_note"].is_null(),
+                    "{platform:?}/{agent:?}: 行と JSON がずれた"
+                );
+                if in_lines {
+                    with_note.push((platform, agent));
+                }
+            }
+        }
+        assert_eq!(with_note, vec![(Platform::Windows, AgentKind::Claude)]);
+    }
+
     /// 引き継ぎの指示文が系統ごとにその系統のログインコマンドを案内する（#989）
     #[test]
     fn 引き継ぎの指示文は系統ごとのログインコマンドを案内する() {
@@ -2927,6 +3467,53 @@ mod tests {
         assert!(!missing.needs_new_tab_in(true));
     }
 
+    // --- 認証の問い合わせの打ち切り（#2942）---
+
+    fn auth_notice(secs: u64) -> tako_core::probe::TimeoutNotice {
+        tako_core::probe::TimeoutNotice {
+            label: "claude auth status --json".to_string(),
+            waited_secs: secs,
+        }
+    }
+
+    #[test]
+    fn 認証の打ち切りはログインの段のときだけ段を確かめられなかったと言う() {
+        // 打ち切った = 段が「ログイン」に見えているのは確かめられなかったせい
+        let mut state = auth_state(true, true);
+        state.auth_timeout = Some(auth_notice(10));
+        assert_eq!(state.auth_unconfirmed(), Some(&auth_notice(10)));
+        // 打ち切っていない = 確かめた答え（本当に未ログイン）
+        assert_eq!(auth_state(true, true).auth_unconfirmed(), None);
+        // PATH の段なら段は認証で決まっていない（段の事実は PATH に無いこと）
+        state.step = Step::Path;
+        assert_eq!(state.auth_unconfirmed(), None);
+        // ログインシェルの打ち切り（#1532 / #1533）とは混ぜない
+        state.step = Step::Auth;
+        assert_eq!(state.step_unconfirmed(), None);
+    }
+
+    #[test]
+    fn 認証の打ち切りはjsonのauth_unconfirmedに載る() {
+        let mut state = auth_state(true, true);
+        state.auth_timeout = Some(auth_notice(4));
+        let json = state.to_json();
+        assert_eq!(json["authenticated"], false);
+        assert_eq!(
+            json["auth_unconfirmed"]["label"],
+            "claude auth status --json"
+        );
+        assert_eq!(json["auth_unconfirmed"]["waited_secs"], 4);
+        // 段の打ち切り（ログインシェル）の欄とは別
+        assert!(json["next_step_unconfirmed"].is_null());
+        // 確かめた答えなら null（キーは常にある = MCP の読み手が欄の有無で迷わない）
+        let json = auth_state(true, true).to_json();
+        assert!(json
+            .as_object()
+            .expect("object")
+            .contains_key("auth_unconfirmed"));
+        assert!(json["auth_unconfirmed"].is_null());
+    }
+
     #[test]
     fn 新しいタブの1行は次の1手の手前に入る() {
         let base = auth_instructions_for(AgentKind::Claude);
@@ -2974,5 +3561,369 @@ mod tests {
         assert_eq!(json["launcher_dir_on_process_path"], false);
         // `needs_new_tab` は実行中の環境で決まる（Windows だけが立てる）
         assert_eq!(json["needs_new_tab"], user_path::rereads_for_new_panes());
+    }
+
+    // --- #2775: Windows のユーザー環境変数 Path の足し引きの対称 ---
+
+    /// Windows のレシピ表の置き場で、`installed` のビット（claude / codex / agy の順）が立った系統を
+    /// 「ランチャーが在る」とした表
+    fn windows_slots(home: &Path, installed: u8) -> Vec<LauncherSlot> {
+        AgentKind::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, &agent)| {
+                let r = agent_install::recipe(Platform::Windows, agent);
+                LauncherSlot {
+                    agent,
+                    dir: r.launcher_dir_in(home),
+                    installed: installed & (1 << i) != 0,
+                }
+            })
+            .collect()
+    }
+
+    fn windows_tako_dir(home: &Path) -> PathBuf {
+        home.join("AppData")
+            .join("Local")
+            .join("Programs")
+            .join("tako")
+    }
+
+    /// 足す側（setup の段・3 系統それぞれの path）が足しうる置き場の和
+    fn added_by_setup_and_path(
+        tako: Option<&Path>,
+        slots: &[LauncherSlot],
+        legacy: bool,
+    ) -> Vec<PathBuf> {
+        let mut added = user_path_dirs_for(tako, slots, UserPathOp::SetupStage, legacy);
+        for agent in AgentKind::ALL {
+            added.extend(user_path_dirs_for(
+                tako,
+                slots,
+                UserPathOp::Path(agent),
+                legacy,
+            ));
+        }
+        added
+    }
+
+    /// 受け入れ条件: setup / path が足した置き場は、案内どおりの 1 本（`--agent` なし = claude）の
+    /// undo-path で全部外れる。導入状況の 8 通り × tako の置き場の有無で見る。
+    /// 旧アーム（`TAKO_2775_LEGACY=1`）は codex / agy の置き場が残る = 修正前の不具合を同じ表で再現する
+    #[test]
+    fn windowsのsetupとpathが足した置き場は案内どおりのundo_path1本で全部外れる() {
+        let home = Path::new("/home/winuser");
+        let tako = windows_tako_dir(home);
+        let mut legacy_left = Vec::new();
+        for tako_dir in [Some(tako.as_path()), None] {
+            for installed in 0u8..8 {
+                let slots = windows_slots(home, installed);
+                let undo = user_path_dirs_for(
+                    tako_dir,
+                    &slots,
+                    UserPathOp::Undo(AgentKind::Claude),
+                    false,
+                );
+                for dir in added_by_setup_and_path(tako_dir, &slots, false) {
+                    assert!(
+                        undo.contains(&dir),
+                        "導入状況 {installed:03b}（tako の置き場 {}）: setup / path が足す {} を \
+                         既定の undo-path が外さない（外すのは {undo:?}）",
+                        tako_dir.is_some(),
+                        dir.display()
+                    );
+                }
+                // 外す範囲は `--agent` に依らない（unix の undo-path がブロックごと外すのと同じ）
+                for agent in AgentKind::ALL {
+                    assert_eq!(
+                        user_path_dirs_for(tako_dir, &slots, UserPathOp::Undo(agent), false),
+                        undo,
+                        "導入状況 {installed:03b}: undo-path --agent {} の外す範囲が既定と違う",
+                        agent.as_str()
+                    );
+                }
+                let legacy_undo =
+                    user_path_dirs_for(tako_dir, &slots, UserPathOp::Undo(AgentKind::Claude), true);
+                legacy_left.extend(
+                    added_by_setup_and_path(tako_dir, &slots, true)
+                        .into_iter()
+                        .filter(|d| !legacy_undo.contains(d)),
+                );
+            }
+        }
+        // 旧アームでは setup の段が足した codex / agy の置き場が既定の undo-path で残る（#2775 の症状）
+        for agent in [AgentKind::Codex, AgentKind::Agy] {
+            let dir = agent_install::recipe(Platform::Windows, agent).launcher_dir_in(home);
+            assert!(
+                legacy_left.contains(&dir),
+                "旧アームで {} の置き場が残らない = 不具合を再現できていない",
+                agent.as_str()
+            );
+        }
+    }
+
+    /// 入っていない系統の置き場は setup の段も path も足さない（名指しの path だけは足す）。
+    /// 旧アームの setup の段は入っていなくても全系統を足した
+    #[test]
+    fn windowsのsetupとpathは入っていない系統の置き場を足さない() {
+        let home = Path::new("/home/winuser");
+        let tako = windows_tako_dir(home);
+        let dir = |agent| agent_install::recipe(Platform::Windows, agent).launcher_dir_in(home);
+        let none = windows_slots(home, 0b000);
+        let claude_only = windows_slots(home, 0b001);
+        assert_eq!(
+            user_path_dirs_for(Some(&tako), &none, UserPathOp::SetupStage, false),
+            vec![tako.clone()],
+            "何も入っていなければ setup の段が足すのは tako の置き場だけ"
+        );
+        assert_eq!(
+            user_path_dirs_for(Some(&tako), &claude_only, UserPathOp::SetupStage, false),
+            vec![tako.clone(), dir(AgentKind::Claude)],
+            "claude だけ入っていれば tako と claude の置き場だけ"
+        );
+        assert_eq!(
+            user_path_dirs_for(
+                Some(&tako),
+                &claude_only,
+                UserPathOp::Path(AgentKind::Claude),
+                false
+            ),
+            vec![dir(AgentKind::Claude), tako.clone()],
+            "path は名指した系統を先頭に足す（#2775 前と同じ並び）"
+        );
+        assert_eq!(
+            user_path_dirs_for(
+                Some(&tako),
+                &none,
+                UserPathOp::Path(AgentKind::Codex),
+                false
+            ),
+            vec![dir(AgentKind::Codex), tako.clone()],
+            "名指しの path は入っていなくても足す（利用者が明示した）"
+        );
+        assert_eq!(
+            user_path_dirs_for(Some(&tako), &none, UserPathOp::SetupStage, true),
+            vec![
+                tako.clone(),
+                dir(AgentKind::Claude),
+                dir(AgentKind::Codex),
+                dir(AgentKind::Agy)
+            ],
+            "旧アームの setup の段は入っていない系統の置き場まで足した"
+        );
+    }
+
+    /// path は undo-path の逆: 外した後の `tako setup bootstrap path`（既定の claude）で、setup の段が
+    /// 足していた置き場（入っている codex / agy の分も）がすべて戻る
+    #[test]
+    fn windowsのpathはundo_pathの逆でsetupが足していた置き場を全部戻す() {
+        let home = Path::new("/home/winuser");
+        let tako = windows_tako_dir(home);
+        for installed in 0u8..8 {
+            let slots = windows_slots(home, installed);
+            let path = user_path_dirs_for(
+                Some(&tako),
+                &slots,
+                UserPathOp::Path(AgentKind::Claude),
+                false,
+            );
+            for dir in user_path_dirs_for(Some(&tako), &slots, UserPathOp::SetupStage, false) {
+                assert!(
+                    path.contains(&dir),
+                    "導入状況 {installed:03b}: setup の段が足す {} を path が戻さない（{path:?}）",
+                    dir.display()
+                );
+            }
+        }
+    }
+
+    // ---- #2959: 検証プロセスはユーザー環境変数 Path（利用者全体のレジストリ）を読みも書きもしない ----
+
+    use tako_core::i18n::Lang;
+
+    /// レジストリの代わり（読み書きの回数と値を覚える）。**本物のレジストリには触らない**
+    struct FakeStore {
+        value: std::cell::RefCell<user_path::UserPathValue>,
+        reads: std::cell::Cell<usize>,
+        writes: std::cell::Cell<usize>,
+    }
+
+    impl FakeStore {
+        fn new(raw: &str) -> Self {
+            Self {
+                value: std::cell::RefCell::new(user_path::UserPathValue::new(raw)),
+                reads: std::cell::Cell::new(0),
+                writes: std::cell::Cell::new(0),
+            }
+        }
+        fn raw(&self) -> String {
+            self.value.borrow().raw.clone()
+        }
+    }
+
+    impl user_path::Store for FakeStore {
+        fn read(&self) -> Result<user_path::UserPathValue, user_path::UserPathError> {
+            self.reads.set(self.reads.get() + 1);
+            Ok(self.value.borrow().clone())
+        }
+        fn write(&self, value: &user_path::UserPathValue) -> Result<(), user_path::UserPathError> {
+            self.writes.set(self.writes.get() + 1);
+            *self.value.borrow_mut() = value.clone();
+            Ok(())
+        }
+    }
+
+    /// 実機の形を模した値（**実ユーザー名は置かない** = #927。`winuser` はプレースホルダ）
+    const RAW_2959: &str =
+        "C:\\WINDOWS\\system32;C:\\Users\\winuser\\AppData\\Local\\Programs\\tako";
+
+    fn dirs_2959() -> Vec<PathBuf> {
+        vec![
+            PathBuf::from("C:\\Users\\winuser\\AppData\\Local\\Programs\\tako"),
+            PathBuf::from("C:\\Users\\winuser\\dev\\sandbox\\home\\.local\\bin"),
+        ]
+    }
+
+    /// 本番（門が立たない）の足す段は #2959 前と同じ読み書きと、欄の並びまで同じ応答を返す
+    #[test]
+    fn issue2959_本番の足す段は修正前と同じ読み書きと応答() {
+        let dirs = dirs_2959();
+        let store = FakeStore::new(RAW_2959);
+        let got =
+            ensure_user_path_dirs_with(&dirs, "C:\\WINDOWS\\system32", false, &store, Lang::En)
+                .expect("足せる");
+        // #2959 前の `ensure_user_path_dirs` が組んでいた形（preserve_order なので並びも含めて比べる）
+        let want = json!({
+            "shell": "windows-user-path",
+            "profile": "HKCU\\Environment\\Path",
+            "profile_display": "ユーザー環境変数 Path",
+            "dirs": dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>(),
+            "dirs_display": dirs.iter().map(|d| display_path(d)).collect::<Vec<_>>(),
+            "change": "installed",
+            "wrote": true,
+            "verified": false,
+        });
+        assert_eq!(got.to_string(), want.to_string());
+        assert_eq!(
+            store.raw(),
+            format!("{RAW_2959};C:\\Users\\winuser\\dev\\sandbox\\home\\.local\\bin"),
+            "末尾へ 1 つだけ足す（在る tako の置き場は触らない）"
+        );
+        // 置き場 1 つにつき読む → (足すなら) 書く → 読み直す
+        assert_eq!((store.reads.get(), store.writes.get()), (3, 1));
+
+        // 2 回目は冪等（読むだけ）。表示言語に依らず同じ応答（本番の文は #2959 前のまま）
+        let again = ensure_user_path_dirs_with(&dirs, "", false, &store, Lang::Ja).expect("冪等");
+        assert_eq!(again["change"], "already_on_path");
+        assert_eq!(again["wrote"], false);
+        assert!(again.get("skipped").is_none() && again.get("note").is_none());
+        assert_eq!(store.writes.get(), 1);
+    }
+
+    /// 本番の外す段も #2959 前と同じ（外したものだけを `removed_dirs` に並べる）
+    #[test]
+    fn issue2959_本番の外す段は修正前と同じ読み書きと応答() {
+        let dirs = dirs_2959();
+        let store = FakeStore::new(RAW_2959);
+        let got = undo_user_path_dirs_with(
+            AgentKind::Claude,
+            &dirs,
+            tako_cli_path::LinkChange::Absent,
+            false,
+            &store,
+            Lang::En,
+        )
+        .expect("外せる");
+        let want = json!({
+            "agent": "claude",
+            "shell": "windows-user-path",
+            "profile": "HKCU\\Environment\\Path",
+            "dirs": dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>(),
+            "removed_dirs": ["C:\\Users\\winuser\\AppData\\Local\\Programs\\tako"],
+            "change": "removed",
+            "tako_cli_link_change": "absent",
+        });
+        assert_eq!(got.to_string(), want.to_string());
+        assert_eq!(store.raw(), "C:\\WINDOWS\\system32");
+        assert_eq!((store.reads.get(), store.writes.get()), (2, 1));
+    }
+
+    /// 検証プロセス（門が立つ）は読みも書きもせず、通す / 外す対象の置き場と理由を日英で返す
+    #[test]
+    fn issue2959_検証プロセスはレジストリに触らず置き場と理由を日英で返す() {
+        let dirs = dirs_2959();
+        for lang in [Lang::Ja, Lang::En] {
+            let store = FakeStore::new(RAW_2959);
+            let add = ensure_user_path_dirs_with(&dirs, "", true, &store, lang).expect("飛ばす");
+            let undo = undo_user_path_dirs_with(
+                AgentKind::Claude,
+                &dirs,
+                tako_cli_path::LinkChange::Absent,
+                true,
+                &store,
+                lang,
+            )
+            .expect("飛ばす");
+            assert_eq!(
+                (store.reads.get(), store.writes.get()),
+                (0, 0),
+                "[{lang:?}] 門が立ったら読みも書きもしない"
+            );
+            assert_eq!(store.raw(), RAW_2959);
+            for (op, v) in [("path", &add), ("undo-path", &undo)] {
+                assert_eq!(v["change"], USER_PATH_SKIPPED, "[{lang:?}] {op}");
+                assert_eq!(v["skipped"], USER_PATH_SKIP_REASON, "[{lang:?}] {op}");
+                let note = v["note"].as_str().expect("知らせ");
+                assert!(note.contains("#2959"), "[{lang:?}] {op}: {note}");
+                for dir in &dirs {
+                    assert!(
+                        note.contains(&display_path(dir)),
+                        "[{lang:?}] {op}: 置き場 {} を言わない: {note}",
+                        dir.display()
+                    );
+                }
+                let japanese = note.chars().any(|c| ('\u{3040}'..='\u{30ff}').contains(&c));
+                assert_eq!(japanese, lang == Lang::Ja, "[{lang:?}] {op}: {note}");
+            }
+            assert_eq!(add["wrote"], false);
+            assert_eq!(add["verified"], false, "このプロセスの PATH に無い");
+            assert_eq!(undo["removed_dirs"], json!([]));
+            assert_eq!(undo["agent"], "claude");
+        }
+        // このプロセスの PATH に全部あれば、このタブからは引ける（`verified`）
+        let process = dirs
+            .iter()
+            .map(|d| d.display().to_string())
+            .collect::<Vec<_>>()
+            .join(";");
+        let store = FakeStore::new(RAW_2959);
+        let add = ensure_user_path_dirs_with(&dirs, &process, true, &store, Lang::Ja).unwrap();
+        assert_eq!(add["verified"], true);
+        assert_eq!(store.reads.get(), 0);
+    }
+
+    /// tako CLI の段は「設置しました」と言わず、印・理由・置き場を段の字下げで出す
+    #[test]
+    fn issue2959_tako_cliの段は書かなかったことを日英で言う() {
+        let dirs = dirs_2959();
+        for (lang, head) in [
+            (Lang::Ja, "  [スキップ] tako CLI の PATH: 検証用の起動"),
+            (
+                Lang::En,
+                "  [skipped] tako CLI on PATH: This is a verification run",
+            ),
+        ] {
+            let path = ensure_user_path_dirs_with(&dirs, "", true, &FakeStore::new(""), lang)
+                .expect("飛ばす");
+            let line = tako_cli_stage_skipped_line(&path, lang);
+            assert!(line.starts_with(head), "[{lang:?}] {line}");
+            assert!(
+                !line.contains("設置") && !line.contains("installed"),
+                "{line}"
+            );
+            let rest: Vec<&str> = line.lines().skip(1).collect();
+            assert_eq!(rest.len(), 2, "[{lang:?}] 置き場と次の一手の 2 行: {line}");
+            assert!(rest.iter().all(|l| l.starts_with("         ")), "{line}");
+        }
     }
 }

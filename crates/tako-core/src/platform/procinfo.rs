@@ -6,10 +6,12 @@
 //! OS へ問い合わせる部分。呼び出し側（`ports` / UI）は単一のコードパスを持ち、
 //! `cfg(target_os)` はこのモジュールの内側だけに置く。
 //!
-//! macOS 側の実装（libproc）は歴史的に `ports.rs` にあり、そちらが正のまま。
-//! ここには **Windows 実装と、両プラットフォームで共有できる純粋関数**を置く
-//! （macOS 実装を移設すると挙動差ゼロの検証を Windows 機からは行えないため。
-//! 移設は macOS 実機で検証できるタイミングに回す）。
+//! macOS の実装（libproc / sysctl）は `procinfo/macos.rs` にある（#2856 で `ports.rs` から
+//! 移設。それまでは `ports.rs` が正で、境界の側が境界の外を呼ぶ逆向きの依存があった）。
+//! このファイルには公開の口・**Windows 実装**・両プラットフォームで共有できる純粋関数を置く。
+//! `crate::ports` は公開の名前を re-export するだけの層で、境界からは呼ばない
+//! （`ports.rs` に OS の `cfg` を戻す形と、境界から `crate::ports` を呼ぶ形は
+//! 番犬 `crates/tako-control/tests/platform_parity.rs` が落とす）。
 //!
 //! ## Windows で「ペイン配下」をどう決めるか
 //!
@@ -18,9 +20,13 @@
 //! プロセスを列挙する公開 API も無い。そこで **PTY 直下の子プロセス
 //! （`TerminalSession::child_pid`）の子孫**で判定する。
 //!
-//! どちらの方式も「永続化バックエンド（tmux / psmux）越しに起動されたプロセス」は
-//! 拾えない（器のサーバープロセス配下に移るため）。この制限は macOS と同じで、
-//! Windows 固有の縮退ではない。
+//! 器（tmux / psmux）に包まれたペインは、配下のプロセスが器のサーバーの下で動くので
+//! **器の中のシェルを根にする**。macOS は UI 層が器のペインの tty へ差し替える
+//! （`TerminalSession::set_tty_name`）。Windows は器の中のシェルの pid
+//! （`TerminalSession::container_shell_pid`）を根にする（#2935）: psmux は器のサーバーを
+//! 最初のクライアントの子として起こすので、新しく立てたペインならクライアントの子孫に
+//! 入るが、再 attach したペインではサーバーが死んだ旧クライアントの子のまま残り、
+//! 新しいクライアントの子孫に器の中が 1 つも入らない。
 //!
 //! ## 実行中プロセスの実行ファイルパス（#936）
 //!
@@ -36,6 +42,10 @@
 //! （#936 の stale 検知はこの差だけで成り立っている）。
 //! .NET の `Process.Path` / `GetModuleFileNameEx` も改名前の名前を返すので
 //! 「Get-Process で見えているパス」を根拠にしないこと。
+//!
+//! 名前だけ要る呼び手は [`image_name`] を使う（#2773）。`OpenProcess` で開けない
+//! プロセス（非昇格から見た LocalSystem のサービス）は在籍表の `szExeFile` へ落とす。
+//! 落とし先の判定は純関数 [`resolve_image_name`] で、macOS のテストでも走る。
 //!
 //! ## 依存クレートを足さない方針
 //!
@@ -82,7 +92,8 @@ pub fn snapshot() -> Vec<ProcEntry> {
 /// **空の `Vec` では返さない**。呼び出したプロセス自身が必ず載るので
 /// 「成功したが 0 件」という在籍表は在り得ず、0 件は失敗の別の顔でしかない。
 ///
-/// 非 Windows は常に `None`（macOS の検査は `ports.rs` の libproc 実装が正）。
+/// 非 Windows は常に `None`（macOS の検査は `procinfo/macos.rs` の libproc 実装が
+/// 個別の口で答え、在籍表としては返さない）。
 /// OS に列挙の手段があるかは [`snapshot_supported`] で分かる
 pub fn snapshot_checked() -> Option<Vec<ProcEntry>> {
     imp::snapshot_checked()
@@ -110,8 +121,61 @@ pub struct LoopbackPeer {
     pub pid: u32,
     /// 接続元ソケットの所有ユーザー。**Windows は `None`**
     /// （この OS ではソケットの所有者を引く手段が無い = 呼び出し側は
-    /// 「所有者ゲートを強制できない」と扱う）
+    /// 「所有者ゲートを強制できない」と扱う）。macOS の nettop の口（#3010）は
+    /// その pid の実効 uid（`PROC_PIDT_SHORTBSDINFO`）を入れる
     pub uid: Option<u32>,
+    /// pid をどの口で引いたか（#3010。status と persist.log へ引き元の語だけを残す）
+    pub via: PeerLookup,
+}
+
+/// 接続元の pid をどの口で引いたか（#3010）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerLookup {
+    /// OS のソケット表（macOS = `net.inet.tcp.pcblist_n` / Windows = `GetExtendedTcpTable`）
+    SocketList,
+    /// macOS の `/usr/bin/nettop`（NetworkStatistics）。ソケット表が呼び手自身のソケットしか
+    /// 返さない環境（macOS 27 以降で確認された形）の落とし先（#3010）
+    Nettop,
+}
+
+impl PeerLookup {
+    /// ログ・JSON 用の安定した語
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::SocketList => "socket_list",
+            Self::Nettop => "nettop",
+        }
+    }
+}
+
+/// #3010 の A/B（`TAKO_3010_LEGACY=1`）。同一バイナリのまま修正前の形へ戻す:
+/// ソケット表で接続元を引けなくても nettop へ落とさず（macOS 27 では root の tailscaled も
+/// App Store 版の拡張も `peer_unresolved` になる）、App Store 版の拡張の名前
+/// （`IPNExtension`）も tailscale デーモンとして数えない。**ゲートはこの 1 か所**で、
+/// tako-control の名前の判定もここを読む
+pub fn issue3010_legacy() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        matches!(
+            std::env::var(ISSUE3010_LEGACY_ENV).ok().as_deref(),
+            Some("1" | "true" | "on")
+        )
+    })
+}
+
+/// [`issue3010_legacy`] の env 名
+pub const ISSUE3010_LEGACY_ENV: &str = "TAKO_3010_LEGACY";
+
+/// #3010 の注入（**検証プロセスでだけ効く**）。`scoped-list` でソケット表を
+/// 「呼び手自身のソケットだけを返す」形（macOS 27 の実測の形）にして、手元の古い macOS でも
+/// 報告と同じ状況を作る。本番の GUI / daemon では読まない
+pub const ISSUE3010_INJECT_ENV: &str = "TAKO_3010_INJECT";
+
+/// ソケット表を呼び手自身のソケットだけに絞る注入が効いているか（#3010）
+#[cfg(target_os = "macos")]
+fn scoped_socket_list_injected() -> bool {
+    crate::paths::is_verification_process()
+        && std::env::var(ISSUE3010_INJECT_ENV).is_ok_and(|v| v == "scoped-list")
 }
 
 /// `127.0.0.1:peer_port -> 127.0.0.1:local_port` の接続を張った側のプロセスを引く（#841）。
@@ -122,13 +186,94 @@ pub struct LoopbackPeer {
 ///
 /// **`lsof` / libproc の fd 走査では引けない**（実測 2026-09-12: 非 root から
 /// root 所有 tailscaled の fd は 1 件も見えない）。macOS は `netstat -anv` と同じ
-/// `net.inet.tcp.pcblist_n` sysctl を使う。これは所有者に関係なく全ソケットを返す。
-/// Windows は `GetExtendedTcpTable`（[`tcp_listeners`] と同じ表の非 LISTEN 行）
+/// `net.inet.tcp.pcblist_n` sysctl を使う。macOS 26 までは所有者に関係なく全ソケットを返していた。
+/// Windows は `GetExtendedTcpTable`（[`tcp_listeners`] と同じ表の非 LISTEN 行）。
+///
+/// **macOS 27 では `pcblist_n` が呼び手自身のソケットしか返さない**（#3010。ad-hoc 署名の tako から
+/// 引くと root の tailscaled も同じユーザーの App Store 版の拡張も表に載らず、serve 経由の接続が
+/// 全部 `peer_unresolved` になった）。表で引けなかったときは Apple 署名の `/usr/bin/nettop`
+/// （NetworkStatistics の特権を持つ）へ落とし、同じ 4 つ組の持ち主の pid を引く
+/// （[`resolve_loopback_peer`] の 1 実装）。nettop でも引けなければ `None` のまま = 拒否側
 pub fn loopback_tcp_peer(peer_port: u16, local_port: u16) -> Option<LoopbackPeer> {
     if peer_port == 0 || local_port == 0 || peer_port == local_port {
         return None;
     }
     imp::loopback_tcp_peer(peer_port, local_port)
+}
+
+/// 接続元の引き方の順（#3010）: まずソケット表、引けなければ nettop。`legacy`（[`issue3010_legacy`]）は
+/// 修正前の形 = 落とさない。どちらの口も「引けない = `None`」で、ここで信頼を作ることはない
+/// （所有者と名前のゲートは呼び手の `local_endpoint::verify_peer` がこの後に必ず通す）
+///
+/// 純関数なので全 OS でコンパイルして単体テストを回す（呼ぶのは macOS の口だけ）
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn resolve_loopback_peer(
+    socket_list: impl FnOnce() -> Option<LoopbackPeer>,
+    nettop: impl FnOnce() -> Option<LoopbackPeer>,
+    legacy: bool,
+) -> Option<LoopbackPeer> {
+    match socket_list() {
+        Some(found) => Some(found),
+        None if legacy => None,
+        None => nettop(),
+    }
+}
+
+/// 接続元の解決に使う nettop（#3010）。**絶対パスで起こす**（PATH に置かれた同名の偽物を
+/// 起こさない。`/usr/bin` は SIP で守られている）
+#[cfg(target_os = "macos")]
+const NETTOP: &str = "/usr/bin/nettop";
+/// 1 回分の採取（`-L 1`）・名前を引かない（`-n`）・TCP だけ（`-m tcp`）・ループバックだけ（`-t loopback`）・
+/// 列は状態だけ（`-J state` = プロセスの行と接続の行を状態の欄の有無で見分ける）
+#[cfg(target_os = "macos")]
+const NETTOP_ARGS: [&str; 9] = [
+    "-L", "1", "-n", "-m", "tcp", "-t", "loopback", "-J", "state",
+];
+/// nettop を待つ上限。実測は 10 ms 前後（2026-12-06・macOS 26.4）。越えたら引けない扱い = 拒否側
+#[cfg(target_os = "macos")]
+const NETTOP_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// nettop の出力（`-L 1 -n -m tcp -t loopback -J state`）から
+/// `127.0.0.1:peer_port -> 127.0.0.1:local_port` を張った側の pid を引く純関数（#3010）。
+///
+/// 出力はプロセスの行 `<名前>.<pid>,,` の後ろにそのプロセスの接続の行
+/// `tcp4 <手元>:<port><-><相手>:<port>,<状態>,` が続く形（実測 2026-12-06）。
+/// **行の種類は状態の欄で見分ける**: プロセスの行は状態が空、接続の行は空でない。名前は
+/// 利用者が付けられる（`,` も `<->` も入れられる）ので、行頭の語で見分けると名前で接続の行を
+/// 装い、直前のプロセスの pid へ接続を付け替えられる。名前は右から読み、最後の `.` の後ろを pid とする。
+///
+/// 引けないときは `None`（呼び手は拒否側へ倒す）:
+/// - 4 つ組が無い
+/// - 4 つ組の直前に読めるプロセスの行が無い（持ち主の分からない行を信じない）
+/// - 同じ 4 つ組が別の pid で 2 行ある（どちらか分からない）
+/// - pid が 0
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn nettop_peer_pid(text: &str, peer_port: u16, local_port: u16) -> Option<u32> {
+    let want = format!("tcp4 127.0.0.1:{peer_port}<->127.0.0.1:{local_port}");
+    let mut owner: Option<u32> = None;
+    let mut found: Option<u32> = None;
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split(',').collect();
+        // 末尾の 2 欄は「状態」と行末の空欄。接続の行だけ状態が入る
+        let state = fields.len().checked_sub(2).map(|i| fields[i].trim());
+        if state.is_none_or(str::is_empty) {
+            owner = line
+                .trim_end_matches(',')
+                .rsplit_once('.')
+                .and_then(|(_, pid)| pid.parse::<u32>().ok())
+                .filter(|&pid| pid != 0);
+            continue;
+        }
+        if fields[0] != want {
+            continue;
+        }
+        let pid = owner?;
+        match found {
+            Some(prev) if prev != pid => return None,
+            _ => found = Some(pid),
+        }
+    }
+    found
 }
 
 /// 自プロセスの所有ユーザー。**Windows は `None`**（[`LoopbackPeer::uid`] と対）
@@ -143,6 +288,77 @@ pub fn current_uid() -> Option<u32> {
 /// 改名後のパスを返す（モジュールの解説を参照。#936 の stale 検知が依っている）
 pub fn image_path(pid: u32) -> Option<std::path::PathBuf> {
     imp::image_path(pid)
+}
+
+/// 実行ファイル名をどこから引いたか（#2773）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageNameSource {
+    /// 実行ファイルのパス（[`image_path`]。Windows は `OpenProcess` + `QueryFullProcessImageNameW`）
+    Image,
+    /// 在籍表の名前（[`snapshot_checked`]。Windows は `PROCESSENTRY32W::szExeFile`）。
+    /// `OpenProcess` で開けないプロセス（LocalSystem のサービスなど）の落とし先
+    Roster,
+}
+
+impl ImageNameSource {
+    /// 診断用の安定した語
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Roster => "roster",
+        }
+    }
+}
+
+/// 実行中プロセスの実行ファイル名（パス抜き）と、その引き元（#2773）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageName {
+    pub name: String,
+    pub source: ImageNameSource,
+}
+
+/// 実行中プロセスの実行ファイル名（パス抜き）。取れなければ `None`（#2773）。
+///
+/// まず [`image_path`] で引き、**引けなければ在籍表の名前へ落とす**。Windows の
+/// `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` は非昇格のユーザーから LocalSystem の
+/// サービス（tailscaled）を開けない見込みが高く、パスだけに頼ると正規の tailscaled を
+/// 名乗れない。在籍表（Toolhelp）は権限に関係なく全プロセスの名前を返す。
+///
+/// 名前しか要らない呼び手（remote の接続元検証の名前ゲート）向け。パスが要る呼び手
+/// （#936 の stale 検知 = 改名を反映する「いまのファイル名」が要る）は [`image_path`] を使う。
+/// 在籍表の名前は起動時の名前で、改名を反映しないため。
+/// 在籍表を持たない OS（[`snapshot_supported`] が `false`）は [`image_path`] と同じ結果になる
+pub fn image_name(pid: u32) -> Option<ImageName> {
+    resolve_image_name(pid, image_path(pid), snapshot_checked)
+}
+
+/// [`image_name`] の判定（純関数。OS に依らない。#2773）。
+///
+/// `opened` は [`image_path`] の結果（`None` = `OpenProcess` で開けなかった）。
+/// 引けていればそれが正で、在籍表は**引けなかったときだけ**取る（取るのは重いので
+/// `roster` は遅延で呼ぶ）。在籍表でも引けなければ `None`（呼び手は拒否側へ倒す）
+pub fn resolve_image_name(
+    pid: u32,
+    opened: Option<std::path::PathBuf>,
+    roster: impl FnOnce() -> Option<Vec<ProcEntry>>,
+) -> Option<ImageName> {
+    if let Some(path) = opened {
+        return Some(ImageName {
+            name: path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            source: ImageNameSource::Image,
+        });
+    }
+    let table = roster()?;
+    let entry = table.iter().find(|e| e.pid == pid)?;
+    let raw = entry.name.trim();
+    let name = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    (!name.is_empty()).then(|| ImageName {
+        name: name.to_string(),
+        source: ImageNameSource::Roster,
+    })
 }
 
 /// プロセスの祖先の 1 段（#2533）
@@ -670,9 +886,315 @@ pub fn agent_process_count(procs: &[ProcEntry]) -> usize {
         .count()
 }
 
+// ---------------------------------------------------------------------------
+// listen ポート検知とプロセス検査（FR-2.4.2。#2856 で `ports.rs` から移設）
+//
+// ペイン配下のプロセスが LISTEN している TCP ポートを列挙する。「ペイン配下」の決め方は
+// OS で違う: macOS は**制御端末（tty）の一致**（`macos.rs` の libproc）、Windows（#524）は
+// tty の概念が無いため **根のプロセスの子孫**（根は器のペインなら器の中のシェル = #2935、
+// 器なしなら PTY 直下の子。ポートの列挙は `GetExtendedTcpTable`、
+// 親子関係と名前は Toolhelp32 スナップショット = 下の `imp` の Windows の腕）。Linux は未対応で空を返す。
+//
+// **ペインを指すキーはプラットフォームで実体が違う**（macOS = 制御端末の rdev、
+// Windows = 根の pid）。呼び出し側に `cfg` を書かせないため、キーの作成は
+// `pane_key()` に閉じ込め、以後は不透明な `u64` として扱う。
+//
+// 公開の名前は `crate::ports` が re-export している（呼び出し側の綴り `ports::scan` 等はそのまま）。
+
+#[cfg(target_os = "macos")]
+mod macos;
+
+// 実装の選択: macOS の腕は `macos.rs`、Windows / その他の腕はこの下に並ぶ
+#[cfg(target_os = "macos")]
+pub use macos::{
+    is_live_tako_app, listening_ports_of_pid, other_tako_pids, process_env_vars, process_table,
+    scan,
+};
+// 境界の内側（`platform::resources` の走査）と tako-core のテストが使う libproc の口（#1993）
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{argv_and_env, list_pids, procargs_buffer_len, short_info};
+
+/// 検知した listen ポート（提案チップ FR-2.4.3 と list 公開 FR-2.5.1 の素材）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListenPort {
+    pub port: u16,
+    pub pid: i32,
+    /// プロセス名（`proc_name`。取得できなければ空文字）
+    pub process: String,
+}
+
+/// tty デバイス名（`/dev/ttysNNN`）→ rdev。tty とプロセスの突き合わせキーに使う
+#[cfg(unix)]
+pub fn tty_rdev(tty_name: &str) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(tty_name).ok().map(|m| m.rdev())
+}
+
+/// Windows に tty の概念は無い（ペインの特定は `pane_key` が根の pid で行う）
+#[cfg(not(unix))]
+pub fn tty_rdev(_tty_name: &str) -> Option<u64> {
+    None
+}
+
+/// #2935 の A/B（`TAKO_2935_LEGACY=1`）。同一バイナリのまま、Windows のポート検知のキーの根を
+/// 修正前の PTY 直下の子（器のペインでは器のクライアント）へ戻す。**ゲートはこの 1 か所**
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn issue2935_legacy() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        matches!(
+            std::env::var("TAKO_2935_LEGACY").ok().as_deref(),
+            Some("1" | "true" | "on")
+        )
+    })
+}
+
+/// ペイン配下を指すスキャンキーを作る（#524 / #2935）。
+///
+/// 中身の意味はプラットフォームで違い、**呼び出し側は解釈してはいけない**:
+/// macOS は制御端末の rdev（器のペインは UI 層が器のペインの tty へ差し替え済み）、
+/// Windows は子孫を集める根の pid（[`pid_tree_root`]）。
+/// `scan()` へ渡すキーはここでしか作らない。
+///
+/// `container_shell_pid` は器の中のシェルの pid（`TerminalSession::container_shell_pid`。
+/// 器なし・まだ聞けていない間は `None`）。macOS は tty の側で器を辿れているので使わない。
+///
+/// どの材料も取れなければ `None`（そのペインはスキャン対象から外れるだけ）
+pub fn pane_key(
+    tty_name: Option<&str>,
+    child_pid: Option<u32>,
+    container_shell_pid: Option<u32>,
+) -> Option<u64> {
+    // 実装選択は `let` への cfg で行う。`return` で書くと、有効な分岐が末尾に
+    // 来ないぶん clippy の `needless_return` に当たる（macOS の `-D warnings` が落ちる）
+    #[cfg(target_os = "macos")]
+    let key = {
+        let _ = (child_pid, container_shell_pid);
+        tty_name.and_then(tty_rdev)
+    };
+    #[cfg(windows)]
+    let key = {
+        let _ = tty_name;
+        pid_tree_root(child_pid, container_shell_pid, issue2935_legacy())
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let key = {
+        let _ = (tty_name, child_pid, container_shell_pid);
+        None
+    };
+    key
+}
+
+/// 子孫で「ペイン配下」を決める OS（Windows）のキーの根（純関数。#524 / #2935）。
+///
+/// **器の中のシェルが分かっていればそれを根にする**。psmux は器のサーバーを最初の
+/// クライアントの子として起こすので、tako を起こし直して器へ再 attach したペインでは、
+/// サーバーが死んだ旧クライアントの子のまま残り、新しいクライアント（= PTY 直下の子）は
+/// 子を持たない。PTY 直下の子を根にすると、そのペインの dev サーバーはどのキーの子孫にも
+/// 入らない（#2935 の症状）。新しく立てたペインでも器の中のシェルはクライアントの子孫
+/// なので、根を寄せても拾うものは変わらない（器のサーバー自身の LISTEN は
+/// [`group_by_root`] が落とす = #724。シェルを根にすればそもそも子孫に入らない）。
+///
+/// 器なしのペイン・器へまだ聞けていない間・`legacy`（`TAKO_2935_LEGACY=1`）は
+/// PTY 直下の子を根にする（#2935 の前と同じ）。
+///
+/// pid 0 は System Idle Process。ペインの子として返ることは無いが、万一 0 が来たら
+/// 全プロセスを配下と誤認しかねないので弾く（0 の器のシェルは無いものとして扱う）
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pid_tree_root(
+    child_pid: Option<u32>,
+    container_shell_pid: Option<u32>,
+    legacy: bool,
+) -> Option<u64> {
+    let container = container_shell_pid
+        .filter(|_| !legacy)
+        .filter(|&pid| pid != 0);
+    container
+        .or(child_pid.filter(|&pid| pid != 0))
+        .map(u64::from)
+}
+
+/// Windows 版（#524）。キーは根の pid（[`pid_tree_root`]）で、その**子孫**が LISTEN している
+/// TCP ポートを集める。プロセス一覧と TCP テーブルはキーの数によらず 1 回ずつしか
+/// 取らない（3 秒毎に走るため、ペイン数に比例して重くしない）
+#[cfg(windows)]
+pub fn scan(keys: &[u64]) -> HashMap<u64, Vec<ListenPort>> {
+    if keys.is_empty() {
+        return HashMap::new();
+    }
+    let procs = crate::platform::procinfo::snapshot();
+    let listeners = crate::platform::procinfo::tcp_listeners();
+    group_by_root(&procs, &listeners, keys)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn scan(_keys: &[u64]) -> HashMap<u64, Vec<ListenPort>> {
+    HashMap::new()
+}
+
+/// スキャン結果の組み立て（純粋関数）。プロセス一覧・LISTEN 一覧・キー群から
+/// キー → ポート一覧を作る。**Windows 実機が無くてもテストできる**ように
+/// `cfg` の外に出してある（`platform::locale` の parse 関数と同じ方針）
+///
+/// ## 器（psmux）自身の LISTEN を落とす（#724）
+///
+/// psmux はクライアント↔サーバー間の IPC に **TCP ループバック**を使い、
+/// サーバーを**クライアントの子プロセス**として 1 セッションに 1 個起動する。
+/// クライアント = ペインの PTY 直下の子なので、根がクライアントのとき（器のシェルを
+/// まだ聞けていない間・`TAKO_2935_LEGACY=1`。[`pid_tree_root`]）、新しく立てた器つきの
+/// ペインは**例外なく** 1 個の偽 listen ポートを持つことになる。
+///
+/// そこで所有プロセスが器そのものなら結果から落とす。**子孫の走査自体は止めない**
+/// （器の下で動いている本物の dev サーバーは引き続き拾いたいため）
+#[cfg_attr(not(windows), allow(dead_code))]
+fn group_by_root(
+    procs: &[crate::platform::procinfo::ProcEntry],
+    listeners: &[crate::platform::procinfo::TcpListenEntry],
+    roots: &[u64],
+) -> HashMap<u64, Vec<ListenPort>> {
+    let names: HashMap<u32, &str> = procs.iter().map(|p| (p.pid, p.name.as_str())).collect();
+    let mut result: HashMap<u64, Vec<ListenPort>> = HashMap::new();
+    for &root in roots {
+        let Ok(root_pid) = u32::try_from(root) else {
+            continue;
+        };
+        let family = crate::platform::procinfo::descendants_of(procs, root_pid);
+        let mut ports: Vec<ListenPort> = listeners
+            .iter()
+            .filter(|e| family.contains(&e.pid))
+            // 名前が取れないものは器と断定できないので落とさない（従来どおり報告する）
+            .filter(|e| {
+                !names
+                    .get(&e.pid)
+                    .is_some_and(|name| crate::backend::is_plumbing_process(name))
+            })
+            .map(|e| ListenPort {
+                port: e.port,
+                // 実在の Windows pid は i32 に収まる（4 の倍数で 2^31 未満）
+                pid: e.pid as i32,
+                process: names.get(&e.pid).copied().unwrap_or_default().to_string(),
+            })
+            .collect();
+        if ports.is_empty() {
+            continue;
+        }
+        // macOS 実装と同じ整形: ポート昇順・同一ポートは 1 件（IPv4 / IPv6 の重複を畳む）
+        ports.sort_by_key(|p| p.port);
+        ports.dedup_by_key(|p| p.port);
+        result.insert(root, ports);
+    }
+    result
+}
+
+/// Windows 版（#524）。`pid` **自身**が LISTEN している TCP ポートを列挙する
+/// （子孫は含めない。macOS 版と同じ粒度）
+#[cfg(windows)]
+pub fn listening_ports_of_pid(pid: i32) -> Vec<ListenPort> {
+    let Ok(pid) = u32::try_from(pid) else {
+        return Vec::new();
+    };
+    let listeners = crate::platform::procinfo::tcp_listeners();
+    let mut ports: Vec<u16> = listeners
+        .iter()
+        .filter(|e| e.pid == pid)
+        .map(|e| e.port)
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    if ports.is_empty() {
+        return Vec::new();
+    }
+    let name = crate::platform::procinfo::snapshot()
+        .into_iter()
+        .find(|p| p.pid == pid)
+        .map(|p| p.name)
+        .unwrap_or_default();
+    ports
+        .into_iter()
+        .map(|port| ListenPort {
+            port,
+            pid: pid as i32,
+            process: name.clone(),
+        })
+        .collect()
+}
+
+/// 検査手段を持たないプラットフォーム（Linux）
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn listening_ports_of_pid(_pid: i32) -> Vec<ListenPort> {
+    Vec::new()
+}
+
+/// 非 macOS はプロセス名の取得手段が未整備のため空（多重起動ガードは効かない = 従来挙動）
+#[cfg(not(target_os = "macos"))]
+pub fn other_tako_pids() -> Vec<u32> {
+    Vec::new()
+}
+
+/// 自分以外の `tako-app` プロセスが生きているか（二重起動ガード用）
+pub fn other_tako_running() -> bool {
+    !other_tako_pids().is_empty()
+}
+
+/// プロセスが生きているか（#1192 の所有者判定）。`kill(pid, 0)` はシグナルを送らず
+/// 存在と権限だけを見る（EPERM = 別ユーザーの生存プロセス = 生きている）。
+///
+/// **「生きていない」と言い切れるときだけ false**（回収の可否を分ける材料なので、
+/// 迷ったら生きている側に倒す）
+#[cfg(unix)]
+pub fn process_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        // 0 はプロセスグループ指定になるため所有者判定には使わない（= 触らない）
+        return true;
+    }
+    if unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Windows には tmux のソケットレイアウトが無く、回収の対象も存在しない。
+/// 「生きている」を返して**何も回収しない**側へ倒す
+#[cfg(not(unix))]
+pub fn process_alive(_pid: u32) -> bool {
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn process_env_vars(_pid: u32, _names: &[&str]) -> Option<HashMap<String, String>> {
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn process_table() -> Option<(HashMap<u32, u32>, HashMap<u32, String>)> {
+    None
+}
+
+/// 非 macOS はプロセス名の取得手段が未整備のため常に false
+/// （多重起動ガードは効かない = 従来挙動。Phase 6 の Windows 対応で実装する）
+#[cfg(not(target_os = "macos"))]
+pub fn is_live_tako_app(_pid: u32) -> bool {
+    false
+}
+
+/// 接続情報ファイル（control.json）に載った GUI の pid が、生きた tako GUI か
+/// （`tako check-health` の手元の診断 `ipc.gui.alive`。#2002）。
+///
+/// macOS は [`is_live_tako_app`]（プロセス名まで見るので pid の再利用を外せる）。
+/// それ以外の OS は名前を引く口が無く [`is_live_tako_app`] が常に `false` なので、
+/// 生死だけを見る（[`crate::platform::process::pid_alive`]）。
+/// #2856 で cli の `cfg!` の出し分けをここへ移した（式はそのまま = 挙動は変えていない）
+pub fn tako_app_alive(pid: u32) -> bool {
+    if cfg!(target_os = "macos") {
+        is_live_tako_app(pid)
+    } else {
+        crate::platform::process::pid_alive(pid)
+    }
+}
+
 #[cfg(windows)]
 mod imp {
-    use super::{LoopbackPeer, ProcEntry, TcpListenEntry};
+    use super::{LoopbackPeer, PeerLookup, ProcEntry, TcpListenEntry};
     use std::ffi::c_void;
 
     type Handle = *mut c_void;
@@ -810,7 +1332,7 @@ mod imp {
             }
             let us = &*buf.as_ptr().cast::<UnicodeString>();
             let len = us.length as usize;
-            if us.buffer.is_null() || len == 0 || len % 2 != 0 {
+            if us.buffer.is_null() || len == 0 || !len.is_multiple_of(2) {
                 return None;
             }
             // `Buffer` はこのバッファの内側を指しているはず。外を指していたら読まない
@@ -1127,7 +1649,11 @@ mod imp {
                 _ => found = Some(r.owning_pid),
             }
         }
-        found.map(|pid| LoopbackPeer { pid, uid: None })
+        found.map(|pid| LoopbackPeer {
+            pid,
+            uid: None,
+            via: PeerLookup::SocketList,
+        })
     }
 
     /// Windows にはソケット / プロセスの所有ユーザーという概念の直接の対応が無い
@@ -1139,9 +1665,11 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    #[cfg(target_os = "macos")]
+    use super::PeerLookup;
     use super::{LoopbackPeer, ProcEntry, TcpListenEntry};
 
-    /// macOS の検査は `ports.rs` の libproc 実装が正（このモジュールは使わない）。
+    /// macOS の検査は `procinfo/macos.rs` の libproc 実装が個別の口で答える（在籍表は返さない）。
     /// **`None` = 列挙の手段が無い**（「0 件が居る」ではない。#1597）
     pub(super) fn snapshot_checked() -> Option<Vec<ProcEntry>> {
         None
@@ -1159,7 +1687,7 @@ mod imp {
         None
     }
 
-    /// macOS は libproc の `proc_bsdinfo`（`ports.rs` の `bsd_info` と同じ呼び出しだが、
+    /// macOS は libproc の `proc_bsdinfo`（`procinfo/macos.rs` の `bsd_info` と同じ呼び出しだが、
     /// あちらは制御端末の取得用に private なので、ここでは起動時刻だけを取る）。
     /// pid 再利用の判別（#1296）に使う
     #[cfg(target_os = "macos")]
@@ -1217,7 +1745,7 @@ mod imp {
     /// 親 pid（#2533）。macOS は libproc の `PROC_PIDT_SHORTBSDINFO`（別ユーザーでも取れる）
     #[cfg(target_os = "macos")]
     pub(super) fn parent_pid(pid: u32) -> Option<u32> {
-        crate::ports::short_info(i32::try_from(pid).ok()?).map(|(ppid, _, _)| ppid)
+        super::macos::short_info(i32::try_from(pid).ok()?).map(|(ppid, _, _)| ppid)
     }
 
     /// macOS 以外の unix は procfs の stat の 4 欄目。2 欄目（comm）は空白や括弧を
@@ -1234,8 +1762,8 @@ mod imp {
     /// プロセス（launchd 等）は comm へ落とす
     #[cfg(target_os = "macos")]
     pub(super) fn short_name(pid: u32) -> Option<String> {
-        crate::ports::argv0_name(pid)
-            .or_else(|| crate::ports::short_info(i32::try_from(pid).ok()?).map(|(_, _, comm)| comm))
+        super::macos::argv0_name(pid)
+            .or_else(|| super::macos::short_info(i32::try_from(pid).ok()?).map(|(_, _, comm)| comm))
     }
 
     /// macOS 以外の unix は procfs の comm
@@ -1263,7 +1791,7 @@ mod imp {
     ///
     /// ## なぜ libproc の fd 走査ではないのか
     ///
-    /// `ports.rs` が使っている libproc の fd 走査は**自分と同じユーザーのプロセスしか
+    /// listen ポート検知（`procinfo/macos.rs`）が使っている libproc の fd 走査は**自分と同じユーザーのプロセスしか
     /// 見えない**（実測 2026-09-12: 非 root から root 所有の tailscaled は
     /// `lsof -p <pid>` も `PROC_PIDLISTFDS` も 0 件）。tailscaled は root で動くので、
     /// fd 走査では**正規の接続元すら特定できない**。`net.inet.tcp.pcblist_n` は
@@ -1283,8 +1811,58 @@ mod imp {
     /// **必要なフィールドのオフセットだけ**を定数で持ち、レコード長で範囲を守る。
     /// オフセットの正しさは「自分で張った接続の pid / uid が自分と一致するか」を
     /// 見るユニットテストが実測で押さえる（ずれたら必ず落ちる）
+    ///
+    /// ## macOS 27 の表（#3010）
+    ///
+    /// macOS 27 では、この sysctl が**呼び手自身のソケットしか返さない**（エラーにはならず、
+    /// 表が自分のぶんだけになる。レコードの形は同じ）。そこで表で引けなければ [`nettop_peer`] へ
+    /// 落とす（順は [`super::resolve_loopback_peer`] の 1 実装・A/B は [`super::issue3010_legacy`]）
     #[cfg(target_os = "macos")]
     pub(super) fn loopback_tcp_peer(peer_port: u16, local_port: u16) -> Option<LoopbackPeer> {
+        let own_only = super::scoped_socket_list_injected();
+        super::resolve_loopback_peer(
+            || socket_list_peer(peer_port, local_port, own_only),
+            || nettop_peer(peer_port, local_port),
+            super::issue3010_legacy(),
+        )
+    }
+
+    /// nettop（Apple 署名・NetworkStatistics の特権つき）で 4 つ組の持ち主の pid を引き、
+    /// 所有者ゲートの材料としてその pid の実効 uid を添える（#3010）。
+    ///
+    /// uid は `PROC_PIDT_SHORTBSDINFO`（別ユーザー・root のプロセスでも引ける）の `pbsi_uid`。
+    /// ソケット表の口が持つ `so_uid`（ソケットを作った資格情報）とは引き元が違うが、どちらも
+    /// カーネルが答える事実で、名前のように利用者が詐称できない。**引けない = 既に居ない**ので
+    /// `None`（接続の直後に消えたプロセスを素通りさせない）
+    #[cfg(target_os = "macos")]
+    pub(super) fn nettop_peer(peer_port: u16, local_port: u16) -> Option<LoopbackPeer> {
+        let out = crate::probe::output_with_timeout(
+            super::NETTOP,
+            &super::NETTOP_ARGS,
+            super::NETTOP_BUDGET,
+        )
+        .into_output()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let pid = super::nettop_peer_pid(&text, peer_port, local_port)?;
+        let (_, uid, _) = super::macos::short_info(i32::try_from(pid).ok()?)?;
+        Some(LoopbackPeer {
+            pid,
+            uid: Some(uid),
+            via: PeerLookup::Nettop,
+        })
+    }
+
+    /// `net.inet.tcp.pcblist_n` で引く（#841 の口）。`own_only` は #3010 の注入
+    /// （macOS 27 の形 = 呼び手自身のソケットだけが表に載る）
+    #[cfg(target_os = "macos")]
+    pub(super) fn socket_list_peer(
+        peer_port: u16,
+        local_port: u16,
+        own_only: bool,
+    ) -> Option<LoopbackPeer> {
         /// `XSO_SOCKET`（socketvar.h）
         const XSO_SOCKET: u32 = 0x001;
         /// `XSO_INPCB`（socketvar.h）
@@ -1350,8 +1928,9 @@ mod imp {
                 let peer = LoopbackPeer {
                     pid,
                     uid: Some(u32_at(rec, SO_UID)),
+                    via: PeerLookup::SocketList,
                 };
-                if pid != 0 {
+                if pid != 0 && (!own_only || pid == std::process::id()) {
                     match found {
                         // 同じ 4 つ組が 2 本あって所有者が食い違う = どちらか分からない。
                         // 曖昧なまま「信頼できる pid」を名乗らせない（拒否へ倒す）
@@ -1465,6 +2044,103 @@ mod tests {
         assert_eq!(super::loopback_tcp_peer(9, 9), None);
         // 特権ポート同士の接続は（非 root では）張れないので必ず見つからない
         assert_eq!(super::loopback_tcp_peer(1, 2), None);
+    }
+
+    fn entry(pid: u32, name: &str) -> super::ProcEntry {
+        super::ProcEntry {
+            pid,
+            ppid: 4,
+            name: name.to_string(),
+        }
+    }
+
+    /// #2773: パスで引けたらそれが正で、在籍表は取らない（従来の経路を変えない）
+    #[test]
+    fn 名前はパスで引けたら在籍表を見ない() {
+        let got = super::resolve_image_name(
+            42,
+            Some(std::path::PathBuf::from("/opt/x/bin/tailscaled")),
+            || panic!("パスで引けたのに在籍表を取った"),
+        );
+        assert_eq!(
+            got,
+            Some(super::ImageName {
+                name: "tailscaled".to_string(),
+                source: super::ImageNameSource::Image,
+            })
+        );
+    }
+
+    /// #2773: `OpenProcess` で開けない（`opened = None`）ときは在籍表の名前へ落とし、
+    /// 在籍表でも引けなければ `None`（呼び手は拒否側へ倒す）
+    #[test]
+    fn 開けないプロセスの名前は在籍表へ落とす() {
+        use super::{resolve_image_name, ImageName, ImageNameSource};
+        let roster = || Some(vec![entry(7, "svchost.exe"), entry(42, "tailscaled.exe")]);
+        assert_eq!(
+            resolve_image_name(42, None, roster),
+            Some(ImageName {
+                name: "tailscaled.exe".to_string(),
+                source: ImageNameSource::Roster,
+            }),
+            "同じ pid の行の名前を使う"
+        );
+        // 在籍表が取れない（Toolhelp の失敗 / 在籍表を持たない OS）
+        assert_eq!(resolve_image_name(42, None, || None), None);
+        // pid が載っていない（引いた直後に居なくなった）。別の pid の名前を借りない
+        assert_eq!(
+            resolve_image_name(43, None, || Some(vec![entry(42, "tailscaled.exe")])),
+            None
+        );
+        // 名前が空の行は名前として使わない
+        assert_eq!(
+            resolve_image_name(42, None, || Some(vec![entry(42, " ")])),
+            None
+        );
+        // パスが混ざっていてもファイル名だけにする（`ImageName::name` はパス抜き）
+        assert_eq!(
+            resolve_image_name(42, None, || Some(vec![entry(
+                42,
+                "C:\\Program Files\\Tailscale\\tailscaled.exe"
+            )]))
+            .map(|n| n.name),
+            Some("tailscaled.exe".to_string())
+        );
+    }
+
+    /// #2773: 本物の在籍表で落とし先が当たるか。Windows は Toolhelp の `szExeFile` から
+    /// 自分の名前を引ける。在籍表を持たない OS は `None`（落とし先が無い = 従来どおり）
+    #[test]
+    fn 開けないプロセスの落とし先は本物の在籍表を引く() {
+        let me = std::process::id();
+        let got = super::resolve_image_name(me, None, super::snapshot_checked);
+        if super::snapshot_supported() {
+            let own = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .expect("自分の実行ファイル名");
+            let got = got.expect("在籍表から自分の名前を引けるはず");
+            assert_eq!(got.source, super::ImageNameSource::Roster);
+            assert!(
+                got.name.eq_ignore_ascii_case(&own),
+                "在籍表の名前が自分の実行ファイル名と違う: {got:?} / {own}"
+            );
+        } else {
+            assert_eq!(got, None);
+        }
+    }
+
+    /// #2773: 自分のプロセスはパスで引ける（従来の経路。落とし先を通らない）
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn 自分の名前はパスから引く() {
+        let own = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .expect("自分の実行ファイル名");
+        let got = super::image_name(std::process::id()).expect("自分の名前は引けるはず");
+        assert_eq!(got.source, super::ImageNameSource::Image);
+        assert!(got.name.eq_ignore_ascii_case(&own), "{got:?} / {own}");
     }
 
     /// #1282: コマンドライン / 起動時刻の FFI が**実際に読めるか**。
@@ -2177,5 +2853,734 @@ mod tests {
     /// テスト側のヘルパ（`stem_of` は非公開なのでパスからも同じ語を作る）
     fn stem_of_path(path: &std::path::Path) -> String {
         stem_of(&path.to_string_lossy())
+    }
+}
+
+/// プラットフォームを問わず走るテスト（純粋関数 + 実機の検知 e2e）
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+
+    fn proc(pid: u32, ppid: u32, name: &str) -> ProcEntry {
+        ProcEntry {
+            pid,
+            ppid,
+            name: name.to_string(),
+        }
+    }
+
+    fn listener(pid: u32, port: u16) -> TcpListenEntry {
+        TcpListenEntry { port, pid }
+    }
+
+    #[test]
+    fn 子孫のlistenだけがそのペインのポートになる() {
+        let procs = vec![
+            proc(100, 1, "pwsh.exe"),
+            proc(200, 100, "node.exe"),
+            proc(300, 1, "other.exe"),
+        ];
+        let listeners = vec![listener(200, 5173), listener(300, 8080)];
+        let grouped = group_by_root(&procs, &listeners, &[100]);
+        let ports = grouped.get(&100).expect("ペイン 100 のポートが無い");
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].port, 5173);
+        assert_eq!(ports[0].pid, 200);
+        assert_eq!(ports[0].process, "node.exe");
+        assert!(
+            !grouped.contains_key(&300),
+            "キーに渡していないプロセスは結果に出ない"
+        );
+    }
+
+    #[test]
+    fn 同一ポートのipv4とipv6は1件に畳まれポート昇順に並ぶ() {
+        let procs = vec![proc(100, 1, "pwsh.exe"), proc(200, 100, "node.exe")];
+        // IPv4 / IPv6 の両待ち受け（同じポートが 2 行で返る）+ 別ポート
+        let listeners = vec![
+            listener(200, 8080),
+            listener(200, 3000),
+            listener(200, 8080),
+        ];
+        let ports = group_by_root(&procs, &listeners, &[100]);
+        let ports = &ports[&100];
+        assert_eq!(
+            ports.iter().map(|p| p.port).collect::<Vec<_>>(),
+            vec![3000, 8080]
+        );
+    }
+
+    #[test]
+    fn 器そのもののlistenは落とすが器の下のdevサーバーは拾う() {
+        // psmux は「クライアントの子」としてサーバーを起こし、その IPC に
+        // TCP ループバックを使う（#724）。ペインの PTY 直下の子 = クライアントなので、
+        // 器つきの全ペインが必ず 1 個の偽 listen を持つ形になる
+        let procs = vec![
+            proc(100, 1, "psmux.exe"),   // ペイン直下の子（= キー）
+            proc(200, 100, "psmux.exe"), // 器のサーバー。落としたい
+            proc(300, 200, "node.exe"),  // 器の下で動く本物の dev サーバー
+        ];
+        let listeners = vec![listener(200, 63836), listener(300, 5173)];
+        let ports = group_by_root(&procs, &listeners, &[100]);
+        let ports = &ports[&100];
+        assert_eq!(
+            ports.iter().map(|p| p.port).collect::<Vec<_>>(),
+            vec![5173],
+            "器の内部ポートだけが落ち、子孫の走査は止まっていない"
+        );
+    }
+
+    #[test]
+    fn 器しかlistenしていないペインは結果に現れない() {
+        // 症状①（全ペインにチップが出る）の直接の再現。落とした結果が空なら
+        // そのペインはキーごと結果から消える（= チップが立たない）
+        let procs = vec![proc(100, 1, "pwsh.exe"), proc(200, 100, "tmux.exe")];
+        let listeners = vec![listener(200, 59000)];
+        assert!(group_by_root(&procs, &listeners, &[100]).is_empty());
+    }
+
+    #[test]
+    fn 名前が取れないlistenは器と断定できないので落とさない() {
+        // 権限・レースで名前だけ取れないことがある。そこで落とすと本物を見落とす
+        let procs = vec![proc(100, 1, "pwsh.exe")];
+        let listeners = vec![listener(200, 5173)]; // pid 200 は procs に居ない
+        let ports = group_by_root(&procs, &listeners, &[100]);
+        assert!(ports.is_empty(), "そもそも子孫として見えないので対象外");
+        let procs = vec![proc(100, 1, "pwsh.exe"), proc(200, 100, "")];
+        let ports = group_by_root(&procs, &listeners, &[100]);
+        assert_eq!(ports[&100].len(), 1, "名前が空でも報告する");
+    }
+
+    #[test]
+    fn listenが無いペインは結果に現れない() {
+        let procs = vec![proc(100, 1, "pwsh.exe")];
+        assert!(group_by_root(&procs, &[], &[100]).is_empty());
+    }
+
+    #[test]
+    fn 既に終了したpidをキーにしても壊れない() {
+        // スキャンとペイン終了のレース。空の結果になるだけで panic しない
+        let procs = vec![proc(100, 1, "pwsh.exe")];
+        let listeners = vec![listener(100, 5173)];
+        assert!(group_by_root(&procs, &listeners, &[999_999]).is_empty());
+    }
+
+    #[test]
+    fn u32に収まらないキーは無視する() {
+        // macOS の rdev をそのまま渡されても panic しない（キーは不透明 u64）
+        let procs = vec![proc(100, 1, "pwsh.exe")];
+        let listeners = vec![listener(100, 5173)];
+        assert!(group_by_root(&procs, &listeners, &[u64::MAX]).is_empty());
+    }
+
+    #[test]
+    fn プロセス名が取れなくてもポートは返す() {
+        // 権限不足などで名前だけ取れない場合（macOS 実装も空文字にする）
+        let listeners = vec![listener(200, 5173)];
+        let procs = vec![proc(100, 1, "pwsh.exe"), proc(200, 100, "")];
+        let ports = group_by_root(&procs, &listeners, &[100]);
+        assert_eq!(ports[&100][0].process, "");
+    }
+
+    #[test]
+    fn キーが空ならスキャンしない() {
+        assert!(scan(&[]).is_empty());
+    }
+
+    #[test]
+    fn pane_keyは材料が無ければnone() {
+        assert!(pane_key(None, None, None).is_none());
+        // 子 pid 0（System Idle Process）は配下判定の材料にしない
+        assert!(pane_key(None, Some(0), None).is_none());
+        assert!(pane_key(None, None, Some(0)).is_none());
+    }
+
+    // ── #2935: 器へ再 attach したペインのキーの根 ─────────────────────────────
+    //
+    // 形は Windows 実機（psmux 3.3.7・11/16）で採ったプロセスの親子をそのまま写す:
+    //
+    //   tako-app (新)
+    //   ├─ tmux.exe（クライアント）new-session -A … ← 新しく立てたペイン
+    //   │   └─ tmux.exe server
+    //   │        └─ pwsh → pwsh → node.exe (:8766)
+    //   └─ tmux.exe（クライアント）new-session -A … ← 再 attach したペイン（子が無い）
+    //   tmux.exe server  parent=旧クライアント（もう居ない）
+    //      └─ pwsh → pwsh → node.exe (:8765)
+    //
+    // psmux は名前を `tmux.exe` で名乗る（winget / scoop の導入）。器の内部ポート（#724）も
+    // サーバーごとに 1 本ずつ LISTEN させておく
+
+    /// 新しい tako-app
+    const APP: u32 = 1000;
+    /// 新しく立てたペインのクライアント・サーバー・中のシェル・dev サーバー
+    const FRESH_CLIENT: u32 = 2000;
+    const FRESH_SERVER: u32 = 2100;
+    const FRESH_SHELL: u32 = 2200;
+    const FRESH_NODE: u32 = 2400;
+    /// 再 attach したペインのクライアント（子が無い）・死んだ旧クライアント・サーバー・中のシェル・dev サーバー
+    const REATTACH_CLIENT: u32 = 3000;
+    const DEAD_OLD_CLIENT: u32 = 13088;
+    const REATTACH_SERVER: u32 = 3100;
+    const REATTACH_SHELL: u32 = 3200;
+    const REATTACH_NODE: u32 = 3400;
+    /// 器なしの直接ペイン（PTY 直下がシェル）
+    const DIRECT_SHELL: u32 = 4000;
+    const DIRECT_NODE: u32 = 4100;
+
+    fn reattach_shape() -> (Vec<ProcEntry>, Vec<TcpListenEntry>) {
+        let procs = vec![
+            proc(APP, 1, "tako-app.exe"),
+            proc(FRESH_CLIENT, APP, "tmux.exe"),
+            proc(FRESH_SERVER, FRESH_CLIENT, "tmux.exe"),
+            proc(FRESH_SHELL, FRESH_SERVER, "pwsh.exe"),
+            proc(FRESH_SHELL + 100, FRESH_SHELL, "pwsh.exe"),
+            proc(FRESH_NODE, FRESH_SHELL + 100, "node.exe"),
+            proc(REATTACH_CLIENT, APP, "tmux.exe"),
+            // 旧クライアントはもう居ないので在籍表に載らない（ppid だけが残る）
+            proc(REATTACH_SERVER, DEAD_OLD_CLIENT, "tmux.exe"),
+            proc(REATTACH_SHELL, REATTACH_SERVER, "pwsh.exe"),
+            proc(REATTACH_SHELL + 100, REATTACH_SHELL, "pwsh.exe"),
+            proc(REATTACH_NODE, REATTACH_SHELL + 100, "node.exe"),
+            proc(DIRECT_SHELL, APP, "pwsh.exe"),
+            proc(DIRECT_NODE, DIRECT_SHELL, "node.exe"),
+        ];
+        let listeners = vec![
+            // 器のサーバーの IPC（#724。拾ってはいけない）
+            listener(FRESH_SERVER, 63836),
+            listener(REATTACH_SERVER, 63901),
+            // 器の中・直接ペインの本物の dev サーバー
+            listener(FRESH_NODE, 8766),
+            listener(REATTACH_NODE, 8765),
+            listener(DIRECT_NODE, 5173),
+        ];
+        (procs, listeners)
+    }
+
+    fn ports_of(grouped: &HashMap<u64, Vec<ListenPort>>, key: u64) -> Vec<u16> {
+        grouped
+            .get(&key)
+            .map(|ports| ports.iter().map(|p| p.port).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn issue2935_再attachしたペインでも器の中のdevサーバーのポートが集まる() {
+        let (procs, listeners) = reattach_shape();
+        let key = pid_tree_root(Some(REATTACH_CLIENT), Some(REATTACH_SHELL), false)
+            .expect("器のシェルが分かっていればキーになる");
+        assert_eq!(
+            key,
+            u64::from(REATTACH_SHELL),
+            "器のペインのキーの根は器の中のシェル（PTY 直下の子 = 新しいクライアントは子を持たない）"
+        );
+        let grouped = group_by_root(&procs, &listeners, &[key]);
+        assert_eq!(
+            ports_of(&grouped, key),
+            vec![8765],
+            "再 attach したペインの dev サーバー（:8765）がそのペインに集まり、器の内部ポートは混ざらない（#2935 / #724）"
+        );
+        assert_eq!(grouped[&key][0].pid, REATTACH_NODE as i32);
+        assert_eq!(grouped[&key][0].process, "node.exe");
+    }
+
+    #[test]
+    fn issue2935_旧い根では再attachしたペインのdevサーバーを取りこぼす() {
+        // A/B の旧アーム（`TAKO_2935_LEGACY=1`）= 修正前の形。#2935 の症状がこの形で再現することを固定する
+        let (procs, listeners) = reattach_shape();
+        let key = pid_tree_root(Some(REATTACH_CLIENT), Some(REATTACH_SHELL), true)
+            .expect("旧アームでも PTY 直下の子がキーになる");
+        assert_eq!(key, u64::from(REATTACH_CLIENT));
+        let grouped = group_by_root(&procs, &listeners, &[key]);
+        assert!(
+            ports_of(&grouped, key).is_empty(),
+            "旧い根（新しいクライアント）は子を持たないので、器の中の :8765 はどのキーにも入らない: {grouped:?}"
+        );
+    }
+
+    #[test]
+    fn issue2935_新しく立てたペインは根を寄せても今どおり拾う() {
+        let (procs, listeners) = reattach_shape();
+        let new_key = pid_tree_root(Some(FRESH_CLIENT), Some(FRESH_SHELL), false).unwrap();
+        let old_key = pid_tree_root(Some(FRESH_CLIENT), Some(FRESH_SHELL), true).unwrap();
+        // 器のシェルを聞けていない間（起こした直後の 1 回目の問い合わせまで）も今どおり
+        let before_facts = pid_tree_root(Some(FRESH_CLIENT), None, false).unwrap();
+        assert_eq!(before_facts, u64::from(FRESH_CLIENT));
+        let grouped = group_by_root(&procs, &listeners, &[new_key, old_key]);
+        assert_eq!(ports_of(&grouped, new_key), vec![8766]);
+        assert_eq!(
+            ports_of(&grouped, old_key),
+            vec![8766],
+            "クライアントを根にしても器の内部ポート（:63836）は #724 の除外で落ちる"
+        );
+        assert_eq!(
+            ports_of(
+                &group_by_root(&procs, &listeners, &[before_facts]),
+                before_facts
+            ),
+            vec![8766]
+        );
+    }
+
+    #[test]
+    fn issue2935_器なしの直接ペインは今どおりpty直下の子が根() {
+        let (procs, listeners) = reattach_shape();
+        for legacy in [false, true] {
+            let key = pid_tree_root(Some(DIRECT_SHELL), None, legacy).unwrap();
+            assert_eq!(key, u64::from(DIRECT_SHELL), "legacy={legacy}");
+            let grouped = group_by_root(&procs, &listeners, &[key]);
+            assert_eq!(ports_of(&grouped, key), vec![5173], "legacy={legacy}");
+        }
+    }
+
+    #[test]
+    fn issue2935_全ペインを1回で走査しても互いのポートが混ざらない() {
+        // tako-app の 3 秒の走査はペインのキーをまとめて 1 回で渡す
+        let (procs, listeners) = reattach_shape();
+        let keys: Vec<u64> = [
+            (Some(FRESH_CLIENT), Some(FRESH_SHELL)),
+            (Some(REATTACH_CLIENT), Some(REATTACH_SHELL)),
+            (Some(DIRECT_SHELL), None),
+        ]
+        .into_iter()
+        .map(|(child, shell)| pid_tree_root(child, shell, false).unwrap())
+        .collect();
+        let grouped = group_by_root(&procs, &listeners, &keys);
+        assert_eq!(ports_of(&grouped, keys[0]), vec![8766]);
+        assert_eq!(ports_of(&grouped, keys[1]), vec![8765]);
+        assert_eq!(ports_of(&grouped, keys[2]), vec![5173]);
+        assert_eq!(grouped.len(), 3);
+    }
+
+    #[test]
+    fn issue2935_器のシェルがpid0なら無いものとしてpty直下の子へ戻る() {
+        assert_eq!(
+            pid_tree_root(Some(REATTACH_CLIENT), Some(0), false),
+            Some(u64::from(REATTACH_CLIENT))
+        );
+        assert_eq!(pid_tree_root(Some(0), Some(0), false), None);
+        assert_eq!(pid_tree_root(None, None, false), None);
+        // 器のシェルだけ分かっている（PTY 直下の子が取れない環境）ならそれを根にする
+        assert_eq!(
+            pid_tree_root(None, Some(REATTACH_SHELL), false),
+            Some(u64::from(REATTACH_SHELL))
+        );
+        assert_eq!(pid_tree_root(None, Some(REATTACH_SHELL), true), None);
+    }
+
+    #[test]
+    fn issue2935_器のシェルが先に死んでいても壊れない() {
+        // 走査とペイン終了のレース: 器のシェルが在籍表から消えていたら、そのキーは空になるだけ
+        let (mut procs, listeners) = reattach_shape();
+        procs.retain(|p| p.pid != REATTACH_SHELL);
+        let key = pid_tree_root(Some(REATTACH_CLIENT), Some(REATTACH_SHELL), false).unwrap();
+        let grouped = group_by_root(&procs, &listeners, &[key]);
+        // 消えたシェルの子は ppid で辿れる（Windows の ppid は親が死んでも書き換わらない）。
+        // panic せず、器の内部ポートも混ざらない
+        assert_eq!(ports_of(&grouped, key), vec![8765]);
+        // 中身ごと居なくなった（器が終わった）なら空になるだけ
+        procs.retain(|p| p.ppid != REATTACH_SHELL && p.ppid != REATTACH_SHELL + 100);
+        assert!(group_by_root(&procs, &listeners, &[key]).is_empty());
+    }
+
+    /// macOS のキーは制御端末の rdev で、器の中のシェルの pid は使わない（#2935 は Windows だけを変える）
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn issue2935_macosのキーは器のシェルのpidに依らない() {
+        // 実在する tty（/dev/tty は誰でも stat できる）で rdev を作る
+        let rdev = tty_rdev("/dev/tty").expect("/dev/tty の rdev が取れる");
+        for shell in [None, Some(REATTACH_SHELL), Some(0)] {
+            assert_eq!(
+                pane_key(Some("/dev/tty"), Some(REATTACH_CLIENT), shell),
+                Some(rdev),
+                "shell={shell:?}"
+            );
+            assert_eq!(pane_key(None, Some(REATTACH_CLIENT), shell), None);
+        }
+    }
+
+    /// Windows の `pane_key` が器のシェルを根にする（`pid_tree_root` の配線。A/B の env が無い CI で走る）
+    #[cfg(windows)]
+    #[test]
+    fn issue2935_windowsのpane_keyは器のシェルを根にする() {
+        if issue2935_legacy() {
+            // A/B の旧アームで回しているときは旧い根であることを見る
+            assert_eq!(
+                pane_key(None, Some(REATTACH_CLIENT), Some(REATTACH_SHELL)),
+                Some(u64::from(REATTACH_CLIENT))
+            );
+            return;
+        }
+        assert_eq!(
+            pane_key(None, Some(REATTACH_CLIENT), Some(REATTACH_SHELL)),
+            Some(u64::from(REATTACH_SHELL)),
+            "器のペインは器の中のシェルが根（#2935）"
+        );
+        assert_eq!(
+            pane_key(None, Some(DIRECT_SHELL), None),
+            Some(u64::from(DIRECT_SHELL)),
+            "器なしのペインは PTY 直下の子が根（#524 のまま）"
+        );
+    }
+
+    /// 実機の検知 e2e。**自分で listen して自分で検知する**ので、
+    /// 構造体レイアウトの転記ミス・バイトオーダーの誤りはここで露見する
+    #[cfg(windows)]
+    #[test]
+    fn 自プロセスのlistenポートを検知できる() {
+        let l4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let p4 = l4.local_addr().unwrap().port();
+        let l6 = std::net::TcpListener::bind("[::1]:0").unwrap();
+        let p6 = l6.local_addr().unwrap().port();
+        let me = std::process::id() as i32;
+
+        let found = listening_ports_of_pid(me);
+        assert!(
+            found.iter().any(|p| p.port == p4),
+            "IPv4 の listen ポート {p4} が検知されない（検知結果: {found:?}）"
+        );
+        assert!(
+            found.iter().any(|p| p.port == p6),
+            "IPv6 の listen ポート {p6} が検知されない（検知結果: {found:?}）"
+        );
+        assert!(found
+            .iter()
+            .all(|p| p.process.to_ascii_lowercase().ends_with(".exe")));
+
+        drop(l4);
+        drop(l6);
+        let found = listening_ports_of_pid(me);
+        assert!(
+            !found.iter().any(|p| p.port == p4 || p.port == p6),
+            "閉じたポートが残っている: {found:?}"
+        );
+    }
+
+    /// 接続済み（ESTABLISHED）は LISTEN ではないので出てこない
+    #[cfg(windows)]
+    #[test]
+    fn 接続済みソケットはlistenとして検知しない() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (_server, _) = l.accept().unwrap();
+        let client_port = client.local_addr().unwrap().port();
+        let me = std::process::id() as i32;
+        let found: Vec<u16> = listening_ports_of_pid(me).iter().map(|p| p.port).collect();
+        assert!(found.contains(&port), "listen 側は検知される");
+        assert!(
+            !found.contains(&client_port),
+            "接続済みクライアント側は検知されない"
+        );
+    }
+
+    /// `scan` の実機経路（子孫の判定 + テーブル取得）を自プロセスで通す
+    #[cfg(windows)]
+    #[test]
+    fn scanは自プロセスをrootにすると自分のlistenを拾う() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let key = pane_key(None, Some(std::process::id()), None).expect("自 pid がキーになる");
+        let scanned = scan(&[key]);
+        let ports = scanned.get(&key).expect("自プロセスのポートが取れない");
+        let mine = ports
+            .iter()
+            .find(|p| p.port == port)
+            .unwrap_or_else(|| panic!("listen 中の {port} が scan で拾えない: {ports:?}"));
+        // キーの持ち主に正しく紐付いていること（別プロセスのポートを混ぜていない）。
+        // 同じテストバイナリの子プロセスが listen していれば結果に混ざりうるので、
+        // 「全件が自分」ではなく「自分のポートが自分の pid で返る」を検査する
+        assert_eq!(mine.pid, std::process::id() as i32);
+    }
+
+    /// 存在しない pid・権限の無いシステムプロセスを対象にしても panic しない
+    #[cfg(windows)]
+    #[test]
+    fn 存在しないpidやシステムプロセスでも壊れない() {
+        assert!(listening_ports_of_pid(0x7fff_fff0).is_empty());
+        assert!(listening_ports_of_pid(-1).is_empty());
+        // pid 4 = System。LSASS 等の LISTEN はこの pid の配下ではないので空、
+        // かつ OpenProcess を使わないので権限エラーにもならない
+        let _ = listening_ports_of_pid(4);
+        assert!(scan(&[0x7fff_fff0]).is_empty());
+    }
+}
+
+/// #3010: ソケット表が呼び手自身のソケットしか返さない形（macOS 27）でも、別プロセス（root /
+/// 別の権限境界）が張ったループバック接続の持ち主を nettop で引ける。所有者と名前のゲートは
+/// `tako-control::platform::local_endpoint` の単体テストが持つ
+#[cfg(test)]
+mod issue3010_tests {
+    use super::{nettop_peer_pid, resolve_loopback_peer, LoopbackPeer, PeerLookup};
+
+    /// 接続元（serve の中継元）の手元のポート
+    const P: u16 = 61464;
+    /// daemon の待ち受け
+    const L: u16 = 61064;
+
+    fn row(peer: u16, local: u16, state: &str) -> String {
+        format!("tcp4 127.0.0.1:{peer}<->127.0.0.1:{local},{state},")
+    }
+
+    #[test]
+    fn nettopの出力から4つ組の持ち主のpidを引く() {
+        let text = [
+            ",state,".to_string(),
+            "launchd.1,,".to_string(),
+            "tcp4 127.0.0.1:631<->*:*,Listen,".to_string(),
+            "tailscaled.412,,".to_string(),
+            row(P, L, "Established"),
+            "tako.900,,".to_string(),
+            row(L, P, "Established"),
+        ]
+        .join("\n");
+        assert_eq!(nettop_peer_pid(&text, P, L), Some(412));
+        // 向きを逆にすると別のソケット（受け側 = daemon）を指す = 4 つ組をそのまま照合している
+        assert_eq!(nettop_peer_pid(&text, L, P), Some(900));
+        assert_eq!(nettop_peer_pid(&text, P, 1), None, "無い 4 つ組");
+        assert_eq!(nettop_peer_pid("", P, L), None, "空の出力");
+    }
+
+    #[test]
+    fn 名前に点やカンマが入ってもpidは右端から読む() {
+        let text = format!("io.tailscale.ip.977,,\n{}", row(P, L, "Established"));
+        assert_eq!(nettop_peer_pid(&text, P, L), Some(977));
+        let text = format!("a,b.c.55,,\n{}", row(P, L, "Established"));
+        assert_eq!(nettop_peer_pid(&text, P, L), Some(55));
+    }
+
+    /// 名前は利用者が付けられる。行頭の語で行の種類を決めると、`tcp4 …<->…` という名前の
+    /// プロセスが自分の行を「接続の行」に見せ、直後の自分の接続を前のプロセス（tailscaled）へ
+    /// 付け替えられる。状態の欄で見分けるので、接続は必ず自分の pid に付く
+    #[test]
+    fn 名前で接続の行を装っても持ち主は付け替わらない() {
+        for forged in [
+            format!("tcp4 127.0.0.1:{P}<->127.0.0.1:{L}"),
+            "tcp4 a<->b,Established".to_string(),
+        ] {
+            let text = [
+                "tailscaled.412,,".to_string(),
+                row(1, 2, "Established"),
+                format!("{forged}.666,,"),
+                row(P, L, "Established"),
+            ]
+            .join("\n");
+            assert_eq!(
+                nettop_peer_pid(&text, P, L),
+                Some(666),
+                "名前 `{forged}` で接続が tailscaled へ付け替わった"
+            );
+        }
+    }
+
+    #[test]
+    fn 持ち主の分からない行と曖昧な行は引けない() {
+        // プロセスの行より前の接続の行
+        assert_eq!(nettop_peer_pid(&row(P, L, "Established"), P, L), None);
+        // pid の読めないプロセスの行の後ろ
+        let text = format!("tailscaled.412,,\nweird,,\n{}", row(P, L, "Established"));
+        assert_eq!(nettop_peer_pid(&text, P, L), None);
+        // pid 0
+        let text = format!("kernel_task.0,,\n{}", row(P, L, "Established"));
+        assert_eq!(nettop_peer_pid(&text, P, L), None);
+        // 同じ 4 つ組が別の pid で 2 行
+        let text = format!(
+            "tailscaled.412,,\n{}\nother.77,,\n{}",
+            row(P, L, "Established"),
+            row(P, L, "TimeWait")
+        );
+        assert_eq!(nettop_peer_pid(&text, P, L), None);
+        // 同じ pid なら 1 つに決まる
+        let text = format!(
+            "tailscaled.412,,\n{}\n{}",
+            row(P, L, "Established"),
+            row(P, L, "Established")
+        );
+        assert_eq!(nettop_peer_pid(&text, P, L), Some(412));
+    }
+
+    #[test]
+    fn ipv4のループバック同士の4つ組だけを照合する() {
+        let text = format!(
+            "x.5,,\ntcp6 127.0.0.1:{P}<->127.0.0.1:{L},Established,\n\
+             y.6,,\ntcp4 127.0.0.12:{P}<->127.0.0.1:{L},Established,\n\
+             z.7,,\ntcp4 127.0.0.1:{P}<->127.0.0.1:{L}0,Established,"
+        );
+        assert_eq!(nettop_peer_pid(&text, P, L), None);
+    }
+
+    fn peer(pid: u32, via: PeerLookup) -> LoopbackPeer {
+        LoopbackPeer {
+            pid,
+            uid: Some(0),
+            via,
+        }
+    }
+
+    #[test]
+    fn ソケット表で引けなければnettopへ落ちる() {
+        let list = peer(10, PeerLookup::SocketList);
+        let top = peer(20, PeerLookup::Nettop);
+        assert_eq!(
+            resolve_loopback_peer(
+                || Some(list),
+                || panic!("表で引けたら nettop は起こさない"),
+                false
+            ),
+            Some(list)
+        );
+        assert_eq!(
+            resolve_loopback_peer(|| None, || Some(top), false),
+            Some(top)
+        );
+        assert_eq!(resolve_loopback_peer(|| None, || None, false), None);
+    }
+
+    /// A/B（`TAKO_3010_LEGACY=1`）は修正前の形 = 表で引けなければ `None`（nettop を起こさない）
+    #[test]
+    fn 修正前の形ではnettopへ落ちない() {
+        assert_eq!(
+            resolve_loopback_peer(|| None, || panic!("修正前の形は nettop を起こさない"), true),
+            None
+        );
+    }
+
+    /// 別プロセス（curl）に待ち受けへ繋がせ、要求を読まずに接続を開けたままにする
+    #[cfg(target_os = "macos")]
+    struct Connected {
+        child: std::process::Child,
+        _listener: std::net::TcpListener,
+        _accepted: std::net::TcpStream,
+        peer_port: u16,
+        local_port: u16,
+    }
+
+    #[cfg(target_os = "macos")]
+    fn connect_from_child() -> Connected {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+        let local_port = listener.local_addr().expect("listen addr").port();
+        let mut curl = std::process::Command::new("/usr/bin/curl");
+        let child = crate::platform::process::no_console_window(&mut curl)
+            .args(["-s", "--max-time", "30"])
+            .arg(format!("http://127.0.0.1:{local_port}/"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("curl を起こせる");
+        let (accepted, addr) = listener.accept().expect("accept");
+        Connected {
+            child,
+            _listener: listener,
+            _accepted: accepted,
+            peer_port: addr.port(),
+            local_port,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for Connected {
+        fn drop(&mut self) {
+            // 自分で起こした子の pid だけを畳む
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// 報告の形（#3010）: 表が呼び手自身のソケットしか返さないと、別プロセスが張った接続は
+    /// 表に載らず修正前は `None` = `peer_unresolved`。nettop は同じ接続の持ち主の pid と uid を引く
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn 別プロセスの接続はソケット表に載らなくてもnettopで引ける() {
+        let c = connect_from_child();
+        let (p, l) = (c.peer_port, c.local_port);
+        assert_eq!(
+            super::imp::socket_list_peer(p, l, true),
+            None,
+            "自分のソケットだけの表（macOS 27 の形）には curl の接続が載らない"
+        );
+        assert!(
+            super::imp::socket_list_peer(p, l, false).is_some_and(|x| x.pid == c.child.id()),
+            "この macOS の全体の表には載る（注入が無ければ従来の口で引ける）"
+        );
+        let got = super::imp::nettop_peer(p, l).expect("nettop で curl の接続を引ける");
+        assert_eq!(got.pid, c.child.id(), "持ち主は curl");
+        assert_eq!(got.uid, super::current_uid(), "uid はその pid の実効 uid");
+        assert_eq!(got.via, PeerLookup::Nettop);
+        let fixed = resolve_loopback_peer(
+            || super::imp::socket_list_peer(p, l, true),
+            || super::imp::nettop_peer(p, l),
+            false,
+        );
+        assert_eq!(fixed, Some(got), "修正後の順は nettop で引く");
+        let legacy = resolve_loopback_peer(
+            || super::imp::socket_list_peer(p, l, true),
+            || super::imp::nettop_peer(p, l),
+            true,
+        );
+        assert_eq!(legacy, None, "修正前の形は引けない = peer_unresolved");
+    }
+
+    /// 境界: 接続の直後に持ち主が消えたら、nettop の口は引けない（接続を即閉じて素通りさせない）
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn 接続の直後に消えたプロセスはnettopでも引けない() {
+        let mut c = connect_from_child();
+        c.child.kill().expect("curl を止める");
+        c.child.wait().expect("curl を刈る");
+        assert_eq!(super::imp::nettop_peer(c.peer_port, c.local_port), None);
+    }
+
+    /// root のプロセスが張ったループバック接続（tailscale の拡張・システムのデーモン）が手元にあれば、
+    /// nettop の口が持ち主と uid 0 を引けることを確かめる。無ければ走ったかどうかを 1 行出して
+    /// 見送る（`I3010_REQUIRE_ROOT_PEER=1` なら見送りを失敗にする）
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rootが張った接続もnettopで持ち主とuidを引ける() {
+        let out = crate::probe::output_with_timeout(
+            super::NETTOP,
+            &super::NETTOP_ARGS,
+            super::NETTOP_BUDGET,
+        )
+        .into_output()
+        .expect("nettop が答える");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut owner: Option<u32> = None;
+        let mut candidate = None;
+        for line in text.lines() {
+            let fields: Vec<&str> = line.split(',').collect();
+            if fields.len() < 3 || fields[fields.len() - 2].is_empty() {
+                owner = line
+                    .trim_end_matches(',')
+                    .rsplit_once('.')
+                    .and_then(|(_, pid)| pid.parse().ok());
+                continue;
+            }
+            let Some(pair) = fields[0].strip_prefix("tcp4 127.0.0.1:") else {
+                continue;
+            };
+            let Some((p, l)) = pair.split_once("<->127.0.0.1:") else {
+                continue;
+            };
+            let (Ok(p), Ok(l), Some(pid)) = (p.parse::<u16>(), l.parse::<u16>(), owner) else {
+                continue;
+            };
+            let root = super::macos::short_info(pid as i32).is_some_and(|(_, uid, _)| uid == 0);
+            if root && fields[1] == "Established" {
+                candidate = Some((pid, p, l));
+                break;
+            }
+        }
+        let Some((pid, p, l)) = candidate else {
+            eprintln!("[issue3010] root のループバック接続: 手元に無いので見送った");
+            assert!(
+                std::env::var_os("I3010_REQUIRE_ROOT_PEER").is_none(),
+                "I3010_REQUIRE_ROOT_PEER=1 なのに root のループバック接続が無かった"
+            );
+            return;
+        };
+        eprintln!("[issue3010] root のループバック接続: 走った");
+        let got = super::imp::nettop_peer(p, l).expect("root の接続も nettop で引ける");
+        assert_eq!((got.pid, got.uid), (pid, Some(0)));
+        assert_eq!(got.via, PeerLookup::Nettop);
     }
 }
