@@ -89,6 +89,7 @@ fn many(op: FileOpKind, paths: &[&str], dest: Option<&str>) -> Request {
         op,
         paths: paths.iter().map(|p| p.to_string()).collect(),
         dest: dest.map(str::to_string),
+        pane: None,
     }
 }
 

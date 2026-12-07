@@ -352,7 +352,8 @@ fn rule_one_job(dispatch: &Source, cli: &Source, catalog: &Source) -> Check {
     let why = "まとめたコピーが 1 つのジョブ（札 1 枚）になっていない（進み具合も取り消しも 1 件ずつに割れる）";
     dispatch
         .body("prepare_offload")?
-        .must_contain("FileCopyJob::many(paths, dest.as_deref())", why)?;
+        // #3076: 準備の段は相対パスを解いた後の一覧（`file_op_many_paths`）を 1 つのジョブにする
+        .must_contain("FileCopyJob::many(&paths, dest.as_deref())", why)?;
     let many = dispatch.body("many")?;
     many.must_contain(
         "distinct_roots(",
@@ -590,8 +591,8 @@ fn 注入_まとめたコピーを1件ずつに割ると名指す() {
     );
     let dispatch = injected(
         DISPATCH,
-        "FileCopyJob::many(paths, dest.as_deref())\n",
-        "FileCopyJob::new(Vec::new(), CopyReply::One)\n",
+        "FileCopyJob::many(&paths, dest.as_deref())",
+        "Ok(FileCopyJob::new(Vec::new(), CopyReply::One))",
     );
     must_name(
         rule_one_job(&dispatch, &source(CLI), &source(MCP_CATALOG)),

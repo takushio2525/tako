@@ -171,6 +171,7 @@ pub(super) async fn workspace_search_visual(
                     title: Some(LABEL.into()),
                     focus: Some(true),
                     cwd: Some(dir.display().to_string()),
+                    pane: None,
                 },
                 PaneOrigin::User,
             );

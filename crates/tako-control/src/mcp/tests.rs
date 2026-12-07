@@ -134,6 +134,7 @@ mod tests {
                 op: FileOpKind::Move,
                 paths: vec!["/w/a".into(), "/w/b".into()],
                 dest: Some("/w/d".into()),
+                pane: None,
             }
         );
         assert!(validate_known_params("tako_file_op", &json!({"op": "trash", "paths": []})).is_ok());
@@ -150,6 +151,7 @@ mod tests {
                 op: FileOpKind::Copy,
                 paths: vec!["/w/a".into(), "/w/b".into()],
                 dest: Some("/w/d".into()),
+                pane: None,
             }
         );
         for (op, kind) in [
@@ -3392,5 +3394,107 @@ mod tests {
             }
         );
         assert!(validate_known_params("tako_setup", &json!({"undo": true, "dry_run": true})).is_ok());
+    }
+
+    /// #3076: パス系の引数を持つ 4 ツール（5 引数）は、相対パスの基準として呼び出し元
+    /// （`pane` の引数があればそれ）を要求へ載せる。パスは相対のまま写す（解くのは dispatch）。
+    /// 修正前は `tako_open_dir` / `tako_create_tab` / `paths` に基準が無く、`tako_file_op` は
+    /// open_terminal / copy_relative_path / open_in_tako 以外で `pane: None` だった
+    #[test]
+    fn issue3076_パス系の引数は呼び出し元を基準として運ぶ() {
+        let caller = Some(4);
+        assert_eq!(
+            build_request("tako_open_dir", &json!({"path": "."}), caller, None).unwrap(),
+            Request::OpenDir {
+                path: ".".into(),
+                focus: None,
+                pane: Some(4),
+            }
+        );
+        assert_eq!(
+            build_request("tako_create_tab", &json!({"cwd": "web"}), caller, None).unwrap(),
+            Request::TabNew {
+                title: None,
+                focus: None,
+                cwd: Some("web".into()),
+                pane: Some(4),
+            }
+        );
+        for op in ["create_file", "rename", "trash", "reveal", "open_default", "move"] {
+            match build_request(
+                "tako_file_op",
+                &json!({"op": op, "path": "a.md", "dest": "out"}),
+                caller,
+                None,
+            )
+            .unwrap()
+            {
+                Request::FileOp {
+                    path, pane, dest, ..
+                } => {
+                    assert_eq!(
+                        (path.as_str(), pane, dest.as_deref()),
+                        ("a.md", Some(4), Some("out")),
+                        "op={op}"
+                    );
+                }
+                other => panic!("FileOp でない: {other:?}"),
+            }
+        }
+        // 明示の pane はそちらが基準（tako_open_file / tako_run_resolve と同じ規則）
+        match build_request(
+            "tako_file_op",
+            &json!({"op": "create_file", "path": ".", "name": "x", "pane": 7}),
+            caller,
+            None,
+        )
+        .unwrap()
+        {
+            Request::FileOp { pane, .. } => assert_eq!(pane, Some(7)),
+            other => panic!("FileOp でない: {other:?}"),
+        }
+        assert_eq!(
+            build_request(
+                "tako_file_op",
+                &json!({"op": "copy", "paths": ["a", "/abs/b"], "dest": "out"}),
+                caller,
+                None
+            )
+            .unwrap(),
+            Request::FileOpMany {
+                op: crate::protocol::FileOpKind::Copy,
+                paths: vec!["a".into(), "/abs/b".into()],
+                dest: Some("out".into()),
+                pane: Some(4),
+            }
+        );
+        match build_request(
+            "tako_todo",
+            &json!({"action": "add", "title": "t", "attachments": ["out/demo.mp4"]}),
+            caller,
+            None,
+        )
+        .unwrap()
+        {
+            Request::UserTask {
+                attachments, pane, ..
+            } => {
+                assert_eq!(attachments, Some(vec!["out/demo.mp4".to_string()]));
+                assert_eq!(pane, Some(4));
+            }
+            other => panic!("UserTask でない: {other:?}"),
+        }
+        // 呼び出し元が分からない（tako の外の MCP クライアント）ときは写しでは断らず、基準なしで送る
+        // （絶対パスなら要らない。相対なら dispatch が日英の理由で断る = GUI の cwd では解かない）
+        assert_eq!(
+            build_request("tako_open_dir", &json!({"path": "/abs"}), None, None).unwrap(),
+            Request::OpenDir {
+                path: "/abs".into(),
+                focus: None,
+                pane: None,
+            }
+        );
+        // 進み具合はパスを取らない
+        assert!(build_request("tako_file_op", &json!({"op": "copy_progress"}), None, None).is_ok());
     }
 }

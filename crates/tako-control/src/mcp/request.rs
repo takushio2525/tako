@@ -244,7 +244,9 @@ pub(super) fn build_request(
         "tako_create_tab" => Request::TabNew {
             title: str_arg(args, "title")?,
             focus: bool_arg(args, "focus")?,
-            cwd: str_arg(args, "cwd")?,
+            // #3076: 相対は呼び出し元の cwd 基準（dispatch が解く）
+            cwd: pane_path_arg(args, "cwd")?,
+            pane: path_base(args, caller)?,
         },
         "tako_select_tab" => Request::TabSelect {
             tab: required_u64(args, "tab")?,
@@ -388,7 +390,7 @@ pub(super) fn build_request(
         }
         "tako_open_file" => Request::OpenFile {
             pane: Some(target_pane(args, caller)?),
-            path: str_arg(args, "path")?.ok_or_else(|| missing("path"))?,
+            path: pane_path_arg(args, "path")?.ok_or_else(|| missing("path"))?,
             mode: match str_arg(args, "mode")?.as_deref() {
                 None => None,
                 Some("code") => Some(crate::protocol::PreviewModeWire::Code),
@@ -568,8 +570,8 @@ pub(super) fn build_request(
         "tako_search" => Request::WorkspaceSearch {
             action: str_arg(args, "action")?.unwrap_or_else(|| "search".into()),
             query: str_arg(args, "query")?,
-            path: str_arg(args, "path")?,
-            pane: u64_arg(args, "pane")?.or(caller),
+            path: pane_path_arg(args, "path")?,
+            pane: path_base(args, caller)?,
             regex: bool_arg(args, "regex")?,
             case_sensitive: bool_arg(args, "case_sensitive")?,
             show: bool_arg(args, "show")?,
@@ -630,21 +632,23 @@ pub(super) fn build_request(
                     .to_string())
                 }
             };
+            // #3076: path / paths / dest の相対は `pane`（省略は呼び出し元）の cwd 基準（dispatch が解く）
             // #1867: paths = まとめて（ツリーの複数選択と同じ 1 要求。扱える op の判定は dispatch）
-            if let Some(paths) = str_vec_arg(args, "paths")? {
+            if let Some(paths) = pane_paths_arg(args, "paths")? {
                 return Ok(Request::FileOpMany {
                     op,
                     paths,
-                    dest: str_arg(args, "dest")?,
+                    dest: pane_path_arg(args, "dest")?,
+                    pane: path_base(args, caller)?,
                 });
             }
             let path = match op {
                 // #1867: 進み具合・取り消しはパスを取らない
                 crate::protocol::FileOpKind::CopyProgress
                 | crate::protocol::FileOpKind::CopyCancel => {
-                    str_arg(args, "path")?.unwrap_or_default()
+                    pane_path_arg(args, "path")?.unwrap_or_default()
                 }
-                _ => str_arg(args, "path")?.ok_or_else(|| Reason::PathOrPaths.to_string())?,
+                _ => pane_path_arg(args, "path")?.ok_or_else(|| Reason::PathOrPaths.to_string())?,
             };
             Request::FileOp {
                 op,
@@ -655,10 +659,11 @@ pub(super) fn build_request(
                     | crate::protocol::FileOpKind::CopyRelativePath
                     // #1182: 分割元 = 開き先の決定に使う
                     | crate::protocol::FileOpKind::OpenInTako => Some(target_pane(args, caller)?),
-                    _ => None,
+                    // #3076: 残りの op では相対パスの基準だけ（無くても断らない = 絶対パスなら要らない）
+                    _ => path_base(args, caller)?,
                 },
                 // #1834 / #1860: 移動先・貼り付け先のフォルダ（必須かどうかの判定は dispatch の 1 か所）
-                dest: str_arg(args, "dest")?,
+                dest: pane_path_arg(args, "dest")?,
             }
         }
         "tako_git_log" => Request::GitLog {
@@ -1476,10 +1481,10 @@ pub(super) fn build_request(
             total_max_mb: u64_arg(args, "total_max_mb")?,
         },
         "tako_open_dir" => Request::OpenDir {
-            path: str_arg(args, "path")?
-                .ok_or_else(|| missing("path"))?
-                .to_string(),
+            // #3076: 相対は呼び出し元の cwd 基準（dispatch が解く）
+            path: pane_path_arg(args, "path")?.ok_or_else(|| missing("path"))?,
             focus: bool_arg(args, "focus")?,
+            pane: path_base(args, caller)?,
         },
         "tako_open_remote" => Request::OpenRemote {
             host: str_arg(args, "host")?
@@ -1532,7 +1537,8 @@ pub(super) fn build_request(
             status: str_arg(args, "status")?,
             all: bool_arg(args, "all")?,
             project: str_arg(args, "project")?,
-            attachments: str_vec_arg(args, "attachments")?,
+            // #3076: 相対は起票元（`pane` = 呼び出し元）の cwd 基準で、dispatch が絶対にしてから保存する
+            attachments: pane_paths_arg(args, "attachments")?,
             copy_texts: str_vec_arg(args, "copy_texts")?,
             links: str_vec_arg(args, "links")?,
             due: str_arg(args, "due")?,
@@ -1653,7 +1659,7 @@ pub(super) fn build_request(
         "tako_run" => {
             let tab = u64_arg(args, "tab")?;
             Request::Run {
-                path: str_arg(args, "path")?.ok_or_else(|| missing("path"))?,
+                path: pane_path_arg(args, "path")?.ok_or_else(|| missing("path"))?,
                 pane: if tab.is_some() {
                     None
                 } else {
@@ -1670,8 +1676,8 @@ pub(super) fn build_request(
             }
         }
         "tako_run_resolve" => Request::RunResolve {
-            path: str_arg(args, "path")?.ok_or_else(|| missing("path"))?,
-            pane: u64_arg(args, "pane")?.or(caller),
+            path: pane_path_arg(args, "path")?.ok_or_else(|| missing("path"))?,
+            pane: path_base(args, caller)?,
             refresh: bool_arg(args, "refresh")?.unwrap_or(false),
             // #1952: `.ino` の基板を探す語（空 = 全部）
             boards: str_arg(args, "boards")?,
@@ -1681,7 +1687,7 @@ pub(super) fn build_request(
             command: str_arg(args, "command")?,
             remove: bool_arg(args, "remove")?.unwrap_or(false),
             // #1731: そのファイル / プロジェクトの実行設定（相対パスは呼び出し元の cwd 基準）
-            path: str_arg(args, "path")?,
+            path: pane_path_arg(args, "path")?,
             pane: caller,
             scope: str_arg(args, "scope")?,
             profile: str_arg(args, "profile")?,
@@ -1738,6 +1744,28 @@ fn target_pane(args: &Value, caller: Option<u64>) -> Result<u64, String> {
     u64_arg(args, "pane")?
         .or(caller)
         .ok_or_else(|| crate::dispatch::NoTargetPaneAt::Mcp.to_string())
+}
+
+/// 相対パスの基準のペイン（#3076）。`pane` の引数（あるツールだけ）、無ければ呼び出し元。
+///
+/// CLI は呼び手の cwd で絶対にしてから送る。MCP でそれに当たるのは呼び出し元のペインの cwd なので、
+/// 写しは相対のまま送り、dispatch がこのペインの cwd で解く（無い・cwd が分からなければ日英で断る。
+/// GUI のプロセスの cwd では解かない = .app の GUI は `/`）。無くても断らない（絶対パスなら要らない）
+fn path_base(args: &Value, caller: Option<u64>) -> Result<Option<u64>, String> {
+    Ok(u64_arg(args, "pane")?.or(caller))
+}
+
+/// ローカルのファイル・フォルダのパスの欄（#3076）。相対のまま写し、**dispatch が要求の基準のペイン
+/// （[`path_base`] / [`target_pane`]）の cwd で解く**。`path` / `paths` / `dest` / `cwd` / `attachments` の欄は
+/// この小道具（と [`pane_paths_arg`]）で読むか、番犬の表で扱い（リモートのパス・dispatch が断る ほか）を
+/// 宣言する（`tests/issue3076_mcp_relative_path_watchdog.rs`）
+fn pane_path_arg(args: &Value, key: &str) -> Result<Option<String>, String> {
+    str_arg(args, key)
+}
+
+/// [`pane_path_arg`] の配列版（`paths` / `attachments`）
+fn pane_paths_arg(args: &Value, key: &str) -> Result<Option<Vec<String>>, String> {
+    str_vec_arg(args, key)
 }
 
 /// ツール名 → 許可パラメータ名（`inputSchema.properties` のキー）の表（#227）。

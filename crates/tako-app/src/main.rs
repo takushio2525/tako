@@ -35437,6 +35437,7 @@ mod self_test {
                         title: None,
                         focus: Some(true),
                         cwd: None,
+                        pane: None,
                     },
                     PaneOrigin::User,
                 );
@@ -36387,6 +36388,7 @@ mod self_test {
                         title: None,
                         focus: Some(true),
                         cwd: None,
+                        pane: None,
                     },
                     PaneOrigin::User,
                 );
@@ -37105,6 +37107,7 @@ mod self_test {
                         title: None,
                         focus: Some(true),
                         cwd: None,
+                        pane: None,
                     },
                     PaneOrigin::User,
                 );
@@ -39682,6 +39685,7 @@ mod self_test {
                         title: None,
                         focus: Some(true),
                         cwd: None,
+                        pane: None,
                     },
                     PaneOrigin::User,
                 );
@@ -49885,6 +49889,7 @@ mod self_test {
                         title: None,
                         focus: Some(true),
                         cwd: None,
+                        pane: None,
                     },
                     PaneOrigin::User,
                 );
@@ -50333,6 +50338,7 @@ mod self_test {
                             title: Some(tag.to_string()),
                             focus: Some(true),
                             cwd: None,
+                            pane: None,
                         },
                         PaneOrigin::User,
                     );
@@ -50422,6 +50428,7 @@ mod self_test {
                         title: Some("F7".to_string()),
                         focus: Some(true),
                         cwd: None,
+                        pane: None,
                     },
                     PaneOrigin::User,
                 );
@@ -64655,6 +64662,7 @@ mod self_test {
                         title: None,
                         focus: Some(true),
                         cwd: Some(elsewhere.display().to_string()),
+                        pane: None,
                     },
                     PaneOrigin::User,
                 );
@@ -66022,6 +66030,7 @@ mod self_test {
                             title: Some(title.to_string()),
                             focus: Some(false),
                             cwd: None,
+                            pane: None,
                         },
                         PaneOrigin::User,
                     )
@@ -76325,6 +76334,7 @@ mod self_test {
                                     title: Some("st1131".into()),
                                     focus: Some(true),
                                     cwd: None,
+                                    pane: None,
                                 },
                                 PaneOrigin::Cli,
                             )
@@ -78554,6 +78564,7 @@ mod self_test {
                                 title: Some("spawn-layout".into()),
                                 focus: None,
                                 cwd: None,
+                                pane: None,
                             },
                             PaneOrigin::Cli,
                         )
@@ -89507,6 +89518,7 @@ mod self_test {
                         title: Some("st770".into()),
                         focus: Some(true),
                         cwd: None,
+                        pane: None,
                     },
                     cx,
                 );
@@ -89966,6 +89978,7 @@ mod self_test {
                                 title: Some("782-hidden".into()),
                                 focus: Some(false),
                                 cwd: None,
+                                pane: None,
                             },
                             PaneOrigin::Cli,
                         )
@@ -90782,6 +90795,7 @@ mod self_test {
                                     title: Some("st813".into()),
                                     focus: Some(true),
                                     cwd: None,
+                                    pane: None,
                                 },
                                 PaneOrigin::Cli,
                             )
@@ -92148,6 +92162,7 @@ mod self_test {
                                 title: Some("816-hidden".into()),
                                 focus: Some(false),
                                 cwd: None,
+                                pane: None,
                             },
                             PaneOrigin::Cli,
                         )
@@ -93343,6 +93358,7 @@ mod self_test {
                                 title: Some("st822".into()),
                                 focus: Some(true),
                                 cwd: None,
+                                pane: None,
                             },
                             PaneOrigin::Cli,
                         )
@@ -94042,6 +94058,7 @@ mod self_test {
                                     title: Some("st1153-throwaway".into()),
                                     focus: Some(false),
                                     cwd: None,
+                                    pane: None,
                                 },
                                 PaneOrigin::Cli,
                             )
@@ -95745,6 +95762,7 @@ mod self_test {
                                 // focus させない = 裏タブのまま作る
                                 focus: Some(false),
                                 cwd: None,
+                                pane: None,
                             },
                             PaneOrigin::Cli,
                         )
@@ -95859,6 +95877,7 @@ mod self_test {
                                 title: Some("945-running".into()),
                                 focus: Some(true),
                                 cwd: None,
+                                pane: None,
                             },
                             PaneOrigin::Cli,
                         )
@@ -96113,6 +96132,7 @@ mod self_test {
                                     title: Some("961-スクロール検証".into()),
                                     focus: Some(false),
                                     cwd: None,
+                                    pane: None,
                                 },
                                 PaneOrigin::Cli,
                             );
@@ -97127,6 +97147,7 @@ mod self_test {
                                 title: Some("1012-chat-busy".into()),
                                 focus: Some(true),
                                 cwd: None,
+                                pane: None,
                             },
                             PaneOrigin::Cli,
                         )
@@ -99845,6 +99866,7 @@ mod self_test {
                                 title: Some("st973".into()),
                                 focus: Some(true),
                                 cwd: Some(dir141.display().to_string()),
+                                pane: None,
                             },
                             PaneOrigin::Cli,
                         );
@@ -100158,6 +100180,7 @@ mod self_test {
                                 title: Some("st1021".into()),
                                 focus: Some(true),
                                 cwd: None,
+                                pane: None,
                             },
                             PaneOrigin::Cli,
                         );
@@ -100383,6 +100406,7 @@ mod self_test {
                                 title: Some("st1031".into()),
                                 focus: Some(true),
                                 cwd: None,
+                                pane: None,
                             },
                             PaneOrigin::Cli,
                         );
@@ -100996,6 +101020,7 @@ mod self_test {
                                 title: Some("st1140".into()),
                                 focus: Some(true),
                                 cwd: None,
+                                pane: None,
                             },
                             PaneOrigin::Cli,
                         );
@@ -101279,6 +101304,7 @@ mod self_test {
                                 title: Some("st1182".into()),
                                 focus: Some(true),
                                 cwd: None,
+                                pane: None,
                             },
                             PaneOrigin::Cli,
                         );
@@ -101925,6 +101951,7 @@ mod self_test {
                                     title: Some(title.to_string()),
                                     focus: Some(true),
                                     cwd: None,
+                                    pane: None,
                                 },
                                 PaneOrigin::Cli,
                             );

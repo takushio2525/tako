@@ -101,6 +101,7 @@ pub(super) async fn changelog_offload_visual(
                     title: Some("cl2014".into()),
                     focus: Some(true),
                     cwd: None,
+                    pane: None,
                 },
                 PaneOrigin::User,
             );

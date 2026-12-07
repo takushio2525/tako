@@ -372,6 +372,27 @@ FR-2.2.7 実装メモ 2（Issue #2989・2026-12-05）: **master / solo を新し
 配送の `TabNew` が 1 実装から渡していないと `file:line` で名指し・偽の GUI でビルドした `tako` の
 `tab_new` の `cwd` を読む）
 
+FR-2.2.7 実装メモ 3（Issue #3076・2026-12-07）: **MCP の相対パスは呼び出し元（`pane` の引数があればそのペイン）の
+cwd で解く**。CLI はパスの引数を呼び手の cwd で絶対にしてから送る（`absolutize` / `resolve_cli_path`）が、MCP の写し
+（`mcp/request.rs`）は相対のまま送っていたので、`tako_file_op` の `path` / `paths` / `dest`・`tako_open_dir` の `path`・
+`tako_create_tab` の `cwd`・`tako_todo` の `attachments` が dispatch（GUI のプロセス）で **GUI のプロセスの cwd**
+（Finder / Dock から起こした .app は `/`）で解かれていた（`tako_open_dir {path: "."}` が `/` を開く・`rename` / `trash` が
+別のリポジトリの同名のファイルに当たりうる = CLI と MCP の 1:1 の破れ）。いまは写しが基準のペイン
+（`path_base(args, caller)` = `pane` の引数か呼び出し元）を要求へ載せ（`TabNew` / `OpenDir` / `FileOpMany` に `pane` を
+足した。`serde(default)` で旧クライアントの JSON はそのまま通る。`FileOp` / `UserTask` は既存の `pane`）、dispatch の
+小道具 `path_in_request_pane` / `path_in_pane_cwd` の 1 実装がそのペインの cwd（OSC 7 か起動時の作業ディレクトリ）で解く。
+**基準のペインが無い・cwd が分からなければ `RelativePathNoBase` で日英の理由つきで断る**（GUI のプロセスの cwd では
+解かない）。絶対パスはペインを引かずそのまま（CLI / GUI は絶対パスを送るので振る舞いは変わらない）。`~` は展開せず、
+`..` も畳まない（CLI と同じく相対の 1 語として join する）。`tako_todo` の添付は絶対にしてから保存する（準備の段と
+同期の腕の 1 実装 `resolve_user_task_attachments`）。手書きで同じことをしていた `open_file` / `run_target_file` /
+`collect_run_resolve` / `resolve_run_file` / `workspace_search_roots` も同じ小道具へ寄せ、cwd が分からないときに黙って
+GUI のプロセスの cwd で解いていた形（`open_file` ほか）は断る形になった。GUI の cwd で絶対化していた
+`copy_absolute_path` / `copy_relative_path` / クリップボードの `current_dir()` は外した（上流で絶対になっている）。
+A/B は `TAKO_3076_LEGACY=1`（検証プロセスの門の内側だけ）。番犬 `crates/tako-control/tests/issue3076_mcp_relative_path_watchdog.rs`
+（写しのパス系の欄 = `path` / `paths` / `dest` / `cwd` / `attachments` は解く小道具 `pane_path_arg` / `pane_paths_arg` +
+基準のペインか、表 `DECLARED` に扱いの宣言があること・dispatch に `current_dir()` と小道具の外の `.is_relative()` が
+無いこと）。CLI も素通しする残りの欄（`tako_split_pane` の `cwd` ほか）は #3084 で棚卸しする
+
 安全制約（Phase 2 で確定）: CLI / MCP からの `close` は「最後のタブの最後のペイン」を拒否する。
 アプリ終了に等しい操作は UI（cmd+W / cmd+Q）のみに許す（FR-2.5.9 の安全性方針の具体化）。
 

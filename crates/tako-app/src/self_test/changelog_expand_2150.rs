@@ -110,6 +110,7 @@ pub(super) async fn changelog_expand_visual(
                     title: Some("cl2150".into()),
                     focus: Some(true),
                     cwd: None,
+                    pane: None,
                 },
                 PaneOrigin::User,
             );

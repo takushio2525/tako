@@ -3679,13 +3679,9 @@ fn open_file(
             (active, focused)
         }
     };
-    // 相対パスは対象ペインの cwd（OSC 7。無ければプロセスの cwd）基準で解決する
-    let mut resolved = std::path::PathBuf::from(&path);
-    if resolved.is_relative() {
-        if let Some(cwd) = host.session(target).and_then(|s| s.cwd()) {
-            resolved = cwd.join(resolved);
-        }
-    }
+    // 相対パスは対象ペインの cwd（OSC 7）基準で解決する（#3076: cwd が分からなければ断る。
+    // GUI のプロセスの cwd では解かない）
+    let resolved = path_in_pane_cwd(host, &path, Some(target))?;
     // 解決は境界（B26）を通す（保存・応答・子プロセスへ渡る値。#970）
     let resolved = tako_core::platform::path::canonicalize(&resolved).map_err(|e| {
         Reason::CannotOpenFile {
@@ -4697,15 +4693,13 @@ fn workspace_search_roots(
     pane: Option<u64>,
 ) -> Result<Vec<PathBuf>, DispatchError> {
     if let Some(p) = path {
-        let mut dir = PathBuf::from(p);
-        if dir.is_relative() {
+        // 相対の解き方は #3076 の 1 実装（基準のペインは相対のときだけ引く）
+        let dir = if Path::new(p).is_absolute() {
+            PathBuf::from(p)
+        } else {
             let (_, target) = resolve_pane_or_active(host.workspace(), pane)?;
-            let base = host
-                .session(target)
-                .and_then(|s| s.cwd())
-                .ok_or_else(|| Reason::RelativePathNoBase(p.to_string()).invalid())?;
-            dir = base.join(dir);
-        }
+            path_in_pane_cwd(host, p, Some(target))?
+        };
         if !dir.is_dir() {
             return Err(Reason::DirNotFound(dir.display().to_string()).invalid());
         }
@@ -7741,17 +7735,17 @@ impl FileCopyJob {
     }
 
     /// `paths` のまとめた `op=copy`（#1895）。配下を重ねたものは親と一緒に写す（`skipped`）。
-    /// 全部を 1 つのジョブにする（CLI `tako file copy a b dst` = MCP `paths` = 1 要求・1 ジョブ）
-    fn many(paths: &[String], dest: Option<&str>) -> Result<Self, DispatchError> {
+    /// 全部を 1 つのジョブにする（CLI `tako file copy a b dst` = MCP `paths` = 1 要求・1 ジョブ）。
+    /// パスは [`file_op_many_paths`] で解いた後のもの（#3076）
+    fn many(paths: &[PathBuf], dest: Option<&Path>) -> Result<Self, DispatchError> {
         if paths.is_empty() {
             return Err(Reason::NoPaths.invalid());
         }
         let dest = dest.ok_or_else(|| Reason::PasteDestMissing.invalid())?;
-        let sources: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-        let (roots, skipped) = tako_core::tree_select::distinct_roots(&sources);
+        let (roots, skipped) = tako_core::tree_select::distinct_roots(paths);
         let items = roots
             .into_iter()
-            .map(|src| (src, PathBuf::from(dest)))
+            .map(|src| (src, dest.to_path_buf()))
             .collect();
         Ok(Self::new(items, CopyReply::Many { skipped }))
     }
@@ -8157,23 +8151,33 @@ pub fn prepare_offload(
         // #1860: コピーは写す量に比例して時間がかかる（大きなフォルダの複製で UI を止めない）。
         // 切り取りの貼り付け = 移動は rename 1 回で、開いているペインの付け替えに workspace が
         // 要るので同期のまま（None = dispatch が UI スレッドで回す）
+        // #3076: 相対パスは同期の腕と同じ `file_op_paths` で解く（UI スレッドの段 = ペインの cwd を読む）
         Request::FileOp {
             op: FileOpKind::Copy,
             path,
             dest,
+            pane,
             ..
-        } => Some(match dest {
-            Some(dest) => Ok(OffloadJob::FileCopy(Box::new(FileCopyJob::new(
-                vec![(PathBuf::from(path), PathBuf::from(dest))],
-                CopyReply::One,
-            )))),
-            None => Err(Reason::PasteDestMissing.invalid()),
-        }),
+        } => Some(
+            file_op_paths(host, FileOpKind::Copy, path, dest.as_deref(), *pane).and_then(
+                |(path, dest)| match dest {
+                    Some(dest) => Ok(OffloadJob::FileCopy(Box::new(FileCopyJob::new(
+                        vec![(path, dest)],
+                        CopyReply::One,
+                    )))),
+                    None => Err(Reason::PasteDestMissing.invalid()),
+                },
+            ),
+        ),
         Request::FileOp {
             op: FileOpKind::Paste,
             path,
+            dest,
+            pane,
             ..
-        } => match paste_plan(host, Path::new(path)) {
+        } => match file_op_paths(host, FileOpKind::Paste, path, dest.as_deref(), *pane)
+            .and_then(|(row, _)| paste_plan(host, &row))
+        {
             Err(e) => Some(Err(e)),
             Ok(plan) if plan.clip.mode == tako_core::file_clipboard::ClipMode::Copy => {
                 Some(Ok(OffloadJob::FileCopy(Box::new(FileCopyJob::new(
@@ -8189,8 +8193,10 @@ pub fn prepare_offload(
             op: FileOpKind::Copy,
             paths,
             dest,
+            pane,
         } => Some(
-            FileCopyJob::many(paths, dest.as_deref())
+            file_op_many_paths(host, paths, dest.as_deref(), *pane)
+                .and_then(|(paths, dest)| FileCopyJob::many(&paths, dest.as_deref()))
                 .map(|job| OffloadJob::FileCopy(Box::new(job))),
         ),
         Request::GitLog { pane, max_count } => {
@@ -12388,12 +12394,18 @@ fn dispatch_inner(
             }))
         }
 
-        Request::TabNew { title, focus, cwd } => {
+        Request::TabNew {
+            title,
+            focus,
+            cwd,
+            pane,
+        } => {
             // cwd はシェルを起動する前に検査する（存在しない場所で起動すると
             // シェルの既定へ黙って落ちるので、頼まれた場所と違う場所が開く）
             let cwd = match cwd {
                 Some(raw) => {
-                    let path = std::path::PathBuf::from(&raw);
+                    // #3076: 相対は `pane`（MCP は呼び出し元）の cwd 基準（GUI のプロセスの cwd では解かない）
+                    let path = path_in_request_pane(host, &raw, pane)?;
                     // 解決は境界（B26）を通す。verbatim prefix をシェルの cwd にすると
                     // OSC 7 が `///?/C:/…` へ壊れて git 操作が全滅する（#970）
                     let path = tako_core::platform::path::canonicalize(&path).map_err(|e| {
@@ -13538,30 +13550,20 @@ fn dispatch_inner(
             pane,
             dest,
         } => {
-            let path = std::path::PathBuf::from(&path);
+            // #3076: 相対パス（path / dest）は `pane`（MCP は省略で呼び出し元）の cwd で解く。
+            // GUI のプロセスの cwd では解かない（準備の段のコピー・貼り付けも同じ `file_op_paths`）
+            let (path, dest) = file_op_paths(host, op, &path, dest.as_deref(), pane)?;
             match op {
-                FileOpKind::CopyAbsolutePath => {
-                    let abs = if path.is_absolute() {
-                        path
-                    } else {
-                        std::env::current_dir().unwrap_or_default().join(&path)
-                    };
-                    Ok(json!({ "path": abs.display().to_string() }))
-                }
+                FileOpKind::CopyAbsolutePath => Ok(json!({ "path": path.display().to_string() })),
                 FileOpKind::CopyRelativePath => {
-                    let abs = if path.is_absolute() {
-                        path.clone()
-                    } else {
-                        std::env::current_dir().unwrap_or_default().join(&path)
-                    };
                     let rel = if let Some(pane_id) = pane {
                         let (_, target) = resolve_pane(host.workspace(), Some(pane_id))?;
                         host.session(target)
                             .and_then(|s| s.cwd())
-                            .and_then(|cwd| pathdiff::diff_paths(&abs, cwd))
-                            .unwrap_or_else(|| abs.clone())
+                            .and_then(|cwd| pathdiff::diff_paths(&path, cwd))
+                            .unwrap_or_else(|| path.clone())
                     } else {
-                        abs.clone()
+                        path.clone()
                     };
                     Ok(json!({ "path": rel.display().to_string() }))
                 }
@@ -13687,13 +13689,12 @@ fn dispatch_inner(
                 // FR-3.32 / #1834: ツリーの D&D・CLI・MCP の移動はすべてここ 1 つ
                 FileOpKind::Move => {
                     let dest = dest.ok_or_else(|| Reason::MoveDestMissing.invalid())?;
-                    run_file_move(host, &path, std::path::Path::new(&dest))
+                    run_file_move(host, &path, &dest)
                 }
                 // FR-3.34 / #1860: ここは同期の経路（`TAKO_OFFLOAD=0`・テスト・直呼び）。
                 // IPC と GUI の ⌘V は `prepare_offload` が同じ `run_file_copy` を background で回す
                 FileOpKind::Copy => {
                     let dest = dest.ok_or_else(|| Reason::PasteDestMissing.invalid())?;
-                    let dest = std::path::PathBuf::from(dest);
                     // #1867: 同期の経路でも一覧に載せる（`copy_progress` / `copy_cancel` が効く）
                     let ticket = copy_ticket(&[(path.clone(), dest.clone())]);
                     count_copy([path.as_path()], ticket.progress());
@@ -13737,7 +13738,15 @@ fn dispatch_inner(
                 FileOpKind::CopyCancel => copy_cancel(name.as_deref()),
             }
         }
-        Request::FileOpMany { op, paths, dest } => file_op_many(host, op, &paths, dest.as_deref()),
+        Request::FileOpMany {
+            op,
+            paths,
+            dest,
+            pane,
+        } => {
+            let (paths, dest) = file_op_many_paths(host, &paths, dest.as_deref(), pane)?;
+            file_op_many(host, op, &paths, dest.as_deref())
+        }
         Request::GitLog { pane, max_count } => {
             // 同期経路（テスト・直呼び用）。IPC / MCP 経由は prepare_offload が
             // cwd 解決（UI）と git 実行（background）に分割する（Issue #115 / #168）
@@ -15589,10 +15598,11 @@ fn dispatch_inner(
             .invalid()),
         },
 
-        Request::OpenDir { path, focus } => {
-            let dir = PathBuf::from(&path);
+        Request::OpenDir { path, focus, pane } => {
+            // #3076: 相対は `pane`（MCP は呼び出し元）の cwd 基準（GUI のプロセスの cwd では解かない）
+            let dir = path_in_request_pane(host, &path, pane)?;
             if !dir.is_dir() {
-                return Err(Reason::DirNotFound(path.to_string()).invalid());
+                return Err(Reason::DirNotFound(dir.display().to_string()).invalid());
             }
             // 解決は境界（B26）を通す。ここが #970 の入口（起動 cwd + recent + タブ名）
             let dir = tako_core::platform::path::canonicalize_or_self(&dir);
@@ -17015,12 +17025,8 @@ fn collect_run_resolve(
     boards: Option<String>,
 ) -> Result<RunResolveCtx, DispatchError> {
     let (_, target) = resolve_pane(host.workspace(), pane)?;
-    let mut joined = PathBuf::from(path);
-    if joined.is_relative() {
-        if let Some(cwd) = host.session(target).and_then(|s| s.cwd()) {
-            joined = cwd.join(joined);
-        }
-    }
+    // 相対の解き方は #3076 の 1 実装（cwd が分からなければ断る）
+    let joined = path_in_pane_cwd(host, path, Some(target))?;
     Ok(RunResolveCtx {
         raw: path.to_string(),
         joined,
@@ -17036,13 +17042,13 @@ fn resolve_run_file(
     path: &str,
     pane: Option<u64>,
 ) -> Result<PathBuf, DispatchError> {
-    let mut joined = PathBuf::from(path);
-    if joined.is_relative() {
+    // 相対の解き方は #3076 の 1 実装（基準のペインは相対のときだけ引く・cwd が分からなければ断る）
+    let joined = if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
         let (_, target) = resolve_pane(host.workspace(), pane)?;
-        if let Some(cwd) = host.session(target).and_then(|s| s.cwd()) {
-            joined = cwd.join(joined);
-        }
-    }
+        path_in_pane_cwd(host, path, Some(target))?
+    };
     let resolved = tako_core::platform::path::canonicalize(&joined).map_err(|e| {
         Reason::CannotOpenFile {
             path: path.to_string(),
@@ -17584,12 +17590,8 @@ fn run_target_file(
     } else {
         resolve_pane(host.workspace(), pane)?
     };
-    let mut resolved = PathBuf::from(path);
-    if resolved.is_relative() {
-        if let Some(cwd) = host.session(target).and_then(|s| s.cwd()) {
-            resolved = cwd.join(resolved);
-        }
-    }
+    // 相対の解き方は #3076 の 1 実装（cwd が分からなければ断る）
+    let resolved = path_in_pane_cwd(host, path, Some(target))?;
     // 解決は境界（B26）を通す（保存・応答・子プロセスへ渡る値。#970）
     let resolved = tako_core::platform::path::canonicalize(&resolved).map_err(|e| {
         Reason::CannotOpenFile {
@@ -27680,6 +27682,79 @@ fn resolve_pane_or_active(
     }
 }
 
+// --- 相対パスの基準（#3076） ----------------------------------------------------
+
+/// #3076 の A/B の env（`1` = 修正前の形 = 相対パスを GUI のプロセスの cwd で解く）
+pub const ISSUE3076_LEGACY_ENV: &str = "TAKO_3076_LEGACY";
+
+/// #3076 の A/B が立っているか（**門はここ 1 か所**。検証プロセスの外では常に false = 本番では効かない）
+fn issue3076_legacy() -> bool {
+    tako_core::paths::is_verification_process()
+        && matches!(
+            std::env::var(ISSUE3076_LEGACY_ENV).ok().as_deref(),
+            Some("1" | "true" | "on")
+        )
+}
+
+/// 相対パスを `target` のペインの cwd で絶対にする（#3076。**dispatch の相対パスの解き方の 1 実装**）。
+///
+/// dispatch は GUI のプロセスで走り、そのプロセスの cwd は呼び手と関係が無い（Finder / Dock から起こした
+/// .app は `/`・dev / 隔離の GUI は起こしたシェルの cwd）。なので相対パスは**基準のペインの cwd**
+/// （OSC 7 で知らされた値か起動時の作業ディレクトリ）で解き、基準が無い・cwd が分からなければ
+/// [`Reason::RelativePathNoBase`] で断る（黙って GUI のプロセスの cwd で解かない）。絶対パスはそのまま返す。
+/// `~` は展開せず、`..` も畳まない（どちらも相対パスのまま join する = CLI の `absolutize` と同じ）。
+/// 在るか・種類が合うかの検査は呼び手の段が持つ
+fn path_in_pane_cwd(
+    host: &dyn ControlHost,
+    raw: &str,
+    target: Option<PaneId>,
+) -> Result<PathBuf, DispatchError> {
+    let path = PathBuf::from(raw);
+    if !path.is_relative() {
+        return Ok(path);
+    }
+    let base = target.and_then(|t| host.session(t)).and_then(|s| s.cwd());
+    if issue3076_legacy() {
+        // 修正前: cwd が分かれば join・分からなければ相対のまま（= GUI のプロセスの cwd で解かれる）
+        return Ok(base.map(|cwd| cwd.join(&path)).unwrap_or(path));
+    }
+    base.map(|cwd| cwd.join(&path))
+        .ok_or_else(|| Reason::RelativePathNoBase(raw.to_string()).invalid())
+}
+
+/// 要求の `pane`（MCP は省略で呼び出し元を埋める）を基準に相対パスを解く（#3076。
+/// `FileOp` / `FileOpMany` / `OpenDir` / `TabNew` / `UserTask` の添付の入口）。
+///
+/// ペインは**相対のときだけ**引く（絶対パスの要求は今までどおりペインを見ない = CLI と GUI は絶対パスを
+/// 送る）。`pane` が無ければ相対を [`Reason::RelativePathNoBase`] で断る
+fn path_in_request_pane(
+    host: &dyn ControlHost,
+    raw: &str,
+    pane: Option<u64>,
+) -> Result<PathBuf, DispatchError> {
+    if issue3076_legacy() {
+        // 修正前: 解かずにそのまま使う（= GUI のプロセスの cwd で解かれる）
+        return Ok(PathBuf::from(raw));
+    }
+    if !Path::new(raw).is_relative() {
+        return Ok(PathBuf::from(raw));
+    }
+    let target = match pane {
+        Some(id) => Some(resolve_pane(host.workspace(), Some(id))?.1),
+        None => None,
+    };
+    path_in_pane_cwd(host, raw, target)
+}
+
+/// [`path_in_request_pane`] の文字列版（文字列の欄へ書き戻す `UserTask` の添付）
+fn path_string_in_request_pane(
+    host: &dyn ControlHost,
+    raw: &str,
+    pane: Option<u64>,
+) -> Result<String, DispatchError> {
+    path_in_request_pane(host, raw, pane).map(|p| p.display().to_string())
+}
+
 /// 呼び出し元ペインの解決に使った手段（Issue #567。応答の `method` フィールド）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PaneResolveMethod {
@@ -28353,21 +28428,57 @@ fn trash_one(path: &std::path::Path) -> Result<Value, DispatchError> {
     Ok(json!({ "trashed": path.display().to_string() }))
 }
 
+/// `FileOp` の `path` / `dest` を解く（#3076。同期の腕と準備の段のコピー・貼り付けの 1 実装）。
+/// 進み具合・取り消しはパスを使わないので解かない（MCP は空の `path` を送る）
+fn file_op_paths(
+    host: &dyn ControlHost,
+    op: FileOpKind,
+    path: &str,
+    dest: Option<&str>,
+    pane: Option<u64>,
+) -> Result<(PathBuf, Option<PathBuf>), DispatchError> {
+    if matches!(op, FileOpKind::CopyProgress | FileOpKind::CopyCancel) {
+        return Ok((PathBuf::from(path), dest.map(PathBuf::from)));
+    }
+    let path = path_in_request_pane(host, path, pane)?;
+    let dest = dest
+        .map(|d| path_in_request_pane(host, d, pane))
+        .transpose()?;
+    Ok((path, dest))
+}
+
+/// `FileOpMany` の `paths` / `dest` を解く（#3076。同期の腕と準備の段のコピーの 1 実装）
+fn file_op_many_paths(
+    host: &dyn ControlHost,
+    paths: &[String],
+    dest: Option<&str>,
+    pane: Option<u64>,
+) -> Result<(Vec<PathBuf>, Option<PathBuf>), DispatchError> {
+    let paths = paths
+        .iter()
+        .map(|p| path_in_request_pane(host, p, pane))
+        .collect::<Result<Vec<_>, _>>()?;
+    let dest = dest
+        .map(|d| path_in_request_pane(host, d, pane))
+        .transpose()?;
+    Ok((paths, dest))
+}
+
 /// 複数をまとめて扱う（`FileOpMany`。FR-3.38 / #1867）。1 件ずつは単数の口と同じ実装を通す
 /// （クリップボード = [`clipboard_put`]・ごみ箱 = [`trash_one`]・移動 = [`run_file_move`]）。
-/// フォルダとその配下を重ねて渡したら配下は親と一緒に扱う（応答の `skipped`）
+/// フォルダとその配下を重ねて渡したら配下は親と一緒に扱う（応答の `skipped`）。
+/// パスは [`file_op_many_paths`] で解いた後のもの（#3076）
 fn file_op_many(
     host: &mut dyn ControlHost,
     op: FileOpKind,
-    paths: &[String],
-    dest: Option<&str>,
+    paths: &[PathBuf],
+    dest: Option<&Path>,
 ) -> Result<Value, DispatchError> {
     use tako_core::file_clipboard::ClipMode;
     if paths.is_empty() {
         return Err(Reason::NoPaths.invalid());
     }
-    let all: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-    let (targets, skipped) = tako_core::tree_select::distinct_roots(&all);
+    let (targets, skipped) = tako_core::tree_select::distinct_roots(paths);
     let results: Vec<(PathBuf, Result<Value, DispatchError>)> = match op {
         FileOpKind::ClipboardCopy => return clipboard_put(host, &targets, ClipMode::Copy),
         FileOpKind::ClipboardCut => return clipboard_put(host, &targets, ClipMode::Cut),
@@ -28379,7 +28490,7 @@ fn file_op_many(
             let dest = dest.ok_or_else(|| Reason::MoveDestMissing.invalid())?;
             targets
                 .iter()
-                .map(|path| (path.clone(), run_file_move(host, path, Path::new(dest))))
+                .map(|path| (path.clone(), run_file_move(host, path, dest)))
                 .collect()
         }
         // #1895: ここは同期の経路（`TAKO_OFFLOAD=0`・テスト・直呼び）。IPC は `prepare_offload` が
@@ -28477,33 +28588,24 @@ fn finish_file_copy(
     Ok(copy_json(&done))
 }
 
-/// クリップボード系の操作が受け取るパスを絶対化する（OS のクリップボードは絶対パスの
-/// ファイル URL しか持てない。相対は GUI の cwd 基準 = `copy_absolute_path` と同じ）
-fn clipboard_abs(path: &std::path::Path) -> std::path::PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir().unwrap_or_default().join(path)
-    }
-}
-
 /// ⌘C / ⌘X（`op=clipboard_copy` / `clipboard_cut`。#1860）: tako のクリップボードへ置き、
 /// OS のクリップボードへもファイルとして書く（Finder / エクスプローラーへ貼れる）。
-/// OS へ書けなくても tako の中では貼れる（応答の `os` が偽 + `os_note` に理由）
+/// OS へ書けなくても tako の中では貼れる（応答の `os` が偽 + `os_note` に理由）。
+/// パスは呼び手（`FileOp` / `FileOpMany`）が #3076 の小道具で絶対にした後のもの
+/// （OS のクリップボードは絶対パスのファイル URL しか持てない。#3076 より前はここで GUI の cwd で絶対化していた）
 fn clipboard_put(
     host: &mut dyn ControlHost,
     paths: &[std::path::PathBuf],
     mode: tako_core::file_clipboard::ClipMode,
 ) -> Result<Value, DispatchError> {
-    let paths: Vec<std::path::PathBuf> = paths.iter().map(|p| clipboard_abs(p)).collect();
     if let Some(missing) = paths.iter().find(|p| std::fs::symlink_metadata(p).is_err()) {
         return Err(Reason::PathNotFound(missing.display().to_string()).operation());
     }
     let written =
-        host.os_file_clipboard_write(&paths, mode == tako_core::file_clipboard::ClipMode::Cut);
+        host.os_file_clipboard_write(paths, mode == tako_core::file_clipboard::ClipMode::Cut);
     let stamp = written.as_ref().ok().copied();
     host.set_file_clipboard(Some(tako_core::file_clipboard::FileClipboard {
-        paths: paths.clone(),
+        paths: paths.to_vec(),
         mode,
         stamp,
     }));
@@ -30242,17 +30344,37 @@ pub struct UserTaskParams {
 
 // --- ユーザー向けタスク（#1450） -------------------------------------------
 
+/// 添付（add / update）の相対パスを起票元のペイン（`pane` = 呼び出し元）の cwd で絶対にしてから
+/// 保存する（#3076。修正前は相対のまま保存し、右パネル / スマホの `#/tasks` で開けなかった）。
+/// 準備の段（[`user_task_offload_prepare`]）と同期の腕（[`dispatch_user_task`]）の 1 実装
+fn resolve_user_task_attachments(
+    host: &dyn ControlHost,
+    params: &mut UserTaskParams,
+) -> Result<(), DispatchError> {
+    if !matches!(params.action.as_str(), "add" | "update") {
+        return Ok(());
+    }
+    let pane = params.pane;
+    if let Some(list) = params.attachments.as_mut() {
+        for item in list.iter_mut() {
+            *item = path_string_in_request_pane(host, item, pane)?;
+        }
+    }
+    Ok(())
+}
+
 /// [`Request::UserTask`] の受け口。**CLI も MCP も画面もこの 1 実装を通る**
 /// （設計原則 5）。永続と純粋な判断は `crate::user_tasks` / `tako_core::user_task` にあり、
 /// ここが持つのは「host に触る部分」だけ = 呼び出し元の解決と、返答の配送
 fn dispatch_user_task(
     host: &mut dyn ControlHost,
     origin: PaneOrigin,
-    params: UserTaskParams,
+    mut params: UserTaskParams,
 ) -> Result<Value, DispatchError> {
     let path =
         crate::user_tasks::store_path().ok_or_else(|| Reason::DataDirUnresolved.operation())?;
     let op_err = DispatchError::Operation;
+    resolve_user_task_attachments(host, &mut params)?;
 
     // 決着していない配送を畳み込む（読み書きのどの入口からでも 1 回。#1259 の
     // `prompt_delivery_state` は 300 秒で消えるので、読まれた機会に確定させる）
@@ -31036,11 +31158,13 @@ fn user_task_offload_prepare(
     host: &dyn ControlHost,
     request: &Request,
 ) -> Result<OffloadJob, DispatchError> {
-    let Some(params) = UserTaskParams::of_request(request) else {
+    let Some(mut params) = UserTaskParams::of_request(request) else {
         return Err(DispatchError::InvalidParams(
             "user_task_offload_prepare が受けるのは UserTask だけ".into(),
         ));
     };
+    // #3076: 添付の相対パスはペインの cwd を読める UI スレッドのここで解く（同期の腕と同じ 1 実装）
+    resolve_user_task_attachments(host, &mut params)?;
     let path =
         crate::user_tasks::store_path().ok_or_else(|| Reason::DataDirUnresolved.operation())?;
     // #2086: ② の仕事（引数の検査は済んだ形で渡す）
@@ -31693,6 +31817,7 @@ fn launch_master_for_response(
                 None,
             )
             .map(|p| p.display().to_string()),
+            pane: None,
         },
         PaneOrigin::User,
     ) {
@@ -35364,6 +35489,7 @@ mod tests {
                 title: None,
                 focus: Some(true),
                 cwd: None,
+                pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -36666,6 +36792,7 @@ mod tests {
                 title: None,
                 focus: None,
                 cwd: None,
+                pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -37273,6 +37400,7 @@ mod tests {
                 title: None,
                 focus: None,
                 cwd: None,
+                pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -37323,6 +37451,7 @@ mod tests {
                 title: None,
                 focus: Some(true),
                 cwd: None,
+                pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -37353,6 +37482,7 @@ mod tests {
                 title: None,
                 focus: None,
                 cwd: None,
+                pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -37370,6 +37500,7 @@ mod tests {
                 title: None,
                 focus: Some(true),
                 cwd: None,
+                pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -37390,6 +37521,7 @@ mod tests {
                 title: None,
                 focus: Some(true),
                 cwd: None,
+                pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -38036,6 +38168,7 @@ mod tests {
                 title: Some("agents".into()),
                 focus: None,
                 cwd: None,
+                pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -38417,6 +38550,7 @@ mod tests {
                 title: Some("agents".into()),
                 focus: None,
                 cwd: None,
+                pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -38433,6 +38567,7 @@ mod tests {
                 title: None,
                 focus: None,
                 cwd: None,
+                pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -38853,6 +38988,7 @@ mod tests {
                 title: None,
                 focus: Some(true),
                 cwd: None,
+                pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -40521,6 +40657,7 @@ mod tests {
                 title: Some("proj".into()),
                 focus: Some(true),
                 cwd: Some(dir.display().to_string()),
+                pane: None,
             },
             PaneOrigin::User,
         )
@@ -40555,6 +40692,7 @@ mod tests {
                 title: None,
                 focus: None,
                 cwd: Some(dir.join("no-such").display().to_string()),
+                pane: None,
             },
             PaneOrigin::User,
         )
@@ -40566,6 +40704,7 @@ mod tests {
                 title: None,
                 focus: None,
                 cwd: Some(dir.join("f.txt").display().to_string()),
+                pane: None,
             },
             PaneOrigin::User,
         )
@@ -40577,6 +40716,7 @@ mod tests {
                 title: None,
                 focus: None,
                 cwd: None,
+                pane: None,
             },
             PaneOrigin::User,
         )
@@ -45382,6 +45522,7 @@ mod tests {
                     title: None,
                     focus: None,
                     cwd: None,
+                    pane: None,
                 },
                 PaneOrigin::Cli,
             )
@@ -45462,6 +45603,7 @@ mod tests {
                     title: None,
                     focus: None,
                     cwd: None,
+                    pane: None,
                 },
                 PaneOrigin::Cli,
             )
@@ -50505,6 +50647,7 @@ tako | pane 2 [ compact ]       [-]
                 title: None,
                 focus: None,
                 cwd: None,
+                pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -51657,6 +51800,7 @@ tako | pane 2 [ compact ]       [-]
                     title: None,
                     focus: None,
                     cwd: None,
+                    pane: None,
                 },
                 PaneOrigin::Cli,
             )
@@ -52708,6 +52852,7 @@ tako | pane 2 [ compact ]       [-]
                 title: None,
                 focus: None,
                 cwd: None,
+                pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -52762,6 +52907,7 @@ tako | pane 2 [ compact ]       [-]
                 title: None,
                 focus: None,
                 cwd: None,
+                pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -54037,6 +54183,7 @@ tako | pane 2 [ compact ]       [-]
             Request::OpenDir {
                 path: "/nonexistent/path/12345".into(),
                 focus: None,
+                pane: None,
             },
             PaneOrigin::Cli,
         );
@@ -54052,6 +54199,7 @@ tako | pane 2 [ compact ]       [-]
             Request::OpenDir {
                 path: dir.display().to_string(),
                 focus: Some(true),
+                pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -54831,6 +54979,7 @@ tako | pane 2 [ compact ]       [-]
                 title: None,
                 focus: None,
                 cwd: None,
+                pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -54854,6 +55003,7 @@ tako | pane 2 [ compact ]       [-]
                 title: None,
                 focus: None,
                 cwd: None,
+                pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -54877,6 +55027,7 @@ tako | pane 2 [ compact ]       [-]
                 title: None,
                 focus: None,
                 cwd: None,
+                pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -54973,6 +55124,7 @@ tako | pane 2 [ compact ]       [-]
                 title: None,
                 focus: None,
                 cwd: None,
+                pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -58166,6 +58318,7 @@ tako | pane 2 [ compact ]       [-]
                 title: None,
                 focus: None,
                 cwd: None,
+                pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -62441,6 +62594,7 @@ tako | pane 2 [ compact ]       [-]
                 title: None,
                 focus: None,
                 cwd: None,
+                pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -68479,6 +68633,7 @@ tako | pane 2 [ compact ]       [-]
             op,
             paths: paths.iter().map(|p| p.display().to_string()).collect(),
             dest: dest.map(|d| d.display().to_string()),
+            pane: None,
         }
     }
 
@@ -70399,6 +70554,438 @@ tako | pane 2 [ compact ]       [-]
             panes_before,
             "走らせてしまった"
         );
+    }
+
+    // --- #3076: 相対パスは基準のペイン（MCP は呼び出し元）の cwd で解く ---
+
+    /// #3076 のユーザータスクの起票（MCP `tako_todo` の写しと同じ形 = 起票元 `pane` + 添付）
+    fn issue3076_todo_add(attachments: &[&str], pane: Option<u64>) -> Request {
+        Request::UserTask {
+            action: "add".into(),
+            id: None,
+            title: Some("issue3076".into()),
+            body: None,
+            kind: None,
+            status: None,
+            all: None,
+            project: None,
+            attachments: Some(attachments.iter().map(|s| s.to_string()).collect()),
+            copy_texts: None,
+            links: None,
+            due: None,
+            decision: None,
+            comment: None,
+            via: None,
+            pane,
+            caller_role: None,
+        }
+    }
+
+    /// 置き場の最後のタスクの添付（保存された値そのもの）
+    fn issue3076_last_attachments(store: &Path) -> Vec<String> {
+        crate::user_tasks::load_from(store)
+            .expect("置き場を読める")
+            .tasks
+            .last()
+            .expect("起票した")
+            .attachments
+            .clone()
+    }
+
+    /// 応答の新しいペインが起動を頼まれた cwd
+    fn issue3076_spawned_cwd(host: &MockHost, reply: &Value) -> Option<PathBuf> {
+        let pane = reply["pane"].as_u64().expect("応答に新しいペイン");
+        host.attached_options.get(&pane).and_then(|o| o.cwd.clone())
+    }
+
+    /// 受け入れ条件 1: ペインの cwd = A、テストプロセス（= GUI のプロセスの代わり）の cwd = B のとき、
+    /// 5 つの引数の相対パスは A を基準に解く。同じテストの後半で A/B の旧アーム（`TAKO_3076_LEGACY=1`
+    /// = 修正前の形）が B を基準に解く・断る・相対のまま保存することを示す。
+    /// プロセスの cwd と env を変えるので `run_alone!` の子で走る
+    #[test]
+    fn issue3076_相対パスは呼び出し元ペインのcwdで解く() {
+        if tako_core::run_alone!(issue3076_相対パスは呼び出し元ペインのcwdで解く) {
+            return;
+        }
+        let scratch = tako_core::test_residue::ScratchDir::new("dispatch-3076");
+        assert!(
+            scratch.path().starts_with(std::env::temp_dir()),
+            "書き換えるのは一時 dir の中だけ"
+        );
+        let a = scratch.path().join("a");
+        let b = scratch.path().join("b");
+        for dir in [a.join("sub"), a.join("dst"), a.join("moved"), b.clone()] {
+            std::fs::create_dir_all(&dir).expect("一時 dir を作れる");
+        }
+        let canon = |p: &Path| tako_core::platform::path::canonicalize(p).expect("在る");
+        let store = scratch.path().join("user-tasks.yaml");
+        std::env::set_var("TAKO_USER_TASKS_FILE", &store);
+        std::env::set_current_dir(&b).expect("プロセスの cwd を B へ");
+
+        let mut host = MockHost::new();
+        let pane = host.root_pane();
+        seed_session_cwd(&mut host, pane, &a);
+
+        // --- 修正後: A 基準 ---
+        // tako_open_dir {path: "."} → A を開く
+        let opened = dispatch(
+            &mut host,
+            Request::OpenDir {
+                path: ".".into(),
+                focus: Some(false),
+                pane: Some(pane),
+            },
+            PaneOrigin::Mcp,
+        )
+        .expect("open_dir . は A を開く");
+        assert_eq!(issue3076_spawned_cwd(&host, &opened), Some(canon(&a)));
+        // tako_create_tab {cwd: "sub"} → A/sub で開く
+        let tab = dispatch(
+            &mut host,
+            Request::TabNew {
+                title: None,
+                focus: None,
+                cwd: Some("sub".into()),
+                pane: Some(pane),
+            },
+            PaneOrigin::Mcp,
+        )
+        .expect("create_tab cwd=sub は A/sub で開く");
+        assert_eq!(
+            issue3076_spawned_cwd(&host, &tab),
+            Some(canon(&a.join("sub")))
+        );
+        // tako_file_op create_file path:"." → A に作る
+        dispatch(
+            &mut host,
+            Request::FileOp {
+                op: FileOpKind::CreateFile,
+                path: ".".into(),
+                name: Some("x.txt".into()),
+                pane: Some(pane),
+                dest: None,
+            },
+            PaneOrigin::Mcp,
+        )
+        .expect("create_file . は A に作る");
+        assert!(a.join("x.txt").is_file(), "A に作られていない");
+        assert!(!b.join("x.txt").exists(), "B（プロセスの cwd）に作った");
+        // `..` を含む相対もペインの cwd から辿る（A/../b = B）
+        dispatch(
+            &mut host,
+            Request::FileOp {
+                op: FileOpKind::CreateFile,
+                path: "../b".into(),
+                name: Some("up.txt".into()),
+                pane: Some(pane),
+                dest: None,
+            },
+            PaneOrigin::Mcp,
+        )
+        .expect("../b は A/../b = B");
+        assert!(b.join("up.txt").is_file());
+        // copy_absolute_path は A 基準の絶対パスを返す（修正前は GUI のプロセスの cwd を join していた）
+        let abs = dispatch(
+            &mut host,
+            Request::FileOp {
+                op: FileOpKind::CopyAbsolutePath,
+                path: "x.txt".into(),
+                name: None,
+                pane: Some(pane),
+                dest: None,
+            },
+            PaneOrigin::Mcp,
+        )
+        .unwrap();
+        assert_eq!(
+            abs["path"].as_str(),
+            Some(a.join("x.txt").display().to_string().as_str())
+        );
+        // コピー（IPC と同じ準備 → background → 着地）: path / dest とも A 基準
+        offloaded(
+            &mut host,
+            Request::FileOp {
+                op: FileOpKind::Copy,
+                path: "x.txt".into(),
+                name: None,
+                pane: Some(pane),
+                dest: Some("dst".into()),
+            },
+        )
+        .expect("copy x.txt → dst は A の中で写す");
+        assert!(a.join("dst").join("x.txt").is_file());
+        // まとめた操作（paths / dest）も A 基準（準備の段を通る copy）
+        offloaded(
+            &mut host,
+            Request::FileOpMany {
+                op: FileOpKind::Copy,
+                paths: vec!["x.txt".into()],
+                dest: Some("sub".into()),
+                pane: Some(pane),
+            },
+        )
+        .expect("paths のコピーは A の中で写す");
+        assert!(a.join("sub").join("x.txt").is_file());
+        // paths の一部だけが相対でも、相対だけを A で解く（絶対はそのまま）
+        let abs_y = a.join("y.txt");
+        std::fs::write(&abs_y, "y").unwrap();
+        dispatch(
+            &mut host,
+            Request::FileOpMany {
+                op: FileOpKind::Move,
+                paths: vec![abs_y.display().to_string(), "x.txt".into()],
+                dest: Some("moved".into()),
+                pane: Some(pane),
+            },
+            PaneOrigin::Mcp,
+        )
+        .expect("絶対と相対を混ぜた paths を A/moved へ移す");
+        assert!(a.join("moved").join("y.txt").is_file());
+        assert!(a.join("moved").join("x.txt").is_file());
+        // tako_todo の添付: 絶対パス（A 基準）で保存する。同期の腕と準備の段の両方
+        dispatch(
+            &mut host,
+            issue3076_todo_add(&["out/demo.mp4"], Some(pane)),
+            PaneOrigin::Mcp,
+        )
+        .expect("起票できる");
+        assert_eq!(
+            issue3076_last_attachments(&store),
+            vec![a.join("out/demo.mp4").display().to_string()]
+        );
+        offloaded(&mut host, issue3076_todo_add(&["shot.png"], Some(pane))).expect("起票できる");
+        assert_eq!(
+            issue3076_last_attachments(&store),
+            vec![a.join("shot.png").display().to_string()]
+        );
+
+        // --- 修正前（A/B の旧アーム）: B 基準・断る・相対のまま ---
+        std::env::set_var(ISSUE3076_LEGACY_ENV, "1");
+        let opened = dispatch(
+            &mut host,
+            Request::OpenDir {
+                path: ".".into(),
+                focus: Some(false),
+                pane: Some(pane),
+            },
+            PaneOrigin::Mcp,
+        )
+        .expect("修正前の open_dir . は B を開く");
+        assert_eq!(issue3076_spawned_cwd(&host, &opened), Some(canon(&b)));
+        let tab = dispatch(
+            &mut host,
+            Request::TabNew {
+                title: None,
+                focus: None,
+                cwd: Some("sub".into()),
+                pane: Some(pane),
+            },
+            PaneOrigin::Mcp,
+        );
+        assert!(tab.is_err(), "修正前は B/sub が無いので断られる: {tab:?}");
+        dispatch(
+            &mut host,
+            Request::FileOp {
+                op: FileOpKind::CreateFile,
+                path: ".".into(),
+                name: Some("legacy.txt".into()),
+                pane: Some(pane),
+                dest: None,
+            },
+            PaneOrigin::Mcp,
+        )
+        .expect("修正前の create_file . は B に作る");
+        assert!(b.join("legacy.txt").is_file() && !a.join("legacy.txt").exists());
+        dispatch(
+            &mut host,
+            issue3076_todo_add(&["out/demo.mp4"], Some(pane)),
+            PaneOrigin::Mcp,
+        )
+        .expect("起票できる");
+        assert_eq!(issue3076_last_attachments(&store), vec!["out/demo.mp4"]);
+        std::env::remove_var(ISSUE3076_LEGACY_ENV);
+        std::env::remove_var("TAKO_USER_TASKS_FILE");
+    }
+
+    /// 受け入れ条件 2・3: 基準のペインが無い・cwd が分からないときは相対パスを日英の理由で断り
+    /// （GUI のプロセスの cwd で解かない）、絶対パスの振る舞いは変えない
+    #[test]
+    fn issue3076_基準の無い相対パスは断り絶対パスは変わらない() {
+        let scratch = tako_core::test_residue::ScratchDir::new("dispatch-3076-nobase");
+        assert!(scratch.path().starts_with(std::env::temp_dir()));
+        let dir = scratch.path().join("abs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut host = MockHost::new();
+        // セッションの無いペイン = cwd が分からない
+        let no_cwd = host.root_pane();
+        let refused = |raw: &str| Reason::RelativePathNoBase(raw.into()).invalid().to_string();
+        for pane in [None, Some(no_cwd)] {
+            let e = dispatch(
+                &mut host,
+                Request::OpenDir {
+                    path: ".".into(),
+                    focus: None,
+                    pane,
+                },
+                PaneOrigin::Mcp,
+            )
+            .unwrap_err();
+            assert_eq!(e.to_string(), refused("."), "pane={pane:?}");
+            let e = dispatch(
+                &mut host,
+                Request::TabNew {
+                    title: None,
+                    focus: None,
+                    cwd: Some("sub".into()),
+                    pane,
+                },
+                PaneOrigin::Mcp,
+            )
+            .unwrap_err();
+            assert_eq!(e.to_string(), refused("sub"), "pane={pane:?}");
+            let e = dispatch(
+                &mut host,
+                Request::FileOp {
+                    op: FileOpKind::CreateFile,
+                    path: ".".into(),
+                    name: Some("x.txt".into()),
+                    pane,
+                    dest: None,
+                },
+                PaneOrigin::Mcp,
+            )
+            .unwrap_err();
+            assert_eq!(e.to_string(), refused("."), "pane={pane:?}");
+            // 1 件でも解けなければ何もしない（絶対のほうもごみ箱へ送らない）
+            let e = dispatch(
+                &mut host,
+                Request::FileOpMany {
+                    op: FileOpKind::Trash,
+                    paths: vec![dir.display().to_string(), "rel".into()],
+                    dest: None,
+                    pane,
+                },
+                PaneOrigin::Mcp,
+            )
+            .unwrap_err();
+            assert_eq!(e.to_string(), refused("rel"), "pane={pane:?}");
+            assert!(dir.is_dir(), "ごみ箱へ送った");
+            let e = offloaded(&mut host, issue3076_todo_add(&["out/a.mp4"], pane)).unwrap_err();
+            assert_eq!(e.to_string(), refused("out/a.mp4"), "pane={pane:?}");
+            // 手書きを寄せた同型（OpenFile）も cwd が分からなければ断る（修正前は GUI の cwd で解いた）
+            if let Some(p) = pane {
+                let e = dispatch(
+                    &mut host,
+                    Request::OpenFile {
+                        pane: Some(p),
+                        path: "README.md".into(),
+                        mode: None,
+                        direction: None,
+                        focus: None,
+                        new_tab: false,
+                        line: None,
+                        column: None,
+                    },
+                    PaneOrigin::Mcp,
+                )
+                .unwrap_err();
+                assert_eq!(e.to_string(), refused("README.md"));
+            }
+        }
+        // 理由は日英の両方を持つ
+        let reason = Reason::RelativePathNoBase("web".into());
+        assert!(reason
+            .text_in(tako_core::i18n::Lang::Ja)
+            .contains("相対パス web"));
+        assert!(reason
+            .text_in(tako_core::i18n::Lang::En)
+            .contains("relative path web"));
+
+        // 絶対パスは基準のペインが無くても今までどおり通る（CLI・GUI は絶対パスを送る）
+        let abs = dir.display().to_string();
+        let opened = dispatch(
+            &mut host,
+            Request::OpenDir {
+                path: abs.clone(),
+                focus: Some(false),
+                pane: None,
+            },
+            PaneOrigin::Cli,
+        )
+        .expect("絶対パスは開ける");
+        assert_eq!(
+            issue3076_spawned_cwd(&host, &opened),
+            Some(tako_core::platform::path::canonicalize(&dir).unwrap())
+        );
+        dispatch(
+            &mut host,
+            Request::FileOp {
+                op: FileOpKind::CreateFile,
+                path: abs.clone(),
+                name: Some("z.txt".into()),
+                pane: None,
+                dest: None,
+            },
+            PaneOrigin::Cli,
+        )
+        .expect("絶対パスは作れる");
+        assert!(dir.join("z.txt").is_file());
+        // 存在しないペインの id が付いていても、絶対パスならペインを引かない
+        dispatch(
+            &mut host,
+            Request::FileOp {
+                op: FileOpKind::CopyAbsolutePath,
+                path: abs.clone(),
+                name: None,
+                pane: Some(tako_core::unused_id::pane().as_u64()),
+                dest: None,
+            },
+            PaneOrigin::Cli,
+        )
+        .expect("絶対パスはペインを引かない");
+        // 進み具合・取り消しはパスを取らない（空の path を断らない）
+        dispatch(
+            &mut host,
+            Request::FileOp {
+                op: FileOpKind::CopyProgress,
+                path: String::new(),
+                name: None,
+                pane: None,
+                dest: None,
+            },
+            PaneOrigin::Mcp,
+        )
+        .expect("copy_progress はパスを解かない");
+    }
+
+    /// エッジ: 存在しない相対パス・`~` で始まるパスは、ペインの cwd の下のパスとして名指す
+    /// （`~` は展開しない = 修正前と同じ扱い。修正前は GUI のプロセスの cwd の下を名指していた）
+    #[test]
+    fn issue3076_存在しない相対とチルダはペインのcwdの下で名指す() {
+        let scratch = tako_core::test_residue::ScratchDir::new("dispatch-3076-edge");
+        let a = scratch.path().join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        let mut host = MockHost::new();
+        let pane = host.root_pane();
+        seed_session_cwd(&mut host, pane, &a);
+        for raw in ["nope", "~/nope"] {
+            let e = dispatch(
+                &mut host,
+                Request::OpenDir {
+                    path: raw.into(),
+                    focus: None,
+                    pane: Some(pane),
+                },
+                PaneOrigin::Mcp,
+            )
+            .unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                Reason::DirNotFound(a.join(raw).display().to_string())
+                    .invalid()
+                    .to_string()
+            );
+        }
     }
 }
 
