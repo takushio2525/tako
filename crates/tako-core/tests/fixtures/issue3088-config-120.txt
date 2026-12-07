@@ -1,0 +1,19 @@
+❯ /config
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Settings  Status   Config   Usage   Stats
+
+
+  ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+  │ ⌕ Search settings…                                                                                              │
+  ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+  ❯ Auto-compact                                true
+    Idle compaction                             true
+    Continue automatically at usage limit       true
+    Switch models when a message is flagged     Switch automatically ›
+    Show tips                                   true
+    Reduce motion                               false
+    ↓ 33 more
+
+  Type to filter · Enter/↓ to select · ↑ to tabs · Esc to clear
