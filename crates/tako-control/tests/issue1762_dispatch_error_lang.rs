@@ -14441,9 +14441,13 @@ fn remote_refusal_index(r: &RemoteRefusal) -> usize {
         RemoteRefusal::DaemonNoScreenCapture { .. } => 143,
         RemoteRefusal::UploadNamesExhausted => 144,
         RemoteRefusal::DaemonServeRefused(_) => 145,
+        RemoteRefusal::UploadBodyIncomplete { .. } => 146,
+        RemoteRefusal::UploadBodyStalled { .. } => 147,
+        RemoteRefusal::UploadBodyUnreadable(_) => 148,
+        RemoteRefusal::UploadMultipartUnterminated => 149,
     }
 }
-const REMOTE_REFUSAL_VARIANTS: usize = 146;
+const REMOTE_REFUSAL_VARIANTS: usize = 150;
 
 /// `ShutdownReject` の通し番号（網羅 match = 足すとここがコンパイルで落ちる）
 fn shutdown_reject_index(r: &ShutdownReject) -> usize {
@@ -15131,6 +15135,27 @@ fn remote_refusal_table() -> Vec<(RemoteRefusal, String)> {
         (
             RemoteRefusal::UploadNamesExhausted,
             "置き場に同じ名前のファイルが多すぎます（名前を変えて送ってください）".into(),
+        ),
+        // #3068（新設。2365 より前には無い断り）
+        (
+            RemoteRefusal::UploadBodyIncomplete {
+                expected: 2048,
+                received: 1000,
+            },
+            "ファイルが途中で切れています（2048 バイトのうち 1000 バイトしか届いていません。送り直してください）"
+                .into(),
+        ),
+        (
+            RemoteRefusal::UploadBodyStalled { secs: 30 },
+            "ファイルが 30 秒届かなかったので受け取りをやめました（通信を確かめて送り直してください）".into(),
+        ),
+        (
+            RemoteRefusal::UploadBodyUnreadable("Connection reset by peer (os error 54)".into()),
+            "ファイルを受け取れませんでした: Connection reset by peer (os error 54)".into(),
+        ),
+        (
+            RemoteRefusal::UploadMultipartUnterminated,
+            "ファイルの終わりの区切りがありません（途中で切れた可能性があります。送り直してください）".into(),
         ),
         (
             RemoteRefusal::TmuxSpawn("No such file or directory (os error 2)".into()),

@@ -127,25 +127,43 @@ pub fn probe_alive(endpoint: &Endpoint) -> bool {
 /// **unix は当てない**: macOS は受け入れた接続が受け継がない（実測。単体テスト
 /// `issue3047_macosは待ち受けの送信の期限を受け継がない`）ので、[`adopt_upgraded_socket`] で引き当てた
 /// ソケットへ当て直す（`/ws` は upgrade 後・ほかの要求は要求の頭 = `remote_http_send::serve`。#3056）
+///
+/// 受信の期限（#3068）も同じ形: Windows は待ち受けへ当てて受け入れた接続へ受け継がせ（単体テスト
+/// `issue3068_windowsは待ち受けの受信の期限を受け入れた接続が受け継ぐ`）、unix は当てない（受け入れた接続の見張り
+/// `remote_http_recv::ConnWatch` と、要求の頭で引き当てたソケットへの当て直し = `remote_http_send::serve`）
 pub fn bind(spec: &EndpointSpec) -> io::Result<(tiny_http::Server, Endpoint)> {
-    bind_with_send_stall(spec, crate::remote_ws_feed::listener_send_stall())
+    bind_with_stalls(
+        spec,
+        crate::remote_ws_feed::listener_send_stall(),
+        crate::remote_http_recv::listener_recv_stall(),
+    )
 }
 
-/// [`bind`] の本体（期限を引数で受ける = テストが腕を選べる）
+/// [`bind`] の本体（送信の期限だけを引数で受ける = テストが腕を選べる。受信の期限は当てない）
 pub fn bind_with_send_stall(
     spec: &EndpointSpec,
     send_stall: Option<Duration>,
 ) -> io::Result<(tiny_http::Server, Endpoint)> {
+    bind_with_stalls(spec, send_stall, None)
+}
+
+/// [`bind`] の本体（送信・受信の期限を引数で受ける = テストが腕を選べる）
+pub fn bind_with_stalls(
+    spec: &EndpointSpec,
+    send_stall: Option<Duration>,
+    recv_stall: Option<Duration>,
+) -> io::Result<(tiny_http::Server, Endpoint)> {
     match spec {
         EndpointSpec::Loopback => {
             // ポート 0 = OS にエフェメラルポートを選ばせる。バインドは 127.0.0.1 限定
-            let server = bind_loopback(0, send_stall)
+            let server = bind_loopback(0, send_stall, recv_stall)
                 .map_err(|e| io::Error::other(format!("remote API サーバーを起動できない: {e}")))?;
             let port = server
                 .server_addr()
                 .to_ip()
                 .map(|a| a.port())
                 .ok_or_else(|| io::Error::other("待ち受けポートを取得できない"))?;
+            remember_rebind_recv_stall(port, recv_stall);
             Ok((server, Endpoint::Loopback(port)))
         }
         EndpointSpec::Unix(path) => {
@@ -158,13 +176,47 @@ pub fn bind_with_send_stall(
 /// 127.0.0.1 の `port`（0 = エフェメラル）で待ち受ける。tiny_http::Server::http と同じ bind をここで行い、
 /// 期限を当ててから渡す（[`bind`] と [`rebind_same`] の 1 実装）。bind の誤りは OS の番号のまま返す
 /// （張り直しの記録が `EADDRINUSE` 等の名前で残せるように。起動の文言は呼び手 [`bind`] が付ける）
-fn bind_loopback(port: u16, send_stall: Option<Duration>) -> io::Result<tiny_http::Server> {
+fn bind_loopback(
+    port: u16,
+    send_stall: Option<Duration>,
+    recv_stall: Option<Duration>,
+) -> io::Result<tiny_http::Server> {
     let listener = std::net::TcpListener::bind(SocketAddr::from((LOOPBACK, port)))?;
     if let Some(stall) = send_stall {
         imp::prepare_listener_send_stall(&listener, stall)
             .map_err(|e| io::Error::new(e.kind(), format!("送信の期限を当てられない: {e}")))?;
     }
+    if let Some(stall) = recv_stall {
+        imp::prepare_listener_recv_stall(&listener, stall)
+            .map_err(|e| io::Error::new(e.kind(), format!("受信の期限を当てられない: {e}")))?;
+    }
     tiny_http::Server::from_listener(listener, None).map_err(|e| io::Error::other(e.to_string()))
+}
+
+/// 最初の bind で待ち受けへ当てた受信の期限（ポートごと。#3068）。持ち手が無く同じポートへ張り直すとき
+/// （[`rebind_same`] = Windows）も同じ値を当てる。張り直しの呼び手（`remote_accept`）は送信の期限だけを持つので、
+/// 受信の期限はここで引き継ぐ（登録するのは remote daemon の待ち受け = [`bind`] だけ。MCP の HTTP は
+/// `bind` を通らない = 当てない）
+static REBIND_RECV_STALL: std::sync::Mutex<Vec<(u16, Duration)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn remember_rebind_recv_stall(port: u16, stall: Option<Duration>) {
+    let mut table = REBIND_RECV_STALL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    table.retain(|(p, _)| *p != port);
+    if let Some(stall) = stall {
+        table.push((port, stall));
+    }
+}
+
+fn rebind_recv_stall(port: u16) -> Option<Duration> {
+    REBIND_RECV_STALL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(p, _)| *p == port)
+        .map(|(_, stall)| *stall)
 }
 
 // --- 待ち受けの持ち手と張り直し（#3060）------------------------------------------
@@ -244,13 +296,14 @@ pub fn listener_alive(watch: &ListenerWatch) -> Option<bool> {
 
 /// 持ち手が無いときに、同じ場所へ待ち受けを張り直す（#3060）。ループバックだけ（同じポート）。
 /// UDS は `Unsupported`（tiny_http の Server を捨てるとパスごと消えるので、張り直さずに降りる）。
-/// `send_stall` は最初の bind と同じ値を渡す（remote daemon は #3047 の期限・MCP の HTTP は None = #3067）
+/// `send_stall` は最初の bind と同じ値を渡す（remote daemon は #3047 の期限・MCP の HTTP は None = #3067）。
+/// 受信の期限は最初の [`bind`] がこのポートへ当てた値を引き継ぐ（#3068）
 pub fn rebind_same(
     endpoint: &Endpoint,
     send_stall: Option<Duration>,
 ) -> io::Result<tiny_http::Server> {
     match endpoint {
-        Endpoint::Loopback(port) => bind_loopback(*port, send_stall),
+        Endpoint::Loopback(port) => bind_loopback(*port, send_stall, rebind_recv_stall(*port)),
         Endpoint::Unix(_) => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "UDS の待ち受けは持ち手なしには張り直せない",
@@ -295,6 +348,70 @@ pub fn os_error_name(e: &io::Error) -> String {
 /// - UDS: 相手の名前が無く 4 つ組で引き当てられないので、呼び手が呼ばない
 pub fn adopt_upgraded_socket(local: SocketAddr, peer: SocketAddr) -> Option<TcpStream> {
     imp::adopt_upgraded_socket(local, peer)
+}
+
+// --- 受け入れた接続の列挙と畳み（#3068）------------------------------------------
+// tiny_http は受け入れた接続を外から見せず、要求のヘッダを期限なしで読む。macOS は待ち受けの受信の期限を受け入れた
+// 接続が受け継がないので、要求の頭が届かない接続を外から畳むには、開いている fd から受け入れた接続を列挙して
+// `shutdown` するしかない（`remote_http_recv::ConnWatch`）。畳むのは fd 表が満杯のとき（= 要求を送らない接続で
+// 埋まったとき）なので、空いた fd を要る複製（`F_DUPFD_CLOEXEC`）ではなく、取っておいた fd への `dup2` で掴む
+
+/// 受け入れた接続 1 本（fd と相手の名前。#3068）
+pub struct AcceptedConn {
+    inner: imp::Accepted,
+}
+
+impl AcceptedConn {
+    /// 相手の名前（`127.0.0.1:<相手のポート>`。HTTP の要求の `remote_addr` と同じ）
+    pub fn peer(&self) -> SocketAddr {
+        imp::accepted_peer(&self.inner)
+    }
+}
+
+/// この OS で受け入れた接続を列挙できるか（unix = true・Windows = false = ハンドルを列挙する口が無い）
+pub fn can_list_accepted() -> bool {
+    imp::CAN_LIST_ACCEPTED
+}
+
+/// 自分側の名前が `local`（待ち受けの名前）の、相手を持つソケット = 受け入れた接続をすべて列挙する。
+/// 待ち受け自身・その持ち手は相手を持たないので入らない。fd 表が満杯でも列挙できる（`/dev/fd` を開けなければ
+/// fd の soft 上限までを総当たりする）
+pub fn accepted_conns(local: SocketAddr) -> Vec<AcceptedConn> {
+    imp::accepted_conns(local)
+        .into_iter()
+        .map(|inner| AcceptedConn { inner })
+        .collect()
+}
+
+/// 受け入れた接続を畳むための取っておきの fd（#3068）。fd 表が満杯でも、ここへ `dup2` して接続を掴み、
+/// 4 つ組を確かめてから `shutdown` できる
+pub struct CloseSlot {
+    inner: imp::Slot,
+}
+
+impl CloseSlot {
+    /// 取っておきの fd を 2 本取る（`/dev/null`。unix だけ。Windows は `Unsupported`）
+    pub fn new() -> io::Result<Self> {
+        imp::Slot::new().map(|inner| Self { inner })
+    }
+}
+
+/// 受け入れた接続を両方向とも畳む（相手には EOF・tiny_http の接続ごとのスレッドは読みが 0 で戻って抜け、
+/// fd 2 本とスレッドが戻る）。列挙の後に fd 番号が閉じて別のものに使い回されていても、掴んだ先の 4 つ組を
+/// 確かめてから畳むので別のものは畳まない（`NotFound` を返す）。`slot` が無ければ空いた fd へ複製して畳む
+/// （fd 表が満杯なら EMFILE で畳めない）
+pub fn shutdown_accepted(
+    conn: &AcceptedConn,
+    local: SocketAddr,
+    slot: Option<&CloseSlot>,
+) -> io::Result<()> {
+    match slot {
+        Some(slot) => imp::shutdown_via_slot(&slot.inner, &conn.inner, local),
+        None => match imp::adopt_upgraded_socket(local, conn.peer()) {
+            Some(sock) => sock.shutdown(std::net::Shutdown::Both),
+            None => Err(io::Error::from(io::ErrorKind::NotFound)),
+        },
+    }
 }
 
 /// 組み立て済みの生 HTTP リクエストを送り、応答全体を文字列で返す（クライアント側）。
@@ -625,6 +742,96 @@ mod imp {
         Ok(())
     }
 
+    /// unix は待ち受けに受信の期限も当てない（#3068。macOS は受け継がない = 単体テスト
+    /// `issue3068_macosは待ち受けの受信の期限を受け継がない`）。要求の頭までは受け入れた接続の見張り
+    /// （`remote_http_recv::ConnWatch`）、要求の頭の後は引き当てたソケットへ当てる（`remote_http_send::serve`）
+    pub fn prepare_listener_recv_stall(
+        _listener: &std::net::TcpListener,
+        _stall: Duration,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// 受け入れた接続を列挙できる（`/dev/fd` か fd の総当たり）
+    pub const CAN_LIST_ACCEPTED: bool = true;
+
+    /// 受け入れた接続 1 本（#3068）
+    pub struct Accepted {
+        fd: libc::c_int,
+        peer: SocketAddr,
+    }
+
+    pub fn accepted_peer(conn: &Accepted) -> SocketAddr {
+        conn.peer
+    }
+
+    /// 自分側の名前が `local` で相手を持つソケットを列挙する（#3068。説明は呼び手）
+    pub fn accepted_conns(local: SocketAddr) -> Vec<Accepted> {
+        open_fds()
+            .into_iter()
+            .filter(|fd| sock_addr(*fd, libc::getsockname) == Some(local))
+            .filter_map(|fd| sock_addr(fd, libc::getpeername).map(|peer| Accepted { fd, peer }))
+            .collect()
+    }
+
+    /// 取っておきの fd（#3068）。`null` は `/dev/null`、`slot` は接続を掴む先（普段は `null` の複製）
+    pub struct Slot {
+        null: std::fs::File,
+        slot: std::fs::File,
+    }
+
+    impl Slot {
+        pub fn new() -> io::Result<Self> {
+            // どちらも FD_CLOEXEC つき（std の open / try_clone）
+            let null = std::fs::File::open("/dev/null")?;
+            let slot = null.try_clone()?;
+            Ok(Self { null, slot })
+        }
+    }
+
+    /// `dup2` の後に FD_CLOEXEC を戻す（`dup2` は新しい fd の FD_CLOEXEC を落とす = 子へ漏らさない）
+    fn dup2_cloexec(from: libc::c_int, to: libc::c_int) -> io::Result<()> {
+        // SAFETY: dup2 は `to` を `from` の複製へ置き換えるだけ（`to` は自分が持つ取っておきの fd）
+        if unsafe { libc::dup2(from, to) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: 自分が持つ fd の記述子フラグを書くだけ
+        unsafe { libc::fcntl(to, libc::F_SETFD, libc::FD_CLOEXEC) };
+        Ok(())
+    }
+
+    /// 取っておきの fd へ接続を掴み、4 つ組を確かめてから畳む（#3068。説明は呼び手 `shutdown_accepted`）。
+    /// `dup2` は空いた fd を要らない（`slot` を置き換える）ので、fd 表が満杯でも掴める
+    pub fn shutdown_via_slot(slot: &Slot, conn: &Accepted, local: SocketAddr) -> io::Result<()> {
+        use std::os::unix::io::AsRawFd;
+        let at = slot.slot.as_raw_fd();
+        dup2_cloexec(conn.fd, at)?;
+        // 列挙の後に fd 番号が閉じて別のものに使い回されていれば、掴んだ先の 4 つ組が違う = 畳まない
+        let result = if sock_addr(at, libc::getsockname) == Some(local)
+            && sock_addr(at, libc::getpeername) == Some(conn.peer)
+        {
+            // SAFETY: `at` は今掴んだ受け入れた接続（自分の fd）。shutdown はソケットに効く（同じソケットの
+            // ほかの fd = tiny_http の 2 本の読み書きも EOF / EPIPE になる）
+            if unsafe { libc::shutdown(at, libc::SHUT_RDWR) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        } else {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        };
+        // 掴んだ接続を手放す（`slot` を `/dev/null` の複製へ戻す = 接続の参照を残さない）
+        dup2_cloexec(slot.null.as_raw_fd(), at)?;
+        result
+    }
+
+    /// 取っておきの fd が今掴んでいる相手（テスト用。`/dev/null` へ戻っていれば None）
+    #[cfg(test)]
+    pub fn slot_peer_for_test(slot: &Slot) -> Option<SocketAddr> {
+        use std::os::unix::io::AsRawFd;
+        sock_addr(slot.slot.as_raw_fd(), libc::getpeername)
+    }
+
     /// 開いている fd から 4 つ組が一致するソケットを探して複製する（#3047。説明は呼び手）
     pub fn adopt_upgraded_socket(local: SocketAddr, peer: SocketAddr) -> Option<TcpStream> {
         for fd in open_fds() {
@@ -834,14 +1041,27 @@ mod imp {
         })
     }
 
-    /// 開いている fd の一覧（`/dev/fd` = macOS / Linux。読めなければ 0..1024 を総当たりする）
+    /// 開いている fd の一覧（`/dev/fd` = macOS / Linux）。読めなければ（fd 表が満杯 = `/dev/fd` を開く fd が無い）
+    /// fd の soft 上限まで（上限 65536）を総当たりする（#3068: 修正前は 0..1024 だけで、soft を引き上げた daemon の
+    /// 1024 番より上の接続を満杯のときに見落とした）
     fn open_fds() -> Vec<libc::c_int> {
         match std::fs::read_dir("/dev/fd") {
             Ok(rd) => rd
                 .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
                 .collect(),
-            Err(_) => (0..1024).collect(),
+            Err(_) => (0..fd_soft_limit()).collect(),
         }
+    }
+
+    /// fd の soft 上限（読めなければ 1024・上限 65536）
+    fn fd_soft_limit() -> libc::c_int {
+        // SAFETY: rlimit は全ゼロが有効な値。getrlimit は書くだけ
+        let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
+        // SAFETY: rl は呼び出しの間生きている
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
+            return 1024;
+        }
+        libc::c_int::try_from(rl.rlim_cur.min(65536)).unwrap_or(1024)
     }
 
     type SockNameFn =
@@ -933,6 +1153,49 @@ mod imp {
             TcpStream::from_raw_socket(listener.as_raw_socket())
         });
         borrowed.set_write_timeout(Some(stall))
+    }
+
+    /// 待ち受けのソケットへ受信の期限（SO_RCVTIMEO）を当てる（#3068。受け入れた接続が受け継ぐ =
+    /// 単体テスト `issue3068_windowsは待ち受けの受信の期限を受け入れた接続が受け継ぐ`）。
+    /// tiny_http はヘッダの読みの期限切れ（WSAETIMEDOUT = `TimedOut`）に 408 を返して接続を閉じる
+    pub fn prepare_listener_recv_stall(
+        listener: &std::net::TcpListener,
+        stall: Duration,
+    ) -> io::Result<()> {
+        use std::os::windows::io::{AsRawSocket, FromRawSocket};
+        // SAFETY: 待ち受けのソケットを借りて SO_RCVTIMEO を当てるだけ（ManuallyDrop で閉じない）
+        let borrowed = std::mem::ManuallyDrop::new(unsafe {
+            TcpStream::from_raw_socket(listener.as_raw_socket())
+        });
+        borrowed.set_read_timeout(Some(stall))
+    }
+
+    /// Windows は受け入れた接続を列挙しない（ハンドルを列挙する口が無い = `adopt_upgraded_socket` と同じ理由）。
+    /// 受信の期限は待ち受けから受け継がせる
+    pub const CAN_LIST_ACCEPTED: bool = false;
+
+    /// Windows は列挙しない（#3068）
+    pub enum Accepted {}
+
+    pub fn accepted_peer(conn: &Accepted) -> SocketAddr {
+        match *conn {}
+    }
+
+    pub fn accepted_conns(_local: SocketAddr) -> Vec<Accepted> {
+        Vec::new()
+    }
+
+    /// Windows は取っておきの fd を作らない（#3068）
+    pub enum Slot {}
+
+    impl Slot {
+        pub fn new() -> io::Result<Self> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+    }
+
+    pub fn shutdown_via_slot(slot: &Slot, _conn: &Accepted, _local: SocketAddr) -> io::Result<()> {
+        match *slot {}
     }
 
     /// Windows は引き当てない（理由は呼び手 `adopt_upgraded_socket` の説明）
@@ -1058,6 +1321,173 @@ mod tests {
         // 無い 4 つ組は None
         let nowhere = SocketAddr::from((LOOPBACK, 1));
         assert!(adopt_upgraded_socket(local, nowhere).is_none());
+    }
+
+    /// #3068: Windows は待ち受けに当てた受信の期限を、受け入れた接続が受け継ぐ（受け入れた接続を列挙できない
+    /// Windows で、要求を送らない相手の読みを OS の期限で戻すのはこの受け継ぎ）
+    #[cfg(windows)]
+    #[test]
+    fn issue3068_windowsは待ち受けの受信の期限を受け入れた接続が受け継ぐ() {
+        let stall = Duration::from_millis(1500);
+        let listener = std::net::TcpListener::bind(SocketAddr::from((LOOPBACK, 0))).expect("bind");
+        imp::prepare_listener_recv_stall(&listener, stall).expect("待ち受けへ当てられる");
+        let addr = listener.local_addr().expect("addr");
+        let _client = TcpStream::connect(addr).expect("connect");
+        let (accepted, _) = listener.accept().expect("accept");
+        let got = accepted
+            .read_timeout()
+            .expect("読める")
+            .expect("受け入れた接続が受信の期限を受け継いでいない");
+        assert!(
+            got.abs_diff(stall) < Duration::from_millis(20),
+            "受け継いだ期限が違う: {got:?}（当てたのは {stall:?}）"
+        );
+    }
+
+    /// #3068: macOS は待ち受けに当てた受信の期限も受け入れた接続が**受け継がない**（実測）。だから unix は
+    /// 受け入れた接続を見張って畳む（`remote_http_recv::ConnWatch`）。受け継ぐように変わったら見張りは要らなくなる
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn issue3068_macosは待ち受けの受信の期限を受け継がない() {
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        let listener = std::net::TcpListener::bind(SocketAddr::from((LOOPBACK, 0))).expect("bind");
+        // SAFETY: 待ち受けの fd を借りて SO_RCVTIMEO を当てるだけ（ManuallyDrop で閉じない）
+        let borrowed =
+            std::mem::ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(listener.as_raw_fd()) });
+        borrowed
+            .set_read_timeout(Some(Duration::from_millis(1500)))
+            .expect("待ち受けへ当てられる");
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+        let (accepted, _) = listener.accept().expect("accept");
+        assert_eq!(accepted.read_timeout().expect("読める"), None);
+    }
+
+    /// #3068: 受け入れた接続を列挙する（待ち受け自身と、同じ機械から繋いだ側のソケットは入らない）
+    #[cfg(unix)]
+    #[test]
+    fn issue3068_受け入れた接続だけを列挙する() {
+        let listener = std::net::TcpListener::bind(SocketAddr::from((LOOPBACK, 0))).expect("bind");
+        let local = listener.local_addr().expect("addr");
+        let c1 = TcpStream::connect(local).expect("connect");
+        let c2 = TcpStream::connect(local).expect("connect");
+        let (_a1, p1) = listener.accept().expect("accept");
+        let (_a2, p2) = listener.accept().expect("accept");
+        assert_eq!(
+            (p1, p2),
+            (c1.local_addr().unwrap(), c2.local_addr().unwrap())
+        );
+        let mut peers: Vec<SocketAddr> = accepted_conns(local)
+            .iter()
+            .map(AcceptedConn::peer)
+            .collect();
+        peers.sort_by_key(SocketAddr::port);
+        let mut want = vec![p1, p2];
+        want.sort_by_key(SocketAddr::port);
+        assert_eq!(
+            peers, want,
+            "受け入れた 2 本だけ（待ち受けと繋いだ側は入らない）"
+        );
+        assert!(can_list_accepted());
+    }
+
+    /// #3068: 受け入れた接続を畳むと、その接続を読み待ちのスレッド（tiny_http の接続ごとのスレッドの形）が EOF で戻り、
+    /// 相手も EOF を見る。掴んだ取っておきの fd は畳んだ後に手放す（接続の参照を残さない）
+    #[cfg(unix)]
+    #[test]
+    fn issue3068_取っておきのfdで畳むと読み待ちのスレッドが戻る() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind(SocketAddr::from((LOOPBACK, 0))).expect("bind");
+        let local = listener.local_addr().expect("addr");
+        let mut client = TcpStream::connect(local).expect("connect");
+        let (accepted, peer) = listener.accept().expect("accept");
+        let reader = std::thread::spawn(move || {
+            let mut accepted = accepted;
+            let mut buf = [0u8; 16];
+            accepted.read(&mut buf).map_err(|e| e.kind())
+        });
+        let slot = CloseSlot::new().expect("取っておきの fd");
+        let conn = accepted_conns(local)
+            .into_iter()
+            .find(|c| c.peer() == peer)
+            .expect("受け入れた接続");
+        shutdown_accepted(&conn, local, Some(&slot)).expect("畳める");
+        assert_eq!(
+            reader.join().expect("読み手"),
+            Ok(0),
+            "読み待ちが EOF で戻る"
+        );
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut buf = [0u8; 16];
+        assert_eq!(client.read(&mut buf).expect("相手は EOF を見る"), 0);
+        // 取っておきの fd は `/dev/null` へ戻っている（接続の 4 つ組を持たない）
+        assert_eq!(imp::slot_peer_for_test(&slot.inner), None);
+    }
+
+    /// #3068: 列挙の後に接続が閉じて fd 番号が別の接続に使い回されても、別の接続は畳まない
+    #[cfg(unix)]
+    #[test]
+    fn issue3068_使い回された番号の別の接続は畳まない() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(SocketAddr::from((LOOPBACK, 0))).expect("bind");
+        let local = listener.local_addr().expect("addr");
+        let _c1 = TcpStream::connect(local).expect("connect");
+        let (a1, p1) = listener.accept().expect("accept");
+        let stale = accepted_conns(local)
+            .into_iter()
+            .find(|c| c.peer() == p1)
+            .expect("1 本目");
+        drop(a1);
+        // 2 本目は（多くの場合）1 本目の fd 番号を使い回す
+        let mut c2 = TcpStream::connect(local).expect("connect");
+        let (mut a2, _) = listener.accept().expect("accept");
+        let slot = CloseSlot::new().expect("取っておきの fd");
+        assert!(
+            shutdown_accepted(&stale, local, Some(&slot)).is_err(),
+            "閉じた接続の番号では畳まない（使い回された先の 4 つ組が違う / 閉じている）"
+        );
+        // 2 本目はそのまま使える
+        c2.write_all(b"ping").unwrap();
+        a2.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut buf = [0u8; 4];
+        a2.read_exact(&mut buf).expect("2 本目は畳まれていない");
+        assert_eq!(&buf, b"ping");
+    }
+
+    /// #3068: fd 表が満杯でも取っておきの fd で畳める（空いた fd を要る複製では畳めない）
+    #[cfg(unix)]
+    #[test]
+    fn issue3068_fd表が満杯でも取っておきのfdで畳める() {
+        // fd の上限を下げるので、この 1 本だけの子で走らせる（#2400）
+        if tako_core::run_alone!(issue3068_fd表が満杯でも取っておきのfdで畳める) {
+            return;
+        }
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind(SocketAddr::from((LOOPBACK, 0))).expect("bind");
+        let local = listener.local_addr().expect("addr");
+        let mut client = TcpStream::connect(local).expect("connect");
+        let (_accepted, peer) = listener.accept().expect("accept");
+        let slot = CloseSlot::new().expect("取っておきの fd");
+        let mut filled = crate::test_fd_fill::fill();
+        // 満杯でも列挙できる（`/dev/fd` を開けないので soft の上限まで総当たり）
+        let conns = accepted_conns(local);
+        let conn = conns
+            .iter()
+            .find(|c| c.peer() == peer)
+            .expect("満杯でも受け入れた接続を列挙できる");
+        let dup = shutdown_accepted(conn, local, None);
+        assert!(
+            dup.is_err(),
+            "空いた fd を要る複製は満杯だと畳めない: {dup:?}"
+        );
+        shutdown_accepted(conn, local, Some(&slot)).expect("取っておきの fd なら満杯でも畳める");
+        filled.restore();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut buf = [0u8; 4];
+        assert_eq!(client.read(&mut buf).expect("相手は EOF を見る"), 0);
     }
 
     #[test]
