@@ -201,10 +201,9 @@ pub fn read_messages_typed(session_id: &str, tail: usize) -> Result<Value, crate
     }
     let path = find_transcript(session_id)
         .ok_or_else(|| RemoteRefusal::TranscriptNotFound(session_id.to_string()))?;
-    let file =
-        std::fs::File::open(&path).map_err(|e| RemoteRefusal::TranscriptOpen(e.to_string()))?;
-    let reader = std::io::BufReader::new(file);
-    let messages = normalize_lines(reader.lines().map_while(Result::ok), tail);
+    // #3042: 末尾だけ読む 1 実装（応答は全行の読みとバイト一致。判断できなければ全行の読みへ落ちる）
+    let messages = crate::transcript_tail::read_tail(&path, tail)
+        .map_err(|e| RemoteRefusal::TranscriptOpen(e.to_string()))?;
     Ok(json!({
         "session_id": session_id,
         "messages": messages,
@@ -215,11 +214,10 @@ pub fn read_messages_typed(session_id: &str, tail: usize) -> Result<Value, crate
 ///
 /// [`read_messages`] は毎回 config ディレクトリを走査して所在を探すが、GUI モードの
 /// チャットビューは 2 秒ごとに同じファイルを見るので、解決済みのパスを使い回して
-/// `read_dir` を省く（同時に「更新の有無」を mtime で判断する呼び出し側の前提とも合う）
+/// `read_dir` を省く（同時に「更新の有無」を mtime で判断する呼び出し側の前提とも合う）。
+/// 読みは [`read_messages_typed`] と同じ末尾読みの 1 実装（#3042）
 pub fn read_messages_at(path: &Path, tail: usize) -> Result<Vec<Value>, String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("transcript を開けない: {e}"))?;
-    let reader = std::io::BufReader::new(file);
-    Ok(normalize_lines(reader.lines().map_while(Result::ok), tail))
+    crate::transcript_tail::read_tail(path, tail).map_err(|e| format!("transcript を開けない: {e}"))
 }
 
 // ─────────────── コンテキスト使用量（Issue #1021） ───────────────
@@ -669,214 +667,341 @@ fn strip_all_tags(text: &str) -> String {
 }
 
 /// JSONL の行イテレータを正規化メッセージ列（末尾 tail 件）へ変換する。
-/// メモリは tail 件分のみ保持する（大きな transcript でも安全）
+/// メモリは tail 件分のみ保持する（大きな transcript でも安全）。
+///
+/// 1 行ずつ [`line_event`] で「畳み込みの 1 手」へ直し、[`Fold`] へ積む。末尾だけを読む道
+/// （[`crate::transcript_tail`]。#3042）も同じ 2 つを通るので、行の解釈と状態の変化はここにしか無い
 pub fn normalize_lines(lines: impl Iterator<Item = String>, tail: usize) -> Vec<Value> {
-    let tail = tail.max(1);
-    let mut out: VecDeque<Value> = VecDeque::with_capacity(tail + 1);
-    // 直前の assistant エントリの requestId（複数行にまたがる応答の統合用）
-    let mut last_request_id: Option<String> = None;
-
+    let mut fold = Fold::new(tail);
     for line in lines {
-        let Ok(obj) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        // サブエージェント（サイドチェーン）の会話は本会話に混ぜない
-        if obj["isSidechain"].as_bool() == Some(true) {
-            continue;
-        }
-        match obj["type"].as_str() {
-            // #737: 生成中に打たれた指示は claude のキューへ入り、その時点で
-            // `queue-operation` 行として記録される。**本物の user 行になるのは
-            // 配送された後**（長いターンでは数分後）で、ターン内へ差し込まれた場合は
-            // 一生 user 行にならない。ここを読まないと「busy 中に送った発話が
-            // 吹き出しとして出ない」（実測で確定した #737 追加要件 5 の根因）
-            Some("queue-operation") => {
-                match obj["operation"].as_str() {
-                    // content を持つのは enqueue だけ（実 transcript 3416 本で
-                    // enqueue 6555 件が全件 content つき）
-                    Some("enqueue") => {
-                        // 中身は user 行と同じ分類にかける。`<task-notification>` 等の
-                        // システム注入がキューに入ることもあるため（実測 1760 件）、
-                        // 通し方を user 行と揃えないと生 XML が吹き出しになる。
-                        // 通知は本物の user 行として後から必ず来るのでここでは出さない
-                        let UserContent::Speech { text, images } =
-                            classify_user_content(&obj["content"])
-                        else {
-                            continue;
-                        };
-                        // `queued` = 表示用の「送信待ち」印（キューから出たら消える）。
-                        // `from_queue` = 本物の user 行と突き合わせるための印
-                        // （配送のされ方が 2 通りあるので、表示状態とは別に持つ）
-                        let mut entry = json!({
-                            "role": "user", "text": text,
-                            "queued": true, "from_queue": true,
-                        });
-                        if images > 0 {
-                            entry["attachments"] = json!(vec![json!({ "kind": "image" }); images]);
-                        }
-                        if let Some(ts) = obj["timestamp"].as_str() {
-                            entry["timestamp"] = json!(ts);
-                        }
-                        out.push_back(entry);
-                        last_request_id = None;
-                        if out.len() > tail {
-                            out.pop_front();
+        fold.apply(line_event(&line));
+    }
+    fold.finish()
+}
+
+/// transcript の 1 行を、畳み込み（[`Fold`]）の 1 手へ直したもの（#3042）。
+///
+/// 行の解釈（JSON の解析・発話の分類・ツールの要約）はここまでで終わり、前の行の状態に依る判断
+/// （同じ requestId の統合・通知の集約・送信待ちの印の突き合わせ）は [`Fold::apply`] だけが行う。
+/// 末尾の窓の読み（[`crate::transcript_tail`]）は、この手の並びを見て「窓より前の状態が効かない切れ目」を探す
+#[derive(Debug, Clone)]
+pub(crate) enum LineEvent {
+    /// 状態を変えない行（JSON でない・サイドチェーン・tool_result だけの user 行・system / summary 等の
+    /// 補助行・中身の無い assistant 行・発話でないキューの印・知らない種類の queue-operation）
+    Ignore,
+    /// キューへ入った発話（`queue-operation` の enqueue。#737）。「送信待ち」の印を積む
+    Enqueue {
+        text: String,
+        images: usize,
+        timestamp: Option<String>,
+    },
+    /// キューから出た（dequeue / remove / popAll）。最も古い「送信待ち」の印を外す
+    Dequeue,
+    /// 本物の user 発話（#715 の分類で `Speech`）
+    Speech {
+        text: String,
+        images: usize,
+        timestamp: Option<String>,
+    },
+    /// システム通知（#715 の分類で `Notice`）
+    Notice {
+        summary: String,
+        timestamp: Option<String>,
+    },
+    /// 中身のある assistant 行（同じ requestId の続きは直前のエントリへ統合する）
+    Assistant {
+        request_id: Option<String>,
+        text: String,
+        thinking: String,
+        tools: Vec<Value>,
+        timestamp: Option<String>,
+    },
+}
+
+/// 1 行を畳み込みの 1 手へ直す（純関数。前の行の状態を見ない）
+pub(crate) fn line_event(line: &str) -> LineEvent {
+    let Ok(obj) = serde_json::from_str::<Value>(line) else {
+        return LineEvent::Ignore;
+    };
+    // サブエージェント（サイドチェーン）の会話は本会話に混ぜない
+    if obj["isSidechain"].as_bool() == Some(true) {
+        return LineEvent::Ignore;
+    }
+    let timestamp = || obj["timestamp"].as_str().map(str::to_string);
+    match obj["type"].as_str() {
+        // #737: 生成中に打たれた指示は claude のキューへ入り、その時点で
+        // `queue-operation` 行として記録される。**本物の user 行になるのは
+        // 配送された後**（長いターンでは数分後）で、ターン内へ差し込まれた場合は
+        // 一生 user 行にならない。ここを読まないと「busy 中に送った発話が
+        // 吹き出しとして出ない」（実測で確定した #737 追加要件 5 の根因）
+        Some("queue-operation") => match obj["operation"].as_str() {
+            // content を持つのは enqueue だけ（実 transcript 3416 本で
+            // enqueue 6555 件が全件 content つき）
+            Some("enqueue") => {
+                // 中身は user 行と同じ分類にかける。`<task-notification>` 等の
+                // システム注入がキューに入ることもあるため（実測 1760 件）、
+                // 通し方を user 行と揃えないと生 XML が吹き出しになる。
+                // 通知は本物の user 行として後から必ず来るのでここでは出さない
+                match classify_user_content(&obj["content"]) {
+                    UserContent::Speech { text, images } => LineEvent::Enqueue {
+                        text,
+                        images,
+                        timestamp: timestamp(),
+                    },
+                    _ => LineEvent::Ignore,
+                }
+            }
+            Some("dequeue") | Some("remove") | Some("popAll") => LineEvent::Dequeue,
+            _ => LineEvent::Ignore,
+        },
+        // #715: 本物の発話 / システム注入 / 表示なし を分類する
+        Some("user") => match classify_user_content(&obj["message"]["content"]) {
+            UserContent::Skip => LineEvent::Ignore,
+            UserContent::Speech { text, images } => LineEvent::Speech {
+                text,
+                images,
+                timestamp: timestamp(),
+            },
+            UserContent::Notice { summary } => LineEvent::Notice {
+                summary,
+                timestamp: timestamp(),
+            },
+        },
+        Some("assistant") => {
+            let request_id = obj["requestId"].as_str().map(|s| s.to_string());
+            let Some(blocks) = obj["message"]["content"].as_array() else {
+                return LineEvent::Ignore;
+            };
+            let mut text = String::new();
+            let mut thinking = String::new();
+            let mut tools: Vec<Value> = Vec::new();
+            for block in blocks {
+                match block["type"].as_str() {
+                    Some("text") => {
+                        if let Some(t) = block["text"].as_str() {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(t);
                         }
                     }
-                    // キューから出た = 送信された。どのメッセージかは content が
-                    // 無い（dequeue）ので特定できないため、FIFO で最も古い
-                    // 「送信待ち」の印を落とす
-                    Some("dequeue") | Some("remove") | Some("popAll") => {
-                        if let Some(entry) = out.iter_mut().find(|e| e["queued"] == json!(true)) {
-                            entry["queued"] = json!(false);
+                    Some("thinking") => {
+                        if let Some(t) = block["thinking"].as_str() {
+                            if !thinking.is_empty() {
+                                thinking.push('\n');
+                            }
+                            thinking.push_str(t);
                         }
+                    }
+                    Some("tool_use") => {
+                        let name = block["name"].as_str().unwrap_or("unknown");
+                        tools.push(json!({
+                            "name": name,
+                            "summary": tool_summary(&block["input"]),
+                        }));
                     }
                     _ => {}
                 }
             }
-            Some("user") => {
-                // #715: 本物の発話 / システム注入 / 表示なし を分類する
-                let mut entry = match classify_user_content(&obj["message"]["content"]) {
-                    UserContent::Skip => continue,
-                    UserContent::Speech { text, images } => {
-                        // #737: キュー経由で既に出してある発話が配送されてきた。
-                        // 同じ本文を 2 回並べない（1 対 1 で消費するので、同じ文面を
-                        // 2 回送った場合はきちんと 2 個出る）。**まだ手元に残っている
-                        // ものだけ**を対象にするので、tail から押し出された後に
-                        // 本物が来ても取り違えて消すことはない
-                        if let Some(queued) = out
-                            .iter_mut()
-                            .find(|e| e["from_queue"] == json!(true) && e["text"] == json!(&text))
-                        {
-                            queued["from_queue"] = json!(false);
-                            queued["queued"] = json!(false);
-                            if let Some(ts) = obj["timestamp"].as_str() {
-                                queued["timestamp"] = json!(ts);
-                            }
-                            last_request_id = None;
-                            continue;
-                        }
-                        let mut entry = json!({ "role": "user", "text": text });
-                        if images > 0 {
-                            entry["attachments"] = json!(vec![json!({ "kind": "image" }); images]);
-                        }
-                        entry
-                    }
-                    UserContent::Notice { summary } => {
-                        // 連続するシステム通知は 1 エントリへまとめる（Monitor の通知が
-                        // 何十件も続くと、tail の枠を食い潰して会話が見えなくなる）
-                        if let Some(prev) = out.back_mut() {
-                            if prev["kind"] == "notice" {
-                                let count = prev["count"].as_u64().unwrap_or(1) + 1;
-                                prev["count"] = json!(count);
-                                if !summary.is_empty() {
-                                    prev["text"] = json!(summary);
-                                }
-                                last_request_id = None;
-                                continue;
-                            }
-                        }
-                        json!({ "role": "system", "kind": "notice", "text": summary, "count": 1 })
-                    }
-                };
-                if let Some(ts) = obj["timestamp"].as_str() {
+            if text.is_empty() && thinking.is_empty() && tools.is_empty() {
+                return LineEvent::Ignore;
+            }
+            LineEvent::Assistant {
+                request_id,
+                text,
+                thinking,
+                tools,
+                timestamp: timestamp(),
+            }
+        }
+        _ => LineEvent::Ignore,
+    }
+}
+
+/// 正規化の畳み込みの状態（末尾 `tail` 件と、直前の assistant エントリの requestId）。
+///
+/// 前の行の状態を持ち越すのは 4 つだけ: ①同じ requestId の連続 assistant 行の統合（`last_request_id` と
+/// 末尾のエントリ）②連続する通知の集約（末尾のエントリ）③送信待ちの印の FIFO（`out` の `queued`）
+/// ④キューの発話と本物の user 行の突き合わせ（`out` の `from_queue`）。末尾の窓の読み（#3042）は
+/// この 4 つが窓の境界をまたがないことを確かめてから窓の結果を使う
+pub(crate) struct Fold {
+    tail: usize,
+    out: VecDeque<Value>,
+    // 直前の assistant エントリの requestId（複数行にまたがる応答の統合用）
+    last_request_id: Option<String>,
+    /// 新しいエントリを積んだ回数（押し出した分も数える。#3042 の窓の判定が使う）
+    pushes: usize,
+}
+
+impl Fold {
+    pub(crate) fn new(tail: usize) -> Self {
+        let tail = tail.max(1);
+        Self {
+            tail,
+            out: VecDeque::with_capacity(tail + 1),
+            last_request_id: None,
+            pushes: 0,
+        }
+    }
+
+    /// 新しいエントリを積んだ回数
+    pub(crate) fn pushes(&self) -> usize {
+        self.pushes
+    }
+
+    /// 末尾へ積み、`tail` 件を超えた分を先頭から押し出す
+    fn push(&mut self, entry: Value) {
+        self.out.push_back(entry);
+        self.pushes += 1;
+        if self.out.len() > self.tail {
+            self.out.pop_front();
+        }
+    }
+
+    /// 1 手ぶん進める
+    pub(crate) fn apply(&mut self, event: LineEvent) {
+        match event {
+            LineEvent::Ignore => {}
+            LineEvent::Enqueue {
+                text,
+                images,
+                timestamp,
+            } => {
+                // `queued` = 表示用の「送信待ち」印（キューから出たら消える）。
+                // `from_queue` = 本物の user 行と突き合わせるための印
+                // （配送のされ方が 2 通りあるので、表示状態とは別に持つ）
+                let mut entry = json!({
+                    "role": "user", "text": text,
+                    "queued": true, "from_queue": true,
+                });
+                if images > 0 {
+                    entry["attachments"] = json!(vec![json!({ "kind": "image" }); images]);
+                }
+                if let Some(ts) = timestamp {
                     entry["timestamp"] = json!(ts);
                 }
-                out.push_back(entry);
-                last_request_id = None;
-                if out.len() > tail {
-                    out.pop_front();
+                self.last_request_id = None;
+                self.push(entry);
+            }
+            // キューから出た = 送信された。どのメッセージかは content が
+            // 無い（dequeue）ので特定できないため、FIFO で最も古い
+            // 「送信待ち」の印を落とす
+            LineEvent::Dequeue => {
+                if let Some(entry) = self.out.iter_mut().find(|e| e["queued"] == json!(true)) {
+                    entry["queued"] = json!(false);
                 }
             }
-            Some("assistant") => {
-                let request_id = obj["requestId"].as_str().map(|s| s.to_string());
-                let Some(blocks) = obj["message"]["content"].as_array() else {
-                    continue;
-                };
-                let mut text = String::new();
-                let mut thinking = String::new();
-                let mut tools: Vec<Value> = Vec::new();
-                for block in blocks {
-                    match block["type"].as_str() {
-                        Some("text") => {
-                            if let Some(t) = block["text"].as_str() {
-                                if !text.is_empty() {
-                                    text.push('\n');
-                                }
-                                text.push_str(t);
-                            }
+            LineEvent::Speech {
+                text,
+                images,
+                timestamp,
+            } => {
+                // #737: キュー経由で既に出してある発話が配送されてきた。
+                // 同じ本文を 2 回並べない（1 対 1 で消費するので、同じ文面を
+                // 2 回送った場合はきちんと 2 個出る）。**まだ手元に残っている
+                // ものだけ**を対象にするので、tail から押し出された後に
+                // 本物が来ても取り違えて消すことはない
+                if let Some(queued) = self
+                    .out
+                    .iter_mut()
+                    .find(|e| e["from_queue"] == json!(true) && e["text"] == json!(&text))
+                {
+                    queued["from_queue"] = json!(false);
+                    queued["queued"] = json!(false);
+                    if let Some(ts) = timestamp {
+                        queued["timestamp"] = json!(ts);
+                    }
+                    self.last_request_id = None;
+                    return;
+                }
+                let mut entry = json!({ "role": "user", "text": text });
+                if images > 0 {
+                    entry["attachments"] = json!(vec![json!({ "kind": "image" }); images]);
+                }
+                if let Some(ts) = timestamp {
+                    entry["timestamp"] = json!(ts);
+                }
+                self.last_request_id = None;
+                self.push(entry);
+            }
+            LineEvent::Notice { summary, timestamp } => {
+                // 連続するシステム通知は 1 エントリへまとめる（Monitor の通知が
+                // 何十件も続くと、tail の枠を食い潰して会話が見えなくなる）
+                if let Some(prev) = self.out.back_mut() {
+                    if prev["kind"] == "notice" {
+                        let count = prev["count"].as_u64().unwrap_or(1) + 1;
+                        prev["count"] = json!(count);
+                        if !summary.is_empty() {
+                            prev["text"] = json!(summary);
                         }
-                        Some("thinking") => {
-                            if let Some(t) = block["thinking"].as_str() {
-                                if !thinking.is_empty() {
-                                    thinking.push('\n');
-                                }
-                                thinking.push_str(t);
-                            }
-                        }
-                        Some("tool_use") => {
-                            let name = block["name"].as_str().unwrap_or("unknown");
-                            tools.push(json!({
-                                "name": name,
-                                "summary": tool_summary(&block["input"]),
-                            }));
-                        }
-                        _ => {}
+                        self.last_request_id = None;
+                        return;
                     }
                 }
-                if text.is_empty() && thinking.is_empty() && tools.is_empty() {
-                    continue;
+                let mut entry =
+                    json!({ "role": "system", "kind": "notice", "text": summary, "count": 1 });
+                if let Some(ts) = timestamp {
+                    entry["timestamp"] = json!(ts);
                 }
+                self.last_request_id = None;
+                self.push(entry);
+            }
+            LineEvent::Assistant {
+                request_id,
+                text,
+                thinking,
+                tools,
+                timestamp,
+            } => {
                 // 同一 requestId の連続 assistant 行は 1 エントリへ統合
                 let merged = request_id.is_some()
-                    && request_id == last_request_id
-                    && matches!(out.back(), Some(prev) if prev["role"] == "assistant");
+                    && request_id == self.last_request_id
+                    && matches!(self.out.back(), Some(prev) if prev["role"] == "assistant");
                 if merged {
-                    let prev = out.back_mut().expect("直前エントリの存在は検査済み");
+                    let prev = self.out.back_mut().expect("直前エントリの存在は検査済み");
                     merge_assistant(prev, &text, &thinking, tools);
-                } else {
-                    let mut entry = json!({ "role": "assistant" });
-                    if !text.is_empty() {
-                        entry["text"] = json!(text);
-                    }
-                    if !thinking.is_empty() {
-                        entry["thinking"] = json!(thinking);
-                    }
-                    if !tools.is_empty() {
-                        entry["tools"] = json!(tools);
-                    }
-                    if let Some(ts) = obj["timestamp"].as_str() {
-                        entry["timestamp"] = json!(ts);
-                    }
-                    out.push_back(entry);
-                    last_request_id = request_id;
-                    if out.len() > tail {
-                        out.pop_front();
-                    }
+                    return;
                 }
-            }
-            _ => {}
-        }
-    }
-    // 承認待ち（approval）は transcript からは判定しない（#425 再設計）。
-    // transcript は「ツール実行中（auto mode で承認不要）」と「承認待ちで停止」を
-    // 区別できない — どちらも「末尾 tool_use + tool_result 未着」で同一に見えるため、
-    // 実行に時間がかかるツールの間じゅう誤った承認カードが出ていた。
-    // 承認待ちの正は画面の permission ダイアログ実在（remote::attach_permission_dialogs）
-
-    // テキスト内の選択肢パターンを検出（「1. xxx 2. yyy」形式）
-    if let Some(last) = out.back_mut() {
-        if last["role"] == "assistant" {
-            if let Some(text) = last["text"].as_str() {
-                let choices = extract_choices(text);
-                if !choices.is_empty() {
-                    last["choices"] = json!(choices);
+                let mut entry = json!({ "role": "assistant" });
+                if !text.is_empty() {
+                    entry["text"] = json!(text);
                 }
+                if !thinking.is_empty() {
+                    entry["thinking"] = json!(thinking);
+                }
+                if !tools.is_empty() {
+                    entry["tools"] = json!(tools);
+                }
+                if let Some(ts) = timestamp {
+                    entry["timestamp"] = json!(ts);
+                }
+                self.last_request_id = request_id;
+                self.push(entry);
             }
         }
     }
 
-    out.into_iter().collect()
+    /// 畳み終えた末尾 `tail` 件（最後の assistant の選択肢を足す）
+    pub(crate) fn finish(mut self) -> Vec<Value> {
+        // 承認待ち（approval）は transcript からは判定しない（#425 再設計）。
+        // transcript は「ツール実行中（auto mode で承認不要）」と「承認待ちで停止」を
+        // 区別できない — どちらも「末尾 tool_use + tool_result 未着」で同一に見えるため、
+        // 実行に時間がかかるツールの間じゅう誤った承認カードが出ていた。
+        // 承認待ちの正は画面の permission ダイアログ実在（remote::attach_permission_dialogs）
+
+        // テキスト内の選択肢パターンを検出（「1. xxx 2. yyy」形式）
+        if let Some(last) = self.out.back_mut() {
+            if last["role"] == "assistant" {
+                if let Some(text) = last["text"].as_str() {
+                    let choices = extract_choices(text);
+                    if !choices.is_empty() {
+                        last["choices"] = json!(choices);
+                    }
+                }
+            }
+        }
+        self.out.into_iter().collect()
+    }
 }
 
 /// テキストから選択肢パターンを抽出する。
