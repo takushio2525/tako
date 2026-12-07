@@ -4843,6 +4843,7 @@ A/B は `TAKO_1038_LEGACY=1`（UDS 固定 + 自己疎通チェック無し = #10
 | `listener_alive(watch)` | tiny_http が持つ待ち受けの fd が同じ名前の待ち受けのままか（閉じれば EBADF で false） | **None**（見られない） |
 | `rebind_same(endpoint, send_stall)` | 持ち手が無いときの張り直し（ループバックだけ・同じポート。UDS は `Unsupported` = 張り直さずに降りる）。送信の期限は最初の bind と同じ値を呼び手が渡す（監督の `with_rebind_send_stall`。remote daemon は #3047 の期限・MCP の HTTP は当てない） | 同じ（Windows はこれが張り直しの経路） |
 | `release_retired(server, endpoint)` | 張り直す前の Server を手放す。ループバックは drop、**UDS は drop しない**（tiny_http の Server は drop でソケットのパスを消す） | 同じ |
+| `release_retired_detached(servers, endpoint)` | 同じことを呼び手のスレッドで待たずに行う（#3079 の立て直し）。tiny_http の Server は drop で自分の待ち受けへ connect するので、共有のソケットの待ち行列が埋まっていると新しい受け入れのスレッドが捌くまで返らない（隔離 GUI で張り直しが 23 秒止まった）。ループバックは背景のスレッドで drop（立てられなければその場で） | 同じ |
 | `os_error_name(e)` | errno の短い名前（`EMFILE` 等） | Winsock の名前（`WSAEMFILE` 等） |
 
 XNU の accept は EMFILE のとき、待ち行列から取り出した接続を戻さずに捨てる（相手は切られる）ので、救えるのは
@@ -4851,8 +4852,12 @@ XNU の accept は EMFILE のとき、待ち行列から取り出した接続を
 監督は待ち受けの種類を問わない 1 実装で、GUI 内蔵の MCP の HTTP（`TAKO_MCP_URL`・`mcp/http.rs` の
 `serve_mcp_requests`）も同じ監督から受ける（#3067・FR-2.3.6）。呼び手ごとに違うのは記録の書き先（remote daemon =
 audit.log / MCP の HTTP = persist.log）・A/B（`AcceptConfig::current_for` = `TAKO_3060_LEGACY` / `TAKO_3067_LEGACY`）・
-同じ場所へ張り直すときの送信の期限・諦めた後（remote daemon は GUI が起こし直す / MCP の HTTP は起こし直す者が
-居ないので理由を残すまで）。fd 表を埋めるテストの注入は `test_fd_fill`（unix のテスト専用）を両方が使う。
+同じ場所へ張り直すときの送信の期限・諦めた後。remote daemon は降り、GUI が新しいプロセス（空いた fd 表）で
+起こし直す。MCP の HTTP は GUI の中にあって起こし直す者が居ないので、受けのループが抜けずに待ち受けの持ち手を
+持ったまま（= ポートを閉じずに）待ち、fd 表に空きが戻ったら同じソケットで立て直す（`AcceptSupervisor::revive`。
+諦めの印と誤りの連続を消し、張り直す前の Server を手放して `too_many_rearms` を数え直し、持ち手からの張り直しを
+予定する。呼ぶのは MCP の HTTP だけ。#3079）。fd 表を埋めるテストの注入は `test_fd_fill`（unix のテスト専用）を
+両方が使う。
 
 ### remote の秘密のファイルの置き場（境界 B32。#1632 / #2581）
 
