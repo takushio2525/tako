@@ -1847,6 +1847,23 @@ lid-guard.json が使う）:
   （変わっていたら読み直した中身から組み直す。5 回続けば書かずに断る = 本体の書き込みを消さない）。
   修正前は固定の `<名前>.tako-tmp`・錠なし・fsync なし・umask の 0644 で、並べた spawn が `.claude.json` を
   壊しえた。A/B `TAKO_3045_LEGACY=1`・番犬 `issue3045_agent_config_write_watchdog`
+- **同じファイルを MCP の登録で書く 3 か所**（#3061）も同じ 1 実装を通す（入口は `update_mcp_config_with` =
+  中身は `update_agent_config_with`。A/B の旧アームだけを持つ）。書き手の表（どれも本体が読み書きする利用者のファイル）:
+
+  | 書き手 | 書く先 | 呼ばれるとき |
+  |---|---|---|
+  | `claude_tui::write_claude_json` | claude の `.claude.json` | 事前信頼・Bypass Permissions の事前承認（#3045） |
+  | `orchestrator::agent::ensure_codex_trusted_at` | codex の `config.toml` | 事前信頼（#3045） |
+  | `orchestrator::agent::ensure_agy_trusted_at` | agy の `settings.json` | 事前信頼（#3045） |
+  | `agent_mcp::apply_env_allowlist_at` | codex の `config.toml`（`[mcp_servers.tako]` の `env_vars`） | `codex mcp add` の後（#3061） |
+  | `dispatch::setup_mcp_direct_with` | claude の `.claude.json` / `<cwd>/.mcp.json` | claude CLI が引けないときの登録（#3061） |
+  | `dispatch::clean_legacy_settings_json_at` | claude の旧 `~/.claude/settings.json` | `setup_mcp` のたび（旧版の `mcpServers.tako` があるときだけ書く。#3061） |
+
+  修正前の 3 か所は `std::fs::write` でその場を切り詰めて直に書き（錠・tmp・fsync・読み直しなし）、setup-mcp と
+  並べた spawn が重なると事前信頼の行や claude 本体の書き込みを消し、途中で失敗すると空か途中までの設定を残しえた。
+  **symlink は辿った先を置き換える**（#3061。dotfiles で張った `settings.json` ほかを実体で置き換えない。
+  修正前の直書きも symlink を辿っていた）。旧 settings.json の掃除の失敗は `SetupMcpResult::legacy_clean_error` で
+  返す（修正前は捨てて「除去しました」と言っていた）。A/B `TAKO_3061_LEGACY=1`（修正前の直書き。検証プロセスでだけ読む）
 
 **プロセス間で共有する記録には所有者（pid + 起動時刻）も要る**（#1373）。
 原子書き込みは「壊れた内容を読ませない」までしか守らないので、

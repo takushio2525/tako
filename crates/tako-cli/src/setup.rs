@@ -2063,7 +2063,39 @@ fn claude_mcp_lines(
     if result.legacy_cleaned {
         lines.push("  [掃除] 旧 settings.json の無効な MCP 設定を除去しました".to_string());
     }
+    // #3061: 掃除できなかった理由を捨てない（登録は済んでいるので setup は止めない）。
+    // 理由の文のパスもほかの行と同じくホームを `~` に縮める（#2892）
+    if let Some(e) = &result.legacy_clean_error {
+        lines.push(format!(
+            "  [警告] 旧 settings.json の無効な MCP 設定を除去できませんでした: {}",
+            refusal_with_short_paths(e, &short).text_in(tako_core::i18n::Lang::Ja)
+        ));
+    }
     lines
+}
+
+/// 断りのパスの欄だけホームを `~` に縮めた写し（表示用。#2892 / #3061）。
+/// 旧 settings.json の掃除が返しうる断り（読めない・書けない・競合）だけを縮め、ほかはそのまま
+fn refusal_with_short_paths(
+    e: &tako_control::SetupRefusal,
+    short: &dyn Fn(&str) -> String,
+) -> tako_control::SetupRefusal {
+    use tako_control::SetupRefusal as S;
+    match e.clone() {
+        S::McpConfigRead { path, error } => S::McpConfigRead {
+            path: short(&path),
+            error,
+        },
+        S::McpConfigWrite { path, error } => S::McpConfigWrite {
+            path: short(&path),
+            error,
+        },
+        S::McpConfigContended { path, attempts } => S::McpConfigContended {
+            path: short(&path),
+            attempts,
+        },
+        other => other,
+    }
 }
 
 /// 検出済みの全エージェントへ tako MCP を登録する（#979）。
@@ -4221,6 +4253,7 @@ mod tests {
             old_command: old.map(str::to_string),
             target_path: PathBuf::from(target),
             legacy_cleaned: false,
+            legacy_clean_error: None,
         };
         let added = |target: &str| format!("  MCP: 設定を追加しました（{target}）");
         let bin = "/Users/testuser/Applications/tako.app/Contents/MacOS/tako";
@@ -4294,6 +4327,22 @@ mod tests {
                 Some(Path::new(r"C:\Users\winuser"))
             ),
             vec![added(r"~\.claude.json")]
+        );
+        // 5b) #3061: 旧 settings.json を掃除できなかった理由を捨てずに出し、理由の中のパスも縮める
+        let mut failed = result("/Users/testuser/.claude.json", None);
+        failed.legacy_clean_error = Some(tako_control::SetupRefusal::McpConfigWrite {
+            path: "/Users/testuser/.claude/settings.json".into(),
+            error: "Permission denied (os error 13)".into(),
+        });
+        assert_eq!(
+            claude_mcp_lines(&failed, bin, Some(home)),
+            vec![
+                added("~/.claude.json"),
+                "  [警告] 旧 settings.json の無効な MCP 設定を除去できませんでした: \
+                 ~/.claude/settings.json への書き込みに失敗: Permission denied (os error 13)"
+                    .to_string(),
+            ],
+            "#3061: 掃除の失敗が表示されないか、理由のパスがホームの絶対パスのまま"
         );
 
         // 6) `tako setup-mcp` の要約（claude / codex / agy の書き先と、修復の旧 / 新）

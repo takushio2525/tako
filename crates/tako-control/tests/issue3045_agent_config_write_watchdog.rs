@@ -1,6 +1,7 @@
-//! **#3045 の番犬**: 利用者のエージェントの設定ファイル（claude の `.claude.json`・codex の
-//! `config.toml`・agy の `settings.json`）の書き手が、共通の書き手
-//! `config_io::update_agent_config` の外で「固定の一時ファイル名へ書いて rename する」形へ戻っていない。
+//! **#3045 / #3061 の番犬**: 利用者のエージェントの設定ファイル（claude の `.claude.json`・codex の
+//! `config.toml`・agy の `settings.json`・claude の `.mcp.json` / 旧 `~/.claude/settings.json`）の書き手が、
+//! 共通の書き手 `config_io::update_agent_config` の外で自分で書く形（固定の一時ファイル名へ書いて rename する・
+//! `std::fs::write` でその場を切り詰めて直に書く）へ戻っていない。
 //!
 //! ## なぜ止めるのか
 //!
@@ -14,19 +15,30 @@
 //! （書き込みごとに固有の tmp 名・`sync_all`・元の permissions の引き継ぎ・パスごとの錠・
 //! 置き換える直前の読み直し）へ寄せた。
 //!
+//! #3061 で、同じファイルを **MCP の登録**で書く 3 か所（codex の `config.toml` へ `env_vars` を足す
+//! `agent_mcp::apply_env_allowlist_at`・claude の CLI が無いときの `.claude.json` / `.mcp.json` の直書き
+//! `dispatch::setup_mcp_direct_with`・旧 `~/.claude/settings.json` の掃除 `dispatch::clean_legacy_settings_json_at`）も
+//! 共通の書き手へ寄せた。3 か所は `std::fs::write` でその場を切り詰めて直に書いていて（錠・tmp・fsync・読み直し
+//! なし）、`rename(` しか見ない縛り 2 の網を抜けていた。
+//!
 //! ## 縛ること
 //!
-//! 1. [`既知の書き手が共通の書き手を通る`] — 3 系統の書き手の本文が `update_agent_config` を呼び、
-//!    素の書き込み（`fs::write(` / `fs::rename(` / `File::create(` / `OpenOptions` / `with_extension(`）を持たない
-//! 2. [`設定の書き手が共通の書き手の外でrenameしない`] — **これから足される書き手**も広く見る。本番コード
+//! 1. [`既知の書き手が共通の書き手を通る`] — 6 つの書き手（[`WRITERS`]）の本文が共通の書き手
+//!    （`update_agent_config` / `update_mcp_config_with`）を呼び、素の書き込み（`fs::write(` / `fs::rename(` /
+//!    `File::create(` / `OpenOptions` / `with_extension(`）を持たない
+//! 2. [`設定の書き手が共通の書き手の外で素で書かない`] — **これから足される書き手**も広く見る。本番コード
 //!    （全 crate の `src/`。共通の書き手の `config_io.rs` は除く）で、利用者のエージェントの設定の印
-//!    （[`MARKERS`]）を文字列に持つ関数の本文に `rename(` があれば、その行を `file:line` で名指す。
+//!    （文字列の [`MARKERS`]・書き先を引く呼び出しの [`PATH_CALLS`]）を持つ関数の本文に素の書き込み
+//!    （[`RAW_OUTSIDE`] = `rename(` / `fs::write(` / `File::create(` / `OpenOptions`。#3061 で `rename(` から広げた）が
+//!    あれば、その行を `file:line` で名指す。理由つきで外す関数は [`ALLOWED`]。
 //!    修正前の固定の一時ファイル名（`tako-tmp`）は、どの関数にあっても名指す
-//! 3. [`固定のtmp名の書き手を足すと名指す`] — 番犬自身の検査。実ソースへ修正前の形を注入して名指すこと
+//! 3. [`固定のtmp名の書き手を足すと名指す`] / [`直書きの書き手を足すと名指す`] — 番犬自身の検査。実ソースへ
+//!    修正前の形（#3045 の固定の tmp 名 + rename・#3061 の `fs::write` の直書き）を注入して名指すこと
 //!
-//! 書き込みの中身（同時の書き込み・lost update・mode）は単体テスト
-//! （`config_io::tests::issue3045_*`・`claude_tui::tests::issue3045_*`・`orchestrator::agent::tests::issue3045_*`）が
-//! 修正前の腕（`TAKO_3045_LEGACY=1`）と並べて確かめる。
+//! 書き込みの中身（同時の書き込み・lost update・mode・symlink）は単体テスト
+//! （`config_io::tests::issue3045_*` / `issue3061_*`・`claude_tui::tests::issue3045_*`・
+//! `orchestrator::agent::tests::issue3045_*`・`agent_mcp::tests::issue3061_*`・`dispatch::tests::issue3061_*`）が
+//! 修正前の腕（`TAKO_3045_LEGACY=1` / `TAKO_3061_LEGACY=1`）と並べて確かめる。
 
 use std::path::{Path, PathBuf};
 
@@ -39,7 +51,7 @@ use production_range::code_view;
 /// 共通の書き手の置き場（ここだけは修正前の形を A/B の旧アームとして持ってよい）
 const COMMON_WRITER: &str = "crates/tako-control/src/config_io.rs";
 
-/// 3 系統の書き手（path, 関数の頭）
+/// 既知の書き手（path, 関数の頭）。上の 3 つは事前信頼（#3045）、下の 3 つは MCP の登録（#3061）
 const WRITERS: &[(&str, &str)] = &[
     (
         "crates/tako-control/src/claude_tui.rs",
@@ -53,10 +65,26 @@ const WRITERS: &[(&str, &str)] = &[
         "crates/tako-control/src/orchestrator/agent.rs",
         "fn ensure_agy_trusted_at(",
     ),
+    (
+        "crates/tako-control/src/agent_mcp.rs",
+        "fn apply_env_allowlist_at(",
+    ),
+    (
+        "crates/tako-control/src/dispatch.rs",
+        "fn setup_mcp_direct_with(",
+    ),
+    (
+        "crates/tako-control/src/dispatch.rs",
+        "fn clean_legacy_settings_json_at(",
+    ),
 ];
 
-/// 書き手の本文が通るべき共通の書き手の口（どちらか）
-const COMMON_CALLS: &[&str] = &["update_agent_config_with(", "update_agent_config("];
+/// 書き手の本文が通るべき共通の書き手の口（どれか）
+const COMMON_CALLS: &[&str] = &[
+    "update_agent_config_with(",
+    "update_agent_config(",
+    "update_mcp_config_with(",
+];
 
 /// 書き手の本文に在ってはいけない素の書き込み（コードの眺めで見る）
 const RAW_WRITES: &[&str] = &[
@@ -68,7 +96,9 @@ const RAW_WRITES: &[&str] = &[
 ];
 
 /// 利用者のエージェントの設定ファイルの印（文字列リテラルの中身で見る）。
-/// claude の `.claude.json` とその鍵・codex の信頼の鍵・agy の置き場と鍵
+/// claude の `.claude.json` とその鍵・codex の信頼の鍵・agy の置き場と鍵・MCP の登録の鍵
+/// （claude の `mcpServers` = `.claude.json` / `.mcp.json` / 旧 `settings.json`、codex の `mcp_servers` =
+/// `config.toml`。#3061）
 const MARKERS: &[&str] = &[
     ".claude.json",
     "hasTrustDialogAccepted",
@@ -76,7 +106,24 @@ const MARKERS: &[&str] = &[
     "trust_level",
     "antigravity-cli",
     "trustedWorkspaces",
+    "mcpServers",
+    "mcp_servers",
 ];
+
+/// 利用者のエージェントの設定ファイルの書き先を引く呼び出し（コードの眺めで見る。#3061）。
+/// 修正前の `apply_env_allowlist` のように、鍵を文字列で持たず書き先だけを引いて直に書く形を拾う
+const PATH_CALLS: &[&str] = &[
+    "mcp_target_path(",
+    "claude_user_config_json(",
+    "agent_mcp::config_path(",
+    "config_path(agent",
+];
+
+/// 縛り 2 が設定の印を持つ関数の中で名指す素の書き込み（#3061 で `rename(` から広げた）
+const RAW_OUTSIDE: &[&str] = &["rename(", "fs::write(", "File::create(", "OpenOptions"];
+
+/// 縛り 2 の対象から理由つきで外す関数（path, 関数名, 理由）。空でない理由が要る
+const ALLOWED: &[(&str, &str, &str)] = &[];
 
 /// 修正前の固定の一時ファイル名
 const LEGACY_TMP: &str = "tako-tmp";
@@ -186,7 +233,7 @@ fn check_writer(rel: &str, src: &str, head: &str) -> Vec<String> {
     let mut out = Vec::new();
     if !COMMON_CALLS.iter().any(|c| body.contains(c)) {
         out.push(format!(
-            "{rel}:{} `{head}` が共通の書き手（`config_io::update_agent_config`）を通っていない（#3045）",
+            "{rel}:{} `{head}` が共通の書き手（`config_io::update_agent_config`）を通っていない（#3045 / #3061）",
             line_of(src, start)
         ));
     }
@@ -194,7 +241,7 @@ fn check_writer(rel: &str, src: &str, head: &str) -> Vec<String> {
         for (i, _) in body.match_indices(raw) {
             out.push(format!(
                 "{rel}:{} `{head}` が `{raw}` で自分で書いている。利用者の設定ファイルは共通の書き手\
-                 （固有の tmp 名・sync_all・mode の引き継ぎ・錠・読み直し）だけで書く（#3045）",
+                 （固有の tmp 名・sync_all・mode の引き継ぎ・錠・読み直し）だけで書く（#3045 / #3061）",
                 line_of(src, start + i)
             ));
         }
@@ -202,7 +249,23 @@ fn check_writer(rel: &str, src: &str, head: &str) -> Vec<String> {
     out
 }
 
-/// 縛り 2: 共通の書き手の外で、設定の印を持つ関数が rename する / 固定の tmp 名を持つ
+/// 関数の本文が利用者のエージェントの設定を扱う印（文字列の鍵か、書き先を引く呼び出し）
+fn config_mark(v: &Views, start: usize, end: usize) -> Option<String> {
+    let literals = &v.literals[start..end];
+    let code = &v.code[start..end];
+    MARKERS
+        .iter()
+        .find(|m| literals.contains(*m))
+        .map(|m| format!("印 `{m}`"))
+        .or_else(|| {
+            PATH_CALLS
+                .iter()
+                .find(|c| code.contains(*c))
+                .map(|c| format!("書き先を引く `{c}`"))
+        })
+}
+
+/// 縛り 2: 共通の書き手の外で、設定の印を持つ関数が素で書く / 固定の tmp 名を持つ
 fn check_outside_common(rel: &str, src: &str) -> Vec<String> {
     if rel == COMMON_WRITER {
         return Vec::new();
@@ -216,22 +279,29 @@ fn check_outside_common(rel: &str, src: &str) -> Vec<String> {
             line_of(src, i)
         ));
     }
-    if !v.code.contains("rename(") {
+    let mut hits: Vec<(usize, &str)> = RAW_OUTSIDE
+        .iter()
+        .flat_map(|raw| v.code.match_indices(raw).map(|(i, _)| (i, *raw)))
+        .collect();
+    if hits.is_empty() {
         return out;
     }
+    hits.sort_unstable();
     let spans = fn_spans(&v.code);
-    for (i, _) in v.code.match_indices("rename(") {
+    for (i, raw) in hits {
         let Some((start, end)) = innermost(&spans, i) else {
             continue;
         };
-        let literals = &v.literals[start..end];
-        if let Some(marker) = MARKERS.iter().find(|m| literals.contains(*m)) {
+        let name = fn_name(&v.code, start);
+        if ALLOWED.iter().any(|&(p, f, _)| p == rel && f == name) {
+            continue;
+        }
+        if let Some(mark) = config_mark(&v, start, end) {
             out.push(format!(
-                "{rel}:{} `fn {}` が利用者のエージェントの設定（印 `{marker}`）を `rename(` で自分で置き換えている。\
-                 固定の tmp 名・錠なし・fsync なし・mode の広がりへ戻る形（#3045）。\
-                 `config_io::update_agent_config` を通す",
+                "{rel}:{} `fn {name}` が利用者のエージェントの設定（{mark}）を `{raw}` で自分で書いている。\
+                 固定の tmp 名・錠なし・fsync なし・mode の広がり・切り詰めの直書きへ戻る形（#3045 / #3061）。\
+                 `config_io::update_agent_config`（MCP の登録は `update_mcp_config_with`）を通す",
                 line_of(src, i),
-                fn_name(&v.code, start)
             ));
         }
     }
@@ -253,7 +323,7 @@ fn 既知の書き手が共通の書き手を通る() {
 }
 
 #[test]
-fn 設定の書き手が共通の書き手の外でrenameしない() {
+fn 設定の書き手が共通の書き手の外で素で書かない() {
     let files = product_sources();
     assert!(
         files.iter().any(|f| f == COMMON_WRITER),
@@ -263,6 +333,18 @@ fn 設定の書き手が共通の書き手の外でrenameしない() {
     let mut failures = Vec::new();
     for rel in &files {
         failures.extend(check_outside_common(rel, &read(rel)));
+    }
+    // 外す関数の表は理由つきで、今も在る関数だけ（消えた関数を残すと黙って広い穴になる）
+    for (rel, name, why) in ALLOWED {
+        if why.trim().is_empty() {
+            failures.push(format!("ALLOWED の {rel} `fn {name}` に理由が無い"));
+        }
+        let v = views(&read(rel));
+        if !v.code.contains(&format!("fn {name}(")) && !v.code.contains(&format!("fn {name}<")) {
+            failures.push(format!(
+                "ALLOWED の {rel} `fn {name}` がもう無い（表から外す）"
+            ));
+        }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
@@ -282,9 +364,11 @@ fn 固定のtmp名の書き手を足すと名指す() {
     let injected = format!("{}{injected_fn}{}", &src[..at], &src[at..]);
     let base = line_of(&injected, at + 1);
     let found = check_outside_common(AGENT, &injected);
-    // 足した関数の頭（`base`）から 2 行下（固定の tmp 名）と 4 行下（rename）を名指す
+    // 足した関数の頭（`base`）から 2 行下（固定の tmp 名）・3 行下（#3061 で広げた `fs::write(`）・
+    // 4 行下（rename）を名指す
     let want = [
         format!("{AGENT}:{}", base + 2),
+        format!("{AGENT}:{}", base + 3),
         format!("{AGENT}:{}", base + 4),
     ];
     for w in &want {
@@ -293,7 +377,7 @@ fn 固定のtmp名の書き手を足すと名指す() {
             "注入した修正前の形を {w} として名指すはず: {found:#?}"
         );
     }
-    assert_eq!(found.len(), 2, "注入の 2 行だけを名指す: {found:#?}");
+    assert_eq!(found.len(), 3, "注入の 3 行だけを名指す: {found:#?}");
     assert!(
         check_outside_common(AGENT, &src).is_empty(),
         "注入しない元のソースは名指さない"
@@ -331,5 +415,85 @@ fn 固定のtmp名の書き手を足すと名指す() {
             .any(|f| f.contains("共通の書き手（`config_io::update_agent_config`）を通っていない"))
             && found.iter().any(|f| f.contains("`fs::write(`")),
         "共通の書き手を外した claude の書き手を名指すはず: {found:#?}"
+    );
+}
+
+/// 番犬自身の検査（#3061）: MCP の登録の書き手の修正前の形（`std::fs::write` でその場を切り詰めて直に書く）を
+/// 本物のソースへ注入すると、縛り 2（新しく足された書き手）と縛り 1（既知の書き手）がその行を `file:line` で名指す
+#[test]
+fn 直書きの書き手を足すと名指す() {
+    const DISPATCH: &str = "crates/tako-control/src/dispatch.rs";
+    const AGENT_MCP: &str = "crates/tako-control/src/agent_mcp.rs";
+
+    // 1 行だけ名指すことを確かめる（`base` は足した関数の頭の行、`offset` はそこからの行数）
+    let expect_one = |rel: &str, found: &[String], line: usize, what: &str| {
+        let want = format!("{rel}:{line} ");
+        assert!(
+            found.len() == 1 && found[0].starts_with(&want),
+            "{what}: {want}として 1 件だけ名指すはず: {found:#?}"
+        );
+    };
+
+    // (d) 修正前の旧 settings.json の掃除と同じ形（鍵 `mcpServers` を持ち `fs::write` で直に書く）を足す
+    let src = read(DISPATCH);
+    let anchor = "\nfn clean_legacy_settings_json_at(";
+    let at = src.find(anchor).expect("掃除の書き手の頭");
+    let injected_fn = "\nfn clean_legacy_settings_json_raw(path: &std::path::Path) -> bool {\n    let mut settings: serde_json::Map<String, Value> = serde_json::from_str(&std::fs::read_to_string(path).unwrap_or_default()).unwrap_or_default();\n    let removed = settings.remove(\"mcpServers\").is_some();\n    let _ = std::fs::write(path, serde_json::to_string_pretty(&settings).unwrap_or_default());\n    removed\n}\n";
+    let injected = format!("{}{injected_fn}{}", &src[..at], &src[at..]);
+    let base = line_of(&injected, at + 1);
+    expect_one(
+        DISPATCH,
+        &check_outside_common(DISPATCH, &injected),
+        base + 3,
+        "旧 settings.json の掃除の直書き",
+    );
+    assert!(
+        check_outside_common(DISPATCH, &src).is_empty(),
+        "注入しない元のソースは名指さない"
+    );
+
+    // (e) 修正前の codex の env_vars の書き込みと同じ形（鍵を文字列で持たず、書き先を `config_path(agent)` で
+    //     引いて `fs::write` で直に書く）を足す
+    let src = read(AGENT_MCP);
+    let anchor = "\nfn apply_env_allowlist_at(";
+    let at = src.find(anchor).expect("codex の env_vars の書き手の頭");
+    let injected_fn = "\nfn apply_env_allowlist_raw(agent: WorkerAgent) -> Result<(), AgentMcpError> {\n    let path = config_path(agent).ok_or(AgentMcpError::NotReflected { agent })?;\n    let text = std::fs::read_to_string(&path).unwrap_or_default();\n    std::fs::write(&path, text).map_err(|e| AgentMcpError::Spawn { agent, detail: e.to_string() })\n}\n";
+    let injected = format!("{}{injected_fn}{}", &src[..at], &src[at..]);
+    let base = line_of(&injected, at + 1);
+    expect_one(
+        AGENT_MCP,
+        &check_outside_common(AGENT_MCP, &injected),
+        base + 3,
+        "codex の env_vars の直書き",
+    );
+    assert!(
+        check_outside_common(AGENT_MCP, &src).is_empty(),
+        "注入しない元のソースは名指さない"
+    );
+
+    // (f) 既知の書き手（claude の直書き）が共通の書き手を呼ばなくなり、`fs::write` で直に書く形へ戻す
+    let src = read(DISPATCH);
+    let head = "fn setup_mcp_direct_with(";
+    let call = "crate::config_io::update_mcp_config_with(&path, w, legacy, |text| {";
+    let h = src.find(head).expect("claude の直書きの頭");
+    let at = h + src[h..]
+        .find(call)
+        .expect("claude の直書きの共通の書き手の呼び出し");
+    let raw = "std::fs::write(&path, \"{}\").map(|()| true).map_err(|e| crate::config_io::AgentConfigError::Read(e.to_string())).or_else(|_: crate::config_io::AgentConfigError<SetupRefusal>| (|text: Option<&str>| {";
+    let injected = format!("{}{raw}{}", &src[..at], &src[at + call.len()..]);
+    let found = check_writer(DISPATCH, &injected, head);
+    let line = line_of(&injected, at);
+    assert!(
+        found
+            .iter()
+            .any(|f| f.contains("共通の書き手（`config_io::update_agent_config`）を通っていない"))
+            && found.iter().any(
+                |f| f.starts_with(&format!("{DISPATCH}:{line} ")) && f.contains("`fs::write(`")
+            ),
+        "共通の書き手を外した claude の直書きを {DISPATCH}:{line} として名指すはず: {found:#?}"
+    );
+    assert!(
+        check_writer(DISPATCH, &src, head).is_empty(),
+        "注入しない元のソースは名指さない"
     );
 }

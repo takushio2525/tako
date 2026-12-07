@@ -5335,6 +5335,12 @@ fn setup_mcp_report_lines(resp: &serde_json::Value, home: Option<&std::path::Pat
                 "         旧 ~/.claude/settings.json の無効な MCP 設定を除去しました".to_string(),
             );
         }
+        // #3061: 掃除できなかった理由を捨てない（登録は済んでいる）
+        if let Some(msg) = entry.get("legacy_clean_error").and_then(|m| m.as_str()) {
+            lines.push(format!(
+                "         [警告] 旧 ~/.claude/settings.json の無効な MCP 設定を除去できませんでした: {msg}"
+            ));
+        }
     }
     lines
 }
