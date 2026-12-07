@@ -1800,11 +1800,17 @@ impl PaneMapping {
 /// 即時切断できる（#283 受け入れ条件: revoke 即時反映）。
 ///
 /// 購読ごとのキューは**上限つき**（`remote_ws_feed::FEED_QUEUE_CAP`。#3047）。送り出しが追いつかずに
-/// 溢れた購読は差分を捨てて「init 待ち」になり、broadcaster が次の採取でその購読へだけ新しい init を送る
+/// 溢れた購読は差分を捨てて「init 待ち」になり、broadcaster が次の採取でその購読へだけ新しい init を送る。
+/// init を 1 度でも配った後に来た購読も同じ「init 待ち」で始める（#3074）
 struct PaneBroadcaster {
     subscribers: Vec<WsSubscriber>,
-    /// 最新の init メッセージ。新規 subscriber に即送するためキャッシュする
-    last_init: Option<String>,
+    /// init を 1 度でも配ったか（#3074）。配った後に来た購読は「init 待ち」で始め、次の採取の回に
+    /// その購読へだけ新しい init を作る。まだ配っていなければ、来た購読は最初の init（か error）をそのまま受け取る
+    init_made: bool,
+    /// #3074 の A/B の旧アーム（修正前の形 = 最後に作った init を覚えて、後から来た購読へそのまま積む）
+    legacy: bool,
+    /// 旧アームだけが覚える最後の init。新しい形は init の本文を抱えない（常に None）
+    legacy_last_init: Option<String>,
 }
 
 /// 購読 1 本（#3047）
@@ -1816,16 +1822,29 @@ struct WsSubscriber {
 }
 
 impl PaneBroadcaster {
+    /// 今のプロセスの形（#3074 の A/B の門を引く）
     fn new() -> Self {
+        Self::for_arm(crate::remote_ws_feed::issue3074_legacy())
+    }
+
+    /// 腕を指定して作る（#3074。`legacy` = 修正前の形）
+    fn for_arm(legacy: bool) -> Self {
         Self {
             subscribers: Vec::new(),
-            last_init: None,
+            init_made: false,
+            legacy,
+            legacy_last_init: None,
         }
     }
 
     /// 新しい subscriber を登録し、受け取り口を返す。
-    /// キャッシュ済みの init があれば即座に積む（画面変化がない間に
-    /// サブスクライブした subscriber が init を受け取れないのを防ぐ）。
+    ///
+    /// init を既に配った broadcaster（= 採取のループが回っている）へ来た購読は「init 待ち」で始める（#3074）。
+    /// 最後に作った init は何十分も前でありうるので、それを渡すと最後の init より後に押し出された行が
+    /// その購読の履歴から永久に抜け、ペインが静かな間は古い画面のままになる。ループは次の採取の回
+    /// （`WS_POLL_INTERVAL` 以内）に履歴入りで 1 回だけ採り、ほかの購読への差分とこの購読への init を
+    /// 同じ採取から組む（溢れた購読の resync と同じ。#3047）。まだ init を配っていなければ、最初の init
+    /// （か error）をそのまま受け取る。A/B の旧アームは修正前の形 = 最後の init をそのまま積む。
     ///
     /// 同じ端末・同じ `client`（印なし同士を含む）の購読があれば、つなぎ直しとして**前の購読を外す**（#3047。
     /// 前の送り出しは受け取り口が閉じたのを見てすぐ抜け、接続を閉じる）。A/B の旧アームは外さない
@@ -1839,8 +1858,12 @@ impl PaneBroadcaster {
             self.cancel_where(|s| s.device_id == device_id && s.client.as_deref() == client);
         }
         let (tx, rx) = crate::remote_ws_feed::feed(cfg);
-        if let Some(ref init) = self.last_init {
-            tx.push_init(init);
+        if self.legacy {
+            if let Some(ref init) = self.legacy_last_init {
+                tx.push_init(init);
+            }
+        } else if self.init_made {
+            tx.await_init();
         }
         self.subscribers.push(WsSubscriber {
             device_id: device_id.to_string(),
@@ -1868,27 +1891,36 @@ impl PaneBroadcaster {
     }
 
     /// 全 subscriber にメッセージを配信。切断済みの subscriber は除去する。
-    /// init 待ち（溢れた）の購読には差分を積まない（`FeedTx::push`）
+    /// init 待ち（溢れた・後から来た）の購読には差分を積まない（`FeedTx::push`）
     fn broadcast(&mut self, msg: &str) {
         self.subscribers
             .retain(|s| s.tx.push(msg) != crate::remote_ws_feed::Push::Closed);
     }
 
-    /// init メッセージをキャッシュして全 subscriber に配信する
+    /// init メッセージを全 subscriber に配信する（init 待ちの購読もここで戻る）
     fn broadcast_init(&mut self, msg: &str) {
-        self.last_init = Some(msg.to_string());
+        self.note_init(msg);
         self.subscribers
             .retain(|s| s.tx.push_init(msg) != crate::remote_ws_feed::Push::Closed);
     }
 
-    /// 溢れて init を待っている購読があるか（#3047。broadcaster が新しい init を作るかを決める）
+    /// init を待っている購読（溢れた購読 #3047・後から来た購読 #3074）があるか（broadcaster が新しい init を作るかを決める）
     fn needs_resync(&self) -> bool {
         self.subscribers.iter().any(|s| s.tx.awaiting_init())
     }
 
-    /// init を待っている購読へだけ新しい init を積む（#3047）。ほかの購読は差分のまま
+    /// init を配ったことを覚える（#3074。本文を覚えるのは旧アームだけ）
+    fn note_init(&mut self, msg: &str) {
+        self.init_made = true;
+        if self.legacy {
+            self.legacy_last_init = Some(msg.to_string());
+        }
+    }
+
+    /// init を待っている購読（溢れた購読 #3047・後から来た購読 #3074）へだけ新しい init を積む。
+    /// ほかの購読は差分のまま
     fn resync(&mut self, msg: &str) {
-        self.last_init = Some(msg.to_string());
+        self.note_init(msg);
         self.subscribers.retain(|s| {
             if s.tx.awaiting_init() {
                 s.tx.push_init(msg) != crate::remote_ws_feed::Push::Closed
@@ -1947,7 +1979,9 @@ fn get_or_create_broadcaster(
             std::thread::Builder::new()
                 .name(format!("ws-broadcast-{}", &pane_id))
                 .spawn(move || {
-                    broadcaster_loop(bc_clone, &pane_id, &socket, shutdown, map_weak);
+                    let target = tako_core::tmux::exact_target(&pane_id);
+                    let snapshot = |back: u64| ws_snapshot(&socket, &target, back);
+                    broadcaster_loop(bc_clone, &pane_id, snapshot, shutdown, map_weak);
                 })
                 .ok();
             bc
@@ -1960,15 +1994,17 @@ fn get_or_create_broadcaster(
     (broadcaster, rx)
 }
 
-/// broadcaster の capture ループ。subscriber が 0 になったら自動終了する
+/// broadcaster の capture ループ。subscriber が 0 になったら自動終了する。
+///
+/// `snapshot(history_back)` がペインの一貫スナップショットを採る（本番は `ws_snapshot` = tmux の
+/// display-message + capture-pane。テストは偽のペインで同じループを回す = #3074）
 fn broadcaster_loop(
     broadcaster: Arc<Mutex<PaneBroadcaster>>,
     pane: &str,
-    tmux_socket: &str,
+    mut snapshot: impl FnMut(u64) -> Result<PaneSnapshot, String>,
     shutdown: Arc<AtomicBool>,
     map_weak: std::sync::Weak<Mutex<HashMap<String, Arc<Mutex<PaneBroadcaster>>>>>,
 ) {
-    let target = tako_core::tmux::exact_target(pane);
     let mut prev: Option<WsPrevState> = None;
     let mut last_sent = std::time::Instant::now();
 
@@ -1990,7 +2026,7 @@ fn broadcaster_loop(
             }
         }
 
-        let snap = match ws_snapshot(tmux_socket, &target, 0) {
+        let snap = match snapshot(0) {
             Ok(s) => s,
             Err(e) => {
                 let msg = json!({ "type": "error", "message": e }).to_string();
@@ -2011,14 +2047,14 @@ fn broadcaster_loop(
             }
         };
 
-        // 溢れて init を待っている購読がいれば（#3047）、この回は履歴入りで 1 回だけ採り、ほかの購読への
-        // 差分とその購読への init を**同じ採取から**組む（採取が 2 回だと、間に流れた行がその購読の履歴で
-        // 重なるか抜ける）
+        // init を待っている購読（溢れた購読 #3047・後から来た購読 #3074）がいれば、この回は履歴入りで 1 回だけ
+        // 採り、ほかの購読への差分とその購読への init を**同じ採取から**組む（採取が 2 回だと、間に流れた行が
+        // その購読の履歴で重なるか抜ける）
         let resync = !need_init && broadcaster.lock().unwrap().needs_resync();
         let mut resync_init: Option<String> = None;
 
         let msg = if need_init {
-            match ws_snapshot(tmux_socket, &target, WS_INIT_HISTORY) {
+            match snapshot(WS_INIT_HISTORY) {
                 Ok(full) => {
                     let payload = ws_init_payload(&full);
                     prev = Some(WsPrevState {
@@ -2038,7 +2074,7 @@ fn broadcaster_loop(
                 }
             }
         } else if resync {
-            match ws_snapshot(tmux_socket, &target, WS_INIT_HISTORY) {
+            match snapshot(WS_INIT_HISTORY) {
                 Ok(full) => {
                     let p = prev.as_mut().unwrap();
                     let need = full.history_size.saturating_sub(p.history_size) as usize;
@@ -2073,7 +2109,7 @@ fn broadcaster_loop(
             let p = prev.as_mut().unwrap();
             let delta = snap.history_size - p.history_size;
             if delta > 0 {
-                match ws_snapshot(tmux_socket, &target, delta + WS_PUSH_MARGIN) {
+                match snapshot(delta + WS_PUSH_MARGIN) {
                     Ok(full) => {
                         let need = full.history_size.saturating_sub(p.history_size) as usize;
                         if full.history_size < p.history_size
@@ -2129,7 +2165,7 @@ fn broadcaster_loop(
             broadcaster.lock().unwrap().broadcast(&keepalive);
             last_sent = std::time::Instant::now();
         }
-        // 溢れた購読へだけ新しい init（ほかの購読は上の差分のまま。#3047）
+        // init を待っている購読へだけ新しい init（ほかの購読は上の差分のまま。#3047 / #3074）
         if let Some(init) = resync_init {
             broadcaster.lock().unwrap().resync(&init);
         }
@@ -14540,6 +14576,10 @@ esac
 /// #3047 の配信の購読と送り出しのテスト（実の待ち受けと WebSocket で確かめる）
 #[cfg(test)]
 mod ws_feed_tests;
+
+/// #3074 の動いている broadcaster へ後から来た購読のテスト（偽のペインと実の tmux で採取のループを回す）
+#[cfg(test)]
+mod ws_subscribe_tests;
 
 /// #3056 の `/ws` 以外の HTTP 応答の送信の期限のテスト（ワーカー 1 本の daemon と本物のファイル API で確かめる）
 #[cfg(test)]
