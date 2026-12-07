@@ -4859,6 +4859,20 @@ audit.log / MCP の HTTP = persist.log）・A/B（`AcceptConfig::current_for` = 
 予定する。呼ぶのは MCP の HTTP だけ。#3079）。fd 表を埋めるテストの注入は `test_fd_fill`（unix のテスト専用）を
 両方が使う。
 
+**受け入れた接続の受信の期限（#3068）**: tiny_http は要求のヘッダを期限なしで読み、受け入れた接続を外から見せない。
+macOS は待ち受けの受信の期限も受け入れた接続が受け継がないので、unix は「要求の頭が期限のうちに届かない接続」を
+外から列挙して畳む（見張りは `remote_http_recv::ConnWatch` + `spawn_watch`。HTTP ワーカーは要求の頭で `begin`、
+`/ws` は upgrade の前に `hold_ws` で印を付ける = 捌いている間と購読の間は見張りの外）。要求の頭の後は
+`remote_http_send::serve` の引き当て（上の #3056）に受信の期限を載せる。同じ境界に足した口:
+
+| 口 | unix | Windows |
+|---|---|---|
+| `bind` / `bind_with_stalls` の待ち受けの受信の期限 | **当てない**（macOS は受け継がない = 単体テスト `issue3068_macosは待ち受けの受信の期限を受け継がない`） | 待ち受けに `SO_RCVTIMEO` を当て、受け入れた接続が受け継ぐ（`issue3068_windowsは…受け継ぐ`）。tiny_http はヘッダの読みの期限切れに 408 を返して閉じる。`rebind_same` は最初の bind がそのポートへ当てた値を引き継ぐ（張り直しの呼び手 `remote_accept` は送信の期限だけを持つので境界の中で覚える） |
+| `accepted_conns(local)` / `can_list_accepted()` | 開いている fd から、自分側の名前が待ち受けの名前で相手を持つソケットを列挙する（tiny_http は 1 接続に 2 本 = 同じ 4 つ組が 2 つ並ぶ）。`/dev/fd` を開けない（fd 表が満杯）ときは soft の上限（65536 まで）を総当たりする（修正前の `open_fds` の総当たりは 0..1024 だけ） | 空・false（ハンドルを列挙する口が無い） |
+| `CloseSlot` / `shutdown_accepted(conn, local, slot)` | 取っておきの fd（`/dev/null` を 2 本）へ `dup2` で接続を掴み（空いた fd を要らない = fd 表が満杯でも掴める。`dup2` は FD_CLOEXEC を落とすので戻す）、4 つ組を確かめてから `shutdown(SHUT_RDWR)`、取っておきの fd を `/dev/null` へ戻す（列挙の後に番号が使い回されても別の接続は畳まない） | `Unsupported`（列挙しない） |
+
+畳む規則・添付の受け口の (a)〜(d)・A/B と注入の全体は FR-6.35。
+
 ### remote の秘密のファイルの置き場（境界 B32。#1632 / #2581）
 
 管理トークン・QR（トークン入り URL）・pid / url / port・devices.json などは `<data_dir>/remote/`
