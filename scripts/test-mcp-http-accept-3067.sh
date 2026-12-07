@@ -16,10 +16,11 @@
 #
 # 使い方: bash scripts/test-mcp-http-accept-3067.sh   （重いビルドを含むので `tako queue` から起こす）
 # 終了コード: 0 = 全部通った / 1 = 落ちた / 4 = 前提が無い（未実測）
-set -euo pipefail
+# set -e は使わない（判定はすべて pass / fail で数え、止める所は明示の exit = #3060 の実経路と同じ形）
+set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$REPO_ROOT"
+cd "$REPO_ROOT" || exit 1
 
 for bin in curl jq perl /usr/sbin/lsof; do
   command -v "$bin" >/dev/null 2>&1 || { echo "未実測: ${bin} が無い"; exit 4; }
@@ -33,7 +34,7 @@ HOLD_MAX="${TAKO_3067_HOLD_MAX:-400}"
 CAP_S="${TAKO_3067_CAP_S:-60}"
 
 # `/tmp` 直下に取る（tmux の sun_path の上限に当たらない長さ。#1441）
-TMP="$(mktemp -d /tmp/t3067-XXXXXX)"
+TMP="$(mktemp -d /tmp/t3067-XXXXXX)" || exit 1
 APP_PID=""
 HOLD_PID=""
 PASS=0
@@ -55,7 +56,6 @@ case "$1" in
 esac
 exit 0
 STUB
-chmod +x "$TMP/bin/claude"
 fake_exec_warm "$TMP/bin/claude"
 
 stop_hold() {
@@ -185,7 +185,7 @@ held_ready() { [ -s "$TMP/held" ]; }
 echo "== A. 修正後: soft ${NOFILE} の隔離 GUI の fd 表を MCP の HTTP への接続で埋める =="
 start_gui fixed
 if init_ok; then pass "A. 埋める前に initialize が 200"; else fail "A. 埋める前の initialize（$(init_code)）"; fi
-rm -f "$TMP/held"
+rm -f "${TMP:?}/held"
 start_hold
 if wait_for "$CAP_S" any_line; then
   line="$(grep 'MCP の HTTP: ' "$TAKO_DATA_DIR/persist.log" | sed -n 1p)"
@@ -223,7 +223,7 @@ stop_gui
 echo "== B. A/B（TAKO_3067_LEGACY=1）: 同じ注入 =="
 start_gui legacy "TAKO_3067_LEGACY=1"
 if init_ok; then pass "B. 埋める前に initialize が 200"; else fail "B. 埋める前の initialize（$(init_code)）"; fi
-rm -f "$TMP/held"
+rm -f "${TMP:?}/held"
 start_hold
 wait_for "$CAP_S" held_ready || true
 echo "   保持した接続: $(cat "$TMP/held" 2>/dev/null || echo '?') 本"
@@ -239,7 +239,7 @@ stop_gui
 echo "== C. 諦め（TAKO_3060_GIVE_UP_MS=3000）: 埋めたままにする =="
 start_gui giveup "TAKO_3060_GIVE_UP_MS=3000"
 if init_ok; then pass "C. 埋める前に initialize が 200"; else fail "C. 埋める前の initialize（$(init_code)）"; fi
-rm -f "$TMP/held"
+rm -f "${TMP:?}/held"
 start_hold
 if wait_for "$CAP_S" has_line http_accept_gave_up; then
   pass "C. 埋まり続けると諦め、persist.log へ 1 行（$(count_line http_accept_gave_up) 行）"
