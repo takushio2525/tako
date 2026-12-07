@@ -14390,9 +14390,10 @@ fn remote_refusal_index(r: &RemoteRefusal) -> usize {
         RemoteRefusal::StopStillRunning { .. } => 141,
         RemoteRefusal::StopTerminateFailed(_) => 142,
         RemoteRefusal::DaemonNoScreenCapture { .. } => 143,
+        RemoteRefusal::UploadNamesExhausted => 144,
     }
 }
-const REMOTE_REFUSAL_VARIANTS: usize = 144;
+const REMOTE_REFUSAL_VARIANTS: usize = 145;
 
 /// `ShutdownReject` の通し番号（網羅 match = 足すとここがコンパイルで落ちる）
 fn shutdown_reject_index(r: &ShutdownReject) -> usize {
@@ -15071,6 +15072,10 @@ fn remote_refusal_table() -> Vec<(RemoteRefusal, String)> {
             "パス traversal が検出されました".into(),
         ),
         (
+            RemoteRefusal::UploadNamesExhausted,
+            "置き場に同じ名前のファイルが多すぎます（名前を変えて送ってください）".into(),
+        ),
+        (
             RemoteRefusal::TmuxSpawn("No such file or directory (os error 2)".into()),
             "tmux コマンドの起動に失敗: No such file or directory (os error 2)".into(),
         ),
@@ -15522,6 +15527,9 @@ const REMOTE_HTTP_SCOPES: &[(&str, &str, &str)] = &[
     (REMOTE_PATH, REMOTE_SRC, "fn handle_tab_master("),
     (REMOTE_PATH, REMOTE_SRC, "fn app_dispatch("),
     (REMOTE_PATH, REMOTE_SRC, "fn handle_upload("),
+    (REMOTE_PATH, REMOTE_SRC, "fn store_upload("),
+    (REMOTE_PATH, REMOTE_SRC, "fn upload_refusal("),
+    (REMOTE_PATH, REMOTE_SRC, "fn store_upload_legacy("),
     (REMOTE_PATH, REMOTE_SRC, "fn parse_multipart("),
     (REMOTE_PATH, REMOTE_SRC, "fn handle_ws_v2("),
     (REMOTE_AUTH_PATH, REMOTE_AUTH_SRC, "pub fn identify("),

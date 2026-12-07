@@ -327,6 +327,8 @@ pub enum RemoteRefusal {
     UploadWrite(String),
     /// 書いた先が置き場の外だった
     UploadTraversal,
+    /// 置き場に同じ名前が多すぎてずらせない（`名前-99` まで在る。#3055）
+    UploadNamesExhausted,
     /// tmux を起こせない（OS のエラー文）
     TmuxSpawn(String),
     /// tmux の出力を読むスレッドを起こせない（`stream` は `stdout` / `stderr`）
@@ -1144,6 +1146,13 @@ impl RemoteRefusal {
             (Self::UploadWrite(error), En) => format!("failed to write the file: {error}"),
             (Self::UploadTraversal, Ja) => "パス traversal が検出されました".to_string(),
             (Self::UploadTraversal, En) => "path traversal detected".to_string(),
+            (Self::UploadNamesExhausted, Ja) => {
+                "置き場に同じ名前のファイルが多すぎます（名前を変えて送ってください）".to_string()
+            }
+            (Self::UploadNamesExhausted, En) => {
+                "too many files with the same name in the upload folder (send it under another name)"
+                    .to_string()
+            }
             (Self::TmuxSpawn(error), Ja) => format!("tmux コマンドの起動に失敗: {error}"),
             (Self::TmuxSpawn(error), En) => format!("failed to start the tmux command: {error}"),
             (Self::TmuxDrainThread { stream, error }, Ja) => {
