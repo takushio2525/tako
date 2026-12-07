@@ -2969,7 +2969,9 @@ pub fn run_daemon() -> io::Result<()> {
         &endpoint,
         crate::remote_accept::AcceptConfig::current(),
     )
-    .with_audit(audit_serve);
+    .with_audit(audit_serve)
+    // 持ち手が無く同じポートへ張り直す形（Windows）も、最初の bind と同じ #3047 の送信の期限を当てる
+    .with_rebind_send_stall(crate::remote_ws_feed::listener_send_stall());
     // #1403: 受信は複数ワーカーで行うので共有できる形にする
     let server = Arc::new(server);
     // #2781: ここから先のどの出口でも、自分が書いた起動の痕跡（port / PID / トークン / URL）を回収する。

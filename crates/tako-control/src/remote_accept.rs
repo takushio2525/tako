@@ -1,4 +1,12 @@
-//! remote daemon の待ち受けの見張りと張り直し（#3060）
+//! tiny_http の待ち受けの見張りと張り直し（remote daemon = #3060・GUI 内蔵の MCP の HTTP = #3067）
+//!
+//! 監督（[`AcceptSupervisor`]）は待ち受けの種類を問わない 1 実装。remote daemon は `remote.rs` の
+//! `serve_http_requests`、MCP の HTTP（`TAKO_MCP_URL`）は `mcp/http.rs` の `serve_mcp_requests` が
+//! [`AcceptSupervisor::next`] から受ける。記録の書き先（[`AcceptSupervisor::with_audit`]）・A/B（[`AcceptConfig::current_for`]）・
+//! 同じ場所へ張り直すときの送信の期限（[`AcceptSupervisor::with_rebind_send_stall`]）は呼び手が決める
+//! （remote daemon = audit.log・`TAKO_3060_LEGACY`・#3047 の期限 / MCP の HTTP = persist.log・`TAKO_3067_LEGACY`・期限なし）。
+//! MCP の HTTP は降りても起こし直す者が居ない（GUI を再起動するまで `TAKO_MCP_URL` は答えない）ので、
+//! 諦めた理由を persist.log に残すまで
 //!
 //! ## 何が起きていたのか
 //!
@@ -58,7 +66,8 @@ use tako_core::platform::fd_limit::SpareFd;
 /// #3060 の A/B の env（`1` = 修正前の形 = 誤り 1 回で降りる）
 pub const ISSUE3060_LEGACY_ENV: &str = "TAKO_3060_LEGACY";
 
-/// 諦めるまでの時間を縮める注入（ミリ秒。実経路の検証で 30 秒を待たないため）。検証プロセスの外では読まない
+/// 諦めるまでの時間を縮める注入（ミリ秒。実経路の検証で 30 秒を待たないため）。検証プロセスの外では読まない。
+/// 監督の共通の注入（remote daemon と MCP の HTTP の両方に効く）
 pub const GIVE_UP_ENV: &str = "TAKO_3060_GIVE_UP_MS";
 
 /// 最初の張り直しまでの間（`ECONNABORTED` の 1 回ならほぼすぐ戻る）
@@ -119,9 +128,15 @@ pub struct AcceptConfig {
 }
 
 impl AcceptConfig {
-    /// 今のプロセスの形（A/B の門と注入を引く。daemon は起動時に 1 回だけ呼ぶ）
+    /// remote daemon の今のプロセスの形（#3060 の A/B の門と注入を引く。daemon は起動時に 1 回だけ呼ぶ）
     pub fn current() -> Self {
-        let mut cfg = Self::for_arm(issue3060_legacy());
+        Self::current_for(issue3060_legacy())
+    }
+
+    /// 腕を呼び手の A/B で決め、諦めるまでの時間の注入（[`GIVE_UP_ENV`]）は共通で引く
+    /// （MCP の HTTP は `mcp::http::issue3067_legacy`）
+    pub fn current_for(legacy: bool) -> Self {
+        let mut cfg = Self::for_arm(legacy);
         if let Some(give_up) = injected_give_up() {
             cfg.give_up_after = give_up;
         }
@@ -281,7 +296,7 @@ struct State {
 
 type AuditSink = Box<dyn Fn(&str, Value) + Send + Sync>;
 
-/// daemon の待ち受けの監督（#3060）。HTTP ワーカーは [`Self::next`] から要求を受ける
+/// tiny_http の待ち受けの監督（#3060 / #3067）。受けのループは [`Self::next`] から要求を受ける
 pub struct AcceptSupervisor {
     endpoint: Endpoint,
     cfg: AcceptConfig,
@@ -292,6 +307,8 @@ pub struct AcceptSupervisor {
     audit: AuditSink,
     /// fd 表が満杯でも理由の 1 行を書けるように取っておく予備の fd（修正前の形は持たない）
     spare: Mutex<Option<SpareFd>>,
+    /// 持ち手が無く同じ場所へ張り直すとき（Windows）に待ち受けへ当てる送信の期限（既定は当てない）
+    rebind_send_stall: Option<Duration>,
 }
 
 impl AcceptSupervisor {
@@ -331,12 +348,20 @@ impl AcceptSupervisor {
             last_watch_ms: AtomicU64::new(0),
             audit: Box::new(|_, _| {}),
             spare: Mutex::new((!legacy).then(SpareFd::new)),
+            rebind_send_stall: None,
         }
     }
 
     /// 張り直し・立ち直りの記録の書き先（daemon は audit.log。既定は捨てる）
     pub fn with_audit(mut self, sink: impl Fn(&str, Value) + Send + Sync + 'static) -> Self {
         self.audit = Box::new(sink);
+        self
+    }
+
+    /// 同じ場所へ張り直すとき（持ち手が無い = Windows）に待ち受けへ当てる送信の期限。最初の bind と同じ値を渡す
+    /// （remote daemon は #3047 の期限。MCP の HTTP は当てない = 既定のまま）
+    pub fn with_rebind_send_stall(mut self, stall: Option<Duration>) -> Self {
+        self.rebind_send_stall = stall;
         self
     }
 
@@ -555,26 +580,26 @@ impl AcceptSupervisor {
         } else {
             "rebind"
         };
+        // 持ち手を複製する（持ち手が無ければ同じ場所へ bind し直す = Windows。こちらは受け入れのスレッドも立つ）
+        enum Made {
+            Prepared(local_endpoint::PreparedServer),
+            Bound(tiny_http::Server),
+        }
         // tiny_http は受け入れのスレッドを立てられないと panic する（`thread::spawn`）。張り直しの失敗として扱う
+        let thread_panic =
+            || io::Error::other("待ち受けの受け入れのスレッドを立てられない（panic）");
         let made = std::panic::catch_unwind(AssertUnwindSafe(|| match &self.keeper {
-            Some(keeper) => keeper.spawn_server().map(|(s, w)| (s, Some(w))),
-            None => local_endpoint::rebind_same(&self.endpoint).map(|s| (s, None)),
+            Some(keeper) => keeper.prepare_server().map(Made::Prepared),
+            None => {
+                local_endpoint::rebind_same(&self.endpoint, self.rebind_send_stall).map(Made::Bound)
+            }
         }));
         let error = match made {
-            Ok(Ok((server, watch))) => {
-                let old = std::mem::replace(&mut st.current, Arc::new(server));
-                let old_watch = std::mem::replace(&mut st.watch, watch);
-                let mut retired: Vec<Arc<Retired>> = st.retired.iter().cloned().collect();
-                retired.push(Arc::new(Retired {
-                    server: old,
-                    since: now,
-                    watch: old_watch,
-                }));
-                st.retired = Arc::new(retired);
-                st.generation += 1;
-                st.gen_since = now;
-                st.dead_since = None;
-                st.rearms += 1;
+            Ok(Ok(made)) => {
+                // 記録の 1 行は新しい受け入れのスレッドを立てる**前**に書く（#3067）: 待ち行列に接続が溜まっていると、
+                // 立てた直後のスレッドの accept が、予備の fd を手放して空いた 1 本を先に取り、1 行が書けない
+                // （修正前の順 = 立ててから書く、の実測: 隔離 GUI で張り直し 4 回に行 1 本・隔離 daemon で 4 回に 2 本）。
+                // スレッドを立てられなかったら、続けて `http_accept_rearm_failed` を書く（まれ）
                 self.emit(
                     "http_accept_rearm",
                     json!({
@@ -582,14 +607,40 @@ impl AcceptSupervisor {
                         "errno": pending.cause.errno(),
                         "streak": st.streak,
                         "delay_ms": u64::try_from(pending.delay.as_millis()).unwrap_or(u64::MAX),
-                        "generation": st.generation,
+                        "generation": st.generation + 1,
                         "via": via,
                     }),
                 );
-                return Next::Idle;
+                let started = match made {
+                    Made::Prepared(prepared) => {
+                        std::panic::catch_unwind(AssertUnwindSafe(|| prepared.start()))
+                            .unwrap_or_else(|_| Err(thread_panic()))
+                            .map(|(server, watch)| (server, Some(watch)))
+                    }
+                    Made::Bound(server) => Ok((server, None)),
+                };
+                match started {
+                    Ok((server, watch)) => {
+                        let old = std::mem::replace(&mut st.current, Arc::new(server));
+                        let old_watch = std::mem::replace(&mut st.watch, watch);
+                        let mut retired: Vec<Arc<Retired>> = st.retired.iter().cloned().collect();
+                        retired.push(Arc::new(Retired {
+                            server: old,
+                            since: now,
+                            watch: old_watch,
+                        }));
+                        st.retired = Arc::new(retired);
+                        st.generation += 1;
+                        st.gen_since = now;
+                        st.dead_since = None;
+                        st.rearms += 1;
+                        return Next::Idle;
+                    }
+                    Err(e) => e,
+                }
             }
             Ok(Err(e)) => e,
-            Err(_) => io::Error::other("待ち受けの受け入れのスレッドを立てられない（panic）"),
+            Err(_) => thread_panic(),
         };
         let unsupported = error.kind() == io::ErrorKind::Unsupported;
         let name = local_endpoint::os_error_name(&error);
