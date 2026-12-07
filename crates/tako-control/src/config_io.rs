@@ -819,7 +819,9 @@ pub fn mcp_write_legacy() -> bool {
 /// （事前信頼と同じ 1 実装）、真なら #3061 より前の直書き（A/B の旧アーム）。
 ///
 /// 呼び手は `AgentConfigWrite::from_env()` と [`mcp_write_legacy`] を渡す。テストは腕と注入を渡す。
-/// 旧アームも `w` の窓（読んだ後・書く前）を通るので、同じ注入で修正前の落ち方（lost update）を再現できる
+/// 旧アームも `w` の窓（読んだ後・書く前）を通るので、同じ注入で修正前の落ち方（lost update）を再現できる。
+/// `tako setup undo` が MCP 登録と指示ファイルの同期ブロックを外す書き込み（`setup_undo::rewrite`。#3065）も
+/// この入口を通る（旧アームの腕は `setup_undo` の `TAKO_3065_LEGACY`。修正前の形が同じ直書きなので旧アームを共有する）
 pub fn update_mcp_config_with<E>(
     path: &Path,
     w: &AgentConfigWrite<'_>,
