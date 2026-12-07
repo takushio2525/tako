@@ -14168,9 +14168,7 @@ impl TakoApp {
         };
         // セルフテスト中はユーザー設定を汚さない（dispatch 側と同方針）
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.theme = next.as_str().into();
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.theme = next.as_str().into()) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
             // 保存した設定（プリセット・色オーバーライド）を読み直して適用する。
@@ -14461,9 +14459,7 @@ impl TakoApp {
         tako_core::shell_integration::refresh_autosuggest_hint_text();
         // セルフテスト中はユーザー設定を汚さない（dispatch 側と同方針）
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.language = next.as_str().into();
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.language = next.as_str().into()) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -14474,9 +14470,9 @@ impl TakoApp {
         if std::env::var_os("TAKO_SELF_TEST").is_some() {
             return;
         }
-        let mut settings = tako_control::settings::load();
-        settings.sidebar_width = self.sidebar_width as u32;
-        if let Err(e) = tako_control::settings::save(&settings) {
+        if let Err(e) =
+            tako_control::settings::mutate(|s| s.sidebar_width = self.sidebar_width as u32)
+        {
             eprintln!("warning: 設定を保存できない: {e}");
         }
     }
@@ -16090,9 +16086,8 @@ impl TakoApp {
             RecentEntry::Repository { .. } => RecentEntry::Repository { path: path_str },
             _ => RecentEntry::Directory { path: path_str },
         };
-        let mut recent = tako_control::data_files::load_recent();
-        recent.push(recent_entry);
-        recent.save();
+        // 錠の内側で読み・足し・書く（書けなくても開くのは止めない = 修正前と同じ。#3046）
+        let _ = tako_control::data_files::mutate_recent(|recent| recent.push(recent_entry));
 
         cx.notify();
     }
@@ -27498,9 +27493,7 @@ impl SessionHost for TakoApp {
         self.paste_guard_policy = policy.clone();
         // セルフテスト中はユーザー設定を汚さない（scrollback と同じ規約）
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.paste_guard_policy = policy;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.paste_guard_policy = policy) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -27511,9 +27504,7 @@ impl SessionHost for TakoApp {
         self.paste_guard = enabled;
         // セルフテスト中はユーザー設定を汚さない（scrollback と同じ規約）
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.paste_guard = enabled;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.paste_guard = enabled) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -27528,9 +27519,7 @@ impl SessionHost for TakoApp {
         self.mouse_click_forward = enabled;
         // セルフテスト中はユーザー設定を汚さない（scrollback と同じ規約）
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.mouse_click_forward = enabled;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.mouse_click_forward = enabled) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -27550,9 +27539,9 @@ impl SessionHost for TakoApp {
         self.unfocused_redraw_fps = tako_core::redraw_limit::clamp_fps(fps);
         // セルフテスト中はユーザー設定を汚さない（scrollback と同じ規約）
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.unfocused_redraw_fps = self.unfocused_redraw_fps;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| {
+                s.unfocused_redraw_fps = self.unfocused_redraw_fps
+            }) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -27568,9 +27557,7 @@ impl SessionHost for TakoApp {
         }
         // セルフテスト中はユーザー設定を汚さない（preview cache と同じ規約）
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.scrollback_lines = lines;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.scrollback_lines = lines) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -27670,9 +27657,7 @@ impl TmuxHost for TakoApp {
             tako_core::backend::backend().sync_config();
         }
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.tmux_persist = enabled;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.tmux_persist = enabled) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
             if !enabled {
@@ -27856,9 +27841,7 @@ impl UiStateHost for TakoApp {
         self.autorename.enabled = enabled;
         // 永続化（FR-2.12.4）。セルフテスト中はユーザー設定を汚さない
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.auto_rename = enabled;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.auto_rename = enabled) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -27879,9 +27862,7 @@ impl UiStateHost for TakoApp {
         }
         // 永続化（FR-3.24.3）。セルフテスト中はユーザー設定を汚さない
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.ssh_auto_folders = enabled;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.ssh_auto_folders = enabled) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -27907,9 +27888,7 @@ impl UiStateHost for TakoApp {
         }
         // 永続化（FR-2.4.4）。セルフテスト中はユーザー設定を汚さない
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.port_detect = enabled;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.port_detect = enabled) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -27926,9 +27905,7 @@ impl UiStateHost for TakoApp {
         tako_core::shell_integration::set_autosuggest(enabled);
         // 永続化（FR-2.4.5）。セルフテスト中はユーザー設定を汚さない
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.autosuggest = enabled;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.autosuggest = enabled) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -27944,9 +27921,7 @@ impl UiStateHost for TakoApp {
         tako_core::shell_integration::set_autosuggest_hint(enabled);
         // 永続化。セルフテスト中はユーザー設定を汚さない（set_autosuggest と同じ扱い）
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.autosuggest_hint = enabled;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.autosuggest_hint = enabled) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -27962,9 +27937,7 @@ impl UiStateHost for TakoApp {
         // 文言は Tab 確定の有無で出し分けるので、切替のたびに書き直す
         tako_core::shell_integration::refresh_autosuggest_hint_text();
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.autosuggest_tab = enabled;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.autosuggest_tab = enabled) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -28742,9 +28715,7 @@ impl PreviewHost for TakoApp {
     fn set_preview_reload(&mut self, enabled: bool) {
         // セルフテスト中はユーザー設定を汚さない。
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.preview_live_reload = enabled;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.preview_live_reload = enabled) {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -28775,9 +28746,9 @@ impl PreviewHost for TakoApp {
         self.refresh_preview_budget();
         // セルフテスト中はユーザー設定を汚さない。
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.preview_cache_max_mb = max_bytes / 1024 / 1024;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) =
+                tako_control::settings::mutate(|s| s.preview_cache_max_mb = max_bytes / 1024 / 1024)
+            {
                 eprintln!("warning: 設定を保存できない: {e}");
             }
         }
@@ -30246,9 +30217,7 @@ impl SystemHost for TakoApp {
     fn set_claude_mod_enabled(&mut self, enabled: bool) -> Result<(), String> {
         // セルフテスト中はユーザー設定を汚さない（`set_lsp_format_on_save` と同じ）
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.claude_mod = enabled;
-            tako_control::settings::save(&settings).map_err(|e| {
+            tako_control::settings::mutate(|s| s.claude_mod = enabled).map_err(|e| {
                 HostRefusal::SettingsNotSaved(tako_control::config_io::IoCause::of(&e))
             })?;
         }
@@ -30260,9 +30229,7 @@ impl SystemHost for TakoApp {
     fn set_lsp_format_on_save(&mut self, enabled: bool) -> Result<(), String> {
         // セルフテスト中はユーザー設定を汚さない（`set_preview_reload` と同じ）
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.lsp_format_on_save = enabled;
-            tako_control::settings::save(&settings).map_err(|e| {
+            tako_control::settings::mutate(|s| s.lsp_format_on_save = enabled).map_err(|e| {
                 HostRefusal::SettingsNotSaved(tako_control::config_io::IoCause::of(&e))
             })?;
         }
@@ -30278,9 +30245,7 @@ impl SystemHost for TakoApp {
     fn set_editor_auto_close(&mut self, enabled: bool) -> Result<(), String> {
         // セルフテスト中はユーザー設定を汚さない（`set_lsp_format_on_save` と同じ）
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.editor_auto_close = enabled;
-            tako_control::settings::save(&settings).map_err(|e| {
+            tako_control::settings::mutate(|s| s.editor_auto_close = enabled).map_err(|e| {
                 HostRefusal::SettingsNotSaved(tako_control::config_io::IoCause::of(&e))
             })?;
         }
@@ -90579,9 +90544,7 @@ mod self_test {
                         win.resize(vp);
                         cx.notify();
                     });
-                    let mut settings = tako_control::settings::load();
-                    settings.sidebar_width = saved;
-                    let _ = tako_control::settings::save(&settings);
+                    let _ = tako_control::settings::mutate(|s| s.sidebar_width = saved);
                     wait(cx, 200).await;
                 }
             }

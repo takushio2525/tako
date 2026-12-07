@@ -21,7 +21,7 @@
 //!    QR の保存が絞りを通ることも見る
 //! 3. [`秘密を含む残りの書き手が境界を通る`]（#2581）— IPC の接続情報 control.json と `instances/`
 //!    （`discovery::write_to`）・IPC / MCP の常設トークン（`load_or_create_token_at`）・usage の鍵の塩
-//!    （`load_or_create_salt`）・`remote_shortcuts.json`（`ShortcutsFile::save_to`）・スマホから
+//!    （`load_or_create_salt`）・`remote_shortcuts.json`（`data_files::write_remote_shortcuts`。#3046）・スマホから
 //!    受け取ったファイル（`save_received_file`）・ペインの最後の出力の置き場（`ensure_pane_died_dir`）が
 //!    境界を呼び、`#[cfg]` の腕へ戻っていない
 //! 4. [`境界の外で本人だけのmodeを当てない`]（#2581）— **これから足される書き手**も広く見る。
@@ -97,8 +97,9 @@ const SECRET_WRITERS: &[SecretWriter] = &[
         what: "usage の鍵の塩（machine_id）",
     },
     SecretWriter {
-        rel: "crates/tako-core/src/remote_shortcuts.rs",
-        signature: "\n    pub fn save_to(",
+        // 書き手は #3046 で core の `ShortcutsFile::save_to` から `data_files` へ移った（共通の書き手 + 錠）
+        rel: "crates/tako-control/src/data_files.rs",
+        signature: "\nfn write_remote_shortcuts(",
         calls: &["private_file::restrict_dir(", "private_file::restrict("],
         forbidden: CFG_OR_RAW_MODE,
         what: "remote/remote_shortcuts.json（管理トークンと同じ置き場）",

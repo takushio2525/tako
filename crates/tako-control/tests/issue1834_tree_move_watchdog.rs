@@ -506,10 +506,12 @@ fn rule_recent_follow(dispatch: &Source, data_files: &Source) -> Check {
         "file_move::issue1842_legacy()",
         "A/B の入口（`TAKO_1842_LEGACY=1`）が付け替えを外していない",
     )?;
+    // 書き手は #3046 で錠の内側の読み変え書き（`try_mutate_recent_at_with`）へ寄せた。0 件なら閉包が
+    // `Err` を返す = 書き戻さない
     let at = data_files.body("follow_recent_move_at")?;
     at.must_order(
-        "if count > 0 {",
-        "list.save_to(path)",
+        "try_mutate_recent_at_with(",
+        "0 => Err(0),",
         "1 件も付け替えないのに書いている（読めなかった一覧は空で返るので、空で上書きする）",
     )
 }
@@ -754,11 +756,7 @@ fn 注入_最近使った場所を付け替えないと名指す() {
         DISPATCH,
         "fn run_file_move",
     );
-    let data_files = injected(
-        DATA_FILES,
-        "    if count > 0 {\n        list.save_to(path);\n    }",
-        "    list.save_to(path);",
-    );
+    let data_files = injected(DATA_FILES, "        0 => Err(0),", "        0 => Ok(0),");
     must_name(
         rule_recent_follow(&source(DISPATCH), &data_files),
         DATA_FILES,
