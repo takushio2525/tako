@@ -1243,7 +1243,10 @@ fn issue3028_注入_準備の門を外すと名指す() {
         "            =>\n        {\n",
         "準備の門を外す",
     );
-    let line = line_of(&d, ".map(|config| OffloadJob::OrchestratorConfig(Box::new(config))),");
+    let line = line_of(
+        &d,
+        ".map(|config| OffloadJob::OrchestratorConfig(Box::new(config))),",
+    );
     assert_named(
         &scan_3028_dispatch(&d),
         &format!("{DISPATCH}:{line}"),
