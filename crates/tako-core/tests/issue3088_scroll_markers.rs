@@ -20,15 +20,18 @@
 //!   5 番目で上下とも印の付いた窓」（この形の写しは無い。外部の報告の形を本体の描き方 =
 //!   フォーカス中は `❯`・窓の下に続きがあれば `↓`・上に続きがあれば `↑` で組んだ）
 //!
-//! A/B は `TAKO_3088_LEGACY=1`（legacy の腕は `run_alone!` の子で観る）
+//! A/B は `TAKO_3088_LEGACY=1`（legacy の腕は `run_alone!` の子で観る）。env は
+//! `paths::is_verification_process()` の門の内側でだけ読む（本番の GUI では効かない）
 
-use tako_core::dialog::{detect_choice_list, ChoiceList, HiddenCount, HiddenOptions};
+use tako_core::dialog::{
+    detect_choice_list, ChoiceList, HiddenCount, HiddenOptions, ISSUE3088_LEGACY_ENV,
+};
 
 const MODEL_120: &str = include_str!("fixtures/issue3088-model-120.txt");
 const MODEL_SCROLLED: &str = include_str!("fixtures/issue3088-model-scrolled.txt");
 const CONFIG_120: &str = include_str!("fixtures/issue3088-config-120.txt");
 
-const LEGACY_ENV: &str = "TAKO_3088_LEGACY";
+const LEGACY_ENV: &str = ISSUE3088_LEGACY_ENV;
 
 fn detect(screen: &str) -> Option<ChoiceList> {
     let rows: Vec<&str> = screen.lines().collect();
@@ -170,6 +173,8 @@ fn issue3088_legacyでは印の行を落とし残りの行を選択肢にする(
         return;
     }
     std::env::set_var(LEGACY_ENV, "1");
+    // legacy の腕は門の内側（テストプロセス = 検証プロセス）で効いている
+    assert!(tako_core::paths::is_verification_process());
 
     let model = expect_list("model-120", MODEL_120);
     assert_eq!(
@@ -196,4 +201,39 @@ fn issue3088_legacyでは印の行を落とし残りの行を選択肢にする(
     eprintln!(
         "[3088-ab] legacy: /model -> 2 行 / 上下に印の窓 -> null / /config -> 7 行（↓ 33 more 入り）"
     );
+}
+
+/// 門の外（検証プロセスでない = 本番の GUI と同じ判定）では `TAKO_3088_LEGACY=1` を読まず、
+/// 修正後の形のまま。`TAKO_1253_LEGACY=1` は `is_verification_process()` を false にする
+/// 既存の口で、ほかの判定には効かない
+#[test]
+fn issue3088_legacyのenvは検証プロセスの外では効かない() {
+    if tako_core::run_alone!(issue3088_legacyのenvは検証プロセスの外では効かない) {
+        return;
+    }
+    std::env::set_var("TAKO_1253_LEGACY", "1");
+    std::env::set_var(LEGACY_ENV, "1");
+    assert!(
+        !tako_core::paths::is_verification_process(),
+        "門を閉じられていない（この検査に検出力が無い）"
+    );
+
+    let model = expect_list("model-120", MODEL_120);
+    assert_eq!(
+        model.options.iter().map(|o| o.number).collect::<Vec<_>>(),
+        vec![Some(1), Some(2), Some(3)],
+        "門の外で legacy の env が効いている（/model が 2 行に戻った）"
+    );
+    assert_eq!(model.hidden.below, HiddenCount::Known(2));
+    assert!(
+        detect(MODEL_SCROLLED).is_some(),
+        "門の外で legacy の env が効いている（上下に印の窓を読まない）"
+    );
+    let config = expect_list("config-120", CONFIG_120);
+    assert_eq!(
+        config.options.len(),
+        6,
+        "門の外で legacy の env が効いている（`↓ 33 more` が選択肢に入った）"
+    );
+    eprintln!("[3088-gate] 門の外: /model -> 3 行 / 上下に印の窓 -> 検知 / /config -> 6 行");
 }

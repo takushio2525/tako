@@ -2143,11 +2143,20 @@ fn hidden_options(
     HiddenOptions { above, below }
 }
 
-/// `TAKO_3088_LEGACY=1` で #3088 前（行頭のスクロールの印も「残り N 件」の行も読まない）へ
-/// 戻す（A/B 用）
+/// #3088 の A/B の env（`1` = 修正前の形 = 行頭のスクロールの印も「残り N 件」の行も読まない）
+pub const ISSUE3088_LEGACY_ENV: &str = "TAKO_3088_LEGACY";
+
+/// #3088 の A/B が立っているか（**門はここ 1 か所**。検証プロセスの外では env を読まず常に
+/// false = 本番の GUI では効かない）
 fn legacy_3088() -> bool {
     static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *LEGACY.get_or_init(|| std::env::var("TAKO_3088_LEGACY").is_ok_and(|v| v == "1"))
+    *LEGACY.get_or_init(|| {
+        crate::paths::is_verification_process()
+            && matches!(
+                std::env::var(ISSUE3088_LEGACY_ENV).ok().as_deref(),
+                Some("1" | "true" | "on")
+            )
+    })
 }
 
 /// 番号つき選択肢なら `(番号, ラベル)` を返す。
