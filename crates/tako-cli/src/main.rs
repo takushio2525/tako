@@ -5748,6 +5748,7 @@ fn orchestrator_master(arg: Option<&str>, use_tab: bool) -> Result<(), String> {
         await_prompt: false,
         paste_guard: None,
         attachments: Vec::new(),
+        base_pane: None,
     })?;
 
     let launched = ReplyNote::MasterLaunched(launch_location(&target, lang));
@@ -5979,6 +5980,7 @@ fn orchestrator_solo(arg: Option<&str>, use_tab: bool) -> Result<(), String> {
         await_prompt: false,
         paste_guard: None,
         attachments: Vec::new(),
+        base_pane: None,
     })?;
 
     let launched = ReplyNote::SoloLaunched(launch_location(&target, lang));
@@ -6377,6 +6379,8 @@ fn orchestrator_projects_cli(sub: &ProjectsCommand) -> Result<(), String> {
             cwd,
             description,
         } => {
+            // #3084: 相対は呼び手の cwd で絶対にしてから保存する（`~/` 始まりはそのまま）
+            let cwd = absolutize_keep_tilde(cwd);
             let res = tako_control::dispatch::dispatch_orchestrator_projects(
                 "add",
                 Some(key.clone()),
@@ -7006,8 +7010,16 @@ fn config_share_local(args: &ConfigArgs) -> Result<(), String> {
         }
         Some(ConfigCommand::Pull) => ("pull", None, None, None, None, false),
     };
+    // #3084: 相対の path / ローカルの link の対象は呼び手の cwd で絶対にしてから渡す（共通の関数は相対を断る）
+    let path = path.map(absolutize_keep_tilde);
+    let target = target.map(share_target_for_cli);
     let result = tako_control::dispatch::dispatch_config_share(
-        action, target, path, remote, message, no_push,
+        action,
+        target.as_deref(),
+        path.as_deref(),
+        remote,
+        message,
+        no_push,
     )
     .map_err(local_dispatch_err)?;
     if args.json {
@@ -10375,6 +10387,27 @@ fn absolutize(path: &str) -> String {
         .unwrap_or_else(|_| path.to_string())
 }
 
+/// #3084: CLI も MCP も相対を素通ししていた欄（split / links の `--cwd`・projects add / task gate set の
+/// `--cwd`・config の `--path` とローカルの link の対象）の相対パスを、呼び手の cwd で絶対にしてから送る
+/// （MCP では呼び出し元のペインの cwd で解く = 同じ意味）。`~/` 始まりは読む側が展開する形のまま
+/// （projects.yaml・設定共有はこの形で保存する）。A/B の旧アーム（`TAKO_3084_LEGACY=1`）はそのまま送る
+pub(crate) fn absolutize_keep_tilde(path: &str) -> String {
+    if tako_core::paths::issue3084_legacy() || tako_control::orchestrator::is_tilde_path(path) {
+        return path.to_string();
+    }
+    absolutize(path)
+}
+
+/// `tako config link` の対象（#3084）。ローカルのパスだけを [`absolutize_keep_tilde`] で絶対にする
+/// （git の URL と空の対象 = link が理由つきで断る形はそのまま）
+pub(crate) fn share_target_for_cli(target: &str) -> String {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || tako_control::config_share::is_git_url(trimmed) {
+        return target.to_string();
+    }
+    absolutize_keep_tilde(trimmed)
+}
+
 /// `--pane` 指定が無ければ呼び出し元へフォールバックする（FR-2.2.7）。
 ///
 /// 断りは GUI へ送る前に手元で出すので、表示言語は `local_dispatch_err` と同じく設定から
@@ -10605,8 +10638,10 @@ fn build_request(command: &Command) -> Result<Request, String> {
                 direction,
                 ratio: args.ratio,
                 command: (!args.command.is_empty()).then(|| args.command.clone()),
-                cwd: args.cwd.clone(),
+                // #3084: 相対は呼び手の cwd で絶対にしてから送る（GUI のプロセスの cwd で解かせない）
+                cwd: args.cwd.as_deref().map(absolutize_keep_tilde),
                 focus: Some(args.focus),
+                base_pane: None,
             }
         }
         // #2743: `--key` は MCP `tako_send_input` の `keys`（text・添付・--await-prompt と排他。
@@ -10644,6 +10679,7 @@ fn build_request(command: &Command) -> Result<Request, String> {
                         .map_err(|_| front_err(tako_control::Reason::CwdUnavailable))
                 })
                 .collect::<Result<_, _>>()?,
+            base_pane: None,
         },
         Command::Focus(args) => {
             let direction = match (args.left, args.right, args.up, args.down) {
@@ -10941,7 +10977,9 @@ fn build_request(command: &Command) -> Result<Request, String> {
                 },
                 text,
                 cols: args.cols,
-                cwd: args.cwd.clone(),
+                // #3084: 相対は呼び手の cwd で絶対にしてから送る
+                cwd: args.cwd.as_deref().map(absolutize_keep_tilde),
+                base_pane: None,
             }
         }
         Command::PreviewChangelog(args) => Request::PreviewChangelog {
@@ -13151,6 +13189,8 @@ fn gate_cli(sub: &GateCommand) -> Result<(), String> {
             json,
         } => {
             let criteria_json = build_criteria_json(commands, pr_merged, customs)?;
+            // #3084: 相対は呼び手の cwd で絶対にしてから保存する（check を走らせるシェルの cwd に左右されない）
+            let cwd = cwd.as_deref().map(absolutize_keep_tilde);
             let result = tako_control::acceptance_gates::set_gate_payload(
                 task_id,
                 &criteria_json,
@@ -15445,6 +15485,52 @@ mod tests {
         Cli::command().debug_assert();
     }
 
+    /// #3084: split / links の相対の `--cwd` は呼び手の cwd で絶対にしてから送る（修正前は相対のまま送り、
+    /// GUI のプロセスの cwd = .app なら `/` で解かれた）。`~/` 始まりは読む側が展開する形のまま・絶対パスは
+    /// そのまま。基準の欄（`base_pane`）は送らない（CLI は絶対パスを送る。MCP は呼び出し元を載せる）
+    #[test]
+    fn issue3084_相対のcwdは呼び手のcwdで絶対にして送る() {
+        let here = std::env::current_dir().expect("cwd を読める");
+        let abs = here.join("abs3084").display().to_string();
+        let request = |args: &[&str]| build_request(&parse(args)).unwrap();
+        for (raw, want) in [
+            ("sub", here.join("sub").display().to_string()),
+            ("../up", here.join("../up").display().to_string()),
+            ("~/proj", "~/proj".to_string()),
+            (abs.as_str(), abs.clone()),
+        ] {
+            match request(&["tako", "split", "--pane", "1", "--cwd", raw]) {
+                Request::Split { cwd, base_pane, .. } => assert_eq!(
+                    (cwd.as_deref(), base_pane),
+                    (Some(want.as_str()), None),
+                    "split --cwd {raw}"
+                ),
+                other => panic!("Split でない: {other:?}"),
+            }
+            match request(&["tako", "links", "--text", "x", "--cwd", raw]) {
+                Request::Links { cwd, base_pane, .. } => assert_eq!(
+                    (cwd.as_deref(), base_pane),
+                    (Some(want.as_str()), None),
+                    "links --cwd {raw}"
+                ),
+                other => panic!("Links でない: {other:?}"),
+            }
+            assert_eq!(absolutize_keep_tilde(raw), want, "{raw}");
+        }
+        // config link の対象: git の URL と空の対象はそのまま（link が理由つきで断る形を変えない）
+        for raw in [
+            "https://example.invalid/r.git",
+            "git@example.invalid:r",
+            "   ",
+        ] {
+            assert_eq!(share_target_for_cli(raw), raw);
+        }
+        assert_eq!(
+            share_target_for_cli(" repo "),
+            here.join("repo").display().to_string()
+        );
+    }
+
     /// #3025: 引数なしの `tako update` は `tako update status` と同じ要求になる（`--help` の説明
     /// 「引数なしで配布系統・現在バージョン・重複 CLI を表示する」と MCP `tako_update` の action の省略に揃える）。
     /// 既存のサブコマンドの解釈は変わらず、知らない語・持たないオプションは引数なしでも断る
@@ -15996,6 +16082,7 @@ mod tests {
                 command: Some(vec!["npm".into(), "run".into(), "dev".into()]),
                 cwd: None,
                 focus: Some(false),
+                base_pane: None,
             }
         );
     }
@@ -16132,6 +16219,7 @@ mod tests {
                 await_prompt: false,
                 paste_guard: None,
                 attachments: Vec::new(),
+                base_pane: None,
             }
         );
     }
@@ -17807,6 +17895,7 @@ mod tests {
                 text: Some("見て `/tmp/x.md`。".into()),
                 cols: Some(80),
                 cwd: None,
+                base_pane: None,
             }
         );
 
@@ -17818,6 +17907,7 @@ mod tests {
                 text: None,
                 cols: None,
                 cwd: Some("/tmp".into()),
+                base_pane: None,
             }
         );
     }

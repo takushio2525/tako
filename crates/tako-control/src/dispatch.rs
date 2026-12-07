@@ -8489,20 +8489,24 @@ pub fn prepare_offload(
             await_prompt,
             paste_guard,
             attachments,
+            base_pane,
         } if !attachments.is_empty() => Some(
-            attach_plan(host, *pane, tmux_session.as_deref(), text, *await_prompt).map(|cwd| {
-                OffloadJob::SendAttach(Box::new(SendAttachJob {
-                    parts: SendParts {
-                        pane: *pane,
-                        text: text.clone(),
-                        newline: *newline,
-                        tmux_session: tmux_session.clone(),
-                        await_prompt: *await_prompt,
-                        paste_guard: paste_guard.clone(),
-                    },
-                    cwd,
-                    attachments: attachments.clone(),
-                }))
+            // #3084: 相対の添付は呼び出し元（送り先ではない）の cwd で解く
+            attachments_in_base_pane(host, attachments, *base_pane).and_then(|attachments| {
+                attach_plan(host, *pane, tmux_session.as_deref(), text, *await_prompt).map(|cwd| {
+                    OffloadJob::SendAttach(Box::new(SendAttachJob {
+                        parts: SendParts {
+                            pane: *pane,
+                            text: text.clone(),
+                            newline: *newline,
+                            tmux_session: tmux_session.clone(),
+                            await_prompt: *await_prompt,
+                            paste_guard: paste_guard.clone(),
+                        },
+                        cwd,
+                        attachments,
+                    }))
+                })
             }),
         ),
         // #1961: 器のペインへのクリックは器を起こすので background へ（直接ペインは PTY への
@@ -8709,7 +8713,11 @@ pub fn prepare_offload(
         | Request::OrchestratorAccounts { .. })
             if !orchestrator_config_offload_legacy() =>
         {
-            Some(Ok(OffloadJob::OrchestratorConfig(Box::new(config.clone()))))
+            // #3084: projects add の相対の cwd は呼び出し元のペインの cwd で解いてから写す（host を読むのはここ）
+            Some(
+                orchestrator_config_in_base(host, config)
+                    .map(|config| OffloadJob::OrchestratorConfig(Box::new(config))),
+            )
         }
         // #2203: `show` は同じ段・期間・絞り込みで右パネルの usage ビューを開いてから、答えは同じ
         // background のジョブで返す（UI スレッドで行うのは引数の確かめと画面の段を置くことだけ）
@@ -8760,7 +8768,11 @@ pub fn prepare_offload(
             Some(Ok(OffloadJob::SetupRun(Box::new(run.clone()))))
         }
         share @ Request::ConfigShare { .. } if !sync_arm_offload_legacy() => {
-            Some(Ok(OffloadJob::ConfigShare(Box::new(share.clone()))))
+            // #3084: 相対の path / target は呼び出し元のペインの cwd で解いてから写す（host を読むのはここ）
+            Some(
+                config_share_in_base(host, share)
+                    .map(|share| OffloadJob::ConfigShare(Box::new(share))),
+            )
         }
         // #2961: リモートのセットアップ（tailscale の CLI）と器のスクロールバックの採取（`capture-pane`）も UI スレッドで
         // 待たない。採取は器のセッション名の解決（workspace を読む）だけをここで行う（解けなければ同期の腕と同じ断り）
@@ -9323,6 +9335,7 @@ static CONFIG_SHARE_WRITE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new((
 /// git の push / pull はネットワーク・認証まで待つので応答の上限は持たない（`default_reply_timeout`。#1991 の
 /// git の書き込みと同じ扱い）
 fn config_share_reply(request: &Request) -> Result<Value, DispatchError> {
+    // 相対パスの基準（`base_pane`）は手前の [`config_share_in_base`] で解き終えている（#3084）
     let Request::ConfigShare {
         action,
         target,
@@ -9330,6 +9343,7 @@ fn config_share_reply(request: &Request) -> Result<Value, DispatchError> {
         remote,
         message,
         no_push,
+        base_pane: _,
     } = request
     else {
         unreachable!("config_share_reply は ConfigShare だけを受ける");
@@ -10965,12 +10979,14 @@ pub fn orchestrator_config_offload_legacy() -> bool {
 /// この 3 つ以外の要求は受けない（呼び手は 3 つのどれかだけを渡す）
 pub fn orchestrator_config_reply(request: Request) -> Result<Value, DispatchError> {
     match request {
+        // 相対の cwd は手前の [`orchestrator_config_in_base`] で解き終えている（#3084）
         Request::OrchestratorProjects {
             action,
             key,
             cwd,
             description,
             servers,
+            base_pane: _,
         } => match action.as_str() {
             // #2412: worker へ持ち込む MCP の設定
             "mcp" | "mcp_add" | "mcp_remove" => {
@@ -11753,7 +11769,10 @@ fn dispatch_inner(
             command,
             cwd,
             focus,
+            base_pane,
         } => {
+            // #3084: 相対の cwd は呼び出し元（分割元ではない）の cwd で解く。ツリーを変える前に断る
+            let cwd = opt_path_in_base_pane(host, cwd.as_deref(), base_pane)?;
             // tab 指定時はそのタブのフォーカス中ペインを基準にする（active tab 非依存）
             let (tab, target) = if let Some(tab_raw) = tab {
                 let tab_id = find_tab(host.workspace(), tab_raw)?;
@@ -11901,6 +11920,7 @@ fn dispatch_inner(
             await_prompt,
             paste_guard,
             attachments,
+            base_pane,
         } => {
             // #2743: 添付はペインの作業ディレクトリの置き場へ写してから、そのパスを本文へ足して送る。
             // IPC / MCP は写す段を background へ出す（[`OffloadJob::SendAttach`]）ので、ここで写すのは
@@ -11908,6 +11928,8 @@ fn dispatch_inner(
             let staged = if attachments.is_empty() {
                 Vec::new()
             } else {
+                // #3084: 相対の添付は呼び出し元（送り先ではない）の cwd で解く
+                let attachments = attachments_in_base_pane(host, &attachments, base_pane)?;
                 let cwd = attach_plan(host, pane, tmux_session.as_deref(), &text, await_prompt)?;
                 stage_attachments(&cwd, &attachments)?
             };
@@ -12051,11 +12073,14 @@ fn dispatch_inner(
             text,
             cols,
             cwd,
+            base_pane,
         } => {
             // 材料は 2 通り。`text` があればその行、無ければペインの実画面。
             // どちらも `tako_core::links` の**同じ検出**を通すので、GUI の
             // cmd+クリックと判定が一致する（#1283）
-            let cwd_override = cwd.map(std::path::PathBuf::from);
+            // #3084: 相対の cwd は呼び出し元（読むペインではない）の cwd で解く
+            let cwd_override = opt_path_in_base_pane(host, cwd.as_deref(), base_pane)?
+                .map(std::path::PathBuf::from);
             let (pane_id, screen, cwd) = match text {
                 Some(text) => {
                     let lines: Vec<String> = text.lines().map(str::to_string).collect();
@@ -13666,6 +13691,7 @@ fn dispatch_inner(
                             command: None,
                             cwd: Some(path.display().to_string()),
                             focus: Some(true),
+                            base_pane: None,
                         }
                     } else {
                         Request::OpenFile {
@@ -14260,7 +14286,9 @@ fn dispatch_inner(
         // `prepare_offload` が background へ出す（UI スレッドで待たない）。ここ（A/B と `dispatch` の直呼び）も同じ 1 実装
         request @ (Request::OrchestratorProjects { .. }
         | Request::OrchestratorProfiles { .. }
-        | Request::OrchestratorAccounts { .. }) => orchestrator_config_reply(request),
+        | Request::OrchestratorAccounts { .. }) => {
+            orchestrator_config_reply(orchestrator_config_in_base(host, &request)?)
+        }
 
         // #1453: 走っている master を専用プロファイルへその場で寄せる
         Request::OrchestratorAdopt {
@@ -14292,7 +14320,9 @@ fn dispatch_inner(
         ),
 
         // #513: AI 系設定の git ベース共有。GUI では `prepare_offload` が background へ出す（#2961。git を UI スレッドで待たない）
-        request @ Request::ConfigShare { .. } => config_share_reply(&request),
+        request @ Request::ConfigShare { .. } => {
+            config_share_reply(&config_share_in_base(host, &request)?)
+        }
 
         Request::OrchestratorLayout {
             policy,
@@ -15190,7 +15220,12 @@ fn dispatch_inner(
             pane,
         } => {
             let dir = match cwd {
-                Some(c) => PathBuf::from(crate::orchestrator::expand_tilde(&c)),
+                // #3084: 相対は `pane`（省略時は呼び出し元）の cwd で解く（GUI のプロセスの cwd で解かない）
+                Some(c) => PathBuf::from(path_in_base_pane(
+                    host,
+                    &crate::orchestrator::expand_tilde(&c),
+                    pane,
+                )?),
                 // 省略時は呼び出し元ペインの cwd（master は対象リポジトリで動いている）
                 None => git_pane_cwd(host, pane)?,
             };
@@ -16046,8 +16081,12 @@ fn dispatch_inner(
             results_json,
             cwd,
             sync_checkpoint,
+            base_pane,
         } => match action.as_str() {
             "set" => {
+                // #3084: 相対の cwd は呼び出し元のペインの cwd で解いてから保存する（check を走らせるプロセスの
+                // cwd に左右されない）
+                let cwd = opt_path_in_base_pane(host, cwd.as_deref(), base_pane)?;
                 let tid = task_id.ok_or_else(|| {
                     Reason::ActionNeeds {
                         action: "set".into(),
@@ -18196,6 +18235,15 @@ pub fn dispatch_orchestrator_projects(
         "add" => {
             let key = key.ok_or_else(|| Reason::Missing("key".into()).invalid())?;
             let cwd = cwd.ok_or_else(|| Reason::Missing("cwd".into()).invalid())?;
+            // #3084: 保存するのは絶対パスか `~/` 始まりだけ（profiles の cwd = #1056 と同じ断り）。相対は呼び手が
+            // 基準で絶対にしてから渡す（CLI = 呼び手の cwd・MCP = 呼び出し元のペインの cwd）。相対のまま保存すると、
+            // 使うときに GUI のプロセスの cwd（.app は `/`）で解かれる
+            if !tako_core::paths::issue3084_legacy()
+                && !orchestrator::is_tilde_path(&cwd)
+                && !Path::new(&cwd).is_absolute()
+            {
+                return Err(Reason::CwdNotAbsolute(cwd).invalid());
+            }
             orchestrator::ensure_defaults_typed().map_err(ConfigError::operation)?;
             // ロック付き read-modify-write（#169: 並行 add で他エントリを消さない）
             orchestrator::ProjectsConfig::mutate_typed(|config| {
@@ -27755,6 +27803,98 @@ fn path_string_in_request_pane(
     path_in_request_pane(host, raw, pane).map(|p| p.display().to_string())
 }
 
+/// #3084 の欄（split / links の `cwd`・send の `attachments`・projects add / task gate / context budget の `cwd`・
+/// config share の `path` / `target`）の相対パスを、基準のペイン（`base_pane`。MCP は呼び出し元）の cwd で解く
+/// **1 実装**。修正前は CLI も MCP も相対のまま素通しし、GUI のプロセスの cwd（.app は `/`）で解かれるか、相対のまま
+/// 保存されていた。基準が無い・cwd が分からなければ [`path_in_request_pane`] が `RelativePathNoBase` で断る。
+/// `~/` 始まりは読む側の展開（`expand_tilde`）に任せてそのまま返す（projects.yaml・設定共有は `~/` の形で保存する
+/// = デバイス間で共有する形を変えない）。A/B の旧アーム（`TAKO_3084_LEGACY=1`）は解かずにそのまま返す
+fn path_in_base_pane(
+    host: &dyn ControlHost,
+    raw: &str,
+    base_pane: Option<u64>,
+) -> Result<String, DispatchError> {
+    if tako_core::paths::issue3084_legacy() || crate::orchestrator::is_tilde_path(raw) {
+        return Ok(raw.to_string());
+    }
+    path_string_in_request_pane(host, raw, base_pane)
+}
+
+/// [`path_in_base_pane`] の `Option` 版（省略できる欄）
+fn opt_path_in_base_pane(
+    host: &dyn ControlHost,
+    raw: Option<&str>,
+    base_pane: Option<u64>,
+) -> Result<Option<String>, DispatchError> {
+    raw.map(|raw| path_in_base_pane(host, raw, base_pane))
+        .transpose()
+}
+
+/// 送る添付の相対パスを**呼び出し元**（`base_pane`）の cwd で解く（#3084。送り先のペインではない = CLI は
+/// 呼び手のシェルの cwd で絶対にしてから送る）。準備の段と同期の腕の 1 実装
+fn attachments_in_base_pane(
+    host: &dyn ControlHost,
+    attachments: &[String],
+    base_pane: Option<u64>,
+) -> Result<Vec<String>, DispatchError> {
+    attachments
+        .iter()
+        .map(|a| path_in_base_pane(host, a, base_pane))
+        .collect()
+}
+
+/// background へ写す前に、orchestrator の設定の要求の相対パスを解く（#3084。projects add の `cwd` だけ。
+/// 準備の段と同期の腕の 1 実装。ほかの action と profiles / accounts はそのまま）
+fn orchestrator_config_in_base(
+    host: &dyn ControlHost,
+    request: &Request,
+) -> Result<Request, DispatchError> {
+    let mut request = request.clone();
+    if let Request::OrchestratorProjects {
+        action,
+        cwd,
+        base_pane,
+        ..
+    } = &mut request
+    {
+        if action == "add" {
+            *cwd = opt_path_in_base_pane(host, cwd.as_deref(), *base_pane)?;
+        }
+    }
+    Ok(request)
+}
+
+/// 設定共有の要求の相対パス（`path`・ローカルのパスの `target`）を解く（#3084。準備の段と同期の腕の 1 実装）。
+/// 解くのはパスを使う init / link だけ。git の URL と空の `target`（`link` が日英の理由で断る）は触らない
+fn config_share_in_base(
+    host: &dyn ControlHost,
+    request: &Request,
+) -> Result<Request, DispatchError> {
+    let mut request = request.clone();
+    if let Request::ConfigShare {
+        action,
+        target,
+        path,
+        base_pane,
+        ..
+    } = &mut request
+    {
+        if !matches!(action.as_deref(), Some("init" | "link")) {
+            return Ok(request);
+        }
+        *path = opt_path_in_base_pane(host, path.as_deref(), *base_pane)?;
+        let local = target
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && !crate::config_share::is_git_url(t))
+            .map(str::to_string);
+        if let Some(t) = local {
+            *target = Some(path_in_base_pane(host, &t, *base_pane)?);
+        }
+    }
+    Ok(request)
+}
+
 /// 呼び出し元ペインの解決に使った手段（Issue #567。応答の `method` フィールド）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PaneResolveMethod {
@@ -31729,6 +31869,7 @@ fn deliver_user_task_response(
                     await_prompt: true,
                     paste_guard: None,
                     attachments: Vec::new(),
+                    base_pane: None,
                 },
                 PaneOrigin::User,
             ) {
@@ -35288,6 +35429,7 @@ mod tests {
                 command: None,
                 cwd: None,
                 focus: None,
+                base_pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -35364,6 +35506,7 @@ mod tests {
                 await_prompt: true,
                 paste_guard: None,
                 attachments: Vec::new(),
+                base_pane: None,
             },
             PaneOrigin::Mcp,
         )
@@ -35410,6 +35553,7 @@ mod tests {
                 await_prompt: true,
                 paste_guard: None,
                 attachments: Vec::new(),
+                base_pane: None,
             },
             PaneOrigin::Mcp,
         )
@@ -35437,6 +35581,7 @@ mod tests {
                 await_prompt: false,
                 paste_guard: None,
                 attachments: Vec::new(),
+                base_pane: None,
             },
             PaneOrigin::Mcp,
         )
@@ -35863,6 +36008,7 @@ mod tests {
                 await_prompt: true,
                 paste_guard: None,
                 attachments: Vec::new(),
+                base_pane: None,
             },
             PaneOrigin::Mcp,
         )
@@ -35903,6 +36049,7 @@ mod tests {
                 await_prompt: true,
                 paste_guard: None,
                 attachments: Vec::new(),
+                base_pane: None,
             },
             PaneOrigin::Mcp,
         )
@@ -35926,6 +36073,7 @@ mod tests {
                 await_prompt: true,
                 paste_guard: None,
                 attachments: Vec::new(),
+                base_pane: None,
             },
             PaneOrigin::Mcp,
         )
@@ -36813,6 +36961,7 @@ mod tests {
                 command: None,
                 cwd: None,
                 focus: None,
+                base_pane: None,
             },
             PaneOrigin::Mcp,
         )
@@ -38139,6 +38288,7 @@ mod tests {
                 await_prompt: false,
                 paste_guard: None,
                 attachments: Vec::new(),
+                base_pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -41078,6 +41228,7 @@ mod tests {
                 text: Some(text),
                 cols: Some(240),
                 cwd: None,
+                base_pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -41131,6 +41282,7 @@ mod tests {
                 text: Some(text),
                 cols: Some(200),
                 cwd: None,
+                base_pane: None,
             },
             PaneOrigin::Mcp,
         )
@@ -41185,6 +41337,7 @@ mod tests {
                 text: Some(lines.join("\n")),
                 cols: Some(cols),
                 cwd: None,
+                base_pane: None,
             },
             PaneOrigin::Mcp,
         )
@@ -44573,6 +44726,7 @@ mod tests {
                 command: None,
                 cwd: None,
                 focus: None,
+                base_pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -49609,6 +49763,7 @@ tako | pane 2 [ compact ]       [-]
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect(),
+            base_pane: None,
         }
     }
 
@@ -51291,6 +51446,7 @@ tako | pane 2 [ compact ]       [-]
             cwd: None,
             description: None,
             servers: servers.iter().map(|s| s.to_string()).collect(),
+            base_pane: None,
         }
     }
 
@@ -52070,6 +52226,373 @@ tako | pane 2 [ compact ]       [-]
             .expect("handoff は成功する");
             assert_eq!(result["profile"].as_str(), Some(profile), "{result}");
         });
+    }
+
+    // --- #3084: CLI も MCP も相対パスを素通ししていた欄の基準 ---
+
+    fn i3084_split(pane: u64, cwd: &str, base: Option<u64>) -> Request {
+        Request::Split {
+            pane: Some(pane),
+            tab: None,
+            direction: None,
+            ratio: None,
+            command: None,
+            cwd: Some(cwd.into()),
+            focus: None,
+            base_pane: base,
+        }
+    }
+
+    fn i3084_links(cwd: &str, base: Option<u64>) -> Request {
+        Request::Links {
+            pane: None,
+            text: Some("see ./x3084.d here".into()),
+            cols: None,
+            cwd: Some(cwd.into()),
+            base_pane: base,
+        }
+    }
+
+    fn i3084_send(dest: u64, attachment: &str, base: Option<u64>) -> Request {
+        Request::Send {
+            pane: Some(dest),
+            text: String::new(),
+            newline: false,
+            tmux_session: None,
+            await_prompt: false,
+            paste_guard: None,
+            attachments: vec![attachment.into()],
+            base_pane: base,
+        }
+    }
+
+    fn i3084_project(key: &str, cwd: &str, base: Option<u64>) -> Request {
+        Request::OrchestratorProjects {
+            action: "add".into(),
+            key: Some(key.into()),
+            cwd: Some(cwd.into()),
+            description: None,
+            servers: Vec::new(),
+            base_pane: base,
+        }
+    }
+
+    fn i3084_share(
+        action: &str,
+        target: Option<&str>,
+        path: Option<&str>,
+        base: Option<u64>,
+    ) -> Request {
+        Request::ConfigShare {
+            action: Some(action.into()),
+            target: target.map(Into::into),
+            path: path.map(Into::into),
+            remote: None,
+            message: None,
+            no_push: true,
+            base_pane: base,
+        }
+    }
+
+    fn i3084_budget(cwd: &str, pane: Option<u64>) -> Request {
+        Request::ContextBudget {
+            action: None,
+            cwd: Some(cwd.into()),
+            profile: None,
+            dry_run: false,
+            pane,
+        }
+    }
+
+    fn i3084_gate(task: &str, cwd: &str, base: Option<u64>) -> Request {
+        Request::TaskGate {
+            action: "set".into(),
+            task_id: Some(task.into()),
+            criteria_json: Some(
+                r#"[{"id":"m","kind":{"type":"command","cmd":"test -f marker3084"}}]"#.into(),
+            ),
+            results_json: None,
+            cwd: Some(cwd.into()),
+            sync_checkpoint: None,
+            base_pane: base,
+        }
+    }
+
+    /// projects.yaml に保存された cwd（展開しない生の値）
+    fn i3084_saved_project_cwd(key: &str) -> Option<String> {
+        crate::orchestrator::ProjectsConfig::load_typed()
+            .expect("projects.yaml を読める")
+            .projects
+            .get(key)
+            .map(|e| e.cwd.clone())
+    }
+
+    /// context budget の応答の AGENTS.md の大きさ（どのフォルダの AGENTS.md を測ったか）
+    fn i3084_agents_bytes(reply: &Value) -> Option<u64> {
+        reply["items"]
+            .as_array()?
+            .iter()
+            .find(|i| i["path"].as_str().is_some_and(|p| p.ends_with("AGENTS.md")))
+            .and_then(|i| i["bytes"].as_u64())
+    }
+
+    /// 添付を写した先の中身（どのフォルダの att3084.txt を写したか）
+    fn i3084_staged(reply: &Value) -> String {
+        let path = reply["attachments"][0]["path"]
+            .as_str()
+            .expect("応答に写した先");
+        std::fs::read_to_string(path).expect("写した先を読める")
+    }
+
+    /// 受け入れ条件 2: 呼び出し元のペインの cwd = A、テストプロセス（= GUI のプロセスの代わり）の cwd = B、
+    /// 送り先のペインの cwd = C のとき、#3084 で直した 7 欄の相対パスは A（呼び出し元）で解く（IPC と同じ
+    /// 準備 → background → 着地の経路と、同期の腕の両方）。基準が無ければ日英の理由で断り、`~/` 始まりは
+    /// そのまま運ぶ。同じテストの後半で A/B の旧アーム（`TAKO_3084_LEGACY=1` = 修正前の形）が B で解く・
+    /// 相対のまま保存する・断ることを示す。プロセスの cwd と env を変えるので `run_alone!` の子で走る
+    #[test]
+    fn issue3084_相対パスは呼び出し元ペインのcwdで解く() {
+        if tako_core::run_alone!(issue3084_相対パスは呼び出し元ペインのcwdで解く) {
+            return;
+        }
+        let scratch = tako_core::test_residue::ScratchDir::new("dispatch-3084");
+        assert!(
+            scratch.path().starts_with(std::env::temp_dir()),
+            "書き換えるのは一時 dir の中だけ"
+        );
+        let root = scratch.path().to_path_buf();
+        let (a, b, c) = (root.join("a"), root.join("b"), root.join("c"));
+        for dir in [&a, &b, &c] {
+            for sub in ["sub", "share", "repo"] {
+                std::fs::create_dir_all(dir.join(sub)).expect("一時 dir を作れる");
+            }
+            std::fs::write(dir.join("share/keep"), "x").unwrap();
+        }
+        // links: A/sub/x3084.d はファイル・B/sub/x3084.d はフォルダ（応答の is_dir で見分ける）
+        std::fs::write(a.join("sub/x3084.d"), "a").unwrap();
+        std::fs::create_dir_all(b.join("sub/x3084.d")).unwrap();
+        // context budget: AGENTS.md の大きさで見分ける
+        std::fs::write(a.join("sub/AGENTS.md"), "a".repeat(300)).unwrap();
+        std::fs::write(b.join("sub/AGENTS.md"), "b".repeat(20)).unwrap();
+        // 添付: 中身で見分ける（C = 送り先の cwd）
+        for (dir, body) in [(&a, "A"), (&b, "B"), (&c, "C")] {
+            std::fs::write(dir.join("att3084.txt"), body).unwrap();
+        }
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        // 本物のホーム（~/.claude/CLAUDE.md を context budget が数える）と本番の置き場を読まない
+        std::env::set_var("HOME", &home);
+        std::env::set_var("TAKO_ORCHESTRATOR_DIR", root.join("orch"));
+        std::env::set_var("TAKO_ACCEPTANCE_GATES_FILE", root.join("gates.yaml"));
+        std::env::set_current_dir(&b).expect("プロセスの cwd を B へ");
+
+        let mut host = MockHost::new();
+        let dest = host.root_pane();
+        seed_session_cwd(&mut host, dest, &c);
+        let made = dispatch(
+            &mut host,
+            i3084_split(dest, &a.display().to_string(), None),
+            PaneOrigin::Mcp,
+        )
+        .expect("絶対パスの split は基準なしでも通る");
+        let caller = made["pane"].as_u64().expect("新しいペイン");
+        assert_eq!(issue3076_spawned_cwd(&host, &made), Some(a.clone()));
+        seed_session_cwd(&mut host, caller, &a);
+
+        // --- 修正後: A（呼び出し元）基準 ---
+        // split の cwd（分割元 = 送り先のペインでも、基準は呼び出し元）
+        let split = dispatch(
+            &mut host,
+            i3084_split(dest, "sub", Some(caller)),
+            PaneOrigin::Mcp,
+        )
+        .expect("split cwd=sub");
+        assert_eq!(issue3076_spawned_cwd(&host, &split), Some(a.join("sub")));
+        // links の cwd
+        let links = dispatch(&mut host, i3084_links("sub", Some(caller)), PaneOrigin::Mcp)
+            .expect("links cwd=sub");
+        assert_eq!(links["cwd"], json!(a.join("sub").display().to_string()));
+        assert_eq!(links["links"][0]["is_dir"], json!(false), "{links}");
+        // send の添付（送り先 C ではなく呼び出し元 A の att3084.txt を写す。準備の段と同期の腕）
+        let sent = offloaded(&mut host, i3084_send(dest, "att3084.txt", Some(caller)))
+            .expect("添付つきの send");
+        assert_eq!(i3084_staged(&sent), "A");
+        let sent = dispatch(
+            &mut host,
+            i3084_send(dest, "att3084.txt", Some(caller)),
+            PaneOrigin::Mcp,
+        )
+        .expect("添付つきの send（同期の腕）");
+        assert_eq!(i3084_staged(&sent), "A");
+        // projects add の cwd（絶対パスで保存する。`~/` 始まりはそのまま）
+        offloaded(&mut host, i3084_project("p3084", "sub", Some(caller))).expect("projects add");
+        assert_eq!(
+            i3084_saved_project_cwd("p3084").as_deref(),
+            Some(a.join("sub").display().to_string().as_str())
+        );
+        dispatch(
+            &mut host,
+            i3084_project("p3084s", "sub", Some(caller)),
+            PaneOrigin::Mcp,
+        )
+        .expect("projects add（同期の腕）");
+        assert_eq!(
+            i3084_saved_project_cwd("p3084s").as_deref(),
+            Some(a.join("sub").display().to_string().as_str())
+        );
+        offloaded(
+            &mut host,
+            i3084_project("p3084t", "~/proj3084", Some(caller)),
+        )
+        .expect("projects add ~/");
+        assert_eq!(
+            i3084_saved_project_cwd("p3084t").as_deref(),
+            Some("~/proj3084")
+        );
+        // config share の path / target（断りの文に解いたパスが出る = 何も書かずに基準を見る）
+        let init = offloaded(
+            &mut host,
+            i3084_share("init", None, Some("share"), Some(caller)),
+        )
+        .expect_err("中身のあるフォルダへの init は断る");
+        assert!(
+            init.to_string()
+                .contains(&a.join("share").display().to_string()),
+            "{init}"
+        );
+        let link = dispatch(
+            &mut host,
+            i3084_share("link", Some("repo"), None, Some(caller)),
+            PaneOrigin::Mcp,
+        )
+        .expect_err("git でないフォルダへの link は断る");
+        assert!(
+            link.to_string()
+                .contains(&a.join("repo").display().to_string()),
+            "{link}"
+        );
+        // context budget の cwd（`pane` = 省略時に測るペイン = 呼び出し元）
+        let budget = dispatch(
+            &mut host,
+            i3084_budget("sub", Some(caller)),
+            PaneOrigin::Mcp,
+        )
+        .expect("context budget cwd=sub");
+        assert_eq!(i3084_agents_bytes(&budget), Some(300), "{budget}");
+        // task gate の cwd（絶対パスで保存する）
+        let gate = dispatch(
+            &mut host,
+            i3084_gate("g3084", "sub", Some(caller)),
+            PaneOrigin::Mcp,
+        )
+        .expect("task gate set");
+        assert_eq!(gate["cwd"], json!(a.join("sub").display().to_string()));
+
+        // 基準が無い（呼び出し元の無い MCP）相対は、GUI のプロセスの cwd で解かずに日英の理由で断る
+        let panes_before = host.workspace().all_pane_ids().len();
+        for (raw, request) in [
+            ("sub", i3084_split(dest, "sub", None)),
+            ("sub", i3084_links("sub", None)),
+            ("att3084.txt", i3084_send(dest, "att3084.txt", None)),
+            ("sub", i3084_project("p3084n", "sub", None)),
+            ("share", i3084_share("init", None, Some("share"), None)),
+            ("repo", i3084_share("link", Some("repo"), None, None)),
+            ("sub", i3084_budget("sub", None)),
+            ("sub", i3084_gate("g3084n", "sub", None)),
+        ] {
+            let err = offloaded(&mut host, request.clone()).expect_err("基準なしの相対は断る");
+            assert_eq!(
+                err.to_string(),
+                Reason::RelativePathNoBase(raw.into()).invalid().to_string(),
+                "{request:?}"
+            );
+        }
+        assert_eq!(
+            host.workspace().all_pane_ids().len(),
+            panes_before,
+            "断った split がペインを作った"
+        );
+        assert_eq!(
+            i3084_saved_project_cwd("p3084n"),
+            None,
+            "断った add が保存した"
+        );
+        // 共通の関数（CLI も手元で呼ぶ）は、絶対パスか `~/` 以外を受けたら断る（保存しない）
+        let err =
+            dispatch_orchestrator_projects("add", Some("p3084r".into()), Some("rel".into()), None)
+                .expect_err("相対の cwd は保存しない");
+        assert_eq!(
+            err.to_string(),
+            Reason::CwdNotAbsolute("rel".into()).invalid().to_string()
+        );
+        assert_eq!(i3084_saved_project_cwd("p3084r"), None);
+        assert_eq!(
+            crate::config_share::init(Some("rel"), None).expect_err("相対は断る"),
+            crate::config_share::ShareRefusal::RelativePath("rel".into())
+        );
+
+        // --- A/B の旧アーム（修正前の形）: B（GUI のプロセスの cwd）基準・相対のまま保存・断る ---
+        std::env::set_var(tako_core::paths::ISSUE3084_LEGACY_ENV, "1");
+        let split = dispatch(
+            &mut host,
+            i3084_split(dest, "sub", Some(caller)),
+            PaneOrigin::Mcp,
+        )
+        .expect("旧アームの split");
+        assert_eq!(
+            issue3076_spawned_cwd(&host, &split),
+            Some(PathBuf::from("sub")),
+            "旧アームは相対のまま spawn へ渡す（= GUI のプロセスの cwd で解かれる）"
+        );
+        let links = dispatch(&mut host, i3084_links("sub", Some(caller)), PaneOrigin::Mcp)
+            .expect("旧アームの links");
+        assert_eq!(links["cwd"], json!("sub"));
+        assert_eq!(
+            links["links"][0]["is_dir"],
+            json!(true),
+            "B/sub/x3084.d を見た"
+        );
+        let err = offloaded(&mut host, i3084_send(dest, "att3084.txt", Some(caller)))
+            .expect_err("旧アームは相対の添付を断る");
+        // 修正前の断り = 写す段の「絶対パスで」（基準が無いという #3076 の断りではない）
+        let err = err.to_string();
+        assert!(
+            err.contains("att3084.txt") && (err.contains("絶対パス") || err.contains("absolute")),
+            "{err}"
+        );
+        assert_ne!(
+            err,
+            Reason::RelativePathNoBase("att3084.txt".into())
+                .invalid()
+                .to_string()
+        );
+        offloaded(&mut host, i3084_project("p3084l", "sub", Some(caller)))
+            .expect("旧アームの projects add");
+        assert_eq!(i3084_saved_project_cwd("p3084l").as_deref(), Some("sub"));
+        let init = offloaded(
+            &mut host,
+            i3084_share("init", None, Some("share"), Some(caller)),
+        )
+        .expect_err("旧アームの init");
+        assert!(
+            init.to_string()
+                .contains(&b.join("share").display().to_string()),
+            "旧アームは GUI のプロセスの cwd（B）で解く: {init}"
+        );
+        let budget = dispatch(
+            &mut host,
+            i3084_budget("sub", Some(caller)),
+            PaneOrigin::Mcp,
+        )
+        .expect("旧アームの context budget");
+        assert_eq!(i3084_agents_bytes(&budget), Some(20), "{budget}");
+        let gate = dispatch(
+            &mut host,
+            i3084_gate("g3084l", "sub", Some(caller)),
+            PaneOrigin::Mcp,
+        )
+        .expect("旧アームの task gate");
+        assert_eq!(gate["cwd"], json!("sub"));
+        std::env::remove_var(tako_core::paths::ISSUE3084_LEGACY_ENV);
     }
 
     // --- #1055: 後任 master の起動フォルダ ---
@@ -56208,6 +56731,7 @@ tako | pane 2 [ compact ]       [-]
                 command: Some(vec!["npm".into(), "run".into(), "dev".into()]),
                 cwd: None,
                 focus: None,
+                base_pane: None,
             },
             PaneOrigin::Mcp,
         )
@@ -56265,6 +56789,7 @@ tako | pane 2 [ compact ]       [-]
                 command: None,
                 cwd: None,
                 focus: None,
+                base_pane: None,
             },
             PaneOrigin::Mcp,
         )
@@ -57633,6 +58158,7 @@ tako | pane 2 [ compact ]       [-]
                         command: None,
                         cwd: None,
                         focus: None,
+                        base_pane: None,
                     },
                     PaneOrigin::Cli,
                 )
@@ -57853,6 +58379,7 @@ tako | pane 2 [ compact ]       [-]
                 command: None,
                 cwd: None,
                 focus: None,
+                base_pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -57870,6 +58397,7 @@ tako | pane 2 [ compact ]       [-]
                 command: None,
                 cwd: None,
                 focus: Some(true),
+                base_pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -60725,6 +61253,7 @@ tako | pane 2 [ compact ]       [-]
                 ]),
                 cwd: None,
                 focus: None,
+                base_pane: None,
             },
             PaneOrigin::Cli,
         )
@@ -63964,6 +64493,7 @@ tako | pane 2 [ compact ]       [-]
             remote: None,
             message: None,
             no_push: false,
+            base_pane: None,
         };
         vec![
             // 未知の系統は分類済みの断り（tako の実行ファイルの解決も `claude mcp add` も起こさない）
@@ -65721,6 +66251,7 @@ tako | pane 2 [ compact ]       [-]
                 command: None,
                 cwd: None,
                 focus: Some(false),
+                base_pane: None,
             },
             PaneOrigin::Cli,
         )

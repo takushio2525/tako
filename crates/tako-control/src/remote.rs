@@ -6246,6 +6246,7 @@ fn input_request(
             await_prompt: false,
             paste_guard: None,
             attachments: Vec::new(),
+            base_pane: None,
         },
         None => crate::protocol::Request::Send {
             pane,
@@ -6255,6 +6256,7 @@ fn input_request(
             await_prompt: false,
             paste_guard: paste_guard.map(str::to_string),
             attachments: Vec::new(),
+            base_pane: None,
         },
     }
 }
@@ -7769,6 +7771,7 @@ fn handle_tab_master(
             await_prompt: false,
             paste_guard: None,
             attachments: Vec::new(),
+            base_pane: None,
         },
         crate::remote_refusal::AppVia::MasterLaunch,
     ) {

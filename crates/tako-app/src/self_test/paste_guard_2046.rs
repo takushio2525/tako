@@ -138,6 +138,7 @@ fn sink_pane(
             command: Some(vec!["sh".into(), "-c".into(), script]),
             cwd: None,
             focus: Some(true),
+            base_pane: None,
         },
     );
     reply["pane"]

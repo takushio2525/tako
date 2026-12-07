@@ -984,6 +984,7 @@ impl TakoApp {
                 await_prompt: false,
                 paste_guard: None,
                 attachments: Vec::new(),
+                base_pane: None,
             },
             PaneOrigin::User,
         );

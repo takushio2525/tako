@@ -20807,6 +20807,7 @@ impl TakoApp {
                     await_prompt: false,
                     paste_guard: None,
                     attachments: Vec::new(),
+                    base_pane: None,
                 },
                 PaneOrigin::User,
             );
@@ -20904,6 +20905,7 @@ impl TakoApp {
                     await_prompt: false,
                     paste_guard: None,
                     attachments: Vec::new(),
+                    base_pane: None,
                 },
                 PaneOrigin::User,
             );
@@ -42590,6 +42592,7 @@ mod self_test {
             cwd: (action == "add").then(|| std::env::temp_dir().display().to_string()),
             description: None,
             servers: Vec::new(),
+            base_pane: None,
         };
         let profile_req = |action: &str, name: &str| Req::OrchestratorProfiles {
             action: action.into(),
@@ -48685,6 +48688,7 @@ mod self_test {
                             command: None,
                             cwd: None,
                             focus: Some(false),
+                            base_pane: None,
                         },
                         PaneOrigin::Cli,
                     )
@@ -49430,6 +49434,7 @@ mod self_test {
                         command: None,
                         cwd: None,
                         focus: Some(false),
+                        base_pane: None,
                     },
                     PaneOrigin::User,
                 );
@@ -49523,6 +49528,7 @@ mod self_test {
                             command: None,
                             cwd: None,
                             focus: Some(false),
+                            base_pane: None,
                         },
                         PaneOrigin::User,
                     );
@@ -49786,6 +49792,7 @@ mod self_test {
                             command: None,
                             cwd: None,
                             focus: Some(false),
+                            base_pane: None,
                         },
                         PaneOrigin::User,
                     );
@@ -49924,6 +49931,7 @@ mod self_test {
                         command: None,
                         cwd: None,
                         focus: Some(false),
+                        base_pane: None,
                     },
                     PaneOrigin::User,
                 );
@@ -50455,6 +50463,7 @@ mod self_test {
                         command: None,
                         cwd: None,
                         focus: Some(false),
+                        base_pane: None,
                     },
                     PaneOrigin::User,
                 );
@@ -53367,6 +53376,7 @@ mod self_test {
                             await_prompt: false,
                             paste_guard: None,
                             attachments: Vec::new(),
+                            base_pane: None,
                         },
                         PaneOrigin::User,
                     );
@@ -53418,6 +53428,7 @@ mod self_test {
                                 await_prompt: false,
                                 paste_guard: None,
                                 attachments: Vec::new(),
+                                base_pane: None,
                             },
                             PaneOrigin::User,
                         );
@@ -55480,6 +55491,7 @@ mod self_test {
                         command: None,
                         cwd: None,
                         focus: Some(false),
+                        base_pane: None,
                     },
                     PaneOrigin::User,
                 );
@@ -60763,6 +60775,7 @@ mod self_test {
                             command: None,
                             cwd: None,
                             focus: Some(false),
+                            base_pane: None,
                         },
                         PaneOrigin::Cli,
                     );
@@ -63513,6 +63526,7 @@ mod self_test {
                         command: None,
                         cwd: None,
                         focus: Some(false),
+                        base_pane: None,
                     },
                     PaneOrigin::Cli,
                 );
@@ -66023,6 +66037,7 @@ mod self_test {
                             command,
                             cwd: None,
                             focus: Some(false),
+                            base_pane: None,
                         },
                         PaneOrigin::User,
                     )
@@ -67650,6 +67665,7 @@ mod self_test {
                             command: None,
                             cwd: None,
                             focus: Some(false),
+                            base_pane: None,
                         },
                         PaneOrigin::User,
                     )
@@ -68130,6 +68146,7 @@ mod self_test {
                         command: None,
                         cwd: None,
                         focus: Some(false),
+                        base_pane: None,
                     },
                     PaneOrigin::Cli,
                 )
@@ -70232,6 +70249,7 @@ mod self_test {
                                 command: osc_shell.clone(),
                                 cwd: osc_start_dir.clone(),
                                 focus: Some(true),
+                                base_pane: None,
                             },
                             PaneOrigin::Cli,
                         )
@@ -72266,6 +72284,7 @@ mod self_test {
                             command: None,
                             cwd: None,
                             focus: None,
+                            base_pane: None,
                         },
                         PaneOrigin::Cli,
                     );
@@ -75602,6 +75621,7 @@ mod self_test {
                             command: None,
                             cwd: Some(multiroot_dir.display().to_string()),
                             focus: None,
+                            base_pane: None,
                         },
                         PaneOrigin::Cli,
                     )
@@ -76333,6 +76353,7 @@ mod self_test {
                                     command: None,
                                     cwd: None,
                                     focus: Some(true),
+                                    base_pane: None,
                                 },
                                 PaneOrigin::Cli,
                             )
@@ -76407,6 +76428,7 @@ mod self_test {
                             await_prompt: false,
                             paste_guard: None,
                             attachments: Vec::new(),
+                            base_pane: None,
                         },
                         PaneOrigin::Cli,
                     )
@@ -76901,6 +76923,7 @@ mod self_test {
                             command: None,
                             cwd: None,
                             focus: None,
+                            base_pane: None,
                         },
                         PaneOrigin::Cli,
                     )
@@ -78597,6 +78620,7 @@ mod self_test {
                                 command: None,
                                 cwd: None,
                                 focus: None,
+                                base_pane: None,
                             },
                             PaneOrigin::User,
                         )
@@ -83866,6 +83890,7 @@ mod self_test {
                             command,
                             cwd: None,
                             focus: Some(false),
+                            base_pane: None,
                         },
                         PaneOrigin::Cli,
                     )
@@ -84531,6 +84556,7 @@ mod self_test {
                             command: None,
                             cwd: None,
                             focus: Some(false),
+                            base_pane: None,
                         },
                         PaneOrigin::Cli,
                     )
@@ -85347,6 +85373,7 @@ mod self_test {
                                 await_prompt: false,
                                 paste_guard: None,
                                 attachments: Vec::new(),
+                                base_pane: None,
                             },
                             PaneOrigin::User,
                         )
@@ -85478,6 +85505,7 @@ mod self_test {
                                 await_prompt: false,
                                 paste_guard: None,
                                 attachments: Vec::new(),
+                                base_pane: None,
                             },
                             PaneOrigin::User,
                         )
@@ -86281,6 +86309,7 @@ mod self_test {
                                 command: None,
                                 cwd: None,
                                 focus: Some(false),
+                                base_pane: None,
                             },
                             PaneOrigin::Cli,
                         )
@@ -86342,6 +86371,7 @@ mod self_test {
                                 command: Some(sh.echo_stdin_command()),
                                 cwd: None,
                                 focus: Some(false),
+                                base_pane: None,
                             },
                             PaneOrigin::Cli,
                         )
@@ -86490,6 +86520,7 @@ mod self_test {
                                 command: None,
                                 cwd: None,
                                 focus: Some(false),
+                                base_pane: None,
                             },
                             PaneOrigin::Cli,
                         )
@@ -86642,6 +86673,7 @@ mod self_test {
                                     command: None,
                                     cwd: None,
                                     focus: Some(true),
+                                    base_pane: None,
                                 },
                                 PaneOrigin::Cli,
                             )
@@ -86804,6 +86836,7 @@ mod self_test {
                                 command: None,
                                 cwd: None,
                                 focus: Some(true),
+                                base_pane: None,
                             },
                             PaneOrigin::Cli,
                         )
@@ -87447,6 +87480,7 @@ mod self_test {
                                 command: None,
                                 cwd: None,
                                 focus: Some(true),
+                                base_pane: None,
                             },
                             PaneOrigin::Cli,
                         )
@@ -87680,6 +87714,7 @@ mod self_test {
                                 }),
                                 cwd: None,
                                 focus: Some(true),
+                                base_pane: None,
                             },
                             PaneOrigin::Cli,
                         )
@@ -87797,6 +87832,7 @@ mod self_test {
                             await_prompt: false,
                             paste_guard: None,
                             attachments: Vec::new(),
+                            base_pane: None,
                         },
                         PaneOrigin::User,
                     );
@@ -88287,6 +88323,7 @@ mod self_test {
                                     command,
                                     cwd: None,
                                     focus: Some(false),
+                                    base_pane: None,
                                 },
                                 PaneOrigin::Cli,
                             )
@@ -88900,6 +88937,7 @@ mod self_test {
                                 command: None,
                                 cwd: None,
                                 focus: Some(false),
+                                base_pane: None,
                             },
                             PaneOrigin::Cli,
                         )
@@ -89376,6 +89414,7 @@ mod self_test {
                                 command: None,
                                 cwd: None,
                                 focus: Some(false),
+                                base_pane: None,
                             },
                             PaneOrigin::Cli,
                         )
@@ -89548,6 +89587,7 @@ mod self_test {
                         command: None,
                         cwd: None,
                         focus: Some(false),
+                        base_pane: None,
                     },
                     cx,
                 );
@@ -89704,6 +89744,7 @@ mod self_test {
                                 )),
                                 cwd: None,
                                 focus: Some(false),
+                                base_pane: None,
                             },
                             PaneOrigin::Cli,
                         )
@@ -89764,6 +89805,7 @@ mod self_test {
                         await_prompt: false,
                         paste_guard: None,
                         attachments: Vec::new(),
+                        base_pane: None,
                     },
                     cx,
                 )
@@ -90823,6 +90865,7 @@ mod self_test {
                                     command: Some(sh.shell_snippet_command(&script)),
                                     cwd: None,
                                     focus: Some(false),
+                                    base_pane: None,
                                 },
                                 PaneOrigin::Cli,
                             )
@@ -92786,6 +92829,7 @@ mod self_test {
                                 command: None,
                                 cwd: None,
                                 focus: Some(true),
+                                base_pane: None,
                             },
                             PaneOrigin::Cli,
                         )
@@ -94441,6 +94485,7 @@ mod self_test {
                             cwd: Some(cwd.display().to_string()),
                             description: None,
                             servers: Vec::new(),
+                            base_pane: None,
                         },
                         cx,
                     )
@@ -94537,6 +94582,7 @@ mod self_test {
                         command: None,
                         cwd: None,
                         focus: Some(false),
+                        base_pane: None,
                     },
                     cx,
                 )
@@ -94840,6 +94886,7 @@ mod self_test {
                             cwd: None,
                             description: None,
                             servers: Vec::new(),
+                            base_pane: None,
                         },
                         cx,
                     );
@@ -96648,6 +96695,7 @@ mod self_test {
                                 command: None,
                                 cwd: None,
                                 focus: Some(true),
+                                base_pane: None,
                             },
                             PaneOrigin::Cli,
                         )
@@ -97633,6 +97681,7 @@ mod self_test {
                                 command: None,
                                 cwd: None,
                                 focus: Some(true),
+                                base_pane: None,
                             },
                             PaneOrigin::Cli,
                         )
@@ -97851,6 +97900,7 @@ mod self_test {
                                 command: None,
                                 cwd: None,
                                 focus: Some(true),
+                                base_pane: None,
                             },
                             PaneOrigin::Cli,
                         )
@@ -98214,6 +98264,7 @@ mod self_test {
                                 command: None,
                                 cwd: None,
                                 focus: Some(true),
+                                base_pane: None,
                             },
                             PaneOrigin::Cli,
                         )
@@ -99551,6 +99602,7 @@ mod self_test {
                                 ),
                                 cwd: None,
                                 focus: Some(true),
+                                base_pane: None,
                             },
                             PaneOrigin::Cli,
                         )
@@ -100222,6 +100274,7 @@ mod self_test {
                                 ),
                                 cwd: None,
                                 focus: Some(false),
+                                base_pane: None,
                             },
                             PaneOrigin::Cli,
                         );
@@ -100513,6 +100566,7 @@ mod self_test {
                                         command: Some(probe_argv143.clone()),
                                         cwd: None,
                                         focus: None,
+                                        base_pane: None,
                                     },
                                     PaneOrigin::Cli,
                                 );
@@ -101068,6 +101122,7 @@ mod self_test {
                                     command: None,
                                     cwd: None,
                                     focus: Some(false),
+                                    base_pane: None,
                                 },
                                 PaneOrigin::Cli,
                             );
@@ -102230,6 +102285,7 @@ mod self_test {
                         cwd: Some(repo149.display().to_string()),
                         description: None,
                         servers: Vec::new(),
+                        base_pane: None,
                     },
                     cx,
                 );
@@ -102284,6 +102340,7 @@ mod self_test {
                             command: None,
                             cwd: None,
                             focus: Some(false),
+                            base_pane: None,
                         },
                         cx,
                     )
@@ -102408,6 +102465,7 @@ mod self_test {
                             cwd: Some(repo149.display().to_string()),
                             description: None,
                             servers: Vec::new(),
+                            base_pane: None,
                         },
                         cx,
                     );
@@ -102550,6 +102608,7 @@ mod self_test {
                             cwd: None,
                             description: None,
                             servers: Vec::new(),
+                            base_pane: None,
                         },
                         cx,
                     );

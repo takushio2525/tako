@@ -133,7 +133,7 @@ pub fn tools() -> Vec<Value> {
                         "description": "シェルの代わりに実行するコマンドと引数（例: [\"npm\",\"run\",\"dev\"]）。\
                             終了するとペインも閉じる。省略は対話シェルが起動する",
                     },
-                    "cwd": { "type": "string", "description": "新ペインの作業ディレクトリ" },
+                    "cwd": { "type": "string", "description": "新ペインの作業ディレクトリ（相対は呼び出し元の cwd 基準）" },
                     "focus": {
                         "type": "boolean",
                         "description": "新ペインにフォーカスを移すか（既定 false）",
@@ -181,7 +181,7 @@ pub fn tools() -> Vec<Value> {
                     "attachments": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "添付の絶対パス（各 20MB まで）。ペインの cwd/.tako-remote-uploads/ へ写し、\
+                        "description": "添付のパス（相対は呼び出し元の cwd 基準・各 20MB まで）。ペインの cwd/.tako-remote-uploads/ へ写し、\
                             text の後ろにそのパスを足して送る",
                     },
                     "newline": {
@@ -246,7 +246,7 @@ pub fn tools() -> Vec<Value> {
                     "pane": { "type": "integer", "minimum": 0, "description": "ペイン ID（text 省略は必須）" },
                     "text": { "type": "string", "description": "ペインの画面の代わりに検査する画面テキスト（改行区切り）" },
                     "cols": { "type": "integer", "minimum": 1, "description": "text の想定桁数（省略は 120）" },
-                    "cwd": { "type": "string", "description": "相対パスの解決基準（省略はペインの cwd）" },
+                    "cwd": { "type": "string", "description": "相対パスの解決基準（省略はペインの cwd・相対は呼び出し元基準）" },
                 },
                 "additionalProperties": false,
             },
@@ -1753,7 +1753,7 @@ pub fn tools() -> Vec<Value> {
                         "description": "操作（省略は list）",
                     },
                     "key": { "type": "string", "description": "プロジェクトキー（list 以外で必須）" },
-                    "cwd": { "type": "string", "description": "作業ディレクトリ（add 時に必須。~ は $HOME に展開される）" },
+                    "cwd": { "type": "string", "description": "作業ディレクトリ（add 時に必須。相対は呼び出し元の cwd 基準・~/ は $HOME に展開）" },
                     "description": { "type": "string", "description": "プロジェクトの説明（add 時に任意）" },
                     "servers": { "type": "array", "items": { "type": "string" }, "description": "MCP サーバー名（mcp_add / mcp_remove）" },
                 },
@@ -2937,11 +2937,11 @@ pub fn tools() -> Vec<Value> {
                     },
                     "target": {
                         "type": "string",
-                        "description": "link の対象（ローカルパスまたは git URL）",
+                        "description": "link の対象（ローカルパスまたは git URL。相対は呼び出し元の cwd 基準）",
                     },
                     "path": {
                         "type": "string",
-                        "description": "リポジトリの配置先（init / URL clone 時。省略は ~/tako-config-sync）",
+                        "description": "リポジトリの配置先（init / URL clone 時。相対は呼び出し元基準・省略は ~/tako-config-sync）",
                     },
                     "remote": {
                         "type": "string",
@@ -3131,7 +3131,7 @@ pub fn tools() -> Vec<Value> {
                     },
                     "cwd": {
                         "type": "string",
-                        "description": "対象フォルダ（省略は呼び出し元ペインの cwd）",
+                        "description": "対象フォルダ（省略・相対の基準は呼び出し元ペインの cwd）",
                     },
                     "profile": {
                         "type": "string",
@@ -3950,7 +3950,7 @@ pub fn tools() -> Vec<Value> {
                             "required": ["id", "kind"],
                         },
                     },
-                    "cwd": { "type": "string", "description": "Command 述語の実行ディレクトリ（省略は worker の cwd）" },
+                    "cwd": { "type": "string", "description": "Command 述語の実行ディレクトリ（相対は呼び出し元の cwd 基準・省略は worker の cwd）" },
                 },
                 "required": ["task_id", "criteria"],
                 "additionalProperties": false,

@@ -455,6 +455,19 @@ pub fn is_verification_process() -> bool {
     })
 }
 
+/// #3084 の A/B の env（`1` = 修正前の形 = CLI も MCP も素通ししていた欄の相対パスを解かない）
+pub const ISSUE3084_LEGACY_ENV: &str = "TAKO_3084_LEGACY";
+
+/// #3084 の A/B が立っているか（**門はここ 1 か所**。GUI の dispatch・CLI・共通の関数（設定共有・remote の
+/// ショートカット）が同じ門を読む。検証プロセスの外では常に false = 本番では効かない）
+pub fn issue3084_legacy() -> bool {
+    is_verification_process()
+        && matches!(
+            std::env::var(ISSUE3084_LEGACY_ENV).ok().as_deref(),
+            Some("1" | "true" | "on")
+        )
+}
+
 /// 検証プロセスが外部エージェント（claude / codex / agy）の設定を書く「ホーム」。
 /// プロセスごとに 1 つで、[`test_data_dir`] と作法を揃えてある。
 ///

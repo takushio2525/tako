@@ -1597,6 +1597,7 @@ mod tests {
                 remote: None,
                 message: None,
                 no_push: false,
+                base_pane: None,
             }]
         );
         assert_eq!(response.unwrap()["result"]["isError"], false);
@@ -1622,6 +1623,7 @@ mod tests {
                 remote: None,
                 message: Some("[改善] 設定を更新".into()),
                 no_push: true,
+                base_pane: None,
             }]
         );
 
@@ -1642,6 +1644,7 @@ mod tests {
                 remote: None,
                 message: None,
                 no_push: false,
+                base_pane: None,
             }]
         );
     }
@@ -2014,6 +2017,7 @@ mod tests {
                 await_prompt: false,
                 paste_guard: None,
                 attachments: vec!["/tmp/a.png".into()],
+                base_pane: None,
             })
         );
         // text も添付も無ければ従来どおり text が要る
@@ -2039,6 +2043,7 @@ mod tests {
             await_prompt: false,
             paste_guard: None,
             attachments: Vec::new(),
+            base_pane: None,
         };
         // (1) click: null は文字の送信（修正前は click の腕へ入り「click と text は一緒に使えない」）。
         // 実際の MCP の経路（未知の引数の検査 → build_request）を通す
@@ -2501,6 +2506,7 @@ mod tests {
                 command: None,
                 cwd: None,
                 focus: None,
+                base_pane: None,
             }]
         );
         let result = &response.unwrap()["result"];
@@ -2540,6 +2546,7 @@ mod tests {
                 text: None,
                 cols: None,
                 cwd: None,
+                base_pane: None,
             }]
         );
         let (_, seen_links) = run(
@@ -2557,6 +2564,7 @@ mod tests {
                 text: Some("見て `/tmp/x.md`。".into()),
                 cols: Some(80),
                 cwd: Some("/tmp".into()),
+                base_pane: None,
             }]
         );
 
@@ -3496,5 +3504,105 @@ mod tests {
         );
         // 進み具合はパスを取らない
         assert!(build_request("tako_file_op", &json!({"op": "copy_progress"}), None, None).is_ok());
+    }
+
+    /// #3084: CLI も MCP も相対を素通ししていた欄の写しは、相対のまま送り、基準として**呼び出し元**を載せる。
+    /// `pane` が対象（分割元・送り先・読むペイン）を指すツールでも基準は `pane` ではなく呼び出し元
+    /// （CLI は呼び手のシェルの cwd で絶対にしてから送る = それに当たるのは呼び出し元のペイン）。
+    /// `tako_context_budget` の `pane` は「省略時に測るペイン」なので、それが基準（無ければ呼び出し元）
+    #[test]
+    fn issue3084_素通しだった欄は呼び出し元を基準として運ぶ() {
+        let caller = Some(4);
+        let built = |tool: &str, args: Value| build_request(tool, &args, caller, None).unwrap();
+        match built("tako_split_pane", json!({"pane": 7, "cwd": "sub"})) {
+            Request::Split {
+                pane,
+                cwd,
+                base_pane,
+                ..
+            } => assert_eq!(
+                (pane, cwd.as_deref(), base_pane),
+                (Some(7), Some("sub"), Some(4))
+            ),
+            other => panic!("Split でない: {other:?}"),
+        }
+        match built("tako_links", json!({"pane": 7, "text": "x", "cwd": "sub"})) {
+            Request::Links {
+                pane,
+                cwd,
+                base_pane,
+                ..
+            } => assert_eq!(
+                (pane, cwd.as_deref(), base_pane),
+                (Some(7), Some("sub"), Some(4))
+            ),
+            other => panic!("Links でない: {other:?}"),
+        }
+        match built(
+            "tako_send_input",
+            json!({"pane": 7, "attachments": ["out/a.png"]}),
+        ) {
+            Request::Send {
+                pane,
+                attachments,
+                base_pane,
+                ..
+            } => assert_eq!(
+                (pane, attachments, base_pane),
+                (Some(7), vec!["out/a.png".to_string()], Some(4))
+            ),
+            other => panic!("Send でない: {other:?}"),
+        }
+        match built(
+            "tako_orchestrator_projects",
+            json!({"action": "add", "key": "web", "cwd": "sub"}),
+        ) {
+            Request::OrchestratorProjects { cwd, base_pane, .. } => {
+                assert_eq!((cwd.as_deref(), base_pane), (Some("sub"), Some(4)))
+            }
+            other => panic!("OrchestratorProjects でない: {other:?}"),
+        }
+        match built(
+            "tako_config_share",
+            json!({"action": "link", "target": "repo", "path": "share"}),
+        ) {
+            Request::ConfigShare {
+                target,
+                path,
+                base_pane,
+                ..
+            } => assert_eq!(
+                (target.as_deref(), path.as_deref(), base_pane),
+                (Some("repo"), Some("share"), Some(4))
+            ),
+            other => panic!("ConfigShare でない: {other:?}"),
+        }
+        for (args, want) in [
+            (json!({"cwd": "sub"}), Some(4)),
+            (json!({"cwd": "sub", "pane": 7}), Some(7)),
+        ] {
+            match built("tako_context_budget", args) {
+                Request::ContextBudget { cwd, pane, .. } => {
+                    assert_eq!((cwd.as_deref(), pane), (Some("sub"), want))
+                }
+                other => panic!("ContextBudget でない: {other:?}"),
+            }
+        }
+        match built(
+            "tako_task_gate",
+            json!({"task_id": "t", "criteria": [{"id": "m", "kind": {"type": "custom", "description": "d"}}], "cwd": "sub"}),
+        ) {
+            Request::TaskGate { cwd, base_pane, .. } => {
+                assert_eq!((cwd.as_deref(), base_pane), (Some("sub"), Some(4)))
+            }
+            other => panic!("TaskGate でない: {other:?}"),
+        }
+        // 呼び出し元が分からないときは基準なしで送る（相対なら dispatch が日英の理由で断る）
+        match build_request("tako_split_pane", &json!({"pane": 7, "cwd": "sub"}), None, None)
+            .unwrap()
+        {
+            Request::Split { base_pane, .. } => assert_eq!(base_pane, None),
+            other => panic!("Split でない: {other:?}"),
+        }
     }
 }

@@ -925,6 +925,7 @@ fn send_request(pane: u64, text: String) -> Request {
         await_prompt: false,
         paste_guard: None,
         attachments: Vec::new(),
+        base_pane: None,
     }
 }
 

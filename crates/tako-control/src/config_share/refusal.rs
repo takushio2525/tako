@@ -70,6 +70,9 @@ pub enum ShareRefusal {
     HomeUnresolved,
     /// カレントディレクトリを解決できない（相対パスを絶対にできない）
     CwdUnresolved(String),
+    /// 相対パスを受けた（#3084。呼び手が基準 = CLI は呼び手の cwd・MCP は呼び出し元のペインの cwd で絶対に
+    /// してから渡す。ここでこのプロセスの cwd で解くと、GUI のプロセスでは呼び手と関係の無い場所を指す）
+    RelativePath(String),
 
     // ---- 配線状態（`<data_dir>/config-share.json`） ----
     /// 配線状態を読めない（`path` はそのファイル）
@@ -161,6 +164,12 @@ impl ShareRefusal {
             (Self::CwdUnresolved(error), En) => {
                 format!("cannot resolve the current directory: {error}")
             }
+            (Self::RelativePath(path), Ja) => {
+                format!("相対パス {path} は使えません。絶対パスか `~/` から始まる形で指定してください")
+            }
+            (Self::RelativePath(path), En) => format!(
+                "the relative path {path} cannot be used; pass an absolute path or one starting with `~/`"
+            ),
             (Self::StateRead { path, error }, Ja) => {
                 format!("配線状態の読み取りに失敗 ({path}): {error}")
             }
