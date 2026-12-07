@@ -2023,6 +2023,260 @@ mod tests {
         ));
     }
 
+    /// #3072: MCP の引数は **`null` = 渡していない**。省略可の欄を `null` で埋めて送るクライアント
+    /// （スキーマの全欄を出して未使用を `null` にする形）の呼び出しが、関係のない断りで落ちない。
+    /// 逆向き（値のある欄の同時指定・他の action への paste_guard の欄）は今までどおり断る
+    #[test]
+    fn issue3072_nullの欄は渡していないのと同じ() {
+        use crate::dispatch::Reason;
+        let send = |text: &str| Request::Send {
+            pane: Some(4),
+            text: text.into(),
+            newline: true,
+            tmux_session: None,
+            await_prompt: false,
+            paste_guard: None,
+            attachments: Vec::new(),
+        };
+        // (1) click: null は文字の送信（修正前は click の腕へ入り「click と text は一緒に使えない」）。
+        // 実際の MCP の経路（未知の引数の検査 → build_request）を通す
+        for args in [
+            json!({ "pane": 4, "text": "ls", "click": null }),
+            json!({ "pane": 4, "text": "ls", "click": null, "keys": null }),
+            json!({ "pane": 4, "text": "ls", "click": null, "keys": null, "attachments": null }),
+        ] {
+            let (response, requests) = run(call("tako_send_input", args.clone()), None, true);
+            assert_eq!(requests, vec![send("ls")], "{args}: {response:?}");
+        }
+        let build = |args: Value| build_request("tako_send_input", &args, None, None);
+        // click: null で text も無い → click の形の断りではなく、省いたときと同じ「text が要る」
+        assert_eq!(
+            build(json!({ "pane": 4, "click": null })),
+            Err(Reason::Missing("text".into()).to_string())
+        );
+        assert_eq!(
+            build(json!({ "pane": 4, "click": null })),
+            build(json!({ "pane": 4 }))
+        );
+        // 逆向き: click と text（値あり）は今までどおり断る・text: null ならクリック
+        assert_eq!(
+            build(json!({ "pane": 4, "text": "x", "click": { "row": 1, "col": 1 } })),
+            Err(Reason::NotTogether("click", "text").to_string())
+        );
+        assert_eq!(
+            build(json!({ "pane": 4, "text": null, "click": { "row": 2, "col": 9 } })),
+            Ok(Request::PaneClick {
+                pane: Some(4),
+                row: 2,
+                col: 9
+            })
+        );
+
+        // (2) tako_settings の open に paste_guard 専用欄の null（修正前は「〜は paste_guard のときだけ」）
+        let open = Request::Settings {
+            action: Some("open".into()),
+            tab: Some("general".into()),
+        };
+        for key in [
+            "pane", "enabled", "text", "respond", "mode", "allow", "unallow", "rules",
+        ] {
+            let mut args = json!({ "action": "open", "tab": "general" });
+            args[key] = Value::Null;
+            let (response, requests) = run(call("tako_settings", args.clone()), None, true);
+            assert_eq!(requests, vec![open.clone()], "{args}: {response:?}");
+        }
+        // 全部 null でも同じ
+        let (_, requests) = run(
+            call(
+                "tako_settings",
+                json!({
+                    "action": "open", "tab": "general", "enabled": null, "text": null,
+                    "respond": null, "mode": null, "allow": null, "unallow": null,
+                    "rules": null, "pane": null,
+                }),
+            ),
+            None,
+            true,
+        );
+        assert_eq!(requests, vec![open]);
+        // 逆向き: pane: 3 を open に添えたら今までどおり断る
+        assert_eq!(
+            build_request(
+                "tako_settings",
+                &json!({ "action": "open", "tab": "general", "pane": 3 }),
+                None,
+                None
+            ),
+            Err(Reason::PasteGuardOnly("pane".into()).to_string())
+        );
+
+        // (3) 同じ根の横展開: 生の値・引数のまとまりをそのまま写す腕
+        // tako_remote_setup の answers: null は省略と同じ（修正前は Some(Null) を dispatch が答えとして読めず断る）
+        assert_eq!(
+            build_request(
+                "tako_remote_setup",
+                &json!({ "action": "run", "answers": null }),
+                None,
+                None
+            ),
+            Ok(Request::RemoteSetup {
+                action: "run".into(),
+                answers: None,
+            })
+        );
+        // tako_task_gate の criteria: null は「criteria が無い」（修正前は文字列 "null" を条件として保存しに行く）
+        assert_eq!(
+            build_request(
+                "tako_task_gate",
+                &json!({ "task_id": "t", "criteria": null }),
+                None,
+                None
+            ),
+            Err(Reason::Missing("criteria".into()).to_string())
+        );
+        // tako_setup の null の欄は答えに載らない（修正前は dry_run を知らない鍵・provider_plans を map でないで断る）
+        let built = build_request(
+            "tako_setup",
+            &json!({ "selected_agent": "claude", "dry_run": null, "provider_plans": null, "undo": null }),
+            None,
+            None,
+        );
+        let Ok(Request::SetupRun {
+            answers: Some(answers),
+        }) = built
+        else {
+            panic!("tako_setup が SetupRun にならない: {built:?}");
+        };
+        assert_eq!(answers, json!({ "selected_agent": "claude" }));
+        serde_json::from_value::<crate::setup::SetupAnswers>(answers)
+            .expect("null を落とした答えは SetupAnswers として読める");
+        // tako_mod の action=ui の dry_run: null（修正前は UiRequest が知らない鍵で断る）
+        assert_eq!(
+            build_request(
+                "tako_mod",
+                &json!({ "action": "ui", "op": "show", "key": null, "dry_run": null }),
+                None,
+                None
+            ),
+            build_request(
+                "tako_mod",
+                &json!({ "action": "ui", "op": "show" }),
+                None,
+                None
+            )
+        );
+        assert!(matches!(
+            build_request(
+                "tako_mod",
+                &json!({ "action": "ui", "op": "show", "dry_run": null }),
+                None,
+                None
+            ),
+            Ok(Request::Mod { ui: Some(_), .. })
+        ));
+    }
+
+    /// #3072: カタログの**全ツール**で、省略可の欄を全部 `null` で埋めた呼び出しは、省いた呼び出しと
+    /// 同じ結果（同じ Request か同じ断り）になる。基準の呼び出しは `{}`・enum の値を 1 つ与えたもの
+    /// （action ごとの腕を通す）と、それぞれに `pane: 1` を足したもの。
+    /// `build_request` を通らない 2 本（special_tool）は MCP の経路ごと比べる
+    #[test]
+    fn issue3072_全ツールでnull埋めは省略と同じ() {
+        let mut problems = Vec::new();
+        let mut compared = 0usize;
+        for tool in tools() {
+            let name = tool["name"].as_str().expect("ツール名").to_string();
+            let props: Vec<(String, Value)> = tool["inputSchema"]["properties"]
+                .as_object()
+                .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default();
+            let mut bases = vec![serde_json::Map::new()];
+            for (key, schema) in &props {
+                for value in schema["enum"].as_array().into_iter().flatten() {
+                    bases.push(serde_json::Map::from_iter([(key.clone(), value.clone())]));
+                }
+            }
+            if props.iter().any(|(k, _)| k == "pane") {
+                let with_pane: Vec<_> = bases
+                    .iter()
+                    .map(|b| {
+                        let mut b = b.clone();
+                        b.entry("pane").or_insert(json!(1));
+                        b
+                    })
+                    .collect();
+                bases.extend(with_pane);
+            }
+            for base in bases {
+                let mut filled = base.clone();
+                for (key, _) in &props {
+                    filled.entry(key.clone()).or_insert(Value::Null);
+                }
+                let (base, filled) = (Value::Object(base), Value::Object(filled));
+                compared += 1;
+                if special_tool(&name).is_some() {
+                    // task_gate_check は task_id が無いと実行の前に断る。実行まで進む組は比べない
+                    // （受け入れゲートのコマンドを走らせてしまう）
+                    if name == "tako_task_gate_check" && base.get("task_id").is_some() {
+                        continue;
+                    }
+                    let (omitted, omitted_requests) =
+                        run(call(&name, base.clone()), Some(1), true);
+                    let (nulls, null_requests) = run(call(&name, filled.clone()), Some(1), true);
+                    if omitted != nulls || omitted_requests != null_requests {
+                        problems.push(format!(
+                            "{name}: {filled} → {nulls:?} {null_requests:?}\n  省略 {base} → {omitted:?} {omitted_requests:?}"
+                        ));
+                    }
+                    continue;
+                }
+                let omitted = build_request(&name, &base, Some(1), Some("master"));
+                let nulls = build_request(&name, &filled, Some(1), Some("master"));
+                if omitted != nulls {
+                    problems.push(format!(
+                        "{name}: {filled} → {nulls:?}\n  省略 {base} → {omitted:?}"
+                    ));
+                }
+            }
+        }
+        assert!(compared > 300, "比べた組が少なすぎる（{compared}）");
+        assert!(
+            problems.is_empty(),
+            "null で埋めた欄を「渡した」扱いにするツールがある（{} 件）:\n{}",
+            problems.len(),
+            problems.join("\n")
+        );
+    }
+
+    /// #3072: special_tool の `tako_orchestrator_run` は欄の null を省略と同じに読む
+    /// （project / prompt / pane に値のある組で、残りの欄をカタログから引いて全部 null にする）
+    #[test]
+    fn issue3072_orchestrator_runのnullは省略と同じ() {
+        let base = json!({ "project": "p", "prompt": "x", "pane": 3 });
+        let mut filled = base.clone();
+        let tool = tools()
+            .into_iter()
+            .find(|t| t["name"] == "tako_orchestrator_run")
+            .expect("カタログに tako_orchestrator_run がある");
+        for key in tool["inputSchema"]["properties"]
+            .as_object()
+            .expect("properties")
+            .keys()
+        {
+            if base.get(key).is_none() {
+                filled[key.as_str()] = Value::Null;
+            }
+        }
+        assert!(filled.as_object().unwrap().len() > 10, "{filled}");
+        let (_, omitted) = run(call("tako_orchestrator_run", base), Some(1), true);
+        let (_, nulls) = run(call("tako_orchestrator_run", filled), Some(1), true);
+        assert!(matches!(
+            omitted.as_slice(),
+            [Request::OrchestratorRunStart { .. }]
+        ));
+        assert_eq!(nulls, omitted);
+    }
+
     #[test]
     fn ツールカタログは操作セットを網羅する() {
         let tools = tools();

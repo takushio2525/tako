@@ -33,7 +33,7 @@ use serde_json::{json, Value};
 use crate::dispatch::Reason;
 use crate::orchestrator::wait;
 use crate::protocol::Request;
-use request::{bool_arg, build_request, str_arg, u64_arg, validate_known_params};
+use request::{arg, bool_arg, build_request, str_arg, u64_arg, validate_known_params};
 
 #[cfg(test)]
 use crate::protocol::Direction;
@@ -172,12 +172,11 @@ fn call_tool(params: &Value, session: &mut McpSession) -> Result<Value, (i64, St
     // gate check はコマンド実行を伴うため MCP ハンドラスレッドで直接実行する
     // （dispatch は UI スレッドで実行されるため長時間ブロック不可。#244）
     if matches!(special_tool(name), Some(SpecialTool::TaskGateCheck)) {
-        let task_id = args
-            .get("task_id")
+        // 欄の読みは request の `arg` を通す（null = 渡していない。#3072）
+        let task_id = arg(&args, "task_id")
             .and_then(Value::as_str)
             .ok_or_else(|| (-32602, Reason::Missing("task_id".into()).to_string()))?;
-        let sync = args
-            .get("sync_checkpoint")
+        let sync = arg(&args, "sync_checkpoint")
             .and_then(Value::as_bool)
             .unwrap_or(true);
         return match crate::acceptance_gates::execute_gate_check(task_id, sync) {

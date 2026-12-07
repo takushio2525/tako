@@ -3443,6 +3443,24 @@ dispatch へ機能が足された日に**片側だけ取り残される**。
   `dispatch_orchestrator_projects` を通ること・CLI が渡す action の綴りが正本に
   在ることも同時に見る（綴りがずれると実行時にだけ「action が不正」で落ちる）
 
+### MCP の引数は「`null` = 渡していない」（Issue #3072）
+
+省略可の欄を `null` で埋めて送る MCP クライアント（スキーマの全欄を出して未使用を `null` にする形）がある。
+CLI は `null` を作れないので、MCP 側が `null` を「渡した」扱いにすると **MCP の経路だけ**が関係のない断りで落ちる
+（#3072 の実例: `tako_send_input` の `click: null` が「click と text は一緒に使えない」、`tako_settings` の
+`pane: null` が「pane は paste_guard のときだけ」）。
+
+- 引数の欄は `mcp/request.rs` の `arg`（`null` は `None`）の 1 か所を通して読む。欄の有無は `given`、
+  まとまりを型へ写す腕（`tako_setup` の答え・`tako_mod` の action=ui）は `given_fields`（`null` の欄を落とす）、
+  型つきの `u64_arg` / `str_arg` / `bool_arg` ほかもすべて `arg` を通る。`args.get(..).is_some()` /
+  `contains_key` / `args.clone()` を直に書かない
+- 番犬 `tests/issue3072_mcp_null_arg_watchdog.rs` が `src/mcp/` の `args` の直の読みを `file:line` で名指す
+  （許すのは `arg` / `given_fields` / 鍵の名前だけを見る `validate_known_params` の本体）。振る舞いは
+  `src/mcp/tests.rs` の `issue3072_全ツールでnull埋めは省略と同じ`（カタログの全ツールで、全欄を `null` で
+  埋めた呼び出しが省いた呼び出しと同じ Request / 同じ断りになる）が見張る
+- 入れ子の `null` に意味を持たせるのは構わない（`tako_lsp_server` の `set` の `null` = 既定へ・env の値の
+  `null` = 消す）。**トップレベルの欄の `null` に「省略」以外の意味を持たせない**
+
 ## 送達は「届いた / 未達 / 送ったかもしれない」の 3 値で記録する（Issue #1294 / #790）
 
 送達フローが「再送してはいけない」と宣言した顛末（peer の書き込みが始まった後に確認が
