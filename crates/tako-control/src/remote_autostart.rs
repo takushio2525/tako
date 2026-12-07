@@ -322,6 +322,16 @@ impl LastAutostart {
         out
     }
 
+    /// daemon が自分で降りたので起こし直せた（#3060）。旧版の入れ替え（#2518）が重なればそちらを残す
+    pub fn recovered_from(at: u64, attempts: u32, info: &Value, exit: &DaemonExit) -> Self {
+        let mut out = Self::started_from(at, attempts, info);
+        if out.reason.is_none() {
+            out.reason = Some(REASON_RECOVERED_EXIT.to_string());
+            out.detail = Some(trim_detail(&exit.describe()));
+        }
+        out
+    }
+
     /// 立て直さなかった（理由つき）
     pub fn skipped(at: u64, skip: AutostartSkip) -> Self {
         Self {
@@ -408,6 +418,131 @@ pub fn record_outcome(last: &LastAutostart) {
     }
     crate::remote::write_last_autostart(last);
     crate::diag::persist_log(&last.log_line());
+}
+
+// --- daemon が自分で降りたときの起こし直し（#3060）------------------------------
+// GUI が daemon を立て直すのは GUI の起動時の 1 回だけ（[`autostart_decision`]）だったので、daemon が
+// 動いている途中で自分で降りる（待ち受けを諦めた = `remote_accept::GaveUp`）と、GUI を再起動するまで戻らなかった。
+// daemon は降りるときに理由（[`DaemonExit`]）を state dir へ残し、GUI の 2 秒の確認がそれを見て、
+// 起動時と同じ試行とバックオフ（[`BACKOFF_SECS`]）で起こし直す。判断は [`recover_decision`] の 1 実装
+
+/// 降りた理由の分類: 待ち受けを諦めた（`remote_accept::GaveUp`）
+pub const EXIT_REASON_ACCEPT_FAILED: &str = "accept_failed";
+
+/// 立て直しの分類: daemon が自分で降りたので起こし直した（#3060。`result` は started / failed）
+pub const REASON_RECOVERED_EXIT: &str = "recovered-exit";
+
+/// daemon が自分で降りた理由の記録（`<data_dir>/remote/tako-remote.exit`。#3060）。
+///
+/// daemon が書き、GUI（起こし直すか）と `tako remote status` の `last_exit` が読む。
+/// [`LastAutostart`] と同じく**短命な稼働状態**なので #916 の移行台帳には載せない
+/// （読めなければ「記録が無い」= 起こし直さないだけ）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonExit {
+    /// 降りた時刻（unix epoch ミリ秒。GUI が同じ記録で 2 度起こさないための見分けにも使う）
+    pub at_ms: u64,
+    /// 降りた daemon の PID
+    #[serde(default)]
+    pub pid: u32,
+    /// 分類（[`EXIT_REASON_ACCEPT_FAILED`]）
+    pub reason: String,
+    /// 止まった原因（`accept_error` / `accept_thread_gone`）
+    #[serde(default)]
+    pub cause: String,
+    /// errno の名前（`EMFILE` / `ECONNABORTED` 等）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub errno: Option<String>,
+    /// 諦めた理由（`budget` / `cannot_rearm` / `too_many_rearms`）
+    #[serde(default)]
+    pub why: String,
+    /// 連続した誤りの回数
+    #[serde(default)]
+    pub streak: u32,
+    /// 起こし直してよい降り方か（ユーザーが止めたのではない）
+    #[serde(default)]
+    pub restartable: bool,
+}
+
+impl DaemonExit {
+    /// 待ち受けを諦めて降りた記録
+    pub fn accept_failed(pid: u32, gave_up: &crate::remote_accept::GaveUp) -> Self {
+        Self {
+            at_ms: now_epoch_millis(),
+            pid,
+            reason: EXIT_REASON_ACCEPT_FAILED.to_string(),
+            cause: gave_up.cause.code().to_string(),
+            errno: gave_up.cause.errno().map(str::to_string),
+            why: gave_up.why.code().to_string(),
+            streak: gave_up.streak,
+            restartable: true,
+        }
+    }
+
+    /// 人が読む 1 行の理由（persist.log・記録の detail 用。パス・トークンは含まない）
+    pub fn describe(&self) -> String {
+        let errno = self.errno.as_deref().unwrap_or("errno なし");
+        format!(
+            "daemon が待ち受けを諦めて降りた（原因={} {errno}・諦めた理由={}・連続={}）",
+            self.cause, self.why, self.streak
+        )
+    }
+}
+
+/// いまの時刻（unix epoch ミリ秒）
+pub fn now_epoch_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// GUI の 2 秒の確認が daemon を起こし直すかの判断材料（純粋な入力。ファイル I/O は呼ぶ側が済ませる）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoverInput {
+    /// A/B（`TAKO_3060_LEGACY=1`）: 修正前の形 = 起動時の 1 回だけ立て直す
+    pub legacy: bool,
+    /// 「起動していた」の記録が在るか（`tako remote stop` で止めたなら無い）
+    pub desired: bool,
+    /// daemon が生きているか
+    pub daemon_running: bool,
+    /// 起動・自動復帰をもう走らせているか（起動ボタン・起動時の自動復帰と重ねない）
+    pub in_flight: bool,
+    /// 降りた記録の時刻（無ければ None）
+    pub exit_at_ms: Option<u64>,
+    /// 降りた記録が起こし直してよい降り方か
+    pub exit_restartable: bool,
+    /// この GUI が見張りを始めた時刻（これより前に降りた分は起動時の自動復帰が受け持つ）
+    pub watching_since_ms: u64,
+    /// この GUI が既に起こし直しに使った記録の時刻（同じ記録で 2 度起こさない）
+    pub handled_at_ms: Option<u64>,
+}
+
+/// daemon が自分で降りたので起こし直すか（#3060）。起こし直すなら、使った記録の時刻を返す
+/// （呼び手はそれを「使った」として覚える）。
+///
+/// 起こし直すのは「起動していた」の記録が在り、daemon が居ず、**この GUI が見張っている間に**
+/// daemon が起こし直してよい理由で降りた記録が在るときだけ。ユーザーの `tako remote stop` は
+/// 「起動していた」の記録を消すので起こし直さない
+pub fn recover_decision(input: &RecoverInput) -> Option<u64> {
+    if input.legacy || !input.desired || input.daemon_running || input.in_flight {
+        return None;
+    }
+    let at = input.exit_at_ms?;
+    if !input.exit_restartable || at < input.watching_since_ms || input.handled_at_ms == Some(at) {
+        return None;
+    }
+    Some(at)
+}
+
+/// 起こし直しを始めた 1 行を persist.log へ残す（意図が在る環境だけ。書式は [`LastAutostart::log_line`] と揃える）
+pub fn log_recover_start(exit: &DaemonExit) {
+    if crate::remote::read_desired().is_none() {
+        return;
+    }
+    crate::diag::persist_log(&format!(
+        "リモート自動復帰: daemon が自分で降りたので起こし直します 理由={}",
+        trim_detail(&exit.describe())
+    ));
 }
 
 /// `tako remote status` / MCP `tako_remote_status` に載せる形へ変換する（純関数）。
@@ -797,5 +932,94 @@ mod tests {
 
         let ok = LastAutostart::started(1, 1).log_line();
         assert!(ok.contains("結果=started"), "{ok}");
+    }
+
+    // --- daemon が自分で降りたときの起こし直し（#3060）---
+
+    fn recover(desired: bool, running: bool, exit_at: Option<u64>) -> RecoverInput {
+        RecoverInput {
+            legacy: false,
+            desired,
+            daemon_running: running,
+            in_flight: false,
+            exit_at_ms: exit_at,
+            exit_restartable: true,
+            watching_since_ms: 1_000,
+            handled_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn issue3060_見張っている間に理由つきで降りたら起こし直す() {
+        assert_eq!(
+            recover_decision(&recover(true, false, Some(5_000))),
+            Some(5_000)
+        );
+    }
+
+    /// ユーザーの `tako remote stop` は「起動していた」の記録を消すので起こし直さない
+    #[test]
+    fn issue3060_止めたdaemonは起こし直さない() {
+        assert_eq!(recover_decision(&recover(false, false, Some(5_000))), None);
+    }
+
+    #[test]
+    fn issue3060_起こし直さない形() {
+        // daemon が居る・降りた記録が無い
+        assert_eq!(recover_decision(&recover(true, true, Some(5_000))), None);
+        assert_eq!(recover_decision(&recover(true, false, None)), None);
+        // 見張りを始める前に降りた分は起動時の自動復帰が受け持つ
+        assert_eq!(recover_decision(&recover(true, false, Some(999))), None);
+        // 同じ記録で 2 度起こさない
+        let mut handled = recover(true, false, Some(5_000));
+        handled.handled_at_ms = Some(5_000);
+        assert_eq!(recover_decision(&handled), None);
+        // 次に降りた記録（時刻が違う）なら起こし直す
+        handled.exit_at_ms = Some(9_000);
+        assert_eq!(recover_decision(&handled), Some(9_000));
+        // 起動ボタン・起動時の自動復帰と重ねない
+        let mut busy = recover(true, false, Some(5_000));
+        busy.in_flight = true;
+        assert_eq!(recover_decision(&busy), None);
+        // 起こし直してよい降り方でない
+        let mut normal = recover(true, false, Some(5_000));
+        normal.exit_restartable = false;
+        assert_eq!(recover_decision(&normal), None);
+        // A/B の旧アーム（修正前 = 起動時の 1 回だけ）
+        let mut legacy = recover(true, false, Some(5_000));
+        legacy.legacy = true;
+        assert_eq!(recover_decision(&legacy), None);
+    }
+
+    #[test]
+    fn issue3060_降りた記録は理由を持ちjsonを往復する() {
+        let gave = crate::remote_accept::GaveUp {
+            cause: crate::remote_accept::Cause::AcceptError {
+                errno: "EMFILE".to_string(),
+            },
+            why: crate::remote_accept::GiveUpWhy::Budget,
+            streak: 9,
+            rearm_error: None,
+        };
+        let exit = DaemonExit::accept_failed(4242, &gave);
+        assert_eq!(exit.reason, EXIT_REASON_ACCEPT_FAILED);
+        assert_eq!(exit.errno.as_deref(), Some("EMFILE"));
+        assert_eq!(exit.why, "budget");
+        assert!(exit.restartable);
+        assert!(exit.at_ms > 0);
+        let json = serde_json::to_string(&exit).unwrap();
+        let back: DaemonExit = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, exit);
+        let line = exit.describe();
+        assert!(line.contains("EMFILE") && line.contains("budget"), "{line}");
+        // 起こし直せた記録はその理由を残す（旧版の入れ替えでなければ）
+        let last = LastAutostart::recovered_from(1, 1, &serde_json::json!({}), &exit);
+        assert_eq!(last.result, RESULT_STARTED);
+        assert_eq!(last.reason.as_deref(), Some(REASON_RECOVERED_EXIT));
+        assert!(last.detail.as_deref().is_some_and(|d| d.contains("EMFILE")));
+        // 旧版の入れ替え（#2518）が重なればそちらを残す
+        let renewed = serde_json::json!({ "renewed": { "previous_pid": 7 } });
+        let last = LastAutostart::recovered_from(1, 1, &renewed, &exit);
+        assert_eq!(last.reason.as_deref(), Some(REASON_REPLACED_GENERATION));
     }
 }
