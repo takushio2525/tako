@@ -15219,6 +15219,18 @@ fn dispatch_inner(
             dry_run,
             pane,
         } => {
+            // 知らない action はフォルダを解く前に断る（断りの理由がパスの解き方で変わらない。#3084）
+            let fixing = match action.as_deref().unwrap_or("check") {
+                "check" => false,
+                "fix" => true,
+                other => {
+                    return Err(Reason::UnfamiliarAction {
+                        got: other.to_string(),
+                        allowed: "check / fix",
+                    }
+                    .invalid())
+                }
+            };
             let dir = match cwd {
                 // #3084: 相対は `pane`（省略時は呼び出し元）の cwd で解く（GUI のプロセスの cwd で解かない）
                 Some(c) => PathBuf::from(path_in_base_pane(
@@ -15229,16 +15241,12 @@ fn dispatch_inner(
                 // 省略時は呼び出し元ペインの cwd（master は対象リポジトリで動いている）
                 None => git_pane_cwd(host, pane)?,
             };
-            match action.as_deref().unwrap_or("check") {
-                "check" => crate::context_budget::report(&dir, profile.as_deref())
-                    .map_err(DispatchError::Operation),
-                "fix" => crate::context_budget::fix(&dir, profile.as_deref(), dry_run)
-                    .map_err(DispatchError::Operation),
-                other => Err(Reason::UnfamiliarAction {
-                    got: other.to_string(),
-                    allowed: "check / fix",
-                }
-                .invalid()),
+            if fixing {
+                crate::context_budget::fix(&dir, profile.as_deref(), dry_run)
+                    .map_err(DispatchError::Operation)
+            } else {
+                crate::context_budget::report(&dir, profile.as_deref())
+                    .map_err(DispatchError::Operation)
             }
         }
 

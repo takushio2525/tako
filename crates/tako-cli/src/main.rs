@@ -17899,14 +17899,16 @@ mod tests {
             }
         );
 
-        let by_pane = parse(&["tako", "links", "--pane", "7", "--cwd", "/tmp"]);
+        // 絶対パスはそのまま送る（#3084 から相対は呼び手の cwd で絶対にする。OS に依らない絶対パスで確かめる）
+        let abs = std::env::temp_dir().display().to_string();
+        let by_pane = parse(&["tako", "links", "--pane", "7", "--cwd", &abs]);
         assert_eq!(
             build_request(&by_pane).unwrap(),
             Request::Links {
                 pane: Some(7),
                 text: None,
                 cols: None,
-                cwd: Some("/tmp".into()),
+                cwd: Some(abs.clone()),
                 base_pane: None,
             }
         );
