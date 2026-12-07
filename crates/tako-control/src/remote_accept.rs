@@ -41,6 +41,12 @@
 //!   古い Server の接続ごとのスレッドが読み続け、要求は古い待ち行列へ積まれる。ワーカーは古い待ち行列も
 //!   空読みして捌く（受け入れのスレッドが居なくなった Server は [`RETIRE_TTL`] で手放す）。
 //!   XNU の accept は EMFILE のとき取り出した接続を戻さずに捨てるので、救えるのは張り直した後に来る接続
+//! - **手放しは背景で**（#3079 / #3098）: tiny_http の Server は drop で自分の待ち受けへ connect する。持ち手で
+//!   同じソケットを共有しているので、待ち行列が埋まっていて受け入れのスレッドが居ないと、その connect が
+//!   connect の期限まで返らない（macOS のループバックの実測で 1 本あたり約 8 秒。手放す本数ぶん重なる）。
+//!   立て直し（`revive`）・TTL の手放し（`prune_locked`）・監督の drop はどれも呼び手のスレッドで drop せず、
+//!   `local_endpoint::release_retired_detached` へ渡す
+//!   （`prune_locked` の呼び手 `rearm` は状態の錠を持ったまま = 待つとワーカー全員が錠で止まる）
 //! - **降りる**: 張り直しても誤りが [`GIVE_UP_AFTER`] 続いたとき・張り直せない形（UDS で持ち手が無い）・
 //!   張り直しが [`MAX_RETIRED`] を超えたときだけ降りる（[`GaveUp`]）。`run_daemon` が audit.log へ
 //!   `daemon_serve_exit` を残し、state dir へ降りた理由（`tako-remote.exit`）を書く。GUI の 2 秒の確認が
@@ -49,6 +55,7 @@
 //!   （`local_endpoint::rebind_same`）。誤りを積まずに居なくなる形は見張れない（既知の制約）
 //!
 //! A/B（`TAKO_3060_LEGACY=1`）は修正前の形 = 誤り 1 回で全員が降り、理由を残さず、GUI も起こし直さない。
+//! #3098 の A/B（`TAKO_3098_LEGACY=1`）は TTL の手放しと監督の drop を呼び手のスレッドで drop する修正前の形。
 //! A/B と諦めるまでの時間の注入（`TAKO_3060_GIVE_UP_MS`）は検証プロセスの門
 //! （`tako_core::paths::is_verification_process`）の内側でだけ読む。番犬は
 //! `tests/issue3060_daemon_accept_error_watchdog.rs`。
@@ -66,6 +73,10 @@ use tako_core::platform::fd_limit::SpareFd;
 
 /// #3060 の A/B の env（`1` = 修正前の形 = 誤り 1 回で降りる）
 pub const ISSUE3060_LEGACY_ENV: &str = "TAKO_3060_LEGACY";
+
+/// #3098 の A/B の env（`1` = 修正前の形 = TTL を過ぎた張り直す前の Server と、監督の drop で残りの Server を
+/// 呼び手のスレッドで drop する）
+pub const ISSUE3098_LEGACY_ENV: &str = "TAKO_3098_LEGACY";
 
 /// 諦めるまでの時間を縮める注入（ミリ秒。実経路の検証で 30 秒を待たないため）。検証プロセスの外では読まない。
 /// 監督の共通の注入（remote daemon と MCP の HTTP の両方に効く）
@@ -108,6 +119,15 @@ pub fn issue3060_legacy() -> bool {
         )
 }
 
+/// #3098 の A/B が立っているか（**門はここ 1 か所**。検証プロセスの外では常に false = 本番では効かない）
+pub fn issue3098_legacy() -> bool {
+    tako_core::paths::is_verification_process()
+        && matches!(
+            std::env::var(ISSUE3098_LEGACY_ENV).ok().as_deref(),
+            Some("1" | "true" | "on")
+        )
+}
+
 /// 注入された諦めるまでの時間（検証プロセスで [`GIVE_UP_ENV`] に正の整数があるときだけ）
 fn injected_give_up() -> Option<Duration> {
     if !tako_core::paths::is_verification_process() {
@@ -126,6 +146,9 @@ pub struct AcceptConfig {
     pub backoff_max: Duration,
     pub give_up_after: Duration,
     pub settle: Duration,
+    /// 張り直す前の Server を呼び手のスレッドで手放すか（#3098 の A/B の旧アーム = 修正前の形。
+    /// 既定は false = 背景で手放す）
+    pub release_inline: bool,
 }
 
 impl AcceptConfig {
@@ -134,13 +157,14 @@ impl AcceptConfig {
         Self::current_for(issue3060_legacy())
     }
 
-    /// 腕を呼び手の A/B で決め、諦めるまでの時間の注入（[`GIVE_UP_ENV`]）は共通で引く
+    /// 腕を呼び手の A/B で決め、諦めるまでの時間の注入（[`GIVE_UP_ENV`]）と手放しの A/B（#3098）は共通で引く
     /// （MCP の HTTP は `mcp::http::issue3067_legacy`）
     pub fn current_for(legacy: bool) -> Self {
         let mut cfg = Self::for_arm(legacy);
         if let Some(give_up) = injected_give_up() {
             cfg.give_up_after = give_up;
         }
+        cfg.release_inline = issue3098_legacy();
         cfg
     }
 
@@ -152,6 +176,7 @@ impl AcceptConfig {
             backoff_max: BACKOFF_MAX,
             give_up_after: GIVE_UP_AFTER,
             settle: SETTLE,
+            release_inline: false,
         }
     }
 }
@@ -309,6 +334,9 @@ type AuditSink = Box<dyn Fn(&str, Value) + Send + Sync>;
 pub struct AcceptSupervisor {
     endpoint: Endpoint,
     cfg: AcceptConfig,
+    /// 待ち受けの持ち手。**`state` より前に宣言する**（#3098）: フィールドは宣言の順に drop されるので、監督の
+    /// drop では持ち手が先に閉じ、受け入れのスレッドが居なければソケットごと閉じる（待ち行列も捨てる）。
+    /// その後で drop する今の Server（`state.current`）の self-connect は、埋まった待ち行列で待たずに断られる
     keeper: Option<ListenerKeeper>,
     state: Mutex<State>,
     epoch: Instant,
@@ -751,7 +779,11 @@ impl AcceptSupervisor {
     ///
     /// 受け入れのスレッドがまだ生きている Server（見張りが「開いている」と言う）は手放さない: 手放すと
     /// そのスレッドが受け入れた接続の要求を誰も読まなくなる（本番は受け入れのスレッドが居なくなってから
-    /// 張り直すので起きない形だが、守りとして残す）
+    /// 張り直すので起きない形だが、守りとして残す）。
+    ///
+    /// 呼び手（`rearm` / `watch`）は状態の錠を持っているので、手放しは背景で（[`Self::release_servers`]。#3098）。
+    /// 呼び手のスレッドで drop すると、待ち行列が埋まっていれば錠を持ったまま connect の期限まで止まり、
+    /// 待ち行列を捌く新しい受け入れのスレッド（`rearm` の続き）も立たない
     fn prune_locked(&self, st: &mut State, now: Instant) {
         let expired = |r: &Retired| {
             now.saturating_duration_since(r.since) >= RETIRE_TTL
@@ -761,14 +793,35 @@ impl AcceptSupervisor {
             return;
         }
         let mut keep = Vec::new();
+        let mut release = Vec::new();
         for r in st.retired.iter() {
             if expired(r) {
-                local_endpoint::release_retired(Arc::clone(&r.server), &self.endpoint);
+                release.push(Arc::clone(&r.server));
             } else {
                 keep.push(Arc::clone(r));
             }
         }
+        // 古い並びを先に手放す（渡す複製が最後の持ち主になり、drop が渡した先で起きる。逆の順だと、背景が
+        // 複製を手放し終えた後に古い並びが落ちて、ここで drop する）
         st.retired = Arc::new(keep);
+        self.release_servers(release);
+    }
+
+    /// 張り直す前の Server を手放す（#3098。TTL を過ぎたもの = [`Self::prune_locked`]・監督の drop = 残り全部）。
+    ///
+    /// tiny_http の Server は drop で自分の待ち受けへ connect する（受け入れのスレッドを起こすため）。持ち手で
+    /// 同じソケットを共有しているので、待ち行列が埋まっていて受け入れのスレッドが居ないと、その connect は
+    /// connect の期限まで返らない（macOS のループバックの実測で 1 本あたり約 8 秒。手放す本数ぶん重なる）。
+    /// 背景で手放す（`revive` と同じ口 `local_endpoint::release_retired_detached`。#3079）。A/B の旧アーム
+    /// （[`AcceptConfig::release_inline`]）は修正前の形 = 呼び手のスレッドで drop する
+    fn release_servers(&self, servers: Vec<Arc<tiny_http::Server>>) {
+        if self.cfg.release_inline {
+            for server in servers {
+                local_endpoint::release_retired(server, &self.endpoint);
+            }
+            return;
+        }
+        local_endpoint::release_retired_detached(servers, &self.endpoint);
     }
 }
 
@@ -785,12 +838,15 @@ fn give_up(st: &mut State, cause: Cause, why: GiveUpWhy, rearm_error: Option<Str
 
 impl Drop for AcceptSupervisor {
     fn drop(&mut self) {
-        // 張り直す前の Server は待ち受けの形に合わせて手放す（UDS は drop でパスを消すので drop しない）
+        // 張り直す前の Server は背景で手放す（#3098。UDS は drop でパスを消すので drop しない）。remote daemon は
+        // 降りた後すぐプロセスを終えられ、背景のスレッドはプロセスの終了で消える。持ち手はこの後のフィールドの
+        // drop で閉じ、受け入れのスレッドが居なければソケットごと閉じるので、背景の connect も断られて終わる
         let st = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
         let retired = std::mem::take(&mut st.retired);
-        for r in retired.iter() {
-            local_endpoint::release_retired(Arc::clone(&r.server), &self.endpoint);
-        }
+        let release = retired.iter().map(|r| Arc::clone(&r.server)).collect();
+        // 並びを先に手放す（渡す複製が最後の持ち主 = drop は渡した先で起きる。`prune_locked` と同じ順）
+        drop(retired);
+        self.release_servers(release);
     }
 }
 

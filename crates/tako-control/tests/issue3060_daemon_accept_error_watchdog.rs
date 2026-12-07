@@ -52,13 +52,20 @@
 //!    （`RevivePolicy::current()`）。A/B（`TAKO_3079_LEGACY`）は 1 か所で門の内側。
 //!    `AcceptSupervisor::revive` が手放す Server は背景で drop する（`release_retired_detached(`）。drop は自分の
 //!    待ち受けへ connect するので、待ち行列が埋まっていると受けのスレッドが止まる（隔離 GUI で 23 秒）
+//! 8. **#3098**: TTL を過ぎた張り直す前の Server の手放し（`prune_locked`。呼び手 `rearm` / `watch` は状態の錠を
+//!    持ったまま）と監督の drop も、手放しの口（`self.release_servers(`）を通して背景で drop する
+//!    （`release_retired_detached(`）。古い並びを先に手放してから複製を渡す（逆だと、背景が先に複製を手放し終えて
+//!    呼び手のスレッドで drop する）。`remote_accept.rs` の中で呼び手のスレッドで drop する
+//!    `release_retired(` は、`release_servers` の A/B の旧アーム（`if self.cfg.release_inline {`）の中だけ。
+//!    A/B（`TAKO_3098_LEGACY`）は 1 か所で門の内側
 //!
 //! ## 相方
 //!
 //! 振る舞い: `remote::accept_tests::issue3060_*`（fd 表の注入で EMFILE と受け入れのスレッドの panic を起こす・
 //! A/B の旧アームは降りる）・`remote_accept::tests::issue3060_*`・`platform::local_endpoint::tests::issue3060_*`・
 //! `remote_autostart::tests::issue3060_*`・`mcp::http::tests::issue3067_*`（#3067）・
-//! `mcp::http::tests::issue3079_*` / `remote_accept::tests::issue3079_*`（#3079）。
+//! `mcp::http::tests::issue3079_*` / `remote_accept::tests::issue3079_*`（#3079）・
+//! `remote_accept::tests::issue3098_*`（#3098。待ち行列を埋めて手放しが返るまでを測る・A/B の旧アームは止まる）。
 
 use std::path::{Path, PathBuf};
 
@@ -357,8 +364,90 @@ fn accept_offenders(raw: &str) -> Vec<String> {
                      待ち行列が埋まっていると返らない（隔離 GUI で張り直しまで 23 秒止まった。#3079）",
                 )],
             },
+            Rule {
+                owner: Some("AcceptSupervisor"),
+                name: "prune_locked",
+                need: &[(
+                    "self.release_servers(",
+                    "TTL を過ぎた張り直す前の Server を手放しの口（背景で drop する）へ渡していない（#3098）",
+                )],
+                forbid: &[(
+                    "release_retired(",
+                    "TTL の手放しを呼び手のスレッドで drop している。呼び手（rearm / watch）は状態の錠を持っているので、\
+                     待ち行列が埋まっていると錠を持ったまま connect の期限（macOS のループバックの実測で 1 本あたり\
+                     約 8 秒 × 手放す本数）まで止まり、ワーカー全員が錠で待つ（#3098）",
+                )],
+            },
+            Rule {
+                owner: Some("AcceptSupervisor"),
+                name: "drop",
+                need: &[
+                    (
+                        "self.release_servers(",
+                        "監督の drop で張り直す前の Server を手放しの口（背景で drop する）へ渡していない（#3098）",
+                    ),
+                    (
+                        "drop(retired)",
+                        "張り直す前の並びを手放さずに複製を渡している（背景が先に複製を手放し終えると、並びが落ちる\
+                         所 = 呼び手のスレッドで drop する。#3098）",
+                    ),
+                ],
+                forbid: &[(
+                    "release_retired(",
+                    "監督の drop で張り直す前の Server を呼び手のスレッドで drop している。降りる途中（remote daemon の\
+                     終わり・MCP の HTTP の受けのループの出口）で connect の期限まで止まり、待ち受けが LISTEN のまま\
+                     残る（#3098）",
+                )],
+            },
+            Rule {
+                owner: Some("AcceptSupervisor"),
+                name: "release_servers",
+                need: &[(
+                    "release_retired_detached(",
+                    "張り直す前の Server を背景で手放していない（#3098）",
+                )],
+                forbid: &[],
+            },
         ],
     );
+    out.extend(order(
+        ACCEPT,
+        raw,
+        Some("AcceptSupervisor"),
+        "prune_locked",
+        &["st.retired = Arc::new(keep)", "self.release_servers("],
+        "古い並びを手放す前に複製を背景へ渡している（背景が先に複製を手放し終えると、古い並びが落ちる所 = 錠を\
+         持ったまま drop する。#3098）",
+    ));
+    out.extend(order(
+        ACCEPT,
+        raw,
+        Some("AcceptSupervisor"),
+        "drop",
+        &["drop(retired)", "self.release_servers("],
+        "並びを手放す前に複製を背景へ渡している（背景が先に複製を手放し終えると、並びが落ちる所 = 監督の drop の\
+         中で drop する。#3098）",
+    ));
+    // 呼び手のスレッドで drop する手放し（`release_retired(`）は、手放しの口の A/B の旧アームの中だけ（#3098）
+    let src = source(ACCEPT, raw);
+    let arm = fn_body(&src, Some("AcceptSupervisor"), "release_servers");
+    for (at, _) in src.code.match_indices("release_retired(") {
+        let inside = arm.is_some_and(|(s, e, _)| {
+            (s..e).contains(&at)
+                && src.code[s..at]
+                    .rfind("if self.cfg.release_inline {")
+                    .is_some_and(|g| !src.code[s + g..at].contains('}'))
+        });
+        if !inside {
+            out.push(format!(
+                "{ACCEPT}:{}: 張り直す前の Server を呼び手のスレッドで drop している（`release_retired(`）。drop は自分の\
+                 待ち受けへ connect し、待ち行列が埋まっていると connect の期限（macOS のループバックの実測で 1 本\
+                 あたり約 8 秒 × 手放す本数）まで返らない。手放しの口（`release_servers`）を通して背景で手放す（呼び手のスレッドで drop するのは A/B の旧アーム\
+                 `if self.cfg.release_inline {{` の中だけ。#3060 / #3098）",
+                src.line_of(at)
+            ));
+        }
+    }
     out.extend(order(
         ACCEPT,
         raw,
@@ -638,6 +727,11 @@ fn ab_のゲートと注入は1か所で検証プロセスの門の内側() {
         "std::env::var(ISSUE3079_LEGACY_ENV)",
         "issue3079_legacy",
     ));
+    hits.extend(gate_offenders(
+        ACCEPT,
+        "std::env::var(ISSUE3098_LEGACY_ENV)",
+        "issue3098_legacy",
+    ));
     assert!(hits.is_empty(), "{}", hits.join("\n"));
 }
 
@@ -843,6 +937,48 @@ fn 修正前の形の注入を名指す() {
             "        local_endpoint::release_retired_detached(release, &self.endpoint);\n",
             "        for s in release {\n            local_endpoint::release_retired(s, &self.endpoint);\n        }\n",
             false,
+        ),
+        (
+            "TTL の手放しを呼び手のスレッドで drop する（#3098 の修正前の形 = 錠を持ったまま）",
+            ACCEPT,
+            "release.push(Arc::clone(&r.server));\n            } else {\n                keep.push(Arc::clone(r));",
+            "local_endpoint::release_retired(Arc::clone(&r.server), &self.endpoint);\n            } else {\n                keep.push(Arc::clone(r));",
+            true,
+        ),
+        (
+            "TTL の手放しを背景へ渡さない（#3098）",
+            ACCEPT,
+            "        st.retired = Arc::new(keep);\n        self.release_servers(release);\n",
+            "        st.retired = Arc::new(keep);\n        drop(release);\n",
+            false,
+        ),
+        (
+            "TTL の手放しで古い並びを手放す前に複製を渡す（#3098）",
+            ACCEPT,
+            "        st.retired = Arc::new(keep);\n        self.release_servers(release);\n",
+            "        self.release_servers(release);\n        st.retired = Arc::new(keep);\n",
+            false,
+        ),
+        (
+            "監督の drop で呼び手のスレッドで drop する（#3098 の修正前の形）",
+            ACCEPT,
+            "let release = retired.iter().map(|r| Arc::clone(&r.server)).collect();",
+            "for r in retired.iter() { local_endpoint::release_retired(Arc::clone(&r.server), &self.endpoint); } let release = Vec::new();",
+            true,
+        ),
+        (
+            "監督の drop で並びを手放す前に複製を渡す（#3098）",
+            ACCEPT,
+            "        drop(retired);\n        self.release_servers(release);\n",
+            "        self.release_servers(release);\n        drop(retired);\n",
+            false,
+        ),
+        (
+            "手放しの口が A/B の旧アームの外でも呼び手のスレッドで drop する（#3098）",
+            ACCEPT,
+            "local_endpoint::release_retired_detached(servers, &self.endpoint);",
+            "for server in servers { local_endpoint::release_retired(server, &self.endpoint); }",
+            true,
         ),
         (
             "MCP の HTTP の記録を persist.log へ書かない（#3067）",
