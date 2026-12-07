@@ -4369,6 +4369,48 @@ mod tests {
             ],
             "#2892: tako setup-mcp の要約の行がホームを ~ に縮めていない"
         );
+
+        // 7) #3061: 旧 settings.json を掃除できなかった理由を出し、文の中のパスも縮める
+        //    （ホームと途中だけ一致するパス = alice / alice2 は縮めない）
+        let resp = serde_json::json!({
+            "agents": [
+                { "agent": "claude", "configured": false, "already_existed": true,
+                  "target_path": "/Users/testuser/.claude.json", "command": bin,
+                  "legacy_clean_error": "/Users/testuser/.claude/settings.json.tako.tmp.1.0 への書き込みに失敗: Permission denied (os error 13)" },
+            ]
+        });
+        assert_eq!(
+            crate::setup_mcp_report_lines(&resp, Some(home)),
+            vec![
+                "  [OK] claude: 既に設定されています（~/.claude.json）".to_string(),
+                "         [警告] 旧 ~/.claude/settings.json の無効な MCP 設定を除去できませんでした: \
+                 ~/.claude/settings.json.tako.tmp.1.0 への書き込みに失敗: Permission denied (os error 13)"
+                    .to_string(),
+            ],
+            "#3061: 掃除の失敗が出ないか、理由のパスがホームの絶対パスのまま"
+        );
+        assert_eq!(
+            crate::shorten_home_in_text(
+                "/Users/alice2/x と /Users/alice/y",
+                Some(Path::new("/Users/alice/"))
+            ),
+            "/Users/alice2/x と ~/y"
+        );
+        assert_eq!(
+            crate::shorten_home_in_text(
+                r"C:\Users\winuser\.claude\settings.json",
+                Some(Path::new(r"C:\Users\winuser"))
+            ),
+            r"~\.claude\settings.json"
+        );
+        assert_eq!(
+            crate::shorten_home_in_text("/x", Some(Path::new("/"))),
+            "/x"
+        );
+        assert_eq!(
+            crate::shorten_home_in_text("/Users/testuser/x", None),
+            "/Users/testuser/x"
+        );
     }
 
     /// #2798: codex の指示ファイルの書き先は、空・空白だけの `CODEX_HOME` でも `~/.codex/AGENTS.md`
