@@ -33,6 +33,17 @@
 //! A/B（`TAKO_3047_LEGACY=1`）は修正前の形 = 上限の無いキュー・つなぎ直しで外さない・期限を当てない・
 //! 受信を読まない。env は検証プロセスの門（`tako_core::paths::is_verification_process`）の内側でだけ読む。
 //! 番犬は `tests/issue3047_ws_feed_bound_watchdog.rs`。
+//!
+//! ## 動いている broadcaster へ後から来た購読（#3074）
+//!
+//! 修正前の broadcaster は**最後に作った init**（何十分も前でありうる）を覚えておき、後から来た購読
+//! （2 台目の端末・別のタブ・つなぎ直し）へそれをそのまま積んでいた。その後は差分しか送らないので、
+//! その購読には最後の init より後に履歴へ押し出された行が永久に抜け、ペインが静かな間は古い画面のままだった。
+//! いまは、init を 1 度でも配った broadcaster へ来た購読を**溢れた購読と同じ「init 待ち」**で始める
+//! （[`FeedTx::await_init`]）。broadcaster は次の採取の回（250ms 以内）に履歴入りで 1 回だけ採り、
+//! ほかの購読への差分とその購読への新しい init を同じ採取から組む（溢れた購読の resync と同じ 1 実装）。
+//! A/B（`TAKO_3074_LEGACY=1`・[`issue3074_legacy`]）は修正前の形 = 最後の init を覚えて積む。
+//! 番犬は `tests/issue3074_ws_subscribe_fresh_init_watchdog.rs`。
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -49,6 +60,18 @@ pub fn issue3047_legacy() -> bool {
     tako_core::paths::is_verification_process()
         && matches!(
             std::env::var(ISSUE3047_LEGACY_ENV).ok().as_deref(),
+            Some("1" | "true" | "on")
+        )
+}
+
+/// #3074 の A/B の env（`1` = 修正前の形 = 動いている broadcaster へ来た購読へ最後の init を積む）
+pub const ISSUE3074_LEGACY_ENV: &str = "TAKO_3074_LEGACY";
+
+/// #3074 の A/B が立っているか（**門はここ 1 か所**。検証プロセスの外では常に false = 本番では効かない）
+pub fn issue3074_legacy() -> bool {
+    tako_core::paths::is_verification_process()
+        && matches!(
+            std::env::var(ISSUE3074_LEGACY_ENV).ok().as_deref(),
             Some("1" | "true" | "on")
         )
 }
@@ -255,6 +278,17 @@ impl FeedTx {
         drop(st);
         self.q.ready.notify_one();
         Push::Queued
+    }
+
+    /// 「init 待ち」にする（#3074。動いている broadcaster へ後から来た購読を、溢れた購読と同じ形で始める）。
+    /// 積んであった分は捨てる（init が来るまで差分は意味を持たない）。閉じた購読には何もしない
+    pub fn await_init(&self) {
+        let mut st = self.q.lock();
+        if st.closed {
+            return;
+        }
+        st.items.clear();
+        st.awaiting_init = true;
     }
 
     /// init 待ちか（broadcaster が「この購読へ新しい init を作る」を決める）
