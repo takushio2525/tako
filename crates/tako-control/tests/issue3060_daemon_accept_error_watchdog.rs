@@ -44,12 +44,21 @@
 //!    `incoming_requests()` / `recv` / `recv_timeout` を直に呼ばない。`McpServer::start_with` は待ち受けを監督に預ける
 //!    （`AcceptSupervisor::new(`）。諦めた理由は予備の fd を手放して persist.log へ 1 行（`with_spare_fd(` +
 //!    `http_accept_gave_up`・`start` の書き先は `crate::diag::persist_log(`）。A/B（`TAKO_3067_LEGACY`）は 1 か所で門の内側
+//! 7. **#3079**: MCP の HTTP は GUI の中にあって起こし直す者が居ないので、監督が諦めても受けのループを抜けない
+//!    （抜けると監督ごと持ち手が閉じてポートが空き、GUI を再起動するまで `TAKO_MCP_URL` が答えない）。
+//!    `serve_mcp_requests` は fd 表の空きと間を待ち（`revive.wait(`）、試行の 1 行（`log(REVIVE,`）を書いてから
+//!    同じソケットで立て直す（`sup.revive(`）。また諦めたら試行の結果の 1 行（`log(REVIVE_FAILED,`）。
+//!    どの行も予備の fd を手放して書く（`with_spare_fd(|| log(`）。`start` は立て直しの形を A/B の門から引く
+//!    （`RevivePolicy::current()`）。A/B（`TAKO_3079_LEGACY`）は 1 か所で門の内側。
+//!    `AcceptSupervisor::revive` が手放す Server は背景で drop する（`release_retired_detached(`）。drop は自分の
+//!    待ち受けへ connect するので、待ち行列が埋まっていると受けのスレッドが止まる（隔離 GUI で 23 秒）
 //!
 //! ## 相方
 //!
 //! 振る舞い: `remote::accept_tests::issue3060_*`（fd 表の注入で EMFILE と受け入れのスレッドの panic を起こす・
 //! A/B の旧アームは降りる）・`remote_accept::tests::issue3060_*`・`platform::local_endpoint::tests::issue3060_*`・
-//! `remote_autostart::tests::issue3060_*`・`mcp::http::tests::issue3067_*`（#3067）。
+//! `remote_autostart::tests::issue3060_*`・`mcp::http::tests::issue3067_*`（#3067）・
+//! `mcp::http::tests::issue3079_*` / `remote_accept::tests::issue3079_*`（#3079）。
 
 use std::path::{Path, PathBuf};
 
@@ -335,6 +344,19 @@ fn accept_offenders(raw: &str) -> Vec<String> {
                 ],
                 forbid: &[],
             },
+            Rule {
+                owner: Some("AcceptSupervisor"),
+                name: "revive",
+                need: &[(
+                    "release_retired_detached(",
+                    "立て直しで手放す Server を背景で drop していない（#3079）",
+                )],
+                forbid: &[(
+                    "release_retired(",
+                    "立て直しで手放す Server を受けのスレッドで drop している。drop は自分の待ち受けへ connect し、\
+                     待ち行列が埋まっていると返らない（隔離 GUI で張り直しまで 23 秒止まった。#3079）",
+                )],
+            },
         ],
     );
     out.extend(order(
@@ -431,7 +453,7 @@ fn panel_offenders(raw: &str) -> Vec<String> {
 fn mcp_http_offenders(raw: &str) -> Vec<String> {
     const DIRECT: &str = "tiny_http から直に受けている。accept の誤り 1 回で受けのループが抜け、GUI を再起動するまで \
                           TAKO_MCP_URL が答えない修正前の形（#3067）";
-    check(
+    let mut out = check(
         MCP_HTTP,
         raw,
         &[
@@ -444,8 +466,24 @@ fn mcp_http_offenders(raw: &str) -> Vec<String> {
                         "MCP の HTTP の受けが待ち受けの監督を通らない（accept の誤りで張り直せない。#3067）",
                     ),
                     (
-                        "with_spare_fd(",
+                        "with_spare_fd(|| log(GAVE_UP,",
                         "諦めた理由を残さない・予備の fd を手放さずに書く（fd 表が満杯で persist.log を開けず理由が消える。#3067）",
+                    ),
+                    (
+                        "sup.revive(",
+                        "諦めた後に同じソケットで立て直さない（GUI を再起動するまで TAKO_MCP_URL が答えない。#3079）",
+                    ),
+                    (
+                        "revive.wait(",
+                        "立て直す前に fd 表の空きと間を待たない（埋まったまま立て直してはすぐ諦め、persist.log を行で押し流す。#3079）",
+                    ),
+                    (
+                        "with_spare_fd(|| log(REVIVE,",
+                        "立て直しの試行を残さない・予備の fd を手放さずに書く（#3079）",
+                    ),
+                    (
+                        "with_spare_fd(|| log(REVIVE_FAILED,",
+                        "立て直した待ち受けをまた諦めた結果を残さない・予備の fd を手放さずに書く（#3079）",
                     ),
                 ],
                 forbid: &[
@@ -485,11 +523,25 @@ fn mcp_http_offenders(raw: &str) -> Vec<String> {
                         "AcceptConfig::current_for(issue3067_legacy())",
                         "MCP の HTTP の腕を #3067 の A/B の門から引いていない（#3067）",
                     ),
+                    (
+                        "RevivePolicy::current()",
+                        "MCP の HTTP の立て直しの形を #3079 の A/B の門から引いていない（#3079）",
+                    ),
                 ],
                 forbid: &[],
             },
         ],
-    )
+    );
+    // 立て直しの試行の 1 行は、待った後・立て直す（張り直しの 1 行が出る）前に書く
+    out.extend(order(
+        MCP_HTTP,
+        raw,
+        None,
+        "serve_mcp_requests",
+        &["revive.wait(", "log(REVIVE,", "sup.revive("],
+        "立て直しの試行の 1 行が待つ前か立て直した後に出る（試行と結果の並びが読めない。#3079）",
+    ));
+    out
 }
 
 #[test]
@@ -580,6 +632,11 @@ fn ab_のゲートと注入は1か所で検証プロセスの門の内側() {
         MCP_HTTP,
         "std::env::var(ISSUE3067_LEGACY_ENV)",
         "issue3067_legacy",
+    ));
+    hits.extend(gate_offenders(
+        MCP_HTTP,
+        "std::env::var(ISSUE3079_LEGACY_ENV)",
+        "issue3079_legacy",
     ));
     assert!(hits.is_empty(), "{}", hits.join("\n"));
 }
@@ -727,15 +784,64 @@ fn 修正前の形の注入を名指す() {
         (
             "MCP の HTTP が諦めた理由を残さない（#3067）",
             MCP_HTTP,
-            "                    sup.with_spare_fd(|| log(\"http_accept_gave_up\", why.fields()));\n",
-            "                    let _ = why;\n",
+            "                    sup.with_spare_fd(|| log(GAVE_UP, fields));\n",
+            "                    let _ = fields;\n",
             false,
         ),
         (
             "MCP の HTTP が諦めた理由を予備の fd を手放さずに書く（#3067）",
             MCP_HTTP,
-            "                    sup.with_spare_fd(|| log(\"http_accept_gave_up\", why.fields()));\n",
-            "                    log(\"http_accept_gave_up\", why.fields());\n",
+            "                    sup.with_spare_fd(|| log(GAVE_UP, fields));\n",
+            "                    log(GAVE_UP, fields);\n",
+            false,
+        ),
+        (
+            "MCP の HTTP が諦めた後に立て直さない（修正前 = ポートが閉じる。#3079）",
+            MCP_HTTP,
+            "                if !sup.revive(attempt) {\n                    return gave_up;\n                }\n",
+            "                return gave_up;\n",
+            false,
+        ),
+        (
+            "MCP の HTTP が fd 表の空きと間を待たずに立て直す（#3079）",
+            MCP_HTTP,
+            "                let fields = revive.wait(attempt, why);\n",
+            "                let fields = json!({ \"attempt\": attempt });\n",
+            false,
+        ),
+        (
+            "MCP の HTTP が立て直しの試行を残さない（#3079）",
+            MCP_HTTP,
+            "                sup.with_spare_fd(|| log(REVIVE, fields));\n",
+            "                let _ = fields;\n",
+            false,
+        ),
+        (
+            "MCP の HTTP が立て直しの失敗の結果を残さない（#3079）",
+            MCP_HTTP,
+            "                    sup.with_spare_fd(|| log(REVIVE_FAILED, fields));\n",
+            "                    let _ = fields;\n",
+            false,
+        ),
+        (
+            "MCP の HTTP が立て直しの試行の 1 行を立て直した後に書く（#3079）",
+            MCP_HTTP,
+            "                sup.with_spare_fd(|| log(REVIVE, fields));\n                if !sup.revive(attempt) {\n                    return gave_up;\n                }\n",
+            "                if !sup.revive(attempt) {\n                    return gave_up;\n                }\n                sup.with_spare_fd(|| log(REVIVE, fields));\n",
+            false,
+        ),
+        (
+            "MCP の HTTP の立て直しの形を #3079 の門から引かない（#3079）",
+            MCP_HTTP,
+            "Self::start_with(tx, token, cfg, RevivePolicy::current(), log)",
+            "Self::start_with(tx, token, cfg, RevivePolicy::fixed(), log)",
+            false,
+        ),
+        (
+            "立て直しで手放す Server を受けのスレッドで drop する（#3079 の途中の形）",
+            ACCEPT,
+            "        local_endpoint::release_retired_detached(release, &self.endpoint);\n",
+            "        for s in release {\n            local_endpoint::release_retired(s, &self.endpoint);\n        }\n",
             false,
         ),
         (

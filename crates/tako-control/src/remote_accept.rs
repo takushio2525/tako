@@ -5,8 +5,9 @@
 //! [`AcceptSupervisor::next`] から受ける。記録の書き先（[`AcceptSupervisor::with_audit`]）・A/B（[`AcceptConfig::current_for`]）・
 //! 同じ場所へ張り直すときの送信の期限（[`AcceptSupervisor::with_rebind_send_stall`]）は呼び手が決める
 //! （remote daemon = audit.log・`TAKO_3060_LEGACY`・#3047 の期限 / MCP の HTTP = persist.log・`TAKO_3067_LEGACY`・期限なし）。
-//! MCP の HTTP は降りても起こし直す者が居ない（GUI を再起動するまで `TAKO_MCP_URL` は答えない）ので、
-//! 諦めた理由を persist.log に残すまで
+//! 諦めた後の形も呼び手で違う: remote daemon は降り、GUI が新しいプロセス（空いた fd 表）で起こし直す
+//! （FR-6.32 ④）。MCP の HTTP は GUI の中にあって起こし直す者が居ないので、受けのスレッドが持ち手を手放さずに
+//! 待ち、同じソケットで立て直す（[`AcceptSupervisor::revive`]・#3079。呼ぶのは MCP の HTTP だけ）
 //!
 //! ## 何が起きていたのか
 //!
@@ -220,6 +221,12 @@ impl GiveUpWhy {
             Self::TooManyRearms => "too_many_rearms",
         }
     }
+
+    /// 同じソケットで立て直せる諦めか（#3079 の [`AcceptSupervisor::revive`]）。修正前の形（A/B の旧アーム）と
+    /// 張り直せない形（UDS で持ち手が無い）は立て直さない
+    pub fn revivable(self) -> bool {
+        matches!(self, Self::Budget | Self::TooManyRearms)
+    }
 }
 
 /// daemon が待ち受けを諦めて降りる理由（`serve_http_requests` の戻り値の中身）
@@ -292,6 +299,8 @@ struct State {
     streak_since: Option<Instant>,
     rearms: u64,
     fatal: Option<GaveUp>,
+    /// 立て直しの何回目の結果を待っているか（#3079。立て直した待ち受けが [`AcceptConfig::settle`] 持てば消える）
+    revive: Option<u32>,
 }
 
 type AuditSink = Box<dyn Fn(&str, Value) + Send + Sync>;
@@ -343,6 +352,7 @@ impl AcceptSupervisor {
                 streak_since: None,
                 rearms: 0,
                 fatal: None,
+                revive: None,
             }),
             epoch: now,
             last_watch_ms: AtomicU64::new(0),
@@ -390,6 +400,57 @@ impl AcceptSupervisor {
     /// 待ち受けを諦めた理由（諦めていなければ None）
     pub fn gave_up(&self) -> Option<GaveUp> {
         self.lock().fatal.clone()
+    }
+
+    /// 結果を待っている立て直しの回（#3079。立て直した待ち受けが持てば None に戻る。持つ前にまた諦めたら、
+    /// 呼び手はこの回が失敗したと読む）
+    pub fn revive_attempt(&self) -> Option<u32> {
+        self.lock().revive
+    }
+
+    /// 諦めた監督を同じソケットで立て直す（#3079。`attempt` 回目の試行）。立て直せる諦め
+    /// （[`GiveUpWhy::revivable`]）でなければ何もせず false。
+    ///
+    /// 諦めの印・誤りの連続を消し、張り直す前の Server のうち受け入れのスレッドが居ないものを手放し
+    /// （`too_many_rearms` を数え直す）、持ち手からの張り直しをすぐ予定する。持ち手（待ち受けの複製）は
+    /// 諦めている間も開いたままなので、ポートは変わらず、その間に来た接続は待ち行列で待っている。
+    /// 立て直した待ち受けが [`AcceptConfig::settle`] 持てば `http_accept_revived` を 1 行残す。
+    /// 呼ぶのは GUI 内蔵の MCP の HTTP だけ（remote daemon は降りて GUI が新しいプロセスで起こし直す）
+    pub fn revive(&self, attempt: u32) -> bool {
+        let mut st = self.lock();
+        let Some(cause) = st
+            .fatal
+            .as_ref()
+            .filter(|g| g.why.revivable())
+            .map(|g| g.cause.clone())
+        else {
+            return false;
+        };
+        let mut keep = Vec::new();
+        let mut release = Vec::new();
+        for r in st.retired.iter() {
+            if r.watch.as_ref().and_then(local_endpoint::listener_alive) == Some(true) {
+                keep.push(Arc::clone(r));
+            } else {
+                release.push(Arc::clone(&r.server));
+            }
+        }
+        st.retired = Arc::new(keep);
+        st.fatal = None;
+        st.streak = 0;
+        st.streak_since = None;
+        st.dead_since = None;
+        st.revive = Some(attempt);
+        st.pending = Some(Pending {
+            cause,
+            due: Instant::now(),
+            delay: Duration::ZERO,
+        });
+        drop(st);
+        // 手放す Server の drop は待ち行列が埋まっていると返らない（自分の待ち受けへ繋ぐ）。受けのスレッドで
+        // 待つと、待ち行列を捌く新しい受け入れのスレッドを立てる張り直しまで止まるので、背景で手放す
+        local_endpoint::release_retired_detached(release, &self.endpoint);
+        true
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -499,10 +560,25 @@ impl AcceptSupervisor {
 
     /// 張り直した待ち受けが [`AcceptConfig::settle`] 持ったら、誤りの連続を数え直す
     fn settle_locked(&self, st: &mut State, now: Instant) {
-        if st.streak == 0
+        if (st.streak == 0 && st.revive.is_none())
             || st.pending.is_some()
             || now.saturating_duration_since(st.gen_since) < self.cfg.settle
         {
+            return;
+        }
+        // 立て直し（#3079）の結果の 1 行。立ち直りの 1 行はこれに含める（同じ時点の 2 行にしない）
+        if let Some(attempt) = st.revive.take() {
+            self.emit(
+                "http_accept_revived",
+                json!({
+                    "attempt": attempt,
+                    "streak": st.streak,
+                    "rearms": st.rearms,
+                    "generation": st.generation,
+                }),
+            );
+            st.streak = 0;
+            st.streak_since = None;
             return;
         }
         self.emit(

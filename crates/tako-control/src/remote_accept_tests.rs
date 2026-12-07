@@ -461,3 +461,114 @@ fn issue3060_受け入れのスレッドが居ない張り直す前のserverはt
         "受け入れのスレッドが居ないのに手放さない"
     );
 }
+
+/// #3079: 立て直す（`revive`）のは立て直せる諦めだけ。諦めていない・修正前の形（A/B の旧アーム）・
+/// 張り直せない形は何もしない（諦めの印も残る）
+#[test]
+fn issue3079_立て直すのは立て直せる諦めだけ() {
+    assert!(GiveUpWhy::Budget.revivable());
+    assert!(GiveUpWhy::TooManyRearms.revivable());
+    assert!(!GiveUpWhy::Legacy.revivable());
+    assert!(!GiveUpWhy::CannotRearm.revivable());
+    let (server, endpoint) = loopback();
+    let sup = AcceptSupervisor::new(server, &endpoint, AcceptConfig::for_arm(true));
+    assert!(!sup.revive(1), "諦めていないのに立て直した");
+    let _ = sup.fault(
+        0,
+        Cause::AcceptError {
+            errno: "EMFILE".to_string(),
+        },
+    );
+    let gave = sup.gave_up().expect("旧アームは誤り 1 回で諦める");
+    assert_eq!(gave.why, GiveUpWhy::Legacy);
+    assert!(!sup.revive(1), "修正前の形を立て直した");
+    assert_eq!(sup.gave_up(), Some(gave), "諦めの印が消えた");
+    assert_eq!(sup.revive_attempt(), None);
+}
+
+/// #3079: 10 分に 32 回を超えて張り直して諦めた（`too_many_rearms`）後も、立て直すと張り直す前の Server を
+/// 手放して数え直し、持ち手から同じポートで張り直して答える。立て直した待ち受けが持てば結果の 1 行
+/// （`http_accept_revived`。立ち直りの行と 2 行にしない）を残し、結果を待つ回は消える
+#[cfg(unix)]
+#[test]
+fn issue3079_too_many_rearmsで諦めても立て直せば同じポートで答える() {
+    let (server, endpoint) = loopback();
+    let port = endpoint.port().expect("ループバックのポート");
+    let events: Events = Arc::new(Mutex::new(Vec::new()));
+    let mut cfg = AcceptConfig::for_arm(false);
+    cfg.settle = Duration::from_millis(200);
+    let sup = Arc::new(AcceptSupervisor::new(server, &endpoint, cfg).with_audit(sink(&events)));
+    assert!(sup.has_keeper());
+    // 手放す前の Server を上限まで積む（受け入れのスレッドが居ない形 = 見張り無し。同じ 1 本を共有する）
+    {
+        let (spare, _) = loopback();
+        let spare = Arc::new(spare);
+        let mut st = sup.lock();
+        st.retired = Arc::new(
+            (0..MAX_RETIRED)
+                .map(|_| {
+                    Arc::new(Retired {
+                        server: Arc::clone(&spare),
+                        since: Instant::now(),
+                        watch: None,
+                    })
+                })
+                .collect(),
+        );
+    }
+    let _ = sup.fault(
+        0,
+        Cause::AcceptError {
+            errno: "EMFILE".to_string(),
+        },
+    );
+    // 予定の時刻が来ると張り直そうとして、上限で諦める
+    assert!(
+        wait_until(
+            || matches!(sup.next(Duration::from_millis(20)), Next::Fatal),
+            BUDGET
+        ),
+        "上限で諦めない"
+    );
+    let gave = sup.gave_up().expect("諦めた");
+    assert_eq!(gave.why, GiveUpWhy::TooManyRearms);
+    assert_eq!(sup.revive_attempt(), None);
+    // 立て直す: 諦めの印が消え、張り直す前の Server を手放して数え直す
+    assert!(sup.revive(1), "too_many_rearms を立て直さない");
+    assert!(sup.gave_up().is_none());
+    assert_eq!(sup.revive_attempt(), Some(1));
+    assert!(
+        sup.lock().retired.is_empty(),
+        "張り直す前の Server を手放さない（すぐまた上限で諦める）"
+    );
+    let worker = Worker::start(&sup);
+    assert!(
+        wait_until(|| sup.generation() == 1, BUDGET),
+        "立て直しで張り直さない"
+    );
+    assert_eq!(
+        get_fresh(port).as_deref(),
+        Some("ok"),
+        "同じポートで答えない"
+    );
+    assert!(
+        wait_until(
+            || !events_named(&events, "http_accept_revived").is_empty(),
+            BUDGET
+        ),
+        "立て直しの結果を残さない: {:?}",
+        events.lock().unwrap()
+    );
+    let revived = events_named(&events, "http_accept_revived");
+    assert_eq!(revived.len(), 1, "{revived:?}");
+    assert_eq!(revived[0]["attempt"], 1);
+    assert_eq!(sup.revive_attempt(), None, "持ったのに結果を待ち続ける");
+    assert!(
+        events_named(&events, "http_accept_recovered").is_empty(),
+        "立ち直りと結果の 2 行にした"
+    );
+    let rearm = events_named(&events, "http_accept_rearm");
+    assert_eq!(rearm.len(), 1, "{rearm:?}");
+    assert_eq!(rearm[0]["via"], "keeper");
+    assert!(!worker.finish(), "立て直した後に諦めた");
+}

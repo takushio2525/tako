@@ -269,6 +269,32 @@ pub fn release_retired(server: std::sync::Arc<tiny_http::Server>, endpoint: &End
     }
 }
 
+/// 張り直す前の Server をまとめて、呼び手のスレッドで待たずに手放す（#3079）。
+///
+/// tiny_http の Server は drop で自分の待ち受けへ繋いで受け入れのスレッドを起こそうとする
+/// （`impl Drop for Server` の `TcpStream::connect`）。持ち手で同じソケットを共有しているので、待ち行列が
+/// 埋まっていると（受け入れのスレッドが居ない間に相手が繋ぎ続けた）その connect は、新しい受け入れのスレッドが
+/// 待ち行列を捌くまで返らない。受けのスレッドで drop すると、その新しいスレッドを立てる張り直しそのものが
+/// 止まる（隔離 GUI の実測: 立て直しの試行から張り直しまで 23 秒）。ループバックは背景のスレッドで drop し、
+/// スレッドを立てられなければ（まれ）その場で drop する（待つ）。UDS は drop しない（[`release_retired`] と同じ）
+pub fn release_retired_detached(
+    servers: Vec<std::sync::Arc<tiny_http::Server>>,
+    endpoint: &Endpoint,
+) {
+    if servers.is_empty() {
+        return;
+    }
+    match endpoint {
+        Endpoint::Loopback(_) => {
+            // 立てられなければ closure ごと drop される = その場で手放す
+            let _ = std::thread::Builder::new()
+                .name("tako-accept-release".into())
+                .spawn(move || drop(servers));
+        }
+        Endpoint::Unix(_) => servers.into_iter().for_each(std::mem::forget),
+    }
+}
+
 /// OS の誤りの短い名前（`EMFILE` / `ECONNABORTED` / `WSAEMFILE` 等。audit.log 用）。
 /// 知らない番号は `os_error_<番号>`、OS の番号が無い誤りは `ErrorKind` の名前
 pub fn os_error_name(e: &io::Error) -> String {

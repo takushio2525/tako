@@ -11,8 +11,14 @@
 #      fd 表が埋まっている間は GUI の他のスレッドも空いた fd を取り合うので、持ち手の複製（張り直し）は
 #      放すまで EMFILE で失敗し続けることがある（2026-12-07 の実測）
 #   B. A/B（TAKO_3067_LEGACY=1 = 修正前の形）: 埋めると受けが止まり、放しても initialize が答えない。理由も残らない
-#   C. 諦め: 諦めるまでの時間を縮めて（`TAKO_3060_GIVE_UP_MS`）埋めたままにすると、persist.log に
-#      `http_accept_gave_up` を 1 行残して受けをやめる（GUI を再起動するまで答えない = #3079）
+#   C. 諦めと立て直し（#3079）: 諦めるまでの時間を縮めて（`TAKO_3060_GIVE_UP_MS`）埋めたままにすると、
+#      persist.log に `http_accept_gave_up`（"revive":true）を 1 行残して諦めるが、ポートは閉じない。
+#      埋まっている間は立て直さず、その間に来た initialize は待ち行列で待つ。放すと同じ URL（ポート）で
+#      立て直し（`http_accept_revive` = 試行・`http_accept_revived` = 結果）、待っていた initialize にも新しい
+#      initialize にも 200
+#      立て直しの試行から張り直しまで 5 秒以内（待ち行列が埋まっていても受けのスレッドが止まらない）
+#   D. A/B（TAKO_3079_LEGACY=1 = #3079 の修正前の形）: C と同じ注入で諦めると受けのループが抜けて誰も受けず、
+#      放しても initialize が答えない（GUI を再起動するまで答えない）。立て直しの行も無い
 #
 # 使い方: bash scripts/test-mcp-http-accept-3067.sh   （重いビルドを含むので `tako queue` から起こす）
 # 終了コード: 0 = 全部通った / 1 = 落ちた / 4 = 前提が無い（未実測）
@@ -72,6 +78,11 @@ stop_gui() {
   if [ -n "${TAKO_TMUX_SOCKET:-}" ]; then tmux -L "$TAKO_TMUX_SOCKET" kill-server >/dev/null 2>&1 || true; fi
 }
 cleanup() {
+  # 背景の initialize（C / D の curl。自分が起こした pid だけ）
+  if [ -n "${PENDING_PID:-}" ]; then
+    kill "$PENDING_PID" 2>/dev/null || true
+    wait "$PENDING_PID" 2>/dev/null || true
+  fi
   stop_hold
   stop_gui
   if [ -n "${KEEP:-}" ]; then echo "置き場を残した: $TMP"; else rm -rf "${TMP:?}"; fi
@@ -235,28 +246,156 @@ if [ "$(mcp_lines)" = "0" ]; then pass "B. 修正前の形は理由を残さな�
 if gui_alive; then pass "B. GUI 自体は生きている"; else fail "B. GUI が落ちた"; fi
 stop_gui
 
-# --- C. 諦め ---------------------------------------------------------------------------------
-echo "== C. 諦め（TAKO_3060_GIVE_UP_MS=3000）: 埋めたままにする =="
+# 諦めの 1 行が出るまで埋め続け、行の欄を確かめる（$1 = 腕の名前・$2 = "revive" の値 true / false）
+expect_gave_up() {
+  local arm="$1" revive="$2" line
+  if wait_for "$CAP_S" has_line http_accept_gave_up; then
+    pass "${arm}. 埋まり続けると諦め、persist.log へ 1 行（$(count_line http_accept_gave_up) 行）"
+    line="$(grep 'MCP の HTTP: http_accept_gave_up ' "$TAKO_DATA_DIR/persist.log" | sed -n 1p)"
+    case "$line" in
+      *'"why":"budget"'*) pass "${arm}. 諦めた理由は budget: ${line#*MCP の HTTP: }" ;;
+      *) fail "${arm}. 諦めた理由が budget ではない: ${line#*MCP の HTTP: }" ;;
+    esac
+    case "$line" in
+      *"\"revive\":${revive}"*) pass "${arm}. 諦めの行の \"revive\" は ${revive}" ;;
+      *) fail "${arm}. 諦めの行の \"revive\" が ${revive} ではない" ;;
+    esac
+  else
+    fail "${arm}. ${CAP_S} 秒以内に諦めの行が出ない"
+  fi
+}
+
+# 待ち受けが開いているか（GUI が MCP のポートで LISTEN しているソケットを持つか）
+port_listening() {
+  /usr/sbin/lsof -nP -a -p "$APP_PID" -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1
+}
+
+# 諦めている間に来る initialize（背景で 1 本。待ち行列で待つか断られるか）。終わったら状態を読む
+PENDING_PID=""
+start_pending() {
+  rm -f "${TMP:?}/pending.code" "${TMP:?}/pending.out"
+  curl -s -o "$TMP/pending.out" -w '%{http_code}' --max-time "$CAP_S" \
+    -H "Authorization: Bearer $(cat "$TAKO_DATA_DIR/token")" \
+    -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+    --data "$INIT" "$URL" >"$TMP/pending.code" 2>/dev/null &
+  PENDING_PID=$!
+}
+# 背景の initialize の終わりを待ち（上限は curl の --max-time）、HTTP の状態を PENDING_CODE へ置く。
+# `$( … )` の中で呼ばない（サブシェルの wait は親の子を待てず、curl が書く前に読んでしまう）
+PENDING_CODE=""
+finish_pending() {
+  if [ -n "$PENDING_PID" ]; then wait "$PENDING_PID" 2>/dev/null || true; fi
+  PENDING_PID=""
+  PENDING_CODE="$(cat "$TMP/pending.code" 2>/dev/null || true)"
+}
+
+# persist.log の行の時刻（秒）。$1 = 行
+line_epoch() {
+  local ts
+  ts="$(printf '%s\n' "$1" | sed -n 's/^\[\([^]]*\)\].*/\1/p')"
+  [ -n "$ts" ] || return 1
+  date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$ts" +%s 2>/dev/null
+}
+
+# 立て直しの試行の行から、その後の最初の張り直しの行までの秒（persist.log の時刻は秒単位）
+revive_to_rearm_secs() {
+  local log="$TAKO_DATA_DIR/persist.log" at tried rearm t1 t2
+  at="$(grep -n 'MCP の HTTP: http_accept_revive ' "$log" 2>/dev/null | sed -n '1s/:.*//p')"
+  [ -n "$at" ] || return 1
+  tried="$(sed -n "${at}p" "$log")"
+  rearm="$(tail -n "+${at}" "$log" | grep 'MCP の HTTP: http_accept_rearm ' | sed -n 1p)"
+  t1="$(line_epoch "$tried")" || return 1
+  t2="$(line_epoch "$rearm")" || return 1
+  echo $((t2 - t1))
+}
+
+# --- C. 諦めと立て直し（#3079）-----------------------------------------------------------------
+echo "== C. 諦めと立て直し（TAKO_3060_GIVE_UP_MS=3000）: 埋めたまま諦めさせ、放す =="
 start_gui giveup "TAKO_3060_GIVE_UP_MS=3000"
 if init_ok; then pass "C. 埋める前に initialize が 200"; else fail "C. 埋める前の initialize（$(init_code)）"; fi
 rm -f "${TMP:?}/held"
 start_hold
-if wait_for "$CAP_S" has_line http_accept_gave_up; then
-  pass "C. 埋まり続けると諦め、persist.log へ 1 行（$(count_line http_accept_gave_up) 行）"
-  line="$(grep 'MCP の HTTP: http_accept_gave_up ' "$TAKO_DATA_DIR/persist.log" | sed -n 1p)"
-  case "$line" in
-    *'"why":"budget"'*) pass "C. 諦めた理由は budget: ${line#*MCP の HTTP: }" ;;
-    *) fail "C. 諦めた理由が budget ではない: ${line#*MCP の HTTP: }" ;;
-  esac
-else
-  fail "C. ${CAP_S} 秒以内に諦めの行が出ない"
-fi
+expect_gave_up C true
 wait_for "$CAP_S" held_ready || true
-stop_hold
+echo "   保持した接続: $(cat "$TMP/held" 2>/dev/null || echo '?') 本"
+if port_listening; then pass "C. 諦めてもポート ${PORT} の待ち受けは閉じない"; else fail "C. 諦めたら待ち受けが閉じた"; fi
+start_pending
+# 埋まっている間は立て直さない（試しても同じ EMFILE で諦めるだけ）。数秒見る
 sleep 3
-if init_refused; then pass "C. 諦めた後は答えない（立て直しは #3079）"; else fail "C. 諦めたのに答えた（$(init_code)）"; fi
+if has_line http_accept_revive; then fail "C. 埋まっている間に立て直しを試した"; else pass "C. 埋まっている間は立て直さない"; fi
+stop_hold
+if wait_for "$CAP_S" has_line http_accept_revive; then
+  line="$(grep 'MCP の HTTP: http_accept_revive ' "$TAKO_DATA_DIR/persist.log" | sed -n 1p)"
+  pass "C. 放すと立て直しを試し、persist.log へ 1 行: ${line#*MCP の HTTP: }"
+else
+  fail "C. 放しても ${CAP_S} 秒以内に立て直しを試さない"
+fi
+finish_pending
+if [ "$PENDING_CODE" = "200" ] && grep -q '"protocolVersion"' "$TMP/pending.out" 2>/dev/null; then
+  pass "C. 諦めている間に来た initialize も、立て直した後に 200"
+else
+  fail "C. 諦めている間に来た initialize が答えない（${PENDING_CODE}）"
+fi
+if wait_for "$CAP_S" init_ok; then
+  pass "C. 放すと同じ URL（ポート ${PORT}）の initialize が 200（GUI は再起動していない）"
+else
+  fail "C. 放しても initialize が答えない（$(init_code)）"
+fi
+if port_listening; then pass "C. 待ち受けはポート ${PORT} のまま"; else fail "C. ポート ${PORT} で待ち受けていない"; fi
+# 立て直しの試行から張り直しまでが止まらない（張り直す前の Server の drop を受けのスレッドで待たない。
+# 待ち行列が埋まっていると drop が自分の待ち受けへ繋いで返らず、修正の途中の形では 23 秒止まった）
+gap="$(revive_to_rearm_secs || true)"
+if [ -n "$gap" ] && [ "$gap" -le 5 ]; then
+  pass "C. 立て直しの試行から張り直しまで ${gap} 秒（受けのスレッドが止まらない）"
+else
+  fail "C. 立て直しの試行から張り直しまで ${gap:-?} 秒（5 秒を超えた）"
+fi
+if wait_for "$CAP_S" has_line http_accept_revived; then
+  line="$(grep 'MCP の HTTP: http_accept_revived ' "$TAKO_DATA_DIR/persist.log" | sed -n 1p)"
+  pass "C. 立て直しの結果を persist.log へ 1 行: ${line#*MCP の HTTP: }"
+else
+  fail "C. ${CAP_S} 秒以内に立て直しの結果の行が出ない"
+fi
+tried="$(count_line http_accept_revive)"
+done_ok="$(count_line http_accept_revived)"
+done_ng="$(count_line http_accept_revive_failed)"
+if [ "$tried" = "$((done_ok + done_ng))" ]; then
+  pass "C. 試行 ${tried} 行 = 結果 $((done_ok + done_ng)) 行（持った ${done_ok}・また諦めた ${done_ng}）"
+else
+  fail "C. 試行 ${tried} 行と結果（持った ${done_ok}・また諦めた ${done_ng}）が対にならない"
+fi
 lines_complete C
-if gui_alive; then pass "C. GUI 自体は生きている"; else fail "C. GUI が落ちた"; fi
+mcp_text="$(grep 'MCP の HTTP: ' "$TAKO_DATA_DIR/persist.log" 2>/dev/null || true)"
+if grep -qE '127\.0\.0\.1|/mcp|Bearer' <<<"$mcp_text"; then
+  fail "C. persist.log の行に URL / トークンが載った"
+else
+  pass "C. persist.log の行に URL / トークンが載らない"
+fi
+if gui_alive; then pass "C. GUI 自体は生きている（同じ pid ${APP_PID}）"; else fail "C. GUI が落ちた"; fi
+show_lines
+stop_gui
+
+# --- D. A/B（#3079 の修正前の形）----------------------------------------------------------------
+echo "== D. A/B（TAKO_3079_LEGACY=1・TAKO_3060_GIVE_UP_MS=3000）: C と同じ注入 =="
+start_gui legacy3079 "TAKO_3060_GIVE_UP_MS=3000" "TAKO_3079_LEGACY=1"
+if init_ok; then pass "D. 埋める前に initialize が 200"; else fail "D. 埋める前の initialize（$(init_code)）"; fi
+rm -f "${TMP:?}/held"
+start_hold
+expect_gave_up D false
+wait_for "$CAP_S" held_ready || true
+echo "   保持した接続: $(cat "$TMP/held" 2>/dev/null || echo '?') 本"
+# 修正前の形は受けのループが抜け、監督の drop が待ち受けを閉じる。張り直す前の Server の drop が待ち行列の
+# 埋まった自分の待ち受けへ繋いで待つ間は LISTEN のまま残る（誰も受けない）ので、閉じたかは判定に使わない
+start_pending
+stop_hold
+finish_pending
+if [ "$PENDING_CODE" != "200" ]; then pass "D. 諦めている間に来た initialize は答えない（${PENDING_CODE}）"; else fail "D. 修正前の形なのに諦めている間の initialize が 200"; fi
+# 修正前は戻らない = 放しても繋がらない（間を置いても戻らないことを数秒見る）
+sleep 5
+if init_refused; then pass "D. 修正前の形は接続を放しても initialize が答えない（GUI を再起動するまで戻らない）"; else fail "D. 修正前の形なのに答えた（$(init_code)）"; fi
+if has_line http_accept_revive; then fail "D. 修正前の形なのに立て直しを試した"; else pass "D. 修正前の形は立て直さない"; fi
+lines_complete D
+if gui_alive; then pass "D. GUI 自体は生きている"; else fail "D. GUI が落ちた"; fi
 show_lines
 stop_gui
 
