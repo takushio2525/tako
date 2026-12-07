@@ -16,9 +16,12 @@
 //!    引数の中でだけ呼ぶ（期限を当てずに捌く形を戻さない）
 //! 2. `remote_http_send.rs` の見張りの形:
 //!    - `fn arm` は引き当てたソケットへ `set_write_timeout(Some(cfg.stall))` を当てる。期限を当てずに返るのは
-//!      A/B の旧アーム（`if cfg.legacy {`）の中だけ
+//!      A/B の旧アーム（`if cfg.legacy {`）の中だけ。期限を当てた接続に見切りの止め（`GUARDED`）を立てる
 //!    - `fn serve` は `arm(` してから `handle(request)` し、その後で `.finish()` する
-//!    - `fn respond` は期限切れ（`is_send_stall(`）で印（`STALLED`）を立てる
+//!    - `fn respond` は期限切れ（`is_send_stall(`）で印（`STALLED`）を立て、期限を当てた接続は `respond_guarded` で書く
+//!    - `fn respond_guarded` は書き手を `StallGuard` で包んで tiny_http の `raw_print` で書き、`StallGuard::pass` は
+//!      見切った後の書き込みを下へ流さない（tiny_http の chunked の書き手は失敗の後の drop で塊を書き直すので、
+//!      止めが無いと期限をもう 2 回待ち、読み手が戻れば壊れた本文が届く）
 //!    - `fn finish` は見切った接続を `shutdown(Shutdown::Both)` で畳む
 //! 3. daemon の応答の書き手（`crates/tako-control/src/remote*.rs` と `remote/` の製品コード）は
 //!    `remote_http_send::respond` を通す（`.respond(` で tiny_http へ直に書かない = 期限切れを拾えず接続が畳まれない）
@@ -142,6 +145,11 @@ fn send_offenders(send_raw: &str) -> Vec<String> {
                      = 読まない相手への書き込みでワーカーが止まり続ける（#3056）"
                 ));
             }
+            if !body.contains("GUARDED.with(|g| g.set(sock.is_some()))") {
+                out.push(format!(
+                    "{SEND}:{line}（fn arm）: 期限を当てた接続に見切りの止め（`GUARDED`）を立てていない（#3056）"
+                ));
+            }
             // 期限を当てずに返る `return Armed { sock: None }` は `if cfg.legacy {` の中だけ
             for (i, _) in body.match_indices("return Armed") {
                 let in_legacy = body[..i]
@@ -187,6 +195,43 @@ fn send_offenders(send_raw: &str) -> Vec<String> {
                 out.push(format!(
                     "{SEND}:{line}（fn respond）: 期限切れ（`is_send_stall(`）で印（`STALLED`）を立てていない = 見切った接続が畳まれず、\
                      相手は足りない本文を待ち続ける（#3056）"
+                ));
+            }
+            // 期限を当てた接続は見切りの止めを挟んで書く（tiny_http の chunked の書き手は失敗の後の drop で
+            // 塊を書き直すので、止めが無いと期限をもう 2 回待ち、読み手が戻れば壊れた本文が届く）
+            if !body.contains("if GUARDED.with(Cell::get)") || !body.contains("respond_guarded(") {
+                out.push(format!(
+                    "{SEND}:{line}（fn respond）: 期限を当てた接続を見切りの止め（`respond_guarded`）を通さずに書いている \
+                     = 見切った後も chunked の書き手が塊を書き直し、期限をもう 2 回待つ・壊れた本文が届く（#3056）"
+                ));
+            }
+        }
+    }
+
+    // fn respond_guarded: 書き手を StallGuard で包んで tiny_http の raw_print で書く
+    match fn_body(&send, None, "respond_guarded") {
+        None => out.push(missing(SEND, "fn respond_guarded")),
+        Some((s, e, line)) => {
+            let body = &send.code[s..e];
+            if !body.contains("StallGuard {") || !body.contains(".raw_print(") {
+                out.push(format!(
+                    "{SEND}:{line}（fn respond_guarded）: 書き手を `StallGuard` で包んで `raw_print` で書いていない（#3056）"
+                ));
+            }
+        }
+    }
+
+    // StallGuard::pass: 見切った後は下へ書き込みを流さない
+    match fn_body(&send, Some("StallGuard"), "pass") {
+        None => out.push(missing(SEND, "fn StallGuard::pass")),
+        Some((s, e, line)) => {
+            let body = &send.code[s..e];
+            let early = body.find("if let Some(kind) = self.tripped");
+            let call = body.find("op(&mut self.inner)");
+            if !matches!((early, call), (Some(a), Some(b)) if a < b) {
+                out.push(format!(
+                    "{SEND}:{line}（fn pass）: 見切った後も書き込みを下へ流している（`self.tripped` を見てから `op(&mut self.inner)`）\
+                     = 見切った接続へ塊の書き直しと終わりの印が続く（#3056）"
                 ));
             }
         }
@@ -324,8 +369,26 @@ fn 修正前の形の注入を名指す() {
         (
             "引き当てたソケットへ期限を当てない",
             SEND,
-            "sock: sock.filter(|s| s.set_write_timeout(Some(cfg.stall)).is_ok()),",
-            "sock,",
+            "let sock = sock.filter(|s| s.set_write_timeout(Some(cfg.stall)).is_ok());",
+            "let sock = sock;",
+        ),
+        (
+            "期限を当てた接続に見切りの止めを立てない",
+            SEND,
+            "GUARDED.with(|g| g.set(sock.is_some()));",
+            "let _ = sock.is_some();",
+        ),
+        (
+            "送り口が見切りの止めを挟まない",
+            SEND,
+            "    let result = if GUARDED.with(Cell::get) {\n        respond_guarded(request, response)\n    } else {\n        request.respond(response)\n    };\n",
+            "    let result = request.respond(response);\n",
+        ),
+        (
+            "見切った後も書き込みを下へ流す",
+            SEND,
+            "        if let Some(kind) = self.tripped {\n            return Err(io::Error::from(kind));\n        }\n",
+            "",
         ),
         (
             "受け入れた接続を引き当てない",

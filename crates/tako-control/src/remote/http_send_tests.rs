@@ -16,8 +16,10 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
-/// テストの送信の期限
+/// テストの送信の期限（読まない相手を見切らせる形）
 const TEST_STALL: Duration = Duration::from_millis(300);
+/// 読み切る相手しか使わない形の期限（混み合った CI で読み手のスレッドが待たされても見切らない長さ）
+const READER_STALL: Duration = Duration::from_secs(10);
 /// 新しい形で「ほかの要求が答える」を待つ上限（期限より桁で長い）
 const ANSWER_WAIT: Duration = Duration::from_secs(10);
 /// 修正前の形で「ほかの要求が答えない」を見る窓（期限の 10 倍。止まったワーカーを戻すものは何も無いので
@@ -34,8 +36,11 @@ const DOWNLOAD_BYTES: usize = 4 * 1024 * 1024;
 const SLOW_BYTES: usize = 1536 * 1024;
 /// ゆっくり読む相手が 1 回の休みまでに読むバイト数
 const SLOW_STEP: usize = 192 * 1024;
-/// ゆっくり読む相手の休み（期限より短い = その間も送信は進む）
-const SLOW_PAUSE: Duration = Duration::from_millis(180);
+/// ゆっくり読む相手の休み（期限 `SLOW_STALL` より短い = その間も送信は進む）
+const SLOW_PAUSE: Duration = Duration::from_millis(500);
+/// ゆっくり読む相手の形の期限。休みとの差（1 秒）を混み合った CI のスケジューリングの遅れより十分大きくとる
+/// （休みと期限が近いと、読み手のスレッドが待たされた回に見切られる = CI の macOS で 180ms / 300ms が一度落ちた）
+const SLOW_STALL: Duration = Duration::from_millis(1500);
 /// Range とダウンロードの見比べに使う本文
 const CLIP_BYTES: usize = 300 * 1024;
 /// 読まない相手の受信のバッファ（小さくして、送り手の側で早く詰まらせる）
@@ -453,7 +458,7 @@ fn issue3056_読まない相手へのダウンロードは期限で見切られ�
 
 /// `/api/files/content` の JSON の長さ（同じ本文を本番と同じ組み立てで JSON にした長さ）
 fn expected_content_json_len() -> usize {
-    let daemon = TestDaemon::start(SendConfig::for_arm(false, TEST_STALL));
+    let daemon = TestDaemon::start(SendConfig::for_arm(false, READER_STALL));
     let full = daemon.fetch(&daemon.content_url("big.txt"), "");
     let (head, raw) = split_response(&full);
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
@@ -474,12 +479,12 @@ fn expected_content_json_len() -> usize {
 fn issue3056_ゆっくりでも読み進める相手には期限を超える時間がかかっても最後まで届く() {
     // 休みの合計が期限を何倍も超える（= 期限が「応答を書き終えるまでの時間」なら切られる）
     let pauses = SLOW_BYTES / SLOW_STEP;
-    assert!(SLOW_PAUSE < TEST_STALL, "休みは期限より短い");
+    assert!(SLOW_PAUSE < SLOW_STALL, "休みは期限より短い");
     assert!(
-        SLOW_PAUSE * pauses as u32 > TEST_STALL * 3,
+        SLOW_PAUSE * pauses as u32 > SLOW_STALL * 2,
         "休みの合計が期限を超えない = 確かめにならない"
     );
-    let daemon = TestDaemon::start(SendConfig::for_arm(false, TEST_STALL));
+    let daemon = TestDaemon::start(SendConfig::for_arm(false, SLOW_STALL));
     let mut c = daemon.connect_not_reading();
     c.set_read_timeout(Some(ANSWER_WAIT)).expect("読みの上限");
     c.write_all(&get(&daemon.download_url("slow.bin", false), ""))
@@ -525,8 +530,8 @@ fn issue3056_ゆっくりでも読み進める相手には期限を超える時�
 
 #[test]
 fn issue3056_rangeとダウンロードの応答は修正前と同じ() {
-    let new = TestDaemon::start(SendConfig::for_arm(false, TEST_STALL));
-    let old = TestDaemon::start(SendConfig::for_arm(true, TEST_STALL));
+    let new = TestDaemon::start(SendConfig::for_arm(false, READER_STALL));
+    let old = TestDaemon::start(SendConfig::for_arm(true, READER_STALL));
     let clip = new.body("clip.mp4").to_vec();
     let last = CLIP_BYTES - 1;
     // (説明, inline か, 足すヘッダ, 期待する状態, 期待する本文)

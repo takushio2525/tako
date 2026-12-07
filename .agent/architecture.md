@@ -4737,7 +4737,9 @@ A/B は `TAKO_1038_LEGACY=1`（UDS 固定 + 自己疎通チェック無し = #10
 （`remote_http_send::HTTP_SEND_STALL` = `WS_WRITE_STALL` の 30 秒）を当ててからハンドラへ渡す
 （`remote_http_send::serve`。`remote.rs` の `dispatch_one` の `/ws` 以外の枝）。tiny_http は書き込みが失敗しても
 接続を閉じないので、応答の送り口 `remote_http_send::respond`（daemon の応答の書き手はすべてここを通る）が
-期限切れを拾い、`serve` が引き当てたソケットを `shutdown` で畳む。Windows は待ち受けから受け継いだ期限で
+期限切れを拾い、`serve` が引き当てたソケットを `shutdown` で畳む。期限を当てた接続は送り口が tiny_http の
+書き手を `StallGuard` で包み（`raw_print` で書く）、最初の期限切れで以後の書き込みを断る（tiny_http の chunked の
+書き手は失敗の後の drop で塊を書き直すので、止めが無いと期限をもう 2 回待ち、壊れた本文が届きうる）。Windows は待ち受けから受け継いだ期限で
 もとから戻る（引き当てない = 畳む口は無い）。UDS は 4 つ組が無く引き当てられない（既知の制約）。全体は FR-6.31。
 
 ### remote の秘密のファイルの置き場（境界 B32。#1632 / #2581）
