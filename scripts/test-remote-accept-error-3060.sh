@@ -10,7 +10,10 @@
 #      `/api/health` に答える（状態で待つ）
 #   C. A/B（`TAKO_3060_LEGACY=1`）: 修正前の形は止まる（EMFILE 1 回で降りる・または受け入れのスレッドが panic で
 #      居なくなり PID は生きたまま答えない = fd の空きの偶奇で分かれる）。どちらも理由を残さない
-#   D. 誤りが続いて諦めて降りた daemon（`TAKO_3060_GIVE_UP_MS`）を、隔離 GUI の 2 秒の確認が起こし直す
+#   D. 誤りが続いて諦めて降りた daemon（`TAKO_3060_GIVE_UP_MS`）を、隔離 GUI の 2 秒の確認が起こし直す。
+#      起こし直した理由（`last_autostart.reason` = recovered-exit）は**書かれるまで待って**読む（#3083）:
+#      記録は起こし終えた後に GUI が書くので、新しい PID が見えた直後の 1 回の読みは前の回の記録を返しうる。
+#      隔離 GUI には記録の遅れ（`TAKO_3083_RECORD_DELAY_MS`・既定 2000）を注入し、読みが毎回この間を通る形にする
 #   E. `tako remote stop` で止めた daemon は起こし直さない
 #
 # **本番の tailscale / serve 設定 / remote デーモン / tako 設定には一切触らない**（tailscale の呼び出しは偽物へ、
@@ -18,11 +21,19 @@
 #
 # 使い方: bash scripts/test-remote-accept-error-3060.sh
 #   証拠は TAKO_3060_EVIDENCE_DIR=<dir> へ写す
+#   D の記録の遅れの注入は TAKO_3083_RECORD_DELAY_MS=<ミリ秒>（0 で注入しない = 素の間だけ。空・未設定は既定の 2000）
 set -uo pipefail
+
+# D の記録の遅れ（隔離 GUI へだけ渡す。CLI / daemon には渡さない）
+RECORD_DELAY_MS="${TAKO_3083_RECORD_DELAY_MS:-2000}"
+case "$RECORD_DELAY_MS" in
+  *[!0-9]*) echo "TAKO_3083_RECORD_DELAY_MS はミリ秒の整数で渡す（いま: ${RECORD_DELAY_MS}）"; exit 2 ;;
+esac
 
 # 本番 tako のペインから回しても CLI / daemon が本番の GUI へ繋がないよう、本番が配る env を落とす（#1970）
 unset TAKO_SOCKET TAKO_TOKEN TAKO_PANE_ID TAKO_TAB_ID TAKO_MCP_URL TMUX TAKO_CLI CLAUDE_CONFIG_DIR
 unset TAKO_3060_LEGACY TAKO_3060_GIVE_UP_MS TAKO_2359_LEGACY TAKO_REMOTE_HTTP_WORKERS TAKO_ORCHESTRATOR_ROLE
+unset TAKO_3083_RECORD_DELAY_MS
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PASS=0
@@ -144,7 +155,8 @@ command cp -f "$TAKO_BIN" "$G/ctl/tako"
 CLI="$G/ctl/tako"
 AUDIT="$TAKO_REMOTE_STATE_DIR/audit.log"
 
-launch_isolated_gui "$G/app.log" "HOME=$HOME" "PATH=$TMP/bin:$PATH" || exit $?
+launch_isolated_gui "$G/app.log" "HOME=$HOME" "PATH=$TMP/bin:$PATH" \
+  "TAKO_3083_RECORD_DELAY_MS=$RECORD_DELAY_MS" || exit $?
 APP_PID="$ISOLATED_GUI_PID"
 wait_isolated_gui "$G/app.log" || { echo "隔離 GUI が起動しない"; exit 1; }
 tabs="$("$CLI" list | jq '.tabs | length')"
@@ -177,6 +189,10 @@ running_with_new_pid() {
   local old="$1" now
   now="$("$CLI" remote status 2>/dev/null | jq -r 'if .running then (.pid|tostring) else "" end')"
   [ -n "$now" ] && [ "$now" != "$old" ]
+}
+# status の last_autostart.reason が $1 か（#3083: 記録は起こし終えた後に書かれるので、状態で待つ）
+autostart_reason_is() {
+  [ "$("$CLI" remote status 2>/dev/null | jq -r '.last_autostart.reason // ""')" = "$1" ]
 }
 
 # daemon を起こす（$1 = soft の上限・$2… = daemon へ渡す VAR=VAL）。PORT / BASE / DPID を置く
@@ -365,12 +381,20 @@ fi
 if wait_for "$CAP_S" running_with_new_pid "$old_pid"; then
   status="$("$CLI" remote status)"
   pass "D. 隔離 GUI が daemon を起こし直した（PID $(printf '%s' "$status" | jq -r .pid)）"
-  echo "    status.last_exit: $(printf '%s' "$status" | jq -c '.last_exit | {reason, cause, errno, why, streak}')"
-  echo "    status.last_autostart: $(printf '%s' "$status" | jq -c '.last_autostart | {result, reason}')"
-  if [ "$(printf '%s' "$status" | jq -r .last_autostart.reason)" = "recovered-exit" ]; then
+  # #3083: last_autostart は GUI が起こし終えた後（spawn_daemon が返り、起動中の印 starting が消えた後）に
+  # 書く記録なので、新しい PID が見えた直後の読みは前の回の記録を返しうる（注入はこの間を延ばす）。
+  # 書かれるまで状態で待つ（上限 = 注入した遅れ + 20 秒）
+  echo "    新しい PID が見えた直後の status.last_autostart: $(printf '%s' "$status" | jq -c '.last_autostart | if . then {result, reason} else null end')"
+  reason_cap=$((RECORD_DELAY_MS / 1000 + 20))
+  if wait_for "$reason_cap" autostart_reason_is recovered-exit; then
+    status="$("$CLI" remote status)"
+    echo "    status.last_exit: $(printf '%s' "$status" | jq -c '.last_exit | {reason, cause, errno, why, streak}')"
+    echo "    status.last_autostart: $(printf '%s' "$status" | jq -c '.last_autostart | {result, reason}')"
     pass "D. 起こし直した理由（recovered-exit）を status に残した"
   else
-    fail "D. status の last_autostart.reason が recovered-exit でない"
+    status="$("$CLI" remote status)"
+    echo "    status.last_autostart: $(printf '%s' "$status" | jq -c '.last_autostart | if . then {result, reason} else null end')"
+    fail "D. status の last_autostart.reason が ${reason_cap} 秒たっても recovered-exit にならない"
   fi
   if grep -q "daemon が自分で降りたので起こし直します" "$TAKO_DATA_DIR/persist.log" 2>/dev/null; then
     pass "D. persist.log に起こし直しの 1 行がある"

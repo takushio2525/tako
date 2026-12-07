@@ -448,6 +448,11 @@ impl TakoApp {
                     Ok(info) => {
                         let n = attempts;
                         let recovered = recover.clone();
+                        // #3083: 検証の注入（門の内側だけ）。起こし終えてから記録を書くまでの間を延ばし、
+                        // status の読み手がこの間を読んでも落ちないことを実経路で確かめる
+                        if let Some(delay) = autostart::injected_record_delay() {
+                            cx.background_executor().timer(delay).await;
+                        }
                         cx.background_executor()
                             .spawn(async move {
                                 // 旧版を入れ替えた（#2518）ならそのことも残す。daemon が自分で降りたので
