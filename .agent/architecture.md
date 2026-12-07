@@ -2325,12 +2325,21 @@ lid-guard.json が使う）:
   （`transcript_tail` のモジュールの説明に根拠）: 窓の先頭で全行の畳み込みの状態を「何でもありうる」として、必ず積む手だけを数える
   抽象の畳み込み（`find_cut`）が enqueue の後に `tail` 回数えた点 → そこから最初に必ず積む手 `c` → `e[c..]` を空の状態から畳んで
   `tail` 回以上積めた、のとき全行の畳み込みと結果が同じ（窓より前のエントリが `out` に残らず、送信待ちの印も無く、`c` の後は
-  `last_request_id` と末尾のエントリが揃う）。窓より前のバイトは UTF-8 として検査する（全行の読みは UTF-8 でない行で打ち切る）。
+  `last_request_id` と末尾のエントリが揃う）。窓より前は読まない（#3050 から全行の読みも UTF-8 でない行で打ち切らない。次の項）。
   窓は 256 KiB から倍々・上限 32 MiB。決まらなければ窓より前だけを流し読みして解析済みの手へつなぐ（解析は全体で 1 回ぶん）。
   実測（100 MB・末尾 30 件）は debug の CLI 2526ms → 68ms・release 410ms → 51ms・MCP（隔離 GUI・debug）2483ms → 78ms。
-  大きな会話で残る費用は窓より前の UTF-8 の検査（release・345 MB で約 145ms）。
+  #3042 の時点で大きな会話に残っていた費用（窓より前の UTF-8 の検査。release・345 MB で約 145ms）は #3050 で無くなった（159ms → 13ms）。
   A/B は `TAKO_3042_LEGACY=1`（検証プロセスの内側でだけ読む）・番犬 `issue3042_transcript_tail_read_watchdog`・
   実経路と計測 `scripts/test-transcript-tail-3042.sh`（FR-2.14.36）
+- **会話ログの行の読み方は 1 実装で、UTF-8 でない行で読みを打ち切らない**（#3050）: 会話ログ（claude の transcript・codex の rollout・
+  agy の会話ログ）を読む所はすべて `transcript_lines` を通る（`lines(reader)` = 行の並び・`read_to_string` / `read_bytes` = ファイル全体・
+  `decode_line` = 読み位置を自分で数える走査用）。行は改行のバイトで区切り、改行で終わる行は改行と直前の `\r` を 1 つ落とし
+  （`BufRead::lines` と同じ切り方）、UTF-8 でないバイトは U+FFFD へ直す。読みの失敗でだけ止まる（`Lines::stopped`）。JSON として
+  読めない行はその行だけ飛ばす（呼び手の解析のまま）。位置で切る読み（peer 送達の確認）はバイトで切ってから直す。修正前の
+  `lines().map_while(Result::ok)` / `read_line` / `std::fs::read_to_string` は壊れた行より後ろを見ず（公式リンクの走査は読み位置が
+  壊れた行の頭に止まり続けた）、末尾読みは打ち切りを再現するため窓より前を UTF-8 として検査していた。A/B は `TAKO_3050_LEGACY=1`
+  （門は `transcript_lines::issue3050_legacy()` の 1 か所。末尾読みは全行の読みで答える）・番犬 `issue3050_transcript_line_read_watchdog`
+  （読み手 12 か所の本体が 1 実装を通る・打ち切る形を持たない）・実経路と計測 `scripts/test-transcript-nonutf8-3050.sh`（FR-2.14.38）
 - **MCP の登録とリモートフォルダの外部コマンドは上限つきで待つ**（#2967 / #2973）: #2961 で UI スレッドからは出したが、background の待ち自体に上限が無かった（返らない CLI で応答と setup の書き込みの錠が止まる）。エージェント CLI の書き込み（`claude mcp remove` / `add`・`codex mcp list` / `add`・`agy mcp add`）は門番 `agent_probe::command_with_timeout`（組み立て済みの `Command` = cwd を持てる・名札を呼び手が決める = 実体のパスを載せない。上限 `probe_timeout`・孫まで止める）、ssh / sftp は `remote_fs::spawn_capture` が `probe::wait_with_timeout` で待つ（上限は `remote_timeout` 30 秒・`ssh -O` 5 秒・転送は大きさから）。打ち切りは `SetupRefusal::ClaudeMcpTimedOut` / `AgentMcpError::TimedOut` / `RemoteErrorKind::NoResponse` で理由と次の一手を返す。番犬 `issue2967_unbounded_cli_wait_watchdog.rs` が入口から辿って上限なしの `.output()` / `.wait_with_output()` を名指す（FR-2.14.30）
 - **リモートフォルダの自動復帰の見張りも UI スレッドで ssh を待たない**（#2976）: 定期の tick の `drive_remote_recovery` は積み込みだけ（判定の最中の印の無いホストを選び、ホストごとの背景の仕事を切り離して投げる）。生死の判定 `remote_fs::liveness`（ログインシェルで ssh を引き `ssh -O check`）は背景の `judge_remote_host`、着地 `land_remote_liveness` が修正前と同じ判断の 1 実装 `advance_recovery` で進める。同じホストの判定は重ねない。tako-app の着地なので番犬 #2956 の `TAKO_APP_UI_LANDINGS` が本文で見る（FR-2.14.31）
 - **残骸の掃除・設定の移行・ペインログの一覧と読みも UI スレッドでディスクを走査・削除しない**（#3029）: MCP `tako_test_residue` / `tako_migrate` と `tako logs list` / `show`（MCP `tako_logs` の list / read）は `prepare_offload` の腕（A/B の門 `disk_scan_offload_legacy`）が `OffloadJob::TestResidue` / `Migrate` / `LogsScan` にし、background が同期の腕と同じ `test_residue_reply` / `migrate_reply` / `logs_scan_reply` で答える。UI スレッドで写すのはログの読みのライブのペインの現行ファイルの名前だけ（`logs_scan_prepare`）。並ぶ掃除・移行は錠 `TEST_RESIDUE_SERIAL` / `MIGRATE_SERIAL` で 1 本ずつ（UI スレッドの直列と同じ結果）。番犬 #2956 の 5 節（`DISK_TARGETS`）が UI スレッドで回る段からディスクの走査・削除へ届く行を名指す（FR-2.14.35）

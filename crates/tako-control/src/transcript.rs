@@ -19,7 +19,6 @@
 //!   素通しするとチャット UI に生 XML が並ぶ
 
 use std::collections::VecDeque;
-use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -243,11 +242,11 @@ pub fn last_context_usage_at(path: &Path) -> Option<tako_core::ctx_usage::Transc
     if let Some(found) = scan_tail_for_usage(path) {
         return Some(found);
     }
-    // 末尾の窓に usage 行が無い（巨大なツール出力が続いた等）ときだけ全走査へ落ちる
+    // 末尾の窓に usage 行が無い（巨大なツール出力が続いた等）ときだけ全走査へ落ちる。
+    // 行の読みは 1 実装（UTF-8 でない行も打ち切らない = その後ろの usage 行も見る。#3050）
     let file = std::fs::File::open(path).ok()?;
-    let reader = std::io::BufReader::new(file);
     let mut last = None;
-    for line in reader.lines().map_while(Result::ok) {
+    for line in crate::transcript_lines::lines(std::io::BufReader::new(file)) {
         if let Some(u) = usage_from_line(&line) {
             last = Some(u);
         }
@@ -323,10 +322,8 @@ pub fn first_assistant_model_at(path: &Path) -> Option<String> {
     use std::io::Read;
     let file = std::fs::File::open(path).ok()?;
     let reader = std::io::BufReader::new(file.take(FIRST_MODEL_SCAN_BYTES));
-    reader
-        .lines()
-        .map_while(Result::ok)
-        .find_map(|line| assistant_model_from_line(&line))
+    // 行の読みは 1 実装（UTF-8 でない行も打ち切らない。#3050）
+    crate::transcript_lines::lines(reader).find_map(|line| assistant_model_from_line(&line))
 }
 
 /// transcript の 1 行から本筋の assistant 行のモデルを読む（該当しなければ `None`）
@@ -362,10 +359,14 @@ pub fn without_system_notices(mut value: Value) -> Value {
 /// セッションカタログ（Issue #112）の `show` 用。ファイルは先頭から
 /// ストリーム読みして最初の該当行で打ち切るため、巨大 transcript でも軽い
 pub fn first_user_text(session_id: &str, max_chars: usize) -> Option<String> {
-    let path = find_transcript(session_id)?;
-    let file = std::fs::File::open(&path).ok()?;
-    let reader = std::io::BufReader::new(file);
-    for line in reader.lines().map_while(Result::ok) {
+    first_user_text_at(&find_transcript(session_id)?, max_chars)
+}
+
+/// [`first_user_text`] のパス指定版（所在が既に分かっているとき）。行の読みは 1 実装
+/// （UTF-8 でない行も打ち切らない = その後ろの発話も見る。#3050）
+pub fn first_user_text_at(path: &Path, max_chars: usize) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    for line in crate::transcript_lines::lines(std::io::BufReader::new(file)) {
         let Ok(obj) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -1080,10 +1081,14 @@ pub fn last_assistant_texts(session_id: &str, count: usize) -> Result<Vec<String
     }
     let path = find_transcript(session_id)
         .ok_or_else(|| format!("session {session_id} の transcript が見つからない"))?;
-    let file = std::fs::File::open(&path).map_err(|e| format!("transcript を開けない: {e}"))?;
-    let reader = std::io::BufReader::new(file);
+    last_assistant_texts_at(&path, count)
+}
+
+/// [`last_assistant_texts`] のパス指定版。行の読みは 1 実装（UTF-8 でない行も打ち切らない。#3050）
+pub fn last_assistant_texts_at(path: &Path, count: usize) -> Result<Vec<String>, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("transcript を開けない: {e}"))?;
     Ok(extract_assistant_texts(
-        reader.lines().map_while(Result::ok),
+        crate::transcript_lines::lines(std::io::BufReader::new(file)),
         count.max(1),
     ))
 }
@@ -2071,5 +2076,161 @@ mod tests {
         assert_eq!(msgs[1]["tools"][0]["summary"], file);
         assert_eq!(msgs[2]["tools"][0]["summary"], command);
         assert_eq!(msgs[2]["text"], format!("{file} を読みました"));
+    }
+
+    // ─────────────── UTF-8 でない行（#3050） ───────────────
+
+    /// 壊れた行: JSON としては読める（文字列の中の多バイト文字が途中で切れた）
+    const BROKEN_IN_STRING: &[u8] = b"{\"type\":\"user\",\"message\":{\"content\":\"\xe3\x81\"}}\n";
+    /// 壊れた行: JSON としても読めない（書きかけで落ちた行に、次の起動の行がつながった）
+    const BROKEN_JOINED: &[u8] =
+        b"{\"type\":\"assistant\",\"message\":{\"model\":\"x\",\"usage\":{\"input_tokens\":7\xe3\x81{\"type\":\"user\"}\n";
+
+    fn usage_line(tokens: u64, model: &str) -> String {
+        json!({"type": "assistant", "requestId": format!("u{tokens}"),
+            "message": {"model": model, "usage": {"input_tokens": tokens,
+                "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0},
+                "content": [{"type": "text", "text": format!("架空の本文 {tokens}")}]}})
+        .to_string()
+    }
+
+    /// 架空の会話（壊れた行より前と後ろにそれぞれ見出し・usage・モデル・本文がある形）を書く。
+    /// 末尾は usage を含まない 1 MiB 超の行で埋める（ctx の分子の末尾読みに入らない = 全走査へ落ちる）
+    fn write_conversation_3050(path: &Path) {
+        fn push(bytes: &mut Vec<u8>, line: &str) {
+            bytes.extend_from_slice(line.as_bytes());
+            bytes.push(b'\n');
+        }
+        let mut bytes = Vec::new();
+        // 壊れた行より前: 見出しにならない発話（画像メタだけ）と、モデル・usage の行
+        let image_meta = json!({"type": "user",
+            "message": {"content": "[Image: original 10x10, displayed at 5x5.]"}});
+        push(&mut bytes, &image_meta.to_string());
+        push(&mut bytes, &usage_line(100, "claude-sonnet-5"));
+        bytes.extend_from_slice(BROKEN_JOINED);
+        bytes.extend_from_slice(BROKEN_IN_STRING);
+        // 壊れた行より後ろ: 最初の本物の発話・usage の行
+        let speech = json!({"type": "user", "message": {"content": "壊れた行の後の架空の依頼"}});
+        push(&mut bytes, &speech.to_string());
+        push(&mut bytes, &usage_line(200, "claude-opus-5"));
+        let filler = "架空の長い出力".repeat(60);
+        for i in 0..1200 {
+            let tool_result = json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "content": format!("{i} {filler}")}]}});
+            push(&mut bytes, &tool_result.to_string());
+        }
+        assert!(bytes.len() as u64 > USAGE_TAIL_BYTES + (64 << 10));
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// 全走査の読み 5 つの答え（見出し・ctx の分子・実際のモデル・report の本文・末尾の会話）
+    type Observed3050 = (
+        Option<String>,
+        Option<u64>,
+        Option<String>,
+        Vec<String>,
+        Vec<Value>,
+    );
+
+    fn observe_3050(path: &Path) -> Observed3050 {
+        (
+            first_user_text_at(path, 80),
+            last_context_usage_at(path).map(|c| c.total_input_tokens),
+            first_assistant_model_at(path),
+            last_assistant_texts_at(path, 5).unwrap(),
+            read_messages_at(path, 3).unwrap(),
+        )
+    }
+
+    #[test]
+    fn utf8でない行の後ろも全走査の読みが読む_3050() {
+        let scratch = tako_core::test_residue::ScratchDir::new("transcript-3050");
+        let path = scratch.path().join("s.jsonl");
+        write_conversation_3050(&path);
+        let (heading, tokens, model, texts, tail) = observe_3050(&path);
+        // 見出し: 壊れた行より前に本物の発話が無い → JSON として読める壊れた行（U+FFFD）が最初の発話
+        assert_eq!(heading.as_deref(), Some("\u{FFFD}"));
+        // ctx の分子: 末尾 1 MiB に usage が無いので全走査。壊れた行より後ろの usage（200）を採る
+        assert_eq!(tokens, Some(200));
+        // 実際のモデル: 壊れた行より前の最初の応答（JSON として読めない行は飛ばす）
+        assert_eq!(model.as_deref(), Some("claude-sonnet-5"));
+        // report の本文: 壊れた行より後ろの応答まで
+        assert_eq!(texts, vec!["架空の本文 100", "架空の本文 200"]);
+        // 末尾の会話: 壊れた行より後ろまで出る（末尾は tool_result だけの行 = 会話に出ない）
+        let texts: Vec<&str> = tail.iter().filter_map(|m| m["text"].as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["\u{FFFD}", "壊れた行の後の架空の依頼", "架空の本文 200"]
+        );
+    }
+
+    #[test]
+    fn 実際のモデルと見出しは壊れた行より前に無ければ後ろから読む_3050() {
+        let scratch = tako_core::test_residue::ScratchDir::new("transcript-3050");
+        let path = scratch.path().join("m.jsonl");
+        let mut bytes = b"\xff\xfe\n".to_vec();
+        bytes.extend_from_slice(BROKEN_JOINED);
+        bytes.extend_from_slice(
+            format!(
+                "{}\n{}\n",
+                json!({"type": "user", "message": {"content": "架空の最初の発話"}}),
+                usage_line(300, "claude-opus-5")
+            )
+            .as_bytes(),
+        );
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            first_user_text_at(&path, 80).as_deref(),
+            Some("架空の最初の発話")
+        );
+        assert_eq!(
+            first_assistant_model_at(&path).as_deref(),
+            Some("claude-opus-5")
+        );
+        // 端: 壊れた行だけ（改行なし）/ 空
+        std::fs::write(&path, b"\xe3\x81").unwrap();
+        assert_eq!(first_user_text_at(&path, 80), None);
+        assert_eq!(last_context_usage_at(&path), None);
+        assert!(last_assistant_texts_at(&path, 3).unwrap().is_empty());
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(first_assistant_model_at(&path), None);
+    }
+
+    /// A/B（`TAKO_3050_LEGACY=1`）: 5 つの読みが修正前と同じく壊れた行で打ち切る
+    #[test]
+    fn legacy_3050は全走査の読みも壊れた行で打ち切る() {
+        if tako_core::run_alone!(legacy_3050は全走査の読みも壊れた行で打ち切る) {
+            return;
+        }
+        let scratch = tako_core::test_residue::ScratchDir::new("transcript-3050");
+        let path = scratch.path().join("s.jsonl");
+        write_conversation_3050(&path);
+        let fixed = observe_3050(&path);
+        std::env::set_var(crate::transcript_lines::LEGACY_ENV, "1");
+        let legacy = observe_3050(&path);
+        std::env::remove_var(crate::transcript_lines::LEGACY_ENV);
+        let (heading, tokens, model, texts, tail) = legacy.clone();
+        assert_eq!(heading, None, "見出しの発話は壊れた行より後ろにしか無い");
+        assert_eq!(
+            tokens,
+            Some(100),
+            "全走査が壊れた行で止まり、前の usage を返す"
+        );
+        assert_eq!(model.as_deref(), Some("claude-sonnet-5"));
+        assert_eq!(texts, vec!["架空の本文 100"]);
+        // 末尾の会話も壊れた行の手前（最後は壊れた行より前の応答）で終わる
+        assert_eq!(
+            tail.last().map(|m| &m["text"]),
+            Some(&json!("架空の本文 100"))
+        );
+        assert!(!serde_json::to_string(&tail)
+            .unwrap()
+            .contains("壊れた行の後"));
+        // 修正後（env を外した同じプロセス）とは 4 つが違う（モデルは壊れた行より前で決まるので同じ）
+        assert_ne!(fixed.0, legacy.0);
+        assert_ne!(fixed.1, legacy.1);
+        assert_eq!(fixed.2, legacy.2);
+        assert_ne!(fixed.3, legacy.3);
+        assert_ne!(fixed.4, legacy.4);
     }
 }

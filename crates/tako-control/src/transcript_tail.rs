@@ -3,8 +3,8 @@
 //! 会話の末尾を返す読み（MCP `tako_remote_messages`・スマホの `/api/sessions/<id>/messages`・
 //! CLI `tako remote messages`・GUI モードのチャット）は、すべて [`read_tail`] を通る
 //! （[`crate::transcript::read_messages_typed`] / [`crate::transcript::read_messages_at`] から）。
-//! 応答は**全行の読み**（ファイルを先頭から `BufRead::lines` で読み、全行を
-//! [`crate::transcript::normalize_lines`] で畳む = #3042 より前の形）と**バイト一致**する。
+//! 応答は**全行の読み**（ファイルを先頭から行の読みの 1 実装 [`crate::transcript_lines::lines`] で読み、
+//! 全行を [`crate::transcript::normalize_lines`] で畳む）と**バイト一致**する。
 //! 一致を示せないときは全行の読みへ落ちる（遅くはなるが応答は変えない）。
 //!
 //! ## なぜ末尾だけを畳むと応答が変わりうるのか
@@ -17,8 +17,11 @@
 //!    同じ発話が 2 件になる）
 //! 4. 窓の先頭が行の途中（バイト位置で切る）
 //!
-//! もう 1 つ、全行の読みは `lines().map_while(Result::ok)` なので **UTF-8 でない行で読みを打ち切る**
-//! （それより後ろの行は 1 つも畳まない）。窓より前にそういう行があれば、窓の結果は全行の読みと違う。
+//! 行の切り方と文字列への直し方は全行の読みも窓も同じ 1 実装（[`crate::transcript_lines`]）で、
+//! UTF-8 でない行も読みを打ち切らずに U+FFFD へ置き換えて畳む（#3050）。行は改行のバイトで切り、
+//! 行ごとに直すので、窓より前のバイトが何であっても窓の中の行の文字列は全行の読みと同じになる
+//! （#3050 より前は全行の読みが UTF-8 でない行で打ち切っていたので、窓より前のバイトを UTF-8 として
+//! 検査していた。その検査が大きな会話の費用の大半だった）。
 //!
 //! ## 窓の結果を使ってよい条件（ここが 1 実装の核心）
 //!
@@ -43,19 +46,18 @@
 //! 確定しているので、そこから最初に F が必ず積む手を `c` に取る（= (B)）。(C) は W(c) を畳んで確かめる。
 //! どれかが立たなければ窓を倍に広げ、ファイル全体に届けば全行の畳み込みそのもの（窓より前が無い）になる。
 //!
-//! 窓の結果を使う前に、窓より前のバイト（`[0, start)` と `head`）が UTF-8 として正しいことを確かめる
-//! （JSON の解析はしない）。正しくなければ全行の読みへ落ちる（打ち切りの位置まで同じに畳む）。
-//!
 //! ## 費用
 //!
-//! 窓の中の行だけを JSON として解析する（窓を広げても解析済みの行は使い回す）。窓より前は UTF-8 の検査で
-//! 読むだけ。窓が上限（[`TailWindow::max`]）に届いても決まらなければ、窓より前だけを全行の読みと同じに
+//! 窓の中の行だけを読んで JSON として解析する（窓を広げても解析済みの行は使い回す）。窓より前は読まない
+//! （#3050 から）。窓が上限（[`TailWindow::max`]）に届いても決まらなければ、窓より前だけを全行の読みと同じに
 //! 流し読みして解析済みの手へつなぐ（解析は全体で 1 回ぶん。メモリは窓の上限まで）。
 //!
-//! A/B（`TAKO_3042_LEGACY=1`。検証プロセスの内側でだけ読む）で全行の読みへ戻せる。
+//! A/B（`TAKO_3042_LEGACY=1`。検証プロセスの内側でだけ読む）で全行の読みへ戻せる。#3050 の A/B
+//! （`TAKO_3050_LEGACY=1`）も全行の読みで答える（応答を UTF-8 でない行で打ち切る修正前へ戻す。窓の読みは
+//! 打ち切りを再現しない）。
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use serde_json::Value;
@@ -110,7 +112,7 @@ pub enum TailPath {
     WholeFile,
     /// 全行の読みへ落ちた
     Fallback(FallbackReason),
-    /// A/B（[`LEGACY_ENV`]）で修正前と同じ全行の読み
+    /// A/B（[`LEGACY_ENV`] / [`crate::transcript_lines::LEGACY_ENV`]）で修正前と同じ全行の読み
     Legacy,
 }
 
@@ -119,8 +121,6 @@ pub enum TailPath {
 pub enum FallbackReason {
     /// 窓が上限に届いても、窓より前の状態が効かない切れ目を確かめられなかった
     Undecided,
-    /// UTF-8 でない行がある（全行の読みはそこで打ち切るので、同じ位置まで畳む）
-    InvalidUtf8,
     /// 窓の読みの途中で読めなくなった（縮んだ・読み取りの失敗）
     Io,
 }
@@ -138,18 +138,21 @@ pub fn read_tail_with(
     window: TailWindow,
 ) -> std::io::Result<(Vec<Value>, TailPath)> {
     let mut file = File::open(path)?;
-    if issue3042_legacy() {
+    // #3050 の A/B は応答を修正前（UTF-8 でない行で打ち切る）へ戻す。窓の読みは打ち切りを再現しない
+    // （窓より前を読まない）ので、どちらの A/B も全行の読みで答える
+    if issue3042_legacy() || crate::transcript_lines::issue3050_legacy() {
         return Ok((full_read(&mut file, tail), TailPath::Legacy));
     }
     Ok(read_open(&mut file, tail, window))
 }
 
-/// 全行の読み（#3042 より前の形そのもの。先頭から `lines()` で読み、UTF-8 でない行・読めない所で打ち切る）
+/// 全行の読み（先頭から行の読みの 1 実装で読み、全行を畳む。読めない所で止まる。
+/// UTF-8 でない行で打ち切るのは #3050 の A/B のときだけ）
 fn full_read(file: &mut File, tail: usize) -> Vec<Value> {
     if file.seek(SeekFrom::Start(0)).is_err() {
         return Fold::new(tail).finish();
     }
-    normalize_lines(BufReader::new(file).lines().map_while(Result::ok), tail)
+    normalize_lines(crate::transcript_lines::lines(BufReader::new(file)), tail)
 }
 
 /// 開いたファイルを末尾の窓から読む
@@ -170,12 +173,6 @@ fn read_open(file: &mut File, tail: usize, config: TailWindow) -> (Vec<Value>, T
                 TailPath::Fallback(FallbackReason::Io),
             );
         }
-        if window.stopped {
-            return (
-                fold_prefix_then_events(file, window, tail),
-                TailPath::Fallback(FallbackReason::InvalidUtf8),
-            );
-        }
         if window.start == 0 {
             // 窓がファイル全体に届いた（窓より前が無い = 全行の畳み込みそのもの）
             let mut fold = Fold::new(tail);
@@ -185,22 +182,14 @@ fn read_open(file: &mut File, tail: usize, config: TailWindow) -> (Vec<Value>, T
             return (fold.finish(), TailPath::WholeFile);
         }
         if let Some(messages) = settle(&window.events, tail) {
-            return match prefix_is_utf8(file, window.start, &window.head) {
-                Ok(true) => (
-                    messages,
-                    TailPath::Window {
-                        window: len - window.start,
-                    },
-                ),
-                Ok(false) => (
-                    fold_prefix_then_events(file, window, tail),
-                    TailPath::Fallback(FallbackReason::InvalidUtf8),
-                ),
-                Err(_) => (
-                    full_read(file, tail),
-                    TailPath::Fallback(FallbackReason::Io),
-                ),
-            };
+            // 窓より前は読まない（#3050 から全行の読みも UTF-8 でない行で打ち切らないので、
+            // 窓より前のバイトが何であっても結果は同じ）
+            return (
+                messages,
+                TailPath::Window {
+                    window: len - window.start,
+                },
+            );
         }
         if size >= config.max {
             return (
@@ -221,8 +210,6 @@ struct Window {
     head: Vec<u8>,
     /// `head` の後ろの完全な行を手に直したもの（ファイルの順）
     events: Vec<LineEvent>,
-    /// UTF-8 でない行に当たった。全行の読みはそこで打ち切るので、`events` はその行の直前で終わる
-    stopped: bool,
 }
 
 impl Window {
@@ -231,7 +218,6 @@ impl Window {
             start: len,
             head: Vec::new(),
             events: Vec::new(),
-            stopped: false,
         }
     }
 
@@ -252,13 +238,8 @@ impl Window {
                 .position(|&b| b == b'\n')
                 .map_or(chunk.len(), |p| p + 1),
         };
-        let (mut events, stopped) = parse_lines(&chunk[body_from..]);
-        if stopped {
-            // 全行の読みは打ち切った行より後ろ（前の窓の手も）を読まない
-            self.stopped = true;
-        } else {
-            events.append(&mut self.events);
-        }
+        let mut events = parse_lines(&chunk[body_from..]);
+        events.append(&mut self.events);
         self.events = events;
         chunk.truncate(body_from);
         self.head = chunk;
@@ -268,27 +249,12 @@ impl Window {
 }
 
 /// 完全な行の並び（最後の行だけは改行で終わらないことがある = ファイルの末尾）を手に直す。
-/// 切り方は `BufRead::lines` と同じ（改行で終わる行は直前の `\r` を 1 つ落とす）。
-/// UTF-8 でない行に当たったらそこで止め、`true` を返す（全行の読みと同じ打ち切り）
-fn parse_lines(body: &[u8]) -> (Vec<LineEvent>, bool) {
-    let mut events = Vec::new();
-    let mut rest = body;
-    while !rest.is_empty() {
-        let (raw, next, terminated) = match rest.iter().position(|&b| b == b'\n') {
-            Some(p) => (&rest[..p], &rest[p + 1..], true),
-            None => (rest, &rest[rest.len()..], false),
-        };
-        let raw = match terminated {
-            true => raw.strip_suffix(b"\r").unwrap_or(raw),
-            false => raw,
-        };
-        let Ok(line) = std::str::from_utf8(raw) else {
-            return (events, true);
-        };
-        events.push(line_event(line));
-        rest = next;
-    }
-    (events, false)
+/// 切り方と文字列への直し方は全行の読みと同じ 1 実装（[`crate::transcript_lines::lines`]。
+/// UTF-8 でない行も U+FFFD へ置き換えて手にする = #3050）。メモリの上なので読みの失敗は無い
+fn parse_lines(body: &[u8]) -> Vec<LineEvent> {
+    crate::transcript_lines::lines(body)
+        .map(|line| line_event(&line))
+        .collect()
 }
 
 /// 窓の手だけで全行の読みと同じ結果を出せれば、その結果（出せなければ `None` = 窓を広げる）
@@ -400,41 +366,9 @@ fn find_cut(events: &[LineEvent], tail: usize) -> Option<usize> {
     }
 }
 
-/// 窓より前のバイト（`[0, upto)` と、それに続く窓の先頭の行のかけら `head`）が UTF-8 として正しいか。
-/// 改行は 1 バイトの文字なので、行ごとに確かめるのと、続けて確かめるのは同じ答えになる
-fn prefix_is_utf8(file: &mut File, upto: u64, head: &[u8]) -> std::io::Result<bool> {
-    const CHUNK: usize = 1 << 20;
-    file.seek(SeekFrom::Start(0))?;
-    let mut reader = (&mut *file).take(upto);
-    let mut buf = vec![0u8; CHUNK];
-    // 前の塊の末尾で途切れた文字のバイト数（`buf[..carry]` に移してある。最大 3）
-    let mut carry = 0usize;
-    loop {
-        let n = match reader.read(&mut buf[carry..]) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        let filled = carry + n;
-        match std::str::from_utf8(&buf[..filled]) {
-            Ok(_) => carry = 0,
-            // 末尾で文字が途切れただけ（次の塊へ持ち越す）
-            Err(e) if e.error_len().is_none() => {
-                let valid = e.valid_up_to();
-                buf.copy_within(valid..filled, 0);
-                carry = filled - valid;
-            }
-            Err(_) => return Ok(false),
-        }
-    }
-    let mut rest = buf[..carry].to_vec();
-    rest.extend_from_slice(head);
-    Ok(std::str::from_utf8(&rest).is_ok())
-}
-
 /// 全行の読みへ落ちる（窓の解析済みの手を使い回す）: 窓より前（`[0, start)` + `head`）だけを全行の読みと
-/// 同じ `lines()` で流し読みして畳み、続けて窓の手を畳む。UTF-8 でない行で打ち切るのも全行の読みと同じ
+/// 同じ 1 実装（[`crate::transcript_lines::lines`]）で流し読みして畳み、続けて窓の手を畳む。
+/// 窓より前の読みの途中で読めなくなったら、全行の読みと同じくそこで止める（窓の手もつながない）
 fn fold_prefix_then_events(file: &mut File, window: Window, tail: usize) -> Vec<Value> {
     let mut fold = Fold::new(tail);
     if file.seek(SeekFrom::Start(0)).is_err() {
@@ -445,11 +379,12 @@ fn fold_prefix_then_events(file: &mut File, window: Window, tail: usize) -> Vec<
             .take(window.start)
             .chain(window.head.as_slice()),
     );
-    for line in prefix.lines() {
-        let Ok(line) = line else {
-            return fold.finish();
-        };
+    let mut lines = crate::transcript_lines::lines(prefix);
+    for line in lines.by_ref() {
         fold.apply(line_event(&line));
+    }
+    if lines.stopped().is_some() {
+        return fold.finish();
     }
     for event in window.events {
         fold.apply(event);
@@ -547,8 +482,28 @@ mod tests {
 
     // ─────────────── 読みと比べ方 ───────────────
 
-    /// 全行の読みの基準（#3042 より前の `read_messages_at` の本体そのもの）
+    /// 全行の読みの基準（行の読みの 1 実装を使わずに組む = 独立の形）: ファイル全体を U+FFFD へ直してから
+    /// 改行で切り、改行で終わった行だけ `\r` を 1 つ落として、全行を畳む（#3050 の全行の読みの定義そのもの）
     fn reference(path: &Path, tail: usize) -> String {
+        let bytes = std::fs::read(path).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+        // `split` の最後は最後の改行の後ろ（空なら行ではない）
+        let terminated = lines.len() - 1;
+        if lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        for line in lines.iter_mut().take(terminated) {
+            if line.ends_with('\r') {
+                line.pop();
+            }
+        }
+        serde_json::to_string(&normalize_lines(lines.into_iter(), tail)).unwrap()
+    }
+
+    /// #3050 より前の全行の読み（`lines().map_while(Result::ok)` = UTF-8 でない行で打ち切る）。A/B の基準
+    fn reference_before_3050(path: &Path, tail: usize) -> String {
+        use std::io::BufRead;
         let file = File::open(path).unwrap();
         let messages = normalize_lines(BufReader::new(file).lines().map_while(Result::ok), tail);
         serde_json::to_string(&messages).unwrap()
@@ -825,22 +780,32 @@ mod tests {
         let scratch = tako_core::test_residue::ScratchDir::new("transcript-tail-3042");
         let path = scratch.path().join("queued.jsonl");
         // 1 件おきに送信待ちの印（突き合う本物の user 行が来ない）。どこで切っても印が残る
-        let mut lines = Vec::new();
+        let mut bytes = Vec::new();
         for i in 0..80 {
-            lines.push(enqueue(&format!("架空の送信待ち {i}")));
-            lines.push(assistant_text(
-                Some(&format!("req_{i}")),
-                &format!("架空の応答 {i}"),
-            ));
+            let mut lines = vec![
+                enqueue(&format!("架空の送信待ち {i}")),
+                assistant_text(Some(&format!("req_{i}")), &format!("架空の応答 {i}")),
+            ];
             if i % 3 == 0 {
                 lines.push(queue_op("dequeue"));
             }
+            bytes.extend_from_slice(&join(&lines));
+            // #3050: 窓より前の流し読みも UTF-8 でない行で打ち切らない（JSON として読める行・読めない行）
+            if i == 10 || i == 70 {
+                bytes.extend_from_slice(
+                    b"{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"\xe3\x81\"}]}}\n\xff\n",
+                );
+            }
         }
-        let bytes = join(&lines);
         write(&path, &bytes);
         let len = bytes.len() as u64;
         for tail in [3usize, 10, 30] {
             let want = reference(&path, tail);
+            assert_ne!(
+                want,
+                reference_before_3050(&path, tail),
+                "tail={tail} 壊れた行を突けていない"
+            );
             let (got, taken) = tail_read(
                 &path,
                 tail,
@@ -859,7 +824,7 @@ mod tests {
     }
 
     #[test]
-    fn utf8でない行は全行の読みと同じ位置で打ち切る() {
+    fn utf8でない行で打ち切らず窓の結果を使い壊れた行の後ろも出す() {
         let scratch = tako_core::test_residue::ScratchDir::new("transcript-tail-3042");
         let path = scratch.path().join("invalid.jsonl");
         let mut head = Vec::new();
@@ -878,17 +843,23 @@ mod tests {
                 &format!("後半の架空の応答 {i}"),
             ));
         }
-        // 壊れた行: 途中で切れた多バイト文字（書き込みの途中で落ちた形）
+        // 壊れた行: 途中で切れた多バイト文字（書き込みの途中で落ちた形 = JSON としては読める）と、
+        // JSON としても読めない UTF-8 でない行
         let broken: &[u8] = b"{\"type\":\"user\",\"message\":{\"content\":\"\xe3\x81\"}}";
+        let garbage: &[u8] = b"\xff\xfe{\"type\":\"user\",\"message\":{\"content\":\"\xe3";
         for (name, at_front) in [("窓より前", true), ("窓の中", false)] {
             let mut bytes = join(&head);
             if at_front {
                 bytes.extend_from_slice(broken);
                 bytes.push(b'\n');
+                bytes.extend_from_slice(garbage);
+                bytes.extend_from_slice(b"\r\n");
             }
             bytes.extend_from_slice(&join(&tail_lines));
             if !at_front {
                 bytes.extend_from_slice(broken);
+                bytes.push(b'\n');
+                bytes.extend_from_slice(garbage);
                 bytes.push(b'\n');
                 bytes.extend_from_slice(&join(&[user("壊れた行の後の架空の依頼")]));
             }
@@ -903,14 +874,67 @@ mod tests {
                         "{name}: tail={tail} 窓={size}（{taken:?}）でずれた"
                     );
                 }
+                // #3050 より前の全行の読みは壊れた行で打ち切っていた（壊れた行より後ろが出ない = 直す向き）
+                assert_ne!(
+                    reference_before_3050(&path, tail),
+                    want,
+                    "{name}: tail={tail} 修正前と同じ（壊れた行を突けていない）"
+                );
             }
-            // 窓の結果は使わない（使えば打ち切りより後ろが出てしまう）
-            let (_, taken) = tail_read(&path, 5, fixed(3000));
-            assert_eq!(
-                taken,
-                TailPath::Fallback(FallbackReason::InvalidUtf8),
-                "{name}"
-            );
+            // 窓より前に壊れた行があっても、窓の結果をそのまま使う（窓より前は読まない）
+            let (got, taken) = tail_read(&path, 5, fixed(3000));
+            if at_front {
+                assert!(
+                    matches!(taken, TailPath::Window { .. }),
+                    "{name}: {taken:?}"
+                );
+            }
+            let messages: Vec<Value> = serde_json::from_str(&got).unwrap();
+            let last = messages.last().expect("末尾がある");
+            match at_front {
+                // 壊れた行より後ろの会話（後半）が末尾に出る
+                true => assert_eq!(last["text"], "後半の架空の応答 39", "{name}"),
+                false => {
+                    assert_eq!(last["text"], "壊れた行の後の架空の依頼", "{name}");
+                    // JSON として読める壊れた行は U+FFFD へ直した中身で出る・読めない行はその行だけ飛ぶ
+                    let before = &messages[messages.len() - 2];
+                    assert_eq!(before["role"], "user", "{name}: {messages:?}");
+                    assert_eq!(before["text"], "\u{FFFD}", "{name}: {messages:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn 末尾の行が壊れていても窓と全行の読みが一致する() {
+        let scratch = tako_core::test_residue::ScratchDir::new("transcript-tail-3050");
+        let path = scratch.path().join("last.jsonl");
+        let mut lines = Vec::new();
+        for i in 0..30 {
+            lines.push(user(&format!("架空の依頼 {i}")));
+            lines.push(assistant_text(Some(&format!("r{i}")), "架空の応答"));
+        }
+        // 書きかけの最後の行（改行なし・多バイト文字の途中で切れた）/ 壊れた行で終わる（改行あり）/
+        // `\r` の直前で切れた
+        let endings: [&[u8]; 3] = [
+            b"{\"type\":\"user\",\"message\":{\"content\":\"\xe3\x81",
+            b"{\"type\":\"user\",\"message\":{\"content\":\"\xe3\x81\"}}\n",
+            b"{\"type\":\"user\",\"message\":{\"content\":\"x\xe3\"}}\r\n",
+        ];
+        for ending in endings {
+            let mut bytes = join(&lines);
+            bytes.extend_from_slice(ending);
+            write(&path, &bytes);
+            let len = bytes.len() as u64;
+            for tail in [1usize, 3, 30] {
+                let want = reference(&path, tail);
+                for size in [1u64, 50, 400, len, len + 3] {
+                    let (got, taken) = tail_read(&path, tail, fixed(size));
+                    assert_eq!(got, want, "{ending:?}: tail={tail} 窓={size}（{taken:?}）");
+                }
+                let (got, _) = tail_read(&path, tail, TailWindow::DEFAULT);
+                assert_eq!(got, want, "{ending:?}: tail={tail} 既定の窓");
+            }
         }
     }
 
@@ -973,8 +997,13 @@ mod tests {
         }
     }
 
-    /// 乱数で架空の会話を作る（行の種類・requestId の連続・通知の連続・キューの印・行の大きさ）
+    /// 乱数で架空の会話を作る（行の種類・requestId の連続・通知の連続・キューの印・行の大きさ・
+    /// UTF-8 でない行 = #3050。半分の会話は壊れた行を含まない）
     fn random_conversation(rng: &mut Rng) -> Vec<u8> {
+        let utf8_broken_percent = match rng.chance(50) {
+            true => 0,
+            false => 1 + rng.below(8),
+        };
         // 突き合わせが起きるよう、発話の文面は小さな集まりから選ぶ
         const TEXTS: [&str; 6] = [
             "架空の発話 甲",
@@ -986,7 +1015,7 @@ mod tests {
         ];
         let pick = |rng: &mut Rng| TEXTS[rng.below(TEXTS.len() as u64) as usize];
         let n = 10 + rng.below(120) as usize;
-        let mut lines: Vec<Vec<u8>> = Vec::new();
+        let mut lines: Vec<(Vec<u8>, bool)> = Vec::new();
         let mut rid = 0u64;
         let mut current_rid: Option<String> = None;
         for _ in 0..n {
@@ -1031,16 +1060,22 @@ mod tests {
                     rng.below(3)
                 )),
             };
-            lines.push(line.into_bytes());
+            let mut line = line.into_bytes();
+            // #3050: UTF-8 でない行（改行で終わらない形は次の行とつながる = 書きかけで落ちた後の追記）
+            let newline = match rng.chance(utf8_broken_percent) {
+                true => corrupt(rng, &mut line),
+                false => true,
+            };
+            lines.push((line, newline));
         }
         let crlf = rng.chance(10);
         let mut out = Vec::new();
-        for (i, line) in lines.iter().enumerate() {
+        for (i, (line, newline)) in lines.iter().enumerate() {
             out.extend_from_slice(line);
             let last = i + 1 == lines.len();
             // 最後の行は改行で終わらないこともある（書きかけ）
-            if last && rng.chance(20) {
-                break;
+            if !newline || (last && rng.chance(20)) {
+                continue;
             }
             if crlf {
                 out.push(b'\r');
@@ -1048,6 +1083,45 @@ mod tests {
             out.push(b'\n');
         }
         out
+    }
+
+    /// 行を UTF-8 でない形に壊す（#3050）。返すのは改行で終えるか（偽 = 書きかけで次の行とつながる）
+    fn corrupt(rng: &mut Rng, line: &mut Vec<u8>) -> bool {
+        let at = |rng: &mut Rng, line: &Vec<u8>| rng.below(line.len() as u64 + 1) as usize;
+        match rng.below(4) {
+            // 多バイト文字の 2 バイト目を落とす（文字列の中なら JSON としては読める = U+FFFD で出る）
+            0 => {
+                let leads: Vec<usize> = (0..line.len()).filter(|&i| line[i] >= 0xC0).collect();
+                match leads.is_empty() {
+                    true => {
+                        let p = at(rng, line);
+                        line.splice(p..p, [0xE3, 0x81]);
+                    }
+                    false => {
+                        let lead = leads[rng.below(leads.len() as u64) as usize];
+                        line.remove(lead + 1);
+                    }
+                }
+                true
+            }
+            // どこかへ壊れたバイトを差す（鍵や構文の上なら JSON として読めない = その行だけ飛ぶ）
+            1 => {
+                let p = at(rng, line);
+                line.insert(p, 0xFF);
+                true
+            }
+            // 書きかけで落ちた（どこかで切れ、改行なしで次の行とつながる）
+            2 => {
+                let p = at(rng, line);
+                line.truncate(p);
+                false
+            }
+            // 壊れたバイトだけの行
+            _ => {
+                *line = vec![0xE3, 0x81];
+                true
+            }
+        }
     }
 
     #[test]
@@ -1084,6 +1158,17 @@ mod tests {
                 TailPath::Window { .. } => "Window".to_string(),
                 other => format!("{other:?}"),
             };
+            // #3050: UTF-8 でない行を含む会話を数える（窓の結果を使った回・修正前なら打ち切りで応答が違った回）
+            if std::str::from_utf8(&bytes).is_err() {
+                *counts
+                    .entry(format!("UTF-8 でない行あり・{key}"))
+                    .or_default() += 1;
+                if reference_before_3050(&path, tail) != want {
+                    *counts
+                        .entry("UTF-8 でない行あり・修正前と違う".into())
+                        .or_default() += 1;
+                }
+            }
             *counts.entry(key).or_default() += 1;
         }
         eprintln!("#3042 ランダム化の道の内訳: {counts:?}");
@@ -1092,6 +1177,19 @@ mod tests {
         assert!(
             windows * 10 > cases,
             "窓の結果を使った回が少ない（{windows} / {cases}）: {counts:?}"
+        );
+        // #3050: UTF-8 でない行を含む会話でも窓の結果を使い、修正前（打ち切り）と応答が違う回がある
+        let broken_windows = counts
+            .get("UTF-8 でない行あり・Window")
+            .copied()
+            .unwrap_or(0) as u64;
+        let broken_differs = counts
+            .get("UTF-8 でない行あり・修正前と違う")
+            .copied()
+            .unwrap_or(0) as u64;
+        assert!(
+            broken_windows * 20 > cases && broken_differs * 20 > cases,
+            "UTF-8 でない行を含む会話を突けていない（窓 {broken_windows}・修正前と違う {broken_differs} / {cases}）: {counts:?}"
         );
     }
 
@@ -1148,5 +1246,42 @@ mod tests {
             assert_eq!(got, reference(&path, tail));
         }
         std::env::remove_var(LEGACY_ENV);
+    }
+
+    #[test]
+    fn legacy_3050は全行の読みでutf8でない行の打ち切りへ戻る() {
+        if tako_core::run_alone!(legacy_3050は全行の読みでutf8でない行の打ち切りへ戻る)
+        {
+            return;
+        }
+        let scratch = tako_core::test_residue::ScratchDir::new("transcript-tail-3050");
+        let path = scratch.path().join("legacy.jsonl");
+        let mut bytes = join(&boundary_conversation());
+        bytes.extend_from_slice(b"{\"type\":\"user\",\"message\":{\"content\":\"\xe3\x81\"}}\n");
+        bytes.extend_from_slice(&join(&boundary_conversation()));
+        bytes.extend_from_slice(&join(&[user("壊れた行の後の架空の依頼")]));
+        write(&path, &bytes);
+        let window = TailWindow {
+            initial: 512,
+            max: 1 << 20,
+        };
+        let mut fixed_answers = Vec::new();
+        for tail in [1usize, 5, 30] {
+            let (got, taken) = tail_read(&path, tail, window);
+            assert_ne!(taken, TailPath::Legacy, "既定は末尾読みの道");
+            assert_eq!(got, reference(&path, tail));
+            assert!(got.contains("壊れた行の後の架空の依頼"), "tail={tail}");
+            fixed_answers.push(got);
+        }
+        std::env::set_var(crate::transcript_lines::LEGACY_ENV, "1");
+        assert!(crate::transcript_lines::issue3050_legacy());
+        for (i, tail) in [1usize, 5, 30].into_iter().enumerate() {
+            let (got, taken) = tail_read(&path, tail, window);
+            assert_eq!(taken, TailPath::Legacy, "tail={tail}");
+            assert_eq!(got, reference_before_3050(&path, tail), "tail={tail}");
+            assert!(!got.contains("壊れた行の後の架空の依頼"), "tail={tail}");
+            assert_ne!(got, fixed_answers[i], "tail={tail}");
+        }
+        std::env::remove_var(crate::transcript_lines::LEGACY_ENV);
     }
 }
