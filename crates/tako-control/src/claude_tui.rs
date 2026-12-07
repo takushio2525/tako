@@ -364,12 +364,67 @@ fn slash_command_of(content: &str) -> Option<String> {
     valid.then(|| token.to_string())
 }
 
-/// 窓の上端の罫線か（0 桁目から始まる横線だけの行。字下げした罫線 = plan の確認の枠などは採らない）
+/// 窓の上端の罫線か（0 桁目から始まる横線だけの行。字下げした罫線 = plan の確認の枠などは採らない）。
+/// 定義は入力欄の行を選ぶ 1 実装（`tako_core::screen::find_prompt_row`。#3087）と共有する
 fn is_window_top_rule(line: &str) -> bool {
-    let t = line.trim_end();
-    t.len() == t.trim_start().len()
-        && t.chars().count() >= 10
-        && t.chars().all(|c| matches!(c, '─' | '━' | '═' | '▔'))
+    tako_core::screen::is_window_top_rule(line)
+}
+
+// --- 窓の間の送信（#3087） ---
+
+/// 送達フロー・器越しの送達が、貼り付けも Enter も送らずに待つ画面（#3087）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendBlock {
+    /// スラッシュコマンドの窓が開いている（[`command_window`] の 1 実装。`command` は開いたコマンド）
+    CommandWindow { command: String },
+    /// 窓のカーソル行（字下げした `❯`）や窓の上のエコーだけが見え、入力欄が隠れている
+    /// （エコーが画面の上へ流れた背の高い `/theme`・`/plugin` = 窓の検知に載らない形。
+    /// [`tako_core::screen::PromptRow::Hidden`]）
+    HiddenInput,
+}
+
+impl SendBlock {
+    /// 窓を開いたコマンド（分かるときだけ）
+    pub fn command(&self) -> Option<&str> {
+        match self {
+            Self::CommandWindow { command } => Some(command),
+            Self::HiddenInput => None,
+        }
+    }
+}
+
+/// いまの画面へ字も Enter も送ってはいけないか（#3087。送達フロー = tako-app の `WaitPromptReady` と
+/// 器越しの [`deliver_via_tmux`] がこの 1 実装を通す）。
+///
+/// 見るのは Claude Code の記号 `❯` だけ（codex `›` / agy `>` のローカルの窓は写しが無いので今のまま。
+/// ASCII の `>` を含めると less / vim に描かれた引用の行 `  > …` を窓のカーソル行と読む）。
+/// 選択肢ダイアログ（`is_choice_dialog`）の扱いは呼び手のまま（#530 / #748）で、ここは見ない
+pub fn send_block(lines: &[String]) -> Option<SendBlock> {
+    if tako_core::screen::issue3087_legacy() {
+        return None;
+    }
+    if let Some(window) = command_window(lines) {
+        return Some(SendBlock::CommandWindow {
+            command: window.command,
+        });
+    }
+    match tako_core::screen::find_prompt_row(lines, |t| t.starts_with('❯')) {
+        tako_core::screen::PromptRow::Hidden => Some(SendBlock::HiddenInput),
+        tako_core::screen::PromptRow::Input(_) | tako_core::screen::PromptRow::Absent => None,
+    }
+}
+
+/// 入力欄の読めない画面へ、汎用の送信（`await_prompt` でない改行つきの送信）が時間を置いて
+/// 貼ってよいか（#3087。tako-app の送達フローの 1 か所が呼ぶ）。
+///
+/// 汎用の送信は「claude TUI でなくても 2 秒待って貼る」（器のペインのシェル・vim などの全画面 TUI
+/// への送信。器のクライアントは代替画面に居るのでシェルでもこの経路に乗る）。**Claude Code のペインと
+/// 分かっているとき**（`claude_pane` = 直前の走査で claude が見えた）だけ貼らない: 入力欄が読めない
+/// Claude Code の画面は窓（記号も字も見えない `/status` を含む）か起動途中で、貼った字は窓へ入る。
+/// 入力欄を描けない短いペイン（`short_pane`）は窓と見分けられないので今までどおり貼る（#1940）。
+/// 分からないペイン（走査の前・claude 以外）は今までどおり
+pub fn blind_paste_allowed(claude_pane: bool, short_pane: bool) -> bool {
+    tako_core::screen::issue3087_legacy() || !claude_pane || short_pane
 }
 
 /// AskUserQuestion の形か（見出しのタブの `☐` / `☒`・自由入力の選択肢・「Chat about this」）
@@ -863,12 +918,26 @@ fn legacy_auto_accept() -> bool {
 ///
 /// 番号付き選択ダイアログ（`is_choice_dialog`）の選択カーソルは同じ字面だが
 /// 入力欄ではないため None を返す（Issue #530。ここを Some で返していたため
-/// プロンプトがダイアログに食われていた）
+/// プロンプトがダイアログに食われていた）。
+///
+/// どの行が入力欄かは `tako_core::screen::find_prompt_row` の 1 実装（#3087。read の
+/// `input_status` と同じ行を指す）: 字下げした記号（スラッシュコマンドの窓のカーソル行
+/// `  ❯ All events`）と、窓の上に残った打った行のエコー `❯ /hooks` は入力欄ではない（None）。
+/// 修正前はそれらを入力欄と読み、送達フローが窓へ本文と Enter を打ち込んでいた
 pub fn input_line(lines: &[String]) -> Option<&str> {
     if is_choice_dialog(lines) {
         return None;
     }
-    bottom_prompt_content(lines)
+    if tako_core::screen::issue3087_legacy() {
+        return bottom_prompt_content(lines);
+    }
+    let at = input_prompt_row(lines).input()?;
+    prompt_content(&lines[at])
+}
+
+/// 入力欄の行（記号は claude `❯` / codex `›` / agy `>` の和集合。#3087 の 1 実装へ渡す）
+fn input_prompt_row<S: AsRef<str>>(lines: &[S]) -> tako_core::screen::PromptRow {
+    tako_core::screen::find_prompt_row(lines, |t| prompt_content(t).is_some())
 }
 
 /// 画面最下部のプロンプト記号行の内容（選択ダイアログのガード無し。内部用）
@@ -982,10 +1051,16 @@ pub fn strip_sgr(line: &str) -> String {
 /// 戻り値: `None` = 入力欄が見つからない / 内容が空、`Some(true)` = 全て dim
 /// （＝ユーザー入力ではない）、`Some(false)` = 通常輝度の文字を含む（＝ユーザー入力あり）
 pub fn input_text_is_all_dim(escaped_lines: &[String]) -> Option<bool> {
-    // 素の行で入力欄の位置（下から最初のプロンプト行）を決め、同じ行を属性つきで見る
-    let idx = escaped_lines
-        .iter()
-        .rposition(|l| prompt_content(&strip_sgr(l)).is_some())?;
+    // 素の行で入力欄の位置を決め、同じ行を属性つきで見る。位置は #3087 の 1 実装（窓のカーソル行・
+    // 窓の上のエコーを入力欄と読まない = 器越しの Enter 単独送達が窓へ Enter を送り直さない）
+    let idx = if tako_core::screen::issue3087_legacy() {
+        escaped_lines
+            .iter()
+            .rposition(|l| prompt_content(&strip_sgr(l)).is_some())?
+    } else {
+        let plain: Vec<String> = escaped_lines.iter().map(|l| strip_sgr(l)).collect();
+        input_prompt_row(&plain).input()?
+    };
     let raw = &escaped_lines[idx];
 
     let mut dim = false;
@@ -1178,12 +1253,17 @@ pub enum InputBoxShape {
     Bare,
 }
 
-/// いまの入力欄（画面で最も下のプロンプト記号の行）の形。入力欄が無い・選択肢ダイアログなら None
+/// いまの入力欄（[`input_line`] と同じ行。#3087）の形。入力欄が無い・選択肢ダイアログ・
+/// スラッシュコマンドの窓なら None
 pub fn input_box_shape(lines: &[String]) -> Option<InputBoxShape> {
     if is_choice_dialog(lines) {
         return None;
     }
-    let at = lines.iter().rposition(|l| prompt_content(l).is_some())?;
+    let at = if tako_core::screen::issue3087_legacy() {
+        lines.iter().rposition(|l| prompt_content(l).is_some())?
+    } else {
+        input_prompt_row(lines).input()?
+    };
     Some(if framed_prompt_at(lines, at) {
         InputBoxShape::Framed
     } else {
@@ -1217,7 +1297,14 @@ pub fn residual_after_enter_with(
     before: Option<InputBoxShape>,
     legacy: bool,
 ) -> bool {
-    if legacy || before != Some(InputBoxShape::Framed) {
+    if legacy {
+        // 修正前は「画面で最も下のプロンプト記号の行」をそのまま読んでいた。#3087 で [`input_line`]
+        // 自体が窓の上のエコーを入力欄と読まなくなったので、#3085 の A/B の腕はその読み方を
+        // ここで明示して再現する（腕の意味を #3087 の修正で変えない）
+        return !is_choice_dialog(lines)
+            && bottom_prompt_content(lines).is_some_and(|c| content_holds_prompt(c, prompt));
+    }
+    if before != Some(InputBoxShape::Framed) {
         return input_residual(lines, prompt);
     }
     framed_input_content(lines).is_some_and(|content| content_holds_prompt(content, prompt))
@@ -1233,35 +1320,16 @@ fn framed_input_content(lines: &[String]) -> Option<&str> {
         .find_map(|i| prompt_content(&lines[i]).filter(|_| framed_prompt_at(lines, i)))
 }
 
-/// `at` 行（プロンプト記号の行）が入力欄の枠に収まっているか: **直上が罫線**で、下へ続きの行
-/// （複数行の本文・折り返し）を挟んで罫線がある。
-///
-/// 会話に残った打った行のエコー `❯ /resume` は直上が空行で（claude 2.1.301 の実採取
-/// `crates/tako-core/tests/fixtures/issue2320-full-32x90.txt`・2.1.323 の窓の写し）、下の罫線は
-/// 窓の上端なので当たらない。窓のカーソル行（`  ❯ All events`）は直上が窓の本文なので当たらない
+/// `at` 行（プロンプト記号の行）が入力欄の枠に収まっているか（#3085）。判定の本体は #3087 で
+/// 入力欄の行を選ぶ 1 実装の隣（`tako_core::screen::prompt_row_framed`）へ移した
 fn framed_prompt_at(lines: &[String], at: usize) -> bool {
-    let Some(above) = at.checked_sub(1).and_then(|i| lines.get(i)) else {
-        return false;
-    };
-    if !is_input_frame_rule(above) {
-        return false;
-    }
-    for line in lines.iter().skip(at + 1) {
-        if is_input_frame_rule(line) {
-            return true;
-        }
-        if prompt_content(line).is_some() {
-            return false;
-        }
-    }
-    false
+    tako_core::screen::prompt_row_framed(lines, at, |t| prompt_content(t).is_some())
 }
 
-/// 入力欄の枠の罫線か（横線だけ・角なし）。`tako_core::dialog::is_rule_line` は箱の角（`╰──╯`）も
-/// 罫線と読むので使わない（歓迎の箱・窓の検索欄の下端の直下にエコーが来ても枠と読まない）
+/// 入力欄の枠の罫線か（横線だけ・角なし。本体は `tako_core::screen::is_input_frame_rule`）
+#[cfg(test)]
 fn is_input_frame_rule(line: &str) -> bool {
-    let t = line.trim();
-    t.chars().count() >= 3 && t.chars().all(|c| matches!(c, '─' | '━' | '═'))
+    tako_core::screen::is_input_frame_rule(line)
 }
 
 // --- 設定ファイル（.claude.json）の場所（Issue #558） ---
@@ -1693,10 +1761,20 @@ pub fn deliver_via_tmux(
         // ダイアログに食われて消え、後段の空検証が偽陽性になる。
         // Enter 単独送達（text 空。#95）は「Enter を送れ」という明示要求なので対象外
         let choice_dialog = !text.is_empty() && is_choice_dialog(&lines);
-        if !choice_dialog && input_line(&lines).is_some() {
+        // #3087: スラッシュコマンドの窓・窓のカーソル行だけが見える画面には、本文も Enter も送らない
+        // （Enter 単独送達も含む。窓の Enter は選択の確定・検索の確定になる）
+        let window = send_block(&lines);
+        if !choice_dialog && window.is_none() && input_line(&lines).is_some() {
             break; // エージェント TUI の入力欄あり → 貼り付け可
         }
         if Instant::now() >= ready_deadline {
+            if let Some(window) = window {
+                return Err(format!(
+                    "スラッシュコマンドの窓（{}）が入力欄を隠したまま（タイムアウト）。\
+                     Escape で閉じてから再送する",
+                    window.command().unwrap_or("command_window")
+                ));
+            }
             if choice_dialog {
                 return Err(
                     "選択ダイアログ（テーマ・ログイン方法等）が表示されたままで入力欄が現れない\
@@ -3891,7 +3969,9 @@ mod issue3085_tests {
     #[test]
     fn resumeの窓のエコーを残りと読まない() {
         // 修正前: 窓の上のエコー `❯ /resume` を入力欄の残りと読む = 窓へ Enter を送り直す
-        assert!(input_residual(&screen(RESUME_WINDOW), "/resume"));
+        // （下の `legacy` の腕）。#3087 で入力欄の読み手（`input_line`）自体がエコーを入力欄と
+        // 読まなくなったので、`input_residual` も残りと読まない
+        assert!(!input_residual(&screen(RESUME_WINDOW), "/resume"));
         let (legacy, fixed) = residual_ab(TYPED_RESUME, RESUME_WINDOW, "/resume");
         assert!(legacy, "修正前の腕は残りと読む（#3085 の症状）");
         assert!(

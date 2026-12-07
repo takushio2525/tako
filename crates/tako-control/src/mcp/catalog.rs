@@ -155,7 +155,7 @@ pub fn tools() -> Vec<Value> {
                 text を空にして newline: true で Enter 単独送信（入力欄が空へ戻るまで再送）。\
                 **選択肢ダイアログ表示中は送信を拒否してエラーを返す**（数字なら選択が確定してしまう）。\
                 エラー本文の選択肢を見て tako_orchestrator_respond で応答する\
-                （kind=command_window の窓は keys [\"Escape\"] だけ通る）。\
+                （スラッシュコマンドの窓も同じで keys [\"Escape\"] だけ通る）。\
                 click は text の代わりにその表示セル（0 始まり）を左クリックする（押す + 離す）。\
                 内側アプリがマウス報告を要求していなければ渡さずエラー。",
             "inputSchema": {

@@ -177,6 +177,17 @@ impl AgentResumeIds {
         self.entries.get(&pane).map(|e| (e.agent, e.id.as_deref()))
     }
 
+    /// **直前のスキャンで実際に見えた**系統（#3087）。`layout.json` 由来の未確認の記録と、
+    /// 直前のスキャンで見えなかった記録（終わってシェルへ戻ったかもしれない）は None。
+    /// 「いまこのペインで動いている」と言える材料はこれだけ（[`Self::get`] は復元の種なので
+    /// 不在を残す側へ倒してある）
+    pub fn seen_in_last_scan(&self, pane: PaneId) -> Option<Agent> {
+        self.entries
+            .get(&pane)
+            .filter(|e| e.confirmed && e.misses == 0)
+            .map(|e| e.agent)
+    }
+
     /// 会話 ID まで採れているペインの数（診断ログ用）
     pub fn with_id_count(&self) -> usize {
         self.entries.values().filter(|e| e.id.is_some()).count()

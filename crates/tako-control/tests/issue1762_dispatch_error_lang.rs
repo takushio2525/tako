@@ -934,9 +934,11 @@ fn reason_index(r: &Reason) -> usize {
         Reason::PreviewClosedDuringSave { .. } => 366,
         // #3086: スラッシュコマンドの窓の表示中の送信の断り
         Reason::CommandWindowBlocksSend { .. } => 367,
+        // #3087: 選択肢として読めないスラッシュコマンドの窓の表示中の送信の断り
+        Reason::CommandWindowHidesInput { .. } => 368,
     }
 }
-const REASON_VARIANTS: usize = 368;
+const REASON_VARIANTS: usize = 369;
 
 /// 全バリアントの見本（値は ASCII。英語側の検査で値の日本語を拾わないため）
 fn reason_samples() -> Vec<Reason> {
@@ -1608,6 +1610,10 @@ fn reason_samples() -> Vec<Reason> {
             options: "1. Claude account / 2. Console".into(),
             pane: Some(7),
         },
+        Reason::CommandWindowHidesInput {
+            command: "/hooks".into(),
+            pane: Some(7),
+        },
     ]
 }
 
@@ -2064,6 +2070,12 @@ const REASON_OLD_JA: [&str; REASON_VARIANTS] = [
      （選ぶとログイン・モデル・設定などが替わる）。選択肢: 1. Claude account / 2. Console。\
      閉じるなら `tako send --pane 7 --key Escape`、自分で開いて選ぶなら \
      `tako orchestrator respond --pane 7 --choice <番号|ラベル>`",
+    // #3087: 新しい理由（#2365 より前の文は無いので今の日本語）
+    "スラッシュコマンド /hooks の窓（command_window）が開いているため送信を中止した。\
+     AI の問いではなく打ったコマンドの窓で、入力欄は窓に隠れている\
+     （テキストは窓の検索欄・パスの欄などへ入り、Enter は窓の選択や確定になる）。\
+     Esc で閉じてから送る: `tako send --pane 7 --key Escape` の後に送り直す\
+     （人が開いた窓なら、閉じてよいか先に確かめる）",
 ];
 
 /// [`REASON_OLD_JA`] の旧文。引き継ぎの材料が無い断りは、dispatch の固定文の後ろに tako-core の雛形

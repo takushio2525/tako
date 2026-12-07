@@ -346,7 +346,7 @@ FR-2.2.2 追補 7（Issue #3085・2026-12-08）: **送信の Enter の後の残�
   見る（codex の窓は写しが無いので変えない）。本当に Enter を取りこぼした本文（`/compact` ほか）は罫線に
   挟まれた入力欄に残るので今どおり送り直す。「`/` で始まる本文は送り直さない」形は、取りこぼした `/compact` を
   送り直さなくなるので採らない
-- 範囲外: 窓の間の送信（`input_line` 自体がエコー・窓のカーソル行を入力欄と読む = #3087）・窓を AI の問いとして返す件
+- 範囲外: 窓の間の送信（`input_line` 自体がエコー・窓のカーソル行を入力欄と読む = #3087 → 追補 8 で直した）・窓を AI の問いとして返す件
   （#3086）。本物の Claude Code で窓が描かれるまでの時間は未実測（エコーだけの画面も残りと読まない形にしてある）
 - A/B: `TAKO_3085_LEGACY=1`（検証プロセスの門 `claude_tui::issue3085_legacy` の内側だけ）で修正前（最も下のプロンプト
   記号の行）。単体は `claude_tui.rs` の `issue3085_tests`（写しの窓・対照の残り）、器越しの実キーは
@@ -354,6 +354,46 @@ FR-2.2.2 追補 7（Issue #3085・2026-12-08）: **送信の Enter の後の残�
   番犬は `crates/tako-control/tests/issue3085_send_verify_echo_watchdog.rs`（2 つの呼び手が `residual_after_enter` を
   通り Enter の前に形を控える・修正前の形を file:line で名指す）、実経路は `scripts/test-send-verify-echo-3085.sh`
   （隔離 GUI + 偽の claude `scripts/lib/fake-agent-slash-3085.sh`）
+
+FR-2.2.2 追補 8（Issue #3087・2026-12-08）: **選択肢として読めないスラッシュコマンドの窓の間に字も Enter も入れない**。
+Claude Code のローカルの窓（`/theme`・`/hooks`・`/permissions`・`/resume`・`/effort`・`/add-dir`・`/ide`・`/plugin`・
+`/status`・`/usage` ほか。Claude Code 2.1.323 の写し）の多くは選択肢として読めず `choice_dialog` が null なので、入口の断り
+（#748 / FR-2.25.19 = 材料は `choice_dialog` だけ）を素通りし、入力欄の読み手が窓のカーソル行（`  ❯ All events`）や
+窓の上に残った打った行のエコー（`❯ /ide`）を入力欄と読んで、送達フローが窓へ本文を貼って Enter を送っていた
+（偽の claude で `/theme` のテーマが決まる・`/hooks` の窓に貼られるのを観測。read の `input_status` も窓の行を
+`style: user` の下書きとして返していた）。
+
+- **入力欄の行を選ぶ 1 実装** `tako_core::screen::find_prompt_row`（read の `input_status` = `screen::analyze_input_line`・
+  送達フロー = `claude_tui::input_line` / `input_box_shape`・器越しの dim の判定 `input_text_is_all_dim` が同じ行を指す。
+  範囲は 2 つとも画面全体へ寄せた = 修正前の read は末尾 10 行で、12 行の下書きの `❯` を見失っていた）: ① 記号は
+  0 桁目だけ（字下げした記号は窓のカーソル行）② 0 桁目の記号の行のうち最も下が罫線に挟まれていれば入力欄 ③ 挟まれて
+  いなければ、下に「空行の直後の 0 桁目の全幅の罫線」（窓・箱の上端）が無いときだけ入力欄（在れば会話のエコー =
+  `PromptRow::Hidden`）。codex `›`・agy `>`・素の `❯`（starship のプロンプト）・上端が切れた低いペインの入力欄は今どおり読む
+- **入口**（`dispatch::dialog_blocks_input`）: `choice_dialog` が null でも、#3086 の窓の検知 `claude_tui::command_window`
+  が窓を見つければ、ESC を含まない送信（改行つき・改行なし・Enter 単独）と窓を操作する keys を
+  `Reason::CommandWindowHidesInput` で断る（開いたコマンドと「Esc で閉じてから送る」を日英で案内。respond は勧めない）。
+  ESC の字（`text: "\x1b"`）と `keys: ["Escape"]` は通す。`await_prompt: true` の送信も入口で見る
+  （`command_window_blocks_await`）: 窓（選択肢として読める #3086 の `command_window` を含む）なら断り、窓でない選択肢
+  ダイアログは今までどおり積んで送達フローが消えるまで待つ（#530 の起動直後のテーマ / ログインの選択）
+- **送達フロー**（tako-app の `WaitPromptReady`・器越しの `deliver_via_tmux`）: `claude_tui::send_block` の 1 実装が
+  窓（`command_window`）か、字下げしたカーソル行だけが見える画面（エコーが画面の上へ流れた背の高い `/theme`・`/plugin` =
+  窓の検知に載らない形）を返すあいだは、本文も Enter も送らずに待つ（Enter 単独送達も含む。理由
+  `Stall::CommandWindow` = `command_window`。閉じられたら次の tick で貼る。閉じられなければ総合の打ち切りで
+  `command_window` の未達）。記号も字も見えない窓（`/status`）は画面だけでは見分けられないので、**Claude Code の
+  ペインと分かっているとき**（直前の走査で claude が見えた = `ResumeIds::seen_in_last_scan`）は汎用の送信が「2 秒待って
+  貼る」を使わない（`claude_tui::blind_paste_allowed`）。分からないペイン（走査の前・器のシェル・vim）と入力欄を描けない
+  短いペイン（8 行未満 = #1940）は今までどおり貼る
+- GUI モードのチャットの入力欄の送信ボタン（`chat_submit_input`）は read と同じ読み手で本文を読むので、窓の間は空と読んで
+  Enter を送らない。スラッシュのボタンは `Send` の経路（入口・送達フロー）を通る。CLI `tako send` / `tako read` は
+  IPC で同じ dispatch を通る（断り・`input_status` が MCP と同じ）
+- 範囲外: codex / agy のローカルの窓（写しが無い。`send_block` は claude の `❯` だけを見る = ASCII の `>` を含めると
+  less / vim の引用の行を窓のカーソル行と読む）・窓の検知そのもの（#3086 の `command_window` のまま。背の高い窓は
+  読み手の規則 ① で拾う）。走査（既定 30 秒間隔）の前の Claude Code のペインの `/status` には今までどおり貼る
+- A/B: `TAKO_3087_LEGACY=1`（門は `tako_core::screen::issue3087_legacy` の 1 か所 = 検証プロセスの内側だけ）。単体は
+  `crates/tako-control/tests/issue3087_command_window_send.rs`（写しの窓で読み手がどれも None・既存の入力欄は Some・
+  `send_block`・A/B・門）と `dispatch.rs` の `issue3087_*`（実 PTY の記録係で、断った送信が 1 バイトも届かず ESC だけが
+  届く・`await_prompt` の入口）、実経路は `scripts/test-command-window-send-3087.sh`（隔離 GUI + 偽の claude
+  `scripts/lib/fake-agent-window-3087.sh`）
 
 FR-2.2.8 の「明確なエラー」は FR-2.2.9 の解決順（環境変数 → 接続情報ファイル）を
 すべて試した上での不在を意味する（tako が起動していれば、tako の外からでも接続できる）。
