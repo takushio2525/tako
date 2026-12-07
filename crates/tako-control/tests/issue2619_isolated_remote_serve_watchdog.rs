@@ -619,7 +619,7 @@ fn 修正前の形へ戻すと名指しする() {
         gate_violations(
             &inject(
                 &remote,
-                "    crate::remote_isolated_serve::check().map_err(|r| io::Error::other(r.to_string()))?;\n",
+                "    crate::remote_isolated_serve::check()\n        .map_err(|_| serve_refused(ServeRefusal::IsolatedServe))?;\n",
                 "",
                 "establish が門を通らない",
             ),
