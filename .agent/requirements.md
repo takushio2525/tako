@@ -325,6 +325,34 @@ PWA のボタンからの通しでも同じ）。
   （daemon の `{keys}` の行き先・PWA が送る名前が語彙にあるか）、実経路は `scripts/test-remote-keys-2765.sh`
   （ペインの記録係が受けたバイトを 16 進で読む・PWA の live spec `e2e/quick-keys-2765-live.spec.js` を含む）
 
+FR-2.2.2 追補 7（Issue #3085・2026-12-08）: **送信の Enter の後の残りの確認は、Enter の前に入力欄だった形でだけ見る**。
+改行つきの送信で Claude Code のスラッシュコマンド（`/resume`・`/effort`・`/permissions`・`/login` ほか）を送ると、
+コマンドがローカルの窓を開く。窓の中にプロンプト記号の行が無いと、画面で最も下のプロンプト記号の行は会話に残った
+打った行のエコー `❯ /resume` になる。送達確認（GUI の `VerifySubmitted`・器越しの `deliver_via_tmux` の ⑤）は
+それを「入力欄に本文が残っている」と読み、開いた窓へ Enter を最大 4 回打ち込んでいた（Enter は窓のカーソル行の
+確定 = 別の会話へ切り替わる・effort が確定する・`/login` の Paste code へ空の Enter。Claude Code 2.1.323 の窓の写しで
+`/resume`・`/effort`・`/permissions`・`/add-dir`・`/ide`・`/usage` が同じ形）。
+
+- 貼り付けの反映を確かめた時点（送信の Enter の**前**）に入力欄の形を控える（`claude_tui::input_box_shape`）:
+  **罫線つき**（直上が横線だけの罫線で、続きの行を挟んで下にも罫線 = claude 2.x・agy の入力欄の実採取）か
+  **罫線なし**（codex `›` ほか）。箱の角（`╰──╯`）・窓のスライダー（`──▲──`）は罫線と読まない
+- Enter の後（`claude_tui::residual_after_enter` の 1 実装を GUI と器越しが共有）: 罫線つきなら、**罫線に挟まれた
+  入力欄**に本文が残っているときだけ残りと読んで Enter を送り直す。そういう入力欄が見えない（窓が開いた・選択肢
+  ダイアログ・窓がまだ描かれずエコーだけ）なら残りではない = 送り直さずに「届いた」で決着する（Enter の後に入力欄が
+  消えたこと自体がコマンドが届いた証拠）。会話のエコーは直上が空行なので罫線に挟まれない
+- 罫線なし・形を控えられなかった（Enter の前に入力欄を読めなかった）ときは従来どおり画面で最も下のプロンプト記号の行を
+  見る（codex の窓は写しが無いので変えない）。本当に Enter を取りこぼした本文（`/compact` ほか）は罫線に
+  挟まれた入力欄に残るので今どおり送り直す。「`/` で始まる本文は送り直さない」形は、取りこぼした `/compact` を
+  送り直さなくなるので採らない
+- 範囲外: 窓の間の送信（`input_line` 自体がエコー・窓のカーソル行を入力欄と読む = #3087）・窓を AI の問いとして返す件
+  （#3086）。本物の Claude Code で窓が描かれるまでの時間は未実測（エコーだけの画面も残りと読まない形にしてある）
+- A/B: `TAKO_3085_LEGACY=1`（検証プロセスの門 `claude_tui::issue3085_legacy` の内側だけ）で修正前（最も下のプロンプト
+  記号の行）。単体は `claude_tui.rs` の `issue3085_tests`（写しの窓・対照の残り）、器越しの実キーは
+  `crates/tako-control/tests/issue3085_send_verify_echo_e2e.rs`（tmux 上の模擬 TUI が窓で受けたキーを数える）、
+  番犬は `crates/tako-control/tests/issue3085_send_verify_echo_watchdog.rs`（2 つの呼び手が `residual_after_enter` を
+  通り Enter の前に形を控える・修正前の形を file:line で名指す）、実経路は `scripts/test-send-verify-echo-3085.sh`
+  （隔離 GUI + 偽の claude `scripts/lib/fake-agent-slash-3085.sh`）
+
 FR-2.2.8 の「明確なエラー」は FR-2.2.9 の解決順（環境変数 → 接続情報ファイル）を
 すべて試した上での不在を意味する（tako が起動していれば、tako の外からでも接続できる）。
 **隔離の印（#2531）**: `TAKO_ISOLATED=1` の CLI / MCP ブリッジ / remote daemon は、`TAKO_DISCOVERY_DIR` /

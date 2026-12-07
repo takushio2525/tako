@@ -934,6 +934,9 @@ struct PromptFlow {
     enter_at: Option<std::time::Instant>,
     /// 受領の証拠を待つあいだ控えておく「諦めるなら」の顛末と待っていた理由（#2330）
     held_give_up: Option<(&'static str, Option<tako_core::prompt_delivery::Stall>)>,
+    /// 送信の Enter の**前**の入力欄の形（#3085）。`VerifySubmitted` の残りの確認を
+    /// この形の入力欄に限る（窓の上に残った打った行のエコーを残りと読まない）
+    input_shape: Option<tako_control::claude_tui::InputBoxShape>,
 }
 
 /// peer 送達の背景試行と UI スレッドの受け渡し口（#790 + #1259）。
@@ -1067,6 +1070,7 @@ impl PromptFlow {
             receipt_path: None,
             enter_at: None,
             held_give_up: None,
+            input_shape: None,
         }
     }
 
@@ -10156,6 +10160,11 @@ impl TakoApp {
                         || (!head.is_empty() && lines.iter().any(|l| l.contains(head.as_str())));
                     let timed_out =
                         flow.state_entered_at.elapsed() > std::time::Duration::from_secs(10);
+                    // #3085: 送信の Enter の前の入力欄の形を控える（VerifySubmitted の残りの確認を
+                    // この形の入力欄に限る = 窓の上に残った打った行のエコーへ Enter を送り直さない）
+                    if reflected || timed_out {
+                        flow.input_shape = claude_tui::input_box_shape(&lines);
+                    }
                     if reflected {
                         // 送信の Enter は貼り付けと分離した単独キーとして送る
                         // （貼り付けバーストに混ざると「次の行」と解釈される）
@@ -10212,7 +10221,9 @@ impl TakoApp {
                                 _ => false,
                             }
                         } else {
-                            claude_tui::input_residual(&lines, &flow.prompt)
+                            // #3085: Enter の前に入力欄だった形（罫線に挟まれた行）でだけ残りを見る。
+                            // その形の入力欄が消えた（スラッシュコマンドが窓を開いた等）なら届いた
+                            claude_tui::residual_after_enter(&lines, &flow.prompt, flow.input_shape)
                         };
                         let elapsed = flow.created_at.elapsed().as_secs() as u32;
                         if !residual {

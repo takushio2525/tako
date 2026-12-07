@@ -933,20 +933,147 @@ pub fn prompt_head(prompt: &str) -> String {
 /// 貼り付けたテキストが入力欄へ反映されたか。マルチラインの bracketed paste は
 /// `[Pasted text #N +M lines]` に畳まれるため、その表示も反映とみなす
 pub fn text_in_input(lines: &[String], prompt: &str) -> bool {
-    let head = prompt_head(prompt);
-    match input_line(lines) {
-        Some(content) => {
-            (!head.is_empty() && content.contains(head.as_str()))
-                || content.contains("[Pasted text")
-        }
-        None => false,
-    }
+    input_line(lines).is_some_and(|content| content_holds_prompt(content, prompt))
 }
 
-/// 送信（Enter）後の残留検証: 入力欄にまだプロンプト断片 / paste 表示が残っているか。
-/// 残っていれば Enter が「送信」でなく「次の行」と解釈された等で未送信
+/// 入力欄の中身がプロンプトの断片（先頭 10 文字）か paste の畳み表示を含むか
+fn content_holds_prompt(content: &str, prompt: &str) -> bool {
+    let head = prompt_head(prompt);
+    (!head.is_empty() && content.contains(head.as_str())) || content.contains("[Pasted text")
+}
+
+/// 入力欄（画面で最も下のプロンプト記号の行）にまだプロンプト断片 / paste 表示が残っているか。
+///
+/// **送信の Enter の後の確認には直接使わない**（#3085）。最も下のプロンプト記号の行は、
+/// スラッシュコマンドが窓を開くと会話に残った打った行のエコー `❯ /resume` になるので、
+/// それを残りと読んで窓へ Enter を打ち込む。Enter の後は [`residual_after_enter`] を通す
+/// （これは罫線の無い入力欄と A/B の修正前の判定として、その中から呼ばれる）
 pub fn input_residual(lines: &[String], prompt: &str) -> bool {
     text_in_input(lines, prompt)
+}
+
+// --- 送信の Enter の後の残りの確認（#3085） ---
+
+/// [`residual_after_enter`] の A/B の env（`1` = 修正前と同じく、画面で最も下のプロンプト記号の行を
+/// 入力欄の残りと読む）。検証プロセスの内側でだけ読む（[`issue3085_legacy`]）
+pub const ISSUE3085_LEGACY_ENV: &str = "TAKO_3085_LEGACY";
+
+/// #3085 の判定を使わず修正前へ戻すか（**門はここ 1 か所**）。検証プロセスでなければ常に偽
+/// （本番の GUI・daemon・CLI では env を読まない）。値は覚えない（テストが `run_alone!` の子で
+/// 切り替えられるよう、呼ぶたびに読む）
+pub fn issue3085_legacy() -> bool {
+    issue3085_legacy_in(tako_core::paths::is_verification_process())
+}
+
+/// [`issue3085_legacy`] の本体（門の答えを受ける。本番 = 偽で env を読まないことをテストが直に確かめる）
+fn issue3085_legacy_in(verification: bool) -> bool {
+    if !verification {
+        return false;
+    }
+    matches!(
+        std::env::var(ISSUE3085_LEGACY_ENV)
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// 入力欄の形（#3085）。送信の Enter の**前**に [`input_box_shape`] で控え、Enter の後の残りの確認
+/// （[`residual_after_enter`]）を同じ形の入力欄に限る
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputBoxShape {
+    /// 上下を罫線（`────`）に挟まれたプロンプト行（claude 2.x・agy の入力欄の実採取）
+    Framed,
+    /// 罫線に挟まれていないプロンプト行（codex `›` ほか）。Enter の後も従来どおり
+    /// 画面で最も下のプロンプト記号の行を見る
+    Bare,
+}
+
+/// いまの入力欄（画面で最も下のプロンプト記号の行）の形。入力欄が無い・選択肢ダイアログなら None
+pub fn input_box_shape(lines: &[String]) -> Option<InputBoxShape> {
+    if is_choice_dialog(lines) {
+        return None;
+    }
+    let at = lines.iter().rposition(|l| prompt_content(l).is_some())?;
+    Some(if framed_prompt_at(lines, at) {
+        InputBoxShape::Framed
+    } else {
+        InputBoxShape::Bare
+    })
+}
+
+/// 送信の Enter の**後**に、入力欄に本文が残っているか（= Enter を送り直すか。#3085）。
+///
+/// `before` は Enter の**前**に [`input_box_shape`] で控えた入力欄の形。
+///
+/// - 罫線つき（claude 2.x・agy）なら、**罫線に挟まれた入力欄**に本文が残っているときだけ残りと読む。
+///   そういう入力欄が見えない（スラッシュコマンドが窓を開いた・選択肢ダイアログ・窓がまだ描かれず
+///   エコーだけ）なら残りではない = Enter を送り直さない。Enter の後に入力欄が消えたこと自体が、
+///   コマンドが届いた証拠
+/// - 罫線なし・不明（Enter の前に入力欄を読めなかった）なら従来どおり [`input_residual`]
+///
+/// 修正前は罫線つきでも画面で最も下のプロンプト記号の行を見ていたので、窓の上に残った打った行の
+/// エコー `❯ /resume` を入力欄の残りと読み、開いた窓へ Enter を最大 4 回打ち込んでいた
+/// （`/resume` は会話の開き直し・`/effort` は確定・`/login` の Paste code へ空の Enter）。
+/// GUI の送達フロー（tako-app の `VerifySubmitted`）と器越しの [`deliver_via_tmux`] がこの 1 実装を通る
+pub fn residual_after_enter(lines: &[String], prompt: &str, before: Option<InputBoxShape>) -> bool {
+    residual_after_enter_with(lines, prompt, before, issue3085_legacy())
+}
+
+/// [`residual_after_enter`] の本体（A/B のフラグを引数で受ける版。テストは env を触らない）。
+/// `legacy = true` は修正前（Enter の前の形を見ずに最も下のプロンプト記号の行）
+pub fn residual_after_enter_with(
+    lines: &[String],
+    prompt: &str,
+    before: Option<InputBoxShape>,
+    legacy: bool,
+) -> bool {
+    if legacy || before != Some(InputBoxShape::Framed) {
+        return input_residual(lines, prompt);
+    }
+    framed_input_content(lines).is_some_and(|content| content_holds_prompt(content, prompt))
+}
+
+/// 罫線に挟まれた入力欄（最も下のもの）の中身。そういう入力欄が無い・選択肢ダイアログなら None
+fn framed_input_content(lines: &[String]) -> Option<&str> {
+    if is_choice_dialog(lines) {
+        return None;
+    }
+    (0..lines.len())
+        .rev()
+        .find_map(|i| prompt_content(&lines[i]).filter(|_| framed_prompt_at(lines, i)))
+}
+
+/// `at` 行（プロンプト記号の行）が入力欄の枠に収まっているか: **直上が罫線**で、下へ続きの行
+/// （複数行の本文・折り返し）を挟んで罫線がある。
+///
+/// 会話に残った打った行のエコー `❯ /resume` は直上が空行で（claude 2.1.301 の実採取
+/// `crates/tako-core/tests/fixtures/issue2320-full-32x90.txt`・2.1.323 の窓の写し）、下の罫線は
+/// 窓の上端なので当たらない。窓のカーソル行（`  ❯ All events`）は直上が窓の本文なので当たらない
+fn framed_prompt_at(lines: &[String], at: usize) -> bool {
+    let Some(above) = at.checked_sub(1).and_then(|i| lines.get(i)) else {
+        return false;
+    };
+    if !is_input_frame_rule(above) {
+        return false;
+    }
+    for line in lines.iter().skip(at + 1) {
+        if is_input_frame_rule(line) {
+            return true;
+        }
+        if prompt_content(line).is_some() {
+            return false;
+        }
+    }
+    false
+}
+
+/// 入力欄の枠の罫線か（横線だけ・角なし）。`tako_core::dialog::is_rule_line` は箱の角（`╰──╯`）も
+/// 罫線と読むので使わない（歓迎の箱・窓の検索欄の下端の直下にエコーが来ても枠と読まない）
+fn is_input_frame_rule(line: &str) -> bool {
+    let t = line.trim();
+    t.chars().count() >= 3 && t.chars().all(|c| matches!(c, '─' | '━' | '═'))
 }
 
 // --- 設定ファイル（.claude.json）の場所（Issue #558） ---
@@ -1463,8 +1590,11 @@ pub fn deliver_via_tmux(
     let head = prompt_head(text);
     let reflect_deadline = Instant::now() + Duration::from_secs(3);
     let mut reflected = false;
+    // #3085: 送信の Enter の前の入力欄の形（⑤ の残りの確認をこの形の入力欄に限る）
+    let mut shape_before_enter = None;
     while Instant::now() < reflect_deadline {
         let lines = tako_core::tmux::capture_session(socket, session)?;
+        shape_before_enter = input_box_shape(&lines);
         if text_in_input(&lines, text)
             || (!head.is_empty() && lines.iter().any(|l| l.contains(head.as_str())))
         {
@@ -1482,11 +1612,13 @@ pub fn deliver_via_tmux(
     // ⑤ 検証: 入力欄が空へ戻ったか。残っていれば Enter を単独再送（最大 4 回）。
     //    **入力欄が空であること単体は送信の証拠にならない**（貼り付け自体が届いて
     //    いなければ最初から空。Issue #530 の偽陽性）。③ で反映を確認できたときのみ
-    //    verified を立てる
+    //    verified を立てる。
+    //    #3085: 残りは Enter の前に入力欄だった形（罫線に挟まれた行）でだけ見る。
+    //    スラッシュコマンドが開いた窓の上のエコー `❯ /resume` を残りと読んで窓へ Enter を打たない
     loop {
         std::thread::sleep(Duration::from_millis(700));
         let lines = tako_core::tmux::capture_session(socket, session)?;
-        if !input_residual(&lines, text) {
+        if !residual_after_enter(&lines, text, shape_before_enter) {
             report.verified = reflected;
             return Ok(report);
         }
@@ -3349,5 +3481,379 @@ Bash ツールで「touch /tmp/te439/approval-test.txt」を実行して
             activity_line(&screen).as_deref(),
             Some("Baking… (12s · ↓ 2.0k tokens)")
         );
+    }
+}
+
+/// #3085: 送信の Enter の後の残りの確認が、スラッシュコマンドの窓の上に残った打った行のエコー
+/// `❯ /名前` を入力欄の残りと読まないこと（窓へ Enter を打ち込まない）。
+///
+/// 窓の画面は Claude Code 2.1.323 の実物の写し（120 桁 × 20 行前後・一時の設定で窓を開いただけ・
+/// 罫線の幅だけ詰めた）。`/login` の「Paste code here」は本物のログインを進めないので写しが無く、
+/// 推定の形
+#[cfg(test)]
+mod issue3085_tests {
+    use super::*;
+
+    fn screen(text: &str) -> Vec<String> {
+        text.lines().map(str::to_string).collect()
+    }
+
+    /// 送信の Enter の**前**: 入力欄に `/resume` を打った形（入力欄の枠は実採取と同じ・下の候補は合成）
+    const TYPED_RESUME: &str = r#"❯ /plugin
+
+────────────────────────────────────────────────────────────
+❯ /resume
+────────────────────────────────────────────────────────────
+  /resume                Resume a previous conversation
+  ⏵⏵ auto mode on (shift+tab to cycle)"#;
+
+    /// `/resume` の窓（写し `20-resume`）。窓の中にプロンプト記号の行が無く、最も下のプロンプト記号の行は
+    /// 打った行のエコー `❯ /resume`
+    const RESUME_WINDOW: &str = r#"⏺ Unknown command: /privacy-settings
+
+❯ /ide
+  ⎿  IDE selection cancelled
+
+❯ /plugin
+
+❯ /resume
+
+────────────────────────────────────────────────────────────
+  Resume session
+  ╭──────────────────────────────────────────────────────╮
+  │ ⌕ Search…                                            │
+  ╰──────────────────────────────────────────────────────╯
+    proj
+
+   No conversations found in this project.
+   Ctrl+A to show all projects
+
+    Ctrl+A to show all projects · Ctrl+B to only show current branch · Type to search · Esc to cancel"#;
+
+    /// `/permissions` の窓（写し `20-permissions`）。本文の先頭 10 文字は `/permissio`
+    const PERMISSIONS_WINDOW: &str = r#" ▝▝   ▝▝   /tmp/proj
+
+▎ Auto mode is now Claude Code's default permission mode.
+▎ Auto mode lets Claude handle permission prompts automatically. Claude checks each tool call for risky actions and
+▎ prompt injection before executing, runs the ones it assesses as lower-risk, and blocks the rest.
+▎ https://code.claude.com/docs/en/permission-modes
+
+❯ /permissions
+
+────────────────────────────────────────────────────────────
+  Permissions  Recently blocked   Allow   Ask   Deny   Auto mode   Workspace
+
+  Claude Code won't ask before using allowed tools.
+  ╭───────────────────────────────────────────────╮
+  │ ⌕ Search…                                     │
+  ╰───────────────────────────────────────────────╯
+
+    1. Add a new rule…
+
+  ←/→ to switch · ↓ to select · Esc to cancel"#;
+
+    /// `/effort` の窓（写し `20-effort`）。スライダーの線 `──▲──` は入力欄の枠ではない
+    const EFFORT_WINDOW: &str = r#"
+❯ /plugin
+
+❯ /resume
+  ⎿  Resume cancelled
+
+❯ /theme
+  ⎿  Theme picker dismissed
+
+❯ /effort
+
+────────────────────────────────────────────────────────────
+  Effort
+
+                             Faster                             Smarter
+                             ──────────▲───────────────────────────────      Ultracode  off
+                             low     medium     high     xhigh      max      Tab to toggle
+
+
+  ←/→ to adjust · Enter to confirm · s for this session only · Esc to cancel"#;
+
+    /// `/login` で方法を選んだ後（推定の形）。`Paste code here if prompted >` の `>` は行末なので
+    /// プロンプト記号の行に当たらず、最も下のプロンプト記号の行はエコー `❯ /login`
+    const LOGIN_PASTE_CODE: &str = r#"❯ /config
+  ⎿  Config dialog dismissed
+
+❯ /login
+
+────────────────────────────────────────────────────────────
+  Login
+
+  Browser didn't open? Use the url below to sign in (c to copy)
+
+  https://claude.ai/oauth/authorize?code=true&client_id=example
+
+  Paste code here if prompted >"#;
+
+    /// `/login` の方法の選択（写し `20-login`）= 選択肢ダイアログ
+    const LOGIN_METHOD: &str = r#"❯ /config
+  ⎿  Config dialog dismissed
+
+❯ /login
+
+────────────────────────────────────────────────────────────
+  Login
+
+  Claude Code can be used with your Claude subscription or billed based on API usage through your Console account.
+
+  Select login method:
+
+  ❯ 1. Claude account with subscription · Individual, Team, or Enterprise
+    2. Anthropic Console account · API usage billing
+    3. 3rd-party platform · Amazon Bedrock, Microsoft Foundry, Google Vertex AI
+
+  Esc to cancel"#;
+
+    /// `/hooks` の窓（写し `20-hooks`）。窓のカーソル行 `  ❯ All events` が最も下のプロンプト記号の行
+    const HOOKS_WINDOW: &str = r#"❯ /usage
+  ⎿  Settings dialog dismissed
+
+❯ /hooks
+
+────────────────────────────────────────────────────────────
+  Hooks
+  no hooks yet
+
+  This menu is read-only. To add or change a hook, edit settings.json or ask Claude. Learn more
+
+  ❯ All events
+
+  Enter to view · Esc to close"#;
+
+    /// Enter の直後でまだ窓が描かれていない（エコーだけで窓も入力欄も無い）画面
+    const ECHO_ONLY: &str = r#"❯ /plugin
+
+❯ /resume
+"#;
+
+    /// 本当に Enter を取りこぼした `/compact`（罫線に挟まれた入力欄に本文が残っている）
+    const COMPACT_PENDING: &str = r#"⏺ 了解しました。
+
+✻ Cooked for 3s
+
+────────────────────────────────────────────────────────────
+❯ /compact
+────────────────────────────────────────────────────────────
+  /compact     Clear conversation history but keep a summary in context
+  ⏵⏵ auto mode on (shift+tab to cycle)"#;
+
+    /// 複数行の本文が残った入力欄（続きの行と空行を挟んで下の罫線）
+    const MULTILINE_PENDING: &str = r#"⏺ 前の返答
+
+────────────────────────────────────────────────────────────
+❯ first line of the request
+
+  third line of the request
+────────────────────────────────────────────────────────────
+  ctx   3% ░░░░░░░░░░"#;
+
+    /// 実採取の入力欄（`tests` の同名の画面の写し）
+    const INPUT_PENDING: &str = r#"────────────────────────────────────────────────────
+❯ say only: ok
+────────────────────────────────────────────────────
+  ctx   0% ░░░░░░░░░░"#;
+
+    const INPUT_PENDING_PASTED: &str = r#"────────────────────────────────────────────────────
+❯ [Pasted text #1 +3 lines]
+────────────────────────────────────────────────────
+  paste again to expand"#;
+
+    /// 歓迎の箱の下端の直下にエコーが来た窓（箱の角は入力欄の枠と読まない）
+    const ECHO_UNDER_WELCOME_BOX: &str = r#"╭─── Claude Code v2.1.198 ───────────────────────╮
+│  Welcome back!                                 │
+╰────────────────────────────────────────────────╯
+❯ /resume
+
+────────────────────────────────────────────────────────────
+  Resume session
+
+   No conversations found in this project."#;
+
+    /// 送る前の形を控え、送った後の画面で残りを読む（修正前・修正後の両方）
+    fn residual_ab(before: &str, after: &str, prompt: &str) -> (bool, bool) {
+        let shape = input_box_shape(&screen(before));
+        let after = screen(after);
+        (
+            residual_after_enter_with(&after, prompt, shape, true),
+            residual_after_enter_with(&after, prompt, shape, false),
+        )
+    }
+
+    #[test]
+    fn 打った行の入力欄は罫線つきの形() {
+        assert_eq!(
+            input_box_shape(&screen(TYPED_RESUME)),
+            Some(InputBoxShape::Framed)
+        );
+        assert_eq!(
+            input_box_shape(&screen(COMPACT_PENDING)),
+            Some(InputBoxShape::Framed)
+        );
+        assert_eq!(
+            input_box_shape(&screen(MULTILINE_PENDING)),
+            Some(InputBoxShape::Framed)
+        );
+    }
+
+    #[test]
+    fn resumeの窓のエコーを残りと読まない() {
+        // 修正前: 窓の上のエコー `❯ /resume` を入力欄の残りと読む = 窓へ Enter を送り直す
+        assert!(input_residual(&screen(RESUME_WINDOW), "/resume"));
+        let (legacy, fixed) = residual_ab(TYPED_RESUME, RESUME_WINDOW, "/resume");
+        assert!(legacy, "修正前の腕は残りと読む（#3085 の症状）");
+        assert!(
+            !fixed,
+            "罫線に挟まれた入力欄が消えた = 届いた（Enter を送り直さない）"
+        );
+    }
+
+    #[test]
+    fn permissionsの窓のエコーを残りと読まない() {
+        assert_eq!(prompt_head("/permissions"), "/permissio");
+        let (legacy, fixed) = residual_ab(TYPED_RESUME, PERMISSIONS_WINDOW, "/permissions");
+        assert!(legacy);
+        assert!(!fixed);
+    }
+
+    #[test]
+    fn effortの窓のエコーとスライダーの線を残りと読まない() {
+        let (legacy, fixed) = residual_ab(TYPED_RESUME, EFFORT_WINDOW, "/effort");
+        assert!(legacy);
+        assert!(!fixed);
+    }
+
+    #[test]
+    fn loginのpaste_codeの画面のエコーを残りと読まない() {
+        let (legacy, fixed) = residual_ab(TYPED_RESUME, LOGIN_PASTE_CODE, "/login");
+        assert!(legacy, "修正前は Paste code の欄へ Enter を 4 回入れていた");
+        assert!(!fixed);
+    }
+
+    #[test]
+    fn 窓がまだ描かれずエコーだけの画面も残りと読まない() {
+        let (legacy, fixed) = residual_ab(TYPED_RESUME, ECHO_ONLY, "/resume");
+        assert!(legacy);
+        assert!(!fixed);
+    }
+
+    #[test]
+    fn 歓迎の箱の角を入力欄の枠と読まない() {
+        let (legacy, fixed) = residual_ab(TYPED_RESUME, ECHO_UNDER_WELCOME_BOX, "/resume");
+        assert!(legacy);
+        assert!(!fixed);
+    }
+
+    #[test]
+    fn 選択肢ダイアログと窓のカーソル行は今どおり残りと読まない() {
+        for (after, prompt) in [(LOGIN_METHOD, "/login"), (HOOKS_WINDOW, "/hooks")] {
+            let (legacy, fixed) = residual_ab(TYPED_RESUME, after, prompt);
+            assert!(!legacy, "{prompt}: 修正前も残りと読まない");
+            assert!(!fixed, "{prompt}: 修正後も残りと読まない");
+        }
+    }
+
+    #[test]
+    fn ふつうの入力欄に本文が残れば今どおり送り直す() {
+        // 対照: 罫線に挟まれた入力欄に字が残っている = Enter を取りこぼした
+        let (legacy, fixed) = residual_ab(COMPACT_PENDING, COMPACT_PENDING, "/compact");
+        assert!(legacy && fixed, "本当に取りこぼした /compact は送り直す");
+        let (legacy, fixed) = residual_ab(
+            MULTILINE_PENDING,
+            MULTILINE_PENDING,
+            "first line of the request\n\nthird line of the request",
+        );
+        assert!(legacy && fixed, "複数行の本文（空行を挟む）も残りと読む");
+        // 実採取の入力欄（1 行・paste の畳み。`tests` の INPUT_PENDING / INPUT_PENDING_PASTED と同じ）
+        for (fixture, prompt) in [
+            (INPUT_PENDING, "say only: ok"),
+            (INPUT_PENDING_PASTED, "line one\nline two\nline three"),
+        ] {
+            let (legacy, fixed) = residual_ab(fixture, fixture, prompt);
+            assert!(legacy && fixed, "{prompt}");
+        }
+    }
+
+    #[test]
+    fn 送った後に空の入力欄へ戻れば届いた() {
+        let after = r#"❯ /compact
+
+⏺ Compacted.
+
+────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────
+  ctx   1% ░░░░░░░░░░"#;
+        let (legacy, fixed) = residual_ab(COMPACT_PENDING, after, "/compact");
+        assert!(!legacy && !fixed);
+    }
+
+    #[test]
+    fn 罫線の無い入力欄は従来どおり最も下のプロンプト記号の行を見る() {
+        // codex（`›`）は入力欄に枠が無い。写しが無いので判定は変えない（#3085 の範囲外）
+        let codex = r#"• DONE_PROBE
+────────────────────────────────────────────────────
+› Reply with exactly: PROBE_OK (nothing else)
+  gpt-5.6-sol high · /private/tmp/example/workdir"#;
+        let lines = screen(codex);
+        assert_eq!(input_box_shape(&lines), Some(InputBoxShape::Bare));
+        for shape in [Some(InputBoxShape::Bare), None] {
+            assert!(residual_after_enter_with(
+                &lines,
+                "Reply with exactly: PROBE_OK (nothing else)",
+                shape,
+                false
+            ));
+            assert_eq!(
+                residual_after_enter_with(&screen(RESUME_WINDOW), "/resume", shape, false),
+                input_residual(&screen(RESUME_WINDOW), "/resume"),
+                "形が分からないときは修正前と同じ答え"
+            );
+        }
+        // agy の入力欄は claude と同じく枠つき（実採取）
+        let agy = r#"────────────────────────────────────────────────────
+> Run this shell command
+────────────────────────────────────────────────────
+? for shortcuts                                     Claude Opus 4.6 (Thinking)"#;
+        assert_eq!(input_box_shape(&screen(agy)), Some(InputBoxShape::Framed));
+    }
+
+    #[test]
+    fn 選択肢ダイアログの間は形を控えない() {
+        assert_eq!(input_box_shape(&screen(LOGIN_METHOD)), None);
+    }
+
+    #[test]
+    fn 入力欄の枠の罫線は横線だけ() {
+        assert!(is_input_frame_rule("────────"));
+        assert!(is_input_frame_rule("  ━━━━━━  "));
+        assert!(!is_input_frame_rule("╰────────╯"));
+        assert!(!is_input_frame_rule("──────▲──────"));
+        assert!(!is_input_frame_rule("──"));
+        assert!(!is_input_frame_rule(""));
+    }
+
+    #[test]
+    fn 門は検証プロセスの外ではenvを読まない() {
+        assert!(!issue3085_legacy_in(false));
+    }
+
+    #[test]
+    fn legacyの門はenvで修正前の判定へ戻る() {
+        if tako_core::run_alone!(legacyの門はenvで修正前の判定へ戻る) {
+            return;
+        }
+        let shape = input_box_shape(&screen(TYPED_RESUME));
+        let window = screen(RESUME_WINDOW);
+        assert!(!issue3085_legacy());
+        assert!(!residual_after_enter(&window, "/resume", shape));
+        std::env::set_var(ISSUE3085_LEGACY_ENV, "1");
+        assert!(issue3085_legacy());
+        assert!(residual_after_enter(&window, "/resume", shape));
+        std::env::remove_var(ISSUE3085_LEGACY_ENV);
     }
 }
