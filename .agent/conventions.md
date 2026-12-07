@@ -1559,6 +1559,19 @@ Windows の `ShellExecuteW`）で、これは「URL を開く API」ではなく
 - 「シェルを経路に置かない」（#1371）はこれとは**別の話**。あちらは URL が途中で
   切れない話で、スキームの検査にはならない。両方が要る
 
+## 起こした子は `Child` ごと捨てない（Issue #3048）
+
+std の `Child` は drop で wait しない。tako には子をまとめて刈る仕組み（`waitpid(-1)`・SIGCHLD の無視）が
+無いので、長生きするプロセス（GUI・remote daemon）が `.spawn()` の結果を捨てると、unix では終わった子が
+ゾンビ（`<defunct>`）として親の終了まで残る（境界 B8 の `open` / `osascript` がリンクの ⌘クリック・通知の
+1 回ごとに 1 つ残していた）。
+
+- 待つなら上限つきの待ち（`tako_core::probe::wait_with_timeout`）、待たずに起こすなら刈り取り係
+  （`tako_core::probe::reap_in_background`）へ渡す。境界 B8 は `os_integration::spawn_reaped` の 1 実装を通す
+- 捨てる形（`.spawn()…map(|_| ())` / `.is_ok()` / `.is_err()`・`let _ = ….spawn()`・束縛しない
+  `….spawn()?;`・`Ok(_)` で受ける `if let` / `match`）は番犬 `issue3048_spawn_reap_watchdog` が
+  file:line で名指す。捨ててよい理由があるなら `// tako:spawn-drop-ok <理由>` を同じ行か 3 行上までに書く
+
 ## 他人の設定ファイルを読むときは「属さない位置」を持つ（Issue #1400）
 
 `~/.ssh/config` のような**行の並びで塊が切り替わる**設定を読むとき、状態を

@@ -1693,6 +1693,7 @@ MCP / CLI から受け、UI 層がレイアウト矩形に変換して描画す�
 | プロセスツリー / listen ポート | libproc | Toolhelp32 / GetExtendedTcpTable |
 | プロセスの停止（B5 の制御側 `platform::process::terminate`） | SIGTERM / SIGKILL | `TerminateProcess`（穏当な終了要求は無い = `force` に関わらず強制。#1599） |
 | プロセスグループ・打ち切り・終了シグナル・daemon 化（B5。`tako_core::platform::process` の `lead_own_group` / `spawn_with_default_sigmask` / `signal_own_group` / `await_group_or_kill` / `kill_group` / `exit_signal` / `force_kill_pid` = probe のログインシェルの打ち切り・待つ子のシグナルマスク（#2979）・attach クライアントの終わり方・器の回収、`tako_control::platform::process` の `watch_shutdown_signals` / `configure_daemon_child` / `signal_relay` / `terminate_child_tree` = remote daemon・`tako queue` の包み。呼び手は境界の口を 1 本呼ぶだけで、`cfg` はこの 2 ファイルの中だけ。#2860） | `process_group(0)` で頭として起こし、打ち切りはグループへ SIGTERM 1 回 → 猶予の後に SIGKILL（#2633）・待つ子は `spawn` の間だけ起こすスレッドのマスクを空にして既定のマスクで起こす（posix_spawn のまま。#2979）・終了シグナルは `ExitStatusExt::signal`・器の回収は `kill(pid, SIGKILL)`・daemon は `pre_exec` で `setsid` + シグナルマスクを空に・SIGTERM / SIGINT を受けて止まる・queue の包みは INT / TERM / HUP / QUIT を子へ転送し、取り消しは子と子孫へ送る | グループは分けない（打ち切りは直接の子だけ。孫は B30 の入れ物）・シグナルマスクは無い（そのまま起こす）・終了シグナルは `None`・器の回収は `taskkill /PID <pid> /T /F`・daemon の切り離しとシグナルの受け口は何もしない（停止は admin API）・queue の包みの転送は何もしない（Ctrl+C はコンソールの全員に届く）で、取り消しは入れ物（B30）ごと止める。どれも #2860 の前の挙動のまま（Job Object へ寄せるかは別 Issue） |
+| 待たずに起こす子の刈り取り（B8 `tako_control::platform::os_integration::spawn_reaped` → `tako_core::probe::reap_in_background`。`open` / 通知の `osascript` / `explorer.exe` / `xdg-open`。#3048 = 「待たずに起こす子は刈り取り係へ」の節） | 刈り取り係のスレッドが wait する（捨てると終わった子がゾンビで親の終了まで残る） | 同じ口（drop でハンドルを閉じるだけでも枠は残らないが、起こし方は OS で分けない） |
 | 子孫の回収（B30 `platform::job`。ペインを閉じる・言語サーバを止める・打ち切り / 取り消し / 再起動） | 何もしない（PTY の HUP / stdin の EOF と kill / プロセスグループ・木への SIGTERM） | Job Object（`KILL_ON_JOB_CLOSE`。#2454 / #2462） |
 | cargo の共有 jobserver（B31 `platform::jobserver`。fifo の作成・`FIONREAD` で札を数える・札の出し入れ。#1998） | fifo（`mkfifo` + `O_RDWR \| O_NONBLOCK \| O_CLOEXEC`） | 対象外（`Unsupported`。名前付きセマフォは #2000） |
 | 8.3 の短い形を長い形へ戻す（B34 `platform::long_path`。claude の事前信頼の鍵を作る前。#2843） | 何もしない（8.3 の名前が無い） | `GetLongPathNameW`（`~` を含むときだけ問い合わせる。存在しない・8.3 の名前が無いボリュームは入力のまま。symlink は辿らない。A/B `TAKO_2843_LEGACY=1`） |
@@ -4737,6 +4738,32 @@ Markdown / PDF のリンク注釈 / ポート検知の提案チップ）。OS �
 - 弾いたときは**黙って捨てず**通知へ出す（共有の通知欄 = `remote_notice`）。
   診断に残すのは理由の分類（`UrlBlocked`）だけで、**リンク文字列そのものは出さない**
   （PDF の中身はペイン内容に相当する）
+
+### 待たずに起こす子は刈り取り係へ（境界 B8。#3048）
+
+境界 B8 が結果を待たずに起こす子（macOS の `open` / 通知の `osascript`・Windows の `explorer.exe /select,`・
+その他 unix の `xdg-open`）は、すべて `os_integration::spawn_reaped` の 1 実装で起こし、起こした子は
+刈り取り係 `tako_core::probe::reap_in_background`（#1979 で打ち切った子を看取るのと同じ口）へ渡す。
+呼び手（リンクの ⌘クリック・既定のアプリで開く・Finder で表示の A/B・設定画面・remote daemon の
+デスクトップ通知）には今すぐ返り、戻り値の意味（`Ok` = 頼んだ / 通知は `true` = 出せた）は変わらない。
+
+- **なぜ要るか**: std の `Child` は drop で wait しない。tako には子をまとめて刈る仕組み
+  （`waitpid(-1)`・SIGCHLD の無視）が無く、alacritty_terminal が SIGCHLD で刈るのも自分のシェルの子だけ。
+  修正前は `.spawn().map(|_| ())` / `.spawn().is_ok()` で捨てていたので、unix では終わった子がゾンビ
+  （`<defunct>`）として GUI / remote daemon の終了まで残り、1 回ごとに利用者ごとのプロセス数の上限
+  （`kern.maxprocperuid`）の枠を 1 つ占めた。Windows は drop でハンドルを閉じれば枠は残らないが、
+  起こし方は OS で分けない（刈り取り係は wait してからハンドルを閉じる）
+- **刈り取りのスレッドは短命**: `open` はハンドラへ渡した時点で終わる。`xdg-open` はブラウザが終わるまで
+  居座ることがあるが、待つのは刈り取り係のスレッドだけ
+- **検証で本物を起こさない口**: `TAKO_3048_INJECT_LAUNCHER=<実行ファイル>` で、`spawn_reaped` は本物の代わりに
+  その実行ファイルを同じ引数で起こす（利用者の画面にブラウザ・アプリ・通知を出さない）。A/B は
+  `TAKO_3048_LEGACY=1`（刈り取らずに捨てる修正前の形）。どちらも検証プロセスの門
+  （`tako_core::paths::is_verification_process()`）の内側でだけ読む = 本番の GUI では効かない
+- 番犬 `crates/tako-control/tests/issue3048_spawn_reap_watchdog.rs` が、4 クレートの本番コードで `.spawn()` の
+  結果を捨てる形（`.map(|_| ())` / `.is_ok()` / `.is_err()`・`let _ =`・束縛しない `….spawn()?;`・
+  `Ok(_)` で受ける `if let` / `match`）を file:line で名指し、`os_integration.rs` の `.spawn()` が
+  `spawn_reaped` の本文の中だけにあることを縛る（例外は `// tako:spawn-drop-ok <理由>`）。子の行方
+  （修正前は `ps -o stat=` が Z のまま・後は居なくなる）は `os_integration` の単体テストが偽物で実測する
 
 ### remote デーモンのローカルエンドポイント（#1038 / #971）
 
