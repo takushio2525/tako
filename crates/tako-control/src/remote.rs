@@ -2983,6 +2983,8 @@ pub fn run_daemon() -> io::Result<()> {
             .ok();
     }
 
+    // `/ws` 以外の応答の送信の期限（#3056。A/B と注入は起動時に 1 回だけ読む）
+    let send_cfg = crate::remote_http_send::SendConfig::current();
     // リクエスト 1 件の処理（自己疎通チェック中と本ループで同じ経路を通す）
     let dispatch_one = |request: tiny_http::Request| {
         let path = request.url().split('?').next().unwrap_or("");
@@ -2996,7 +2998,24 @@ pub fn run_daemon() -> io::Result<()> {
                 &pane_mapping,
             );
         } else {
-            handle_request_v2(request, &ctx, &app_conn, &pane_mapping, &broadcasters);
+            // 読まない相手への書き込みで HTTP ワーカーが止まり続けないよう、受け入れた接続へ送信の期限を
+            // 当ててから捌く（#3056）。見切った接続は畳み、audit.log へ経路だけ残す（クエリ = ファイルの
+            // パスは載せない）
+            let route = path.to_string();
+            let stalled =
+                crate::remote_http_send::serve(request, &ctx.endpoint, &send_cfg, |request| {
+                    handle_request_v2(request, &ctx, &app_conn, &pane_mapping, &broadcasters)
+                });
+            if let Some(stalled) = stalled {
+                audit_serve(
+                    "http_send_stall",
+                    json!({
+                        "route": route,
+                        "close": stalled.close.code(),
+                        "stall_ms": u64::try_from(send_cfg.stall.as_millis()).unwrap_or(u64::MAX),
+                    }),
+                );
+            }
         }
     };
 
@@ -5392,14 +5411,14 @@ fn respond_inner(request: tiny_http::Request, status: u16, body: Option<String>,
                         .expect("固定ヘッダ"),
                 );
             }
-            request.respond(resp)
+            crate::remote_http_send::respond(request, resp)
         }
         None => {
             let mut resp = tiny_http::Response::empty(status);
             for h in cors {
                 resp = resp.with_header(h);
             }
-            request.respond(resp)
+            crate::remote_http_send::respond(request, resp)
         }
     };
     if let Err(e) = result {
@@ -5442,10 +5461,10 @@ fn serve_embedded(request: tiny_http::Request, asset_path: &str) {
             let ct = tiny_http::Header::from_bytes(&b"Content-Type"[..], content_type_for(ct_path))
                 .expect("固定ヘッダ");
             let resp = tiny_http::Response::from_data(content.data.to_vec()).with_header(ct);
-            let _ = request.respond(resp);
+            let _ = crate::remote_http_send::respond(request, resp);
         }
         None => {
-            let _ = request.respond(tiny_http::Response::empty(404));
+            let _ = crate::remote_http_send::respond(request, tiny_http::Response::empty(404));
         }
     }
 }
@@ -14269,6 +14288,10 @@ esac
 /// #3047 の配信の購読と送り出しのテスト（実の待ち受けと WebSocket で確かめる）
 #[cfg(test)]
 mod ws_feed_tests;
+
+/// #3056 の `/ws` 以外の HTTP 応答の送信の期限のテスト（ワーカー 1 本の daemon と本物のファイル API で確かめる）
+#[cfg(test)]
+mod http_send_tests;
 
 /// #3055 のスマホの添付の受け取りのテスト（上書きしない・`.gitignore`・既存の守り）
 #[cfg(test)]

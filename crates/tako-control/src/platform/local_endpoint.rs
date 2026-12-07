@@ -123,10 +123,10 @@ pub fn probe_alive(endpoint: &Endpoint) -> bool {
 /// Windows のループバック TCP は待ち受けのソケットに**送信の期限**（`remote_ws_feed::listener_send_stall`。
 /// #3047）を当てる。受け入れた接続はこの値を受け継ぐ（単体テスト
 /// `issue3047_windowsは待ち受けの送信の期限を受け入れた接続が受け継ぐ`）ので、upgrade 後のソケットを
-/// 引き当てられない Windows でも、相手が読まなくなった `/ws` への書き込みは期限で戻る。
+/// 引き当てられない Windows でも、相手が読まなくなった `/ws` とほかの HTTP 応答への書き込みは期限で戻る。
 /// **unix は当てない**: macOS は受け入れた接続が受け継がない（実測。単体テスト
-/// `issue3047_macosは待ち受けの送信の期限を受け継がない`）ので、upgrade 後に
-/// [`adopt_upgraded_socket`] で引き当てたソケットへ当て直す
+/// `issue3047_macosは待ち受けの送信の期限を受け継がない`）ので、[`adopt_upgraded_socket`] で引き当てた
+/// ソケットへ当て直す（`/ws` は upgrade 後・ほかの要求は要求の頭 = `remote_http_send::serve`。#3056）
 pub fn bind(spec: &EndpointSpec) -> io::Result<(tiny_http::Server, Endpoint)> {
     bind_with_send_stall(spec, crate::remote_ws_feed::listener_send_stall())
 }
@@ -165,12 +165,15 @@ pub fn bind_with_send_stall(
     }
 }
 
-/// upgrade した接続のソケットを、接続の 4 つ組（自分 = `local`・相手 = `peer`）から引き当てて**複製**する（#3047）。
+/// upgrade した接続・受け入れた接続のソケットを、接続の 4 つ組（自分 = `local`・相手 = `peer`）から引き当てて
+/// **複製**する（#3047 / #3056）。
 ///
-/// tiny_http の `Request::upgrade` はソケットを中身の見えない箱で返すので、そのままでは期限も受信の待ちも
-/// 当てられない。同じ 4 つ組を持つ生きたソケットは 1 つしかない（複製は同じソケット）ので、開いている
-/// ソケットから 4 つ組が一致するものを探して複製する。期限・受信の待ちはソケットに付くので、複製に当てれば
-/// 箱の側の読み書きにも効く。
+/// tiny_http の `Request::upgrade` はソケットを中身の見えない箱で返し、`Request` は受け入れたソケットを見せない
+/// ので、そのままでは期限も受信の待ちも当てられない。同じ 4 つ組を持つ生きたソケットは 1 つしかない（複製は
+/// 同じソケット）ので、開いているソケットから 4 つ組が一致するものを探して複製する。期限・受信の待ちは
+/// ソケットに付くので、複製に当てれば箱の側・tiny_http の側の読み書きにも効く。
+/// 呼び手は 2 つ: `/ws` の送り出し（`remote_ws_feed::forward`）と、`/ws` 以外の要求の頭
+/// （`remote_http_send::serve`。macOS は待ち受けの期限を受け入れた接続が受け継がないので要求ごとに当てる）。
 ///
 /// - unix: 開いている fd を列挙して `getsockname` / `getpeername` で突き合わせ、`F_DUPFD_CLOEXEC` で複製する
 /// - Windows: **引き当てない（None）**。ソケットのハンドルを列挙する口が無く、総当たりで Winsock を呼ぶと
@@ -500,8 +503,8 @@ mod imp {
     }
 
     /// unix は待ち受けに送信の期限を当てない（#3047）。macOS は受け入れた接続が受け継がない
-    /// （実測・単体テスト `issue3047_macosは待ち受けの送信の期限を受け継がない`）ので、upgrade 後に
-    /// [`adopt_upgraded_socket`] で引き当てたソケットへ当てる
+    /// （実測・単体テスト `issue3047_macosは待ち受けの送信の期限を受け継がない`）ので、
+    /// [`adopt_upgraded_socket`] で引き当てたソケットへ当てる（`/ws` は upgrade 後・ほかの要求は要求の頭。#3056）
     pub fn prepare_listener_send_stall(
         _listener: &std::net::TcpListener,
         _stall: Duration,
@@ -517,14 +520,19 @@ mod imp {
             {
                 continue;
             }
-            // 4 つ組が一致した = upgrade した接続のソケット（呼び手が箱を持っている間は閉じない）
+            // 4 つ組が一致した = 呼び手の接続のソケット（呼び手が要求・箱を持っている間は閉じない）
             // SAFETY: fcntl(F_DUPFD_CLOEXEC) は新しい fd を返すだけで元の fd に触れない
             let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
             if dup < 0 {
                 return None;
             }
             // SAFETY: dup は今作った自分の fd（所有を TcpStream へ渡す）
-            return Some(unsafe { TcpStream::from_raw_fd(dup) });
+            let sock = unsafe { TcpStream::from_raw_fd(dup) };
+            // 突き合わせてから複製するまでの間に、別のスレッドがその fd 番号を閉じて別のものを開き直しうる
+            // （HTTP ワーカーは要求ごとに引くので #3056 で回数が増えた）。複製で確かめ直し、違えば次の fd を見る
+            if sock.local_addr().ok() == Some(local) && sock.peer_addr().ok() == Some(peer) {
+                return Some(sock);
+            }
         }
         None
     }

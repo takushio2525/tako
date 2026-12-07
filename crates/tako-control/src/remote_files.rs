@@ -1370,7 +1370,7 @@ fn respond_json(request: tiny_http::Request, deps: &FilesDeps, status: u16, body
         resp = resp.with_header(h);
     }
     resp = resp.with_header(header(b"Cache-Control", b"no-store, private"));
-    let _ = request.respond(resp);
+    let _ = crate::remote_http_send::respond(request, resp);
 }
 
 fn respond_denial(request: tiny_http::Request, deps: &FilesDeps, denial: Denial) {
@@ -2654,7 +2654,7 @@ fn respond_file(
     if let Some(range) = content_range {
         resp = resp.with_header(header_or(b"Content-Range", &range, b"bytes */0"));
     }
-    let _ = request.respond(resp);
+    let _ = crate::remote_http_send::respond(request, resp);
 }
 
 /// tako app へ届かなかった（両方の読み出し経路で共有する応答）

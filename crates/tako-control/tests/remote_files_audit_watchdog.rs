@@ -149,7 +149,11 @@ fn 監査の種別は固定文字列だけ() {
 fn ファイルapiの応答はキャッシュさせない() {
     // ファイルの中身は機密。共有プロキシや PWA のキャッシュへ残さない
     let src = production_part(&without_comments(&remote_files_source()));
-    let responders = src.matches("request.respond(resp)").count();
+    // 応答は daemon の送り口 `remote_http_send::respond(request, resp)`（#3056）を通る形も数える
+    let responders = src.matches("request.respond(resp)").count()
+        + src
+            .matches("remote_http_send::respond(request, resp)")
+            .count();
     let no_store = src.matches("no-store, private").count();
     assert!(
         responders > 0 && no_store >= responders,
