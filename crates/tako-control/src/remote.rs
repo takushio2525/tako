@@ -4719,9 +4719,10 @@ pub fn spawn_daemon() -> Result<Value, crate::RemoteRefusal> {
             }
             let detail = detail.trim();
             // #2365 の続き: 起動の前の断り（Tailscale の不足項目・serve の取り合いほか）は印つきの 1 行で届く。
-            // 型へ戻して呼び手の表示言語で文にする（自動復帰の記録は日本語 = `into_ja`）
-            if let Some(refusal) = serve_refusal_in(detail) {
-                return Err(refusal);
+            // 型へ戻して呼び手の表示言語で文にする（自動復帰の記録は日本語 = `into_ja`）。
+            // 名前を隔離の門の `refusal` と分ける（番犬 2619 が門の断りの返し方を字面で引く）
+            if let Some(serve_refusal) = serve_refusal_in(detail) {
+                return Err(serve_refusal);
             }
             if !detail.is_empty() {
                 // それ以外の子の stderr（旧版の子・tailscale の CLI の失敗ほか）はそのまま伝える。
