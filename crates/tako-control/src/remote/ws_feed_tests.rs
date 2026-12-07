@@ -408,7 +408,26 @@ fn issue3047_相手のpingにpongを返す() {
     );
 }
 
-/// 受信を読むようにしたので、相手からの大きなフレームは組み立てずに切る（プッシュ専用 = 来るのは Close / Ping だけ）
+/// 送りの失敗が「サーバーが先に切った」ことによるものか（#3058）。
+///
+/// サーバーは上限を超えるフレームの頭を読んだ時点で、読み残しのあるソケットを閉じる。カーネルは RST を返すので、
+/// クライアントがまだ書き終えていなければ書き込みが ECONNRESET / EPIPE で失敗する（Windows は
+/// WSAECONNRESET / WSAECONNABORTED）。書き終えるのと切られるのとどちらが先かはソケットのバッファと
+/// スケジューリング次第なので、この 3 種類は許し、それ以外の失敗だけを落とす
+#[cfg(unix)]
+fn cut_by_server(e: &tungstenite::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        e,
+        tungstenite::Error::Io(io) if matches!(
+            io.kind(),
+            ErrorKind::ConnectionReset | ErrorKind::BrokenPipe | ErrorKind::ConnectionAborted
+        )
+    )
+}
+
+/// 受信を読むようにしたので、相手からの大きなフレームは組み立てずに切る（プッシュ専用 = 来るのは Close / Ping だけ）。
+/// 送りは書き終える前に切られうる（#3058）ので、切られた失敗は許し、切ったことは送り出しの終わり方で確かめる
 #[cfg(unix)]
 #[test]
 fn issue3047_相手からの大きなフレームは組み立てずに切る() {
@@ -418,9 +437,12 @@ fn issue3047_相手からの大きなフレームは組み立てずに切る() {
     let rx = bc.lock().unwrap().subscribe("dev-a", Some("tab1"), &cfg);
     let handle = spawn_forward(pair.stream, pair.sock, rx, &cfg);
     let mut client = WebSocket::from_raw_socket(pair.client, Role::Client, None);
-    client
-        .send(Message::text("x".repeat(256 * 1024)))
-        .expect("送れる");
+    match client.send(Message::text("x".repeat(256 * 1024))) {
+        Ok(()) => {}
+        // クライアントが書き終える前にサーバーが切った（#3058）。切ったこと自体は下の判定（ReadFailed・購読 0）で確かめる
+        Err(e) if cut_by_server(&e) => {}
+        Err(e) => panic!("サーバーが切った以外の理由で送れない: {e:?}"),
+    }
     let ended = wait_end(&handle, Duration::from_secs(5));
     if !ended {
         bc.lock().unwrap().drop_device("dev-a");
