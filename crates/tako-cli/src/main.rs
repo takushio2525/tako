@@ -5348,22 +5348,14 @@ fn setup_mcp_report_lines(resp: &serde_json::Value, home: Option<&std::path::Pat
 }
 
 /// 文の中に現れるホームの下のパスを `~` に縮める（表示用。#2892 / #3061）。
-/// ホームの直後に区切り（`/` か `\`）が来るところだけを縮めるので、`/Users/alice2/…` を
-/// ホーム `/Users/alice` として縮めない。ホームが無い・空・ルートなら縮めない
+/// 空白で区切った語ごとに短縮の 1 実装 `tako_core::paths::shorten_home_with` を通す（`~` を自分で
+/// 組み立てない = #893。`/Users/alice2/…` をホーム `/Users/alice` として縮めない・ホームが無い・空・
+/// ルートなら縮めない、もそちらが持つ）
 fn shorten_home_in_text(text: &str, home: Option<&std::path::Path>) -> String {
-    let Some(home) = home else {
-        return text.to_string();
-    };
-    let home = home.to_string_lossy();
-    let home = home.trim_end_matches(['/', '\\']);
-    if home.is_empty() {
-        return text.to_string();
-    }
-    let mut out = text.to_string();
-    for sep in ['/', '\\'] {
-        out = out.replace(&format!("{home}{sep}"), &format!("~{sep}"));
-    }
-    out
+    text.split(' ')
+        .map(|word| tako_core::paths::shorten_home_with(word, home))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// MCP 登録パスの存在を確認し、不在なら警告を出す（master/solo 起動前のガード）。
