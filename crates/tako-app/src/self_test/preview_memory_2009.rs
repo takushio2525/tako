@@ -238,6 +238,7 @@ pub(super) async fn preview_memory_visual(
                     title: Some("B".into()),
                     focus: Some(true),
                     cwd: None,
+                    pane: None,
                 },
                 PaneOrigin::User,
             );

@@ -357,7 +357,8 @@ fn rule_one_to_one(
         "MCP `tako_file_op` の op=move が dispatch へ写っていない",
     )?;
     mcp.must_have(
-        r#"dest: str_arg(args, "dest")?"#,
+        // #3076: 相対パスは呼び出し元（pane）の cwd で dispatch が解く小道具を通して読む
+        r#"dest: pane_path_arg(args, "dest")?"#,
         "\"tako_file_op\"",
         "MCP `tako_file_op` の dest が dispatch へ渡っていない",
     )?;

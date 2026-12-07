@@ -3430,6 +3430,7 @@ impl TakoApp {
                 ),
                 focus: Some(true),
                 cwd: Some(dir.display().to_string()),
+                pane: None,
             },
         };
         match tako_control::dispatch(self, request, PaneOrigin::User) {
@@ -4125,6 +4126,7 @@ impl TakoApp {
                 op: kind,
                 paths: paths.iter().map(|p| p.display().to_string()).collect(),
                 dest: None,
+                pane: None,
             }
         } else {
             Request::FileOp {
@@ -4654,6 +4656,7 @@ impl TakoApp {
                 op,
                 paths: paths.iter().map(|p| p.display().to_string()).collect(),
                 dest: dest.map(|d| d.display().to_string()),
+                pane: None,
             },
             PaneOrigin::User,
         );

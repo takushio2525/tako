@@ -284,14 +284,16 @@ fn scoped_cases(tools: &[Value]) -> Vec<Case> {
             why: "results 系は省略で右パネルの結果（呼び出し元のペインは結果を持たない）",
         });
     }
-    // 説明: 「open_terminal の cd 先 / copy_relative_path の基準 / open_in_tako の分割元。省略時は呼び出し元」
+    // 説明: 「相対パスと copy_relative_path の基準 / open_terminal の cd 先 / open_in_tako の分割元。
+    // 省略は呼び出し元」。#3076 から pane は全 op で相対パス（path / paths / dest）の基準なので、
+    // どの op でも呼び出し元で埋める（#3076 より前は 3 つの op だけで、他の op の相対パスは GUI の cwd で解かれた）
     cases.extend(by_kind(
         tools,
         "tako_file_op",
         "op",
         json!({ "path": "/tmp/x" }),
-        |op| matches!(op, "open_terminal" | "copy_relative_path" | "open_in_tako"),
-        "約束は open_terminal / copy_relative_path / open_in_tako だけ（他の op はペインを取らない）",
+        |_| true,
+        "pane は全 op で相対パスの基準（#3076）",
     ));
     // tab の説明「省略時は呼び出し元ペインのタブ」は selection 以外（ツリーはアクティブタブのものだけ = #1908）
     cases.extend(by_kind(

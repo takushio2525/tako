@@ -306,8 +306,10 @@ fn rule_many(dispatch: &Source) -> Check {
             "まとめた操作が自前で移す / 消す（単数の口と後始末・文面が割れる）",
         )?;
     }
+    // #3076: 腕は相対パスを基準のペインの cwd で解いて（`file_op_many_paths`）から 1 実装へ渡す
+    // （`pane` の欄が増えて rustfmt が腕の頭を複数行へ割るので、解く行を目印にする）
     dispatch.arm_calls(
-        "Request::FileOpMany { op, paths, dest } =>",
+        "let (paths, dest) = file_op_many_paths(host, &paths, dest.as_deref(), pane)?;",
         "file_op_many(",
         2,
         "`FileOpMany` が dispatch の 1 実装へ写っていない",
@@ -578,8 +580,9 @@ fn 注入_捕捉フェーズで選択を捨てると名指す() {
 fn 注入_配下を外さず自前で移すと名指す() {
     let dispatch = injected(
         DISPATCH,
-        "let (targets, skipped) = tako_core::tree_select::distinct_roots(&all);",
-        "let (targets, skipped) = (all.clone(), Vec::<PathBuf>::new());",
+        // #3076 から `file_op_many` は解いた後のパスの一覧（`&[PathBuf]`）を受け取る
+        "let (targets, skipped) = tako_core::tree_select::distinct_roots(paths);",
+        "let (targets, skipped) = (paths.to_vec(), Vec::<PathBuf>::new());",
     );
     must_name(rule_many(&dispatch), DISPATCH, "fn file_op_many");
     let dispatch = injected(

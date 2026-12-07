@@ -7625,6 +7625,7 @@ fn handle_tab_new(
         // 見つけやすくする。close / resize と同じ Manage 権限の範囲）
         focus: Some(true),
         cwd,
+        pane: None,
     };
     match app_dispatch(app_conn, req, crate::remote_refusal::AppVia::TabNew) {
         Ok(v) => respond(request, 200, Some(v.to_string())),

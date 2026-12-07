@@ -567,7 +567,7 @@ pub fn tools() -> Vec<Value> {
                 "properties": {
                     "title": { "type": "string", "description": "タブのタイトル（省略は連番）" },
                     "focus": { "type": "boolean", "description": "true にすると新タブをアクティブにする（省略は false = 現在のタブを維持）" },
-                    "cwd": { "type": "string", "description": "初期ペインのシェルを起動するフォルダ（省略は継承）。存在しない・フォルダでないパスはエラー" },
+                    "cwd": { "type": "string", "description": "初期ペインのシェルを起動するフォルダ（省略は継承・相対は呼び出し元の cwd 基準）。存在しない・フォルダでないパスはエラー" },
                 },
                 "additionalProperties": false,
             },
@@ -1326,7 +1326,7 @@ pub fn tools() -> Vec<Value> {
                     "paths": { "type": "array", "items": { "type": "string" }, "description": "まとめて扱うパス" },
                     "name": { "type": "string", "description": "新しい名前 / アプリ名" },
                     "dest": { "type": "string", "description": "move / copy の先のフォルダ" },
-                    "pane": pane_schema("ペイン ID（open_terminal の cd 先 / copy_relative_path の基準 / open_in_tako の分割元。省略は呼び出し元）"),
+                    "pane": pane_schema("ペイン ID（相対パスと copy_relative_path の基準 / open_terminal の cd 先 / open_in_tako の分割元。省略は呼び出し元）"),
                 },
                 "required": ["op"],
                 "additionalProperties": false,
@@ -3660,7 +3660,7 @@ pub fn tools() -> Vec<Value> {
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "開くディレクトリの絶対パス",
+                        "description": "開くディレクトリ（相対は呼び出し元の cwd 基準）",
                     },
                     "focus": {
                         "type": "boolean",
@@ -3843,7 +3843,7 @@ pub fn tools() -> Vec<Value> {
                     "attachments": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "添付の絶対パス（動画・画像・差分ファイル）。update では置き換え",
+                        "description": "添付のパス（動画・画像・差分ファイル。相対は呼び出し元の cwd 基準）。update では置き換え",
                     },
                     "copy_texts": {
                         "type": "array",

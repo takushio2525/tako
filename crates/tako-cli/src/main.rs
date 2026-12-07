@@ -10311,6 +10311,7 @@ fn new_tab_target(
         title: manual_title.clone(),
         focus: Some(true),
         cwd: cwd.map(|p| p.display().to_string()),
+        pane: None,
     })
     .map_err(|e| launch_failure_message(&e, cmd_hint, requested))?;
     let pane = tab_result["pane"]
@@ -11164,6 +11165,7 @@ fn build_request(command: &Command) -> Result<Request, String> {
             focus: if *focus { Some(true) } else { None },
             // 相対パスは CLI 実行時の cwd で絶対化する（`tako open` と同じ規則）
             cwd: cwd.as_ref().map(|c| absolutize(c)),
+            pane: None,
         },
         Command::Tab(TabCommand::Rename { tab, source, title }) => Request::TabRename {
             pane: if tab.is_none() {
@@ -12489,6 +12491,7 @@ fn build_request(command: &Command) -> Result<Request, String> {
             OpenInCommand::Dir { path, no_focus } => Request::OpenDir {
                 path: resolve_cli_path(path),
                 focus: Some(!no_focus),
+                pane: None,
             },
             OpenInCommand::Repo { path, no_focus } => {
                 let resolved = resolve_cli_path(path);
@@ -12497,6 +12500,7 @@ fn build_request(command: &Command) -> Result<Request, String> {
                 Request::OpenDir {
                     path: git_root,
                     focus: Some(!no_focus),
+                    pane: None,
                 }
             }
             OpenInCommand::Remote {
@@ -13318,6 +13322,7 @@ fn file_op_for(
             op,
             paths: many.iter().map(|p| resolve_cli_path(p)).collect(),
             dest,
+            pane: None,
         },
     }
 }
@@ -15955,6 +15960,7 @@ mod tests {
                 op: tako_control::protocol::FileOpKind::Copy,
                 paths: vec![abs("a.txt"), abs("sub/b.txt")],
                 dest: Some(abs("dst")),
+                pane: None,
             }
         );
         let command = parse(&["tako", "file", "copy", "a.txt", "dst"]);

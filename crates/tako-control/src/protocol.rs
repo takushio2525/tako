@@ -578,6 +578,10 @@ pub enum Request {
         /// Finder からフォルダを渡されたときの受け皿でもある（FR-3.22 / #835）
         #[serde(default)]
         cwd: Option<String>,
+        /// 相対の `cwd` の基準のペイン（#3076。MCP は呼び出し元を埋める。無ければ相対を断る）。
+        /// 省略時は wire に現れない（旧クライアントの JSON がそのまま通る）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pane: Option<u64>,
     },
     /// タブ切替（FR-2.5.10）
     TabSelect { tab: u64 },
@@ -1320,8 +1324,12 @@ pub enum Request {
     /// ファイルシステム操作（FR-3.12）
     FileOp {
         op: FileOpKind,
+        /// 相対パスは `pane` の cwd 基準（#3076。`pane` が無い・cwd が分からなければ断る。
+        /// GUI のプロセスの cwd では解かない）。`dest` も同じ
         path: String,
         name: Option<String>,
+        /// open_terminal の cd 先・copy_relative_path の基準・open_in_tako の分割元・相対パスの基準
+        /// （MCP は省略で呼び出し元を埋める）
         pane: Option<u64>,
         /// 移動先のフォルダ（`op = move` のときだけ使う。FR-3.32 / #1834）。
         /// 省略時は wire に現れない（旧クライアントの JSON がそのまま通る）
@@ -1338,6 +1346,10 @@ pub enum Request {
         paths: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dest: Option<String>,
+        /// 相対パス（`paths` / `dest`）の基準のペイン（#3076。MCP は省略で呼び出し元を埋める。
+        /// 無ければ相対パスを断る）。省略時は wire に現れない（旧クライアントの JSON がそのまま通る）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pane: Option<u64>,
     },
     /// git ログ取得（FR-3.6 git graph）。`pane` の cwd のリポジトリのコミット一覧・
     /// ブランチ・status を返す。`max_count` は取得上限（省略時 200）
@@ -2388,10 +2400,15 @@ pub enum Request {
     /// ディレクトリを指定して新タブ・ペインを開く（#20）。
     /// ファイルツリーにも自動追加する
     OpenDir {
+        /// 相対パスは `pane` の cwd 基準（#3076。無ければ断る）
         path: String,
         /// 新タブにフォーカスを移すか（省略時は true = ユーザー操作の既定）
         #[serde(default)]
         focus: Option<bool>,
+        /// 相対の `path` の基準のペイン（#3076。MCP は呼び出し元を埋める）。
+        /// 省略時は wire に現れない（旧クライアントの JSON がそのまま通る）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pane: Option<u64>,
     },
     /// SSH ホストに接続するペインを開く（#20）。
     /// `host` は ~/.ssh/config の Host 名。
@@ -2554,7 +2571,8 @@ pub enum Request {
         all: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
-        /// 添付（絶対パス）。update では**置き換え**
+        /// 添付。update では**置き換え**。相対パスは `pane`（起票元）の cwd で絶対にしてから保存する
+        /// （#3076。`pane` が無い・cwd が分からなければ断る）
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attachments: Option<Vec<String>>,
         /// コピー用テキスト（`ラベル=本文`）。update では**置き換え**
