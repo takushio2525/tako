@@ -206,10 +206,33 @@ impl ListenerKeeper {
     /// 持ち手をもう 1 本複製し、同じソケットで新しい tiny_http の Server を立てる（受け入れのスレッドも新しくなる）。
     /// 複製の fd が要るので、fd 表が満杯なら EMFILE で失敗する（呼び手は間を置いてやり直す）
     pub fn spawn_server(&self) -> io::Result<(tiny_http::Server, ListenerWatch)> {
+        self.prepare_server()?.start()
+    }
+
+    /// [`Self::spawn_server`] の前半: 持ち手を複製するだけで、受け入れのスレッドはまだ立てない（#3067）。
+    /// 監督は複製の後・スレッドを立てる前に記録の 1 行を書く（立てた直後のスレッドの accept が、待ち行列に溜まった
+    /// 接続のために、予備を手放して空いた fd を先に取ってしまうので）
+    pub fn prepare_server(&self) -> io::Result<PreparedServer> {
         let (listener, watch) = imp::clone_for_server(&self.inner)?;
-        let server = tiny_http::Server::from_listener(listener, None)
+        Ok(PreparedServer {
+            listener,
+            watch: ListenerWatch { inner: watch },
+        })
+    }
+}
+
+/// 持ち手から複製した、受け入れのスレッドをまだ立てていない待ち受け（[`ListenerKeeper::prepare_server`]）
+pub struct PreparedServer {
+    listener: tiny_http::Listener,
+    watch: ListenerWatch,
+}
+
+impl PreparedServer {
+    /// 受け入れのスレッドを立てて Server にする（tiny_http はスレッドを立てられないと panic する。呼び手が受け止める）
+    pub fn start(self) -> io::Result<(tiny_http::Server, ListenerWatch)> {
+        let server = tiny_http::Server::from_listener(self.listener, None)
             .map_err(|e| io::Error::other(format!("待ち受けを立て直せない: {e}")))?;
-        Ok((server, ListenerWatch { inner: watch }))
+        Ok((server, self.watch))
     }
 }
 
@@ -220,12 +243,14 @@ pub fn listener_alive(watch: &ListenerWatch) -> Option<bool> {
 }
 
 /// 持ち手が無いときに、同じ場所へ待ち受けを張り直す（#3060）。ループバックだけ（同じポート）。
-/// UDS は `Unsupported`（tiny_http の Server を捨てるとパスごと消えるので、張り直さずに降りる）
-pub fn rebind_same(endpoint: &Endpoint) -> io::Result<tiny_http::Server> {
+/// UDS は `Unsupported`（tiny_http の Server を捨てるとパスごと消えるので、張り直さずに降りる）。
+/// `send_stall` は最初の bind と同じ値を渡す（remote daemon は #3047 の期限・MCP の HTTP は None = #3067）
+pub fn rebind_same(
+    endpoint: &Endpoint,
+    send_stall: Option<Duration>,
+) -> io::Result<tiny_http::Server> {
     match endpoint {
-        Endpoint::Loopback(port) => {
-            bind_loopback(*port, crate::remote_ws_feed::listener_send_stall())
-        }
+        Endpoint::Loopback(port) => bind_loopback(*port, send_stall),
         Endpoint::Unix(_) => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "UDS の待ち受けは持ち手なしには張り直せない",
@@ -1159,7 +1184,7 @@ mod tests {
         drop(server);
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         let again = loop {
-            match rebind_same(&ep) {
+            match rebind_same(&ep, crate::remote_ws_feed::listener_send_stall()) {
                 Ok(s) => break s,
                 Err(e) if std::time::Instant::now() < deadline => {
                     assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{e}");
@@ -1170,7 +1195,7 @@ mod tests {
         };
         let port = again.server_addr().to_ip().expect("ip").port();
         assert_eq!(Some(port), ep.port());
-        let Err(err) = rebind_same(&Endpoint::Unix(PathBuf::from("/nonexistent/s"))) else {
+        let Err(err) = rebind_same(&Endpoint::Unix(PathBuf::from("/nonexistent/s")), None) else {
             panic!("UDS を張り直した");
         };
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);

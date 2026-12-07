@@ -38,12 +38,18 @@
 //!    起動時と同じ `spawn_remote_autostart(`
 //! 5. A/B のゲート（`TAKO_3060_LEGACY`）と諦めるまでの時間の注入（`TAKO_3060_GIVE_UP_MS`）は製品コードに 1 か所ずつで、
 //!    検証プロセスの門の内側で読む
+//! 6. **#3067**: GUI 内蔵の MCP の HTTP（`crates/tako-control/src/mcp/http.rs`・`TAKO_MCP_URL`）も同じ根
+//!    （修正前は `for request in server.incoming_requests()` = accept の誤り 1 回で反復が終わり、GUI を再起動するまで
+//!    誰も受けない）。受けのループ（`serve_mcp_requests`）は監督（`sup.next(`）から受け、tiny_http の
+//!    `incoming_requests()` / `recv` / `recv_timeout` を直に呼ばない。`McpServer::start_with` は待ち受けを監督に預ける
+//!    （`AcceptSupervisor::new(`）。諦めた理由は予備の fd を手放して persist.log へ 1 行（`with_spare_fd(` +
+//!    `http_accept_gave_up`・`start` の書き先は `crate::diag::persist_log(`）。A/B（`TAKO_3067_LEGACY`）は 1 か所で門の内側
 //!
 //! ## 相方
 //!
 //! 振る舞い: `remote::accept_tests::issue3060_*`（fd 表の注入で EMFILE と受け入れのスレッドの panic を起こす・
 //! A/B の旧アームは降りる）・`remote_accept::tests::issue3060_*`・`platform::local_endpoint::tests::issue3060_*`・
-//! `remote_autostart::tests::issue3060_*`。
+//! `remote_autostart::tests::issue3060_*`・`mcp::http::tests::issue3067_*`（#3067）。
 
 use std::path::{Path, PathBuf};
 
@@ -56,6 +62,7 @@ mod call_graph;
 const REMOTE: &str = "crates/tako-control/src/remote.rs";
 const ACCEPT: &str = "crates/tako-control/src/remote_accept.rs";
 const PANEL: &str = "crates/tako-app/src/remote_panel.rs";
+const MCP_HTTP: &str = "crates/tako-control/src/mcp/http.rs";
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -315,8 +322,30 @@ fn accept_offenders(raw: &str) -> Vec<String> {
                 )],
                 forbid: &[],
             },
+            Rule {
+                owner: Some("AcceptSupervisor"),
+                name: "rearm",
+                need: &[
+                    (
+                        "prepare_server(",
+                        "持ち手の複製と受け入れのスレッドの起動を分けていない（立ててから記録を書くと、立てた直後の \
+                         accept が予備の空きを先に取り 1 行が消える。#3067）",
+                    ),
+                    (".start()", "複製した待ち受けの受け入れのスレッドを立てていない"),
+                ],
+                forbid: &[],
+            },
         ],
     );
+    out.extend(order(
+        ACCEPT,
+        raw,
+        Some("AcceptSupervisor"),
+        "rearm",
+        &["prepare_server(", "self.emit(", ".start()"],
+        "張り直しの 1 行は持ち手の複製の後・受け入れのスレッドを立てる前に書く（立てた直後の accept が予備の空きを\
+         先に取り、fd 表が満杯の間の 1 行が消える = 隔離 GUI で 4 回中 1 行・隔離 daemon で 4 回中 2 行。#3067）",
+    ));
     // 張り直し・立ち直りの 1 行は `emit` を通す（予備の fd を手放して書く）
     let src = source(ACCEPT, raw);
     for (at, _) in src.code.match_indices("(self.audit)(") {
@@ -398,16 +427,82 @@ fn panel_offenders(raw: &str) -> Vec<String> {
     )
 }
 
+/// #3067: GUI 内蔵の MCP の HTTP の受け口
+fn mcp_http_offenders(raw: &str) -> Vec<String> {
+    const DIRECT: &str = "tiny_http から直に受けている。accept の誤り 1 回で受けのループが抜け、GUI を再起動するまで \
+                          TAKO_MCP_URL が答えない修正前の形（#3067）";
+    check(
+        MCP_HTTP,
+        raw,
+        &[
+            Rule {
+                owner: None,
+                name: "serve_mcp_requests",
+                need: &[
+                    (
+                        "sup.next(",
+                        "MCP の HTTP の受けが待ち受けの監督を通らない（accept の誤りで張り直せない。#3067）",
+                    ),
+                    (
+                        "with_spare_fd(",
+                        "諦めた理由を残さない・予備の fd を手放さずに書く（fd 表が満杯で persist.log を開けず理由が消える。#3067）",
+                    ),
+                ],
+                forbid: &[
+                    ("incoming_requests()", DIRECT),
+                    (".recv_timeout(", DIRECT),
+                    (".recv(", DIRECT),
+                ],
+            },
+            Rule {
+                owner: Some("McpServer"),
+                name: "start_with",
+                need: &[
+                    (
+                        "AcceptSupervisor::new(",
+                        "MCP の HTTP の待ち受けを監督に預けていない（accept の誤り 1 回で受け入れのスレッドが止まったまま。#3067）",
+                    ),
+                    (
+                        "serve_mcp_requests(",
+                        "MCP の HTTP の受けのループが監督を通る 1 実装を使っていない（#3067）",
+                    ),
+                ],
+                forbid: &[
+                    ("incoming_requests()", DIRECT),
+                    (".recv_timeout(", DIRECT),
+                    (".recv(", DIRECT),
+                ],
+            },
+            Rule {
+                owner: Some("McpServer"),
+                name: "start",
+                need: &[
+                    (
+                        "crate::diag::persist_log(",
+                        "張り直し・諦めの記録を persist.log へ書いていない（理由が残らない。#3067）",
+                    ),
+                    (
+                        "AcceptConfig::current_for(issue3067_legacy())",
+                        "MCP の HTTP の腕を #3067 の A/B の門から引いていない（#3067）",
+                    ),
+                ],
+                forbid: &[],
+            },
+        ],
+    )
+}
+
 #[test]
 fn acceptの誤りで降りる形と理由を残さない形を戻さない() {
     let mut hits = remote_offenders(&read_rel(REMOTE));
     hits.extend(accept_offenders(&read_rel(ACCEPT)));
     hits.extend(panel_offenders(&read_rel(PANEL)));
+    hits.extend(mcp_http_offenders(&read_rel(MCP_HTTP)));
     assert!(hits.is_empty(), "{}", hits.join("\n"));
 }
 
-/// `env` を読む行が製品コードに 1 か所で、その関数の中で検証プロセスの門より後にあるか
-fn gate_offenders(needle: &str, fn_name: &str) -> Vec<String> {
+/// `env` を読む行が製品コードに 1 か所（`owner` のファイル）で、その関数の中で検証プロセスの門より後にあるか
+fn gate_offenders(owner: &str, needle: &str, fn_name: &str) -> Vec<String> {
     let mut found = Vec::new();
     let dir = workspace_root().join("crates");
     let mut stack = vec![dir];
@@ -439,14 +534,14 @@ fn gate_offenders(needle: &str, fn_name: &str) -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    if found.len() != 1 || !found[0].starts_with(ACCEPT) {
+    if found.len() != 1 || !found[0].starts_with(owner) {
         out.push(format!(
-            "`{needle}` を読むのは製品コードに 1 か所（{ACCEPT} の fn {fn_name}）: {found:?}（#3060）"
+            "`{needle}` を読むのは製品コードに 1 か所（{owner} の fn {fn_name}）: {found:?}（#3060）"
         ));
     }
-    let src = source(ACCEPT, &read_rel(ACCEPT));
+    let src = source(owner, &read_rel(owner));
     match fn_body(&src, None, fn_name) {
-        None => out.push(missing(ACCEPT, &format!("fn {fn_name}"))),
+        None => out.push(missing(owner, &format!("fn {fn_name}"))),
         Some((s, e, line)) => {
             let body = &src.code[s..e];
             let gate = body.find("is_verification_process()");
@@ -460,7 +555,7 @@ fn gate_offenders(needle: &str, fn_name: &str) -> Vec<String> {
             };
             if !inside {
                 out.push(format!(
-                    "{ACCEPT}:{line}（fn {fn_name}）: env を検証プロセスの門（`is_verification_process()`）の内側で\
+                    "{owner}:{line}（fn {fn_name}）: env を検証プロセスの門（`is_verification_process()`）の内側で\
                      読んでいない = 本番で効く（#3060）"
                 ));
             }
@@ -471,10 +566,20 @@ fn gate_offenders(needle: &str, fn_name: &str) -> Vec<String> {
 
 #[test]
 fn ab_のゲートと注入は1か所で検証プロセスの門の内側() {
-    let mut hits = gate_offenders("std::env::var(ISSUE3060_LEGACY_ENV)", "issue3060_legacy");
+    let mut hits = gate_offenders(
+        ACCEPT,
+        "std::env::var(ISSUE3060_LEGACY_ENV)",
+        "issue3060_legacy",
+    );
     hits.extend(gate_offenders(
+        ACCEPT,
         "std::env::var(GIVE_UP_ENV)",
         "injected_give_up",
+    ));
+    hits.extend(gate_offenders(
+        MCP_HTTP,
+        "std::env::var(ISSUE3067_LEGACY_ENV)",
+        "issue3067_legacy",
     ));
     assert!(hits.is_empty(), "{}", hits.join("\n"));
 }
@@ -490,10 +595,12 @@ fn 修正前の形の注入を名指す() {
     let remote = read_rel(REMOTE);
     let accept = read_rel(ACCEPT);
     let panel = read_rel(PANEL);
+    let mcp_http = read_rel(MCP_HTTP);
     assert!(
         remote_offenders(&remote).is_empty()
             && accept_offenders(&accept).is_empty()
-            && panel_offenders(&panel).is_empty(),
+            && panel_offenders(&panel).is_empty()
+            && mcp_http_offenders(&mcp_http).is_empty(),
         "今の形を名指している（番犬の誤検知）"
     );
     // (説明, ファイル, 元, 先, 差し替えた行で名指すか)
@@ -515,7 +622,7 @@ fn 修正前の形の注入を名指す() {
         (
             "待ち受けを監督に預けない",
             REMOTE,
-            "    let server = crate::remote_accept::AcceptSupervisor::new(\n        server,\n        &endpoint,\n        crate::remote_accept::AcceptConfig::current(),\n    )\n    .with_audit(audit_serve);\n",
+            "    let server = crate::remote_accept::AcceptSupervisor::new(\n        server,\n        &endpoint,\n        crate::remote_accept::AcceptConfig::current(),\n    )\n    .with_audit(audit_serve)\n",
             "",
             false,
         ),
@@ -569,6 +676,13 @@ fn 修正前の形の注入を名指す() {
             false,
         ),
         (
+            "張り直しの 1 行を受け入れのスレッドを立てた後に書く（#3067 の前の順）",
+            ACCEPT,
+            "            Some(keeper) => keeper.prepare_server().map(Made::Prepared),\n",
+            "            Some(keeper) => keeper.spawn_server().map(Made::Started),\n",
+            false,
+        ),
+        (
             "記録を emit を通さずに書く",
             ACCEPT,
             "        self.emit(\n            \"http_accept_recovered\",",
@@ -589,11 +703,54 @@ fn 修正前の形の注入を名指す() {
             "                let _ = recover;\n",
             false,
         ),
+        (
+            "MCP の HTTP の受けのループが tiny_http の incoming_requests() で回る（修正前。#3067）",
+            MCP_HTTP,
+            "        match sup.next(ACCEPT_WAIT) {",
+            "        for request in server.incoming_requests() {",
+            true,
+        ),
+        (
+            "MCP の HTTP の受けのループが tiny_http から直に受ける（#3067）",
+            MCP_HTTP,
+            "        match sup.next(ACCEPT_WAIT) {",
+            "        match server.recv_timeout(ACCEPT_WAIT) {",
+            true,
+        ),
+        (
+            "MCP の HTTP の待ち受けを監督に預けない（#3067）",
+            MCP_HTTP,
+            "        let sup = AcceptSupervisor::new(server, &Endpoint::Loopback(port), cfg)\n",
+            "        let sup = Plain::new(server, &Endpoint::Loopback(port), cfg)\n",
+            false,
+        ),
+        (
+            "MCP の HTTP が諦めた理由を残さない（#3067）",
+            MCP_HTTP,
+            "                    sup.with_spare_fd(|| log(\"http_accept_gave_up\", why.fields()));\n",
+            "                    let _ = why;\n",
+            false,
+        ),
+        (
+            "MCP の HTTP が諦めた理由を予備の fd を手放さずに書く（#3067）",
+            MCP_HTTP,
+            "                    sup.with_spare_fd(|| log(\"http_accept_gave_up\", why.fields()));\n",
+            "                    log(\"http_accept_gave_up\", why.fields());\n",
+            false,
+        ),
+        (
+            "MCP の HTTP の記録を persist.log へ書かない（#3067）",
+            MCP_HTTP,
+            "            crate::diag::persist_log(&accept_log_line(event, &fields));\n",
+            "            let _ = accept_log_line(event, &fields);\n",
+            false,
+        ),
     ];
     for &(what, rel, from, to, at_line) in cases {
         let base = match rel {
             REMOTE => &remote,
             ACCEPT => &accept,
+            MCP_HTTP => &mcp_http,
             _ => &panel,
         };
         assert!(
@@ -604,6 +761,7 @@ fn 修正前の形の注入を名指す() {
         let hits = match rel {
             REMOTE => remote_offenders(&injected),
             ACCEPT => accept_offenders(&injected),
+            MCP_HTTP => mcp_http_offenders(&injected),
             _ => panel_offenders(&injected),
         };
         let want = if at_line {

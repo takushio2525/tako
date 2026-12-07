@@ -93,7 +93,7 @@ pub mod queue_history;
 pub mod queue_wrapper;
 pub mod reach;
 pub mod remote;
-/// remote daemon の待ち受けの見張りと張り直し（accept の誤りで降りない。#3060）
+/// tiny_http の待ち受けの見張りと張り直し（accept の誤りで降りない。remote daemon = #3060・GUI 内蔵の MCP の HTTP = #3067）
 pub mod remote_accept;
 pub mod remote_auth;
 pub mod remote_autostart;
@@ -150,6 +150,9 @@ pub mod stale_binary;
 pub mod tailscale;
 pub mod task_checkpoints;
 pub mod telemetry;
+/// fd 表を埋める注入（tiny_http の待ち受けの accept の誤りのテスト。#3060 / #3067）
+#[cfg(all(test, unix))]
+mod test_fd_fill;
 /// テストが `HOME` を差し替えるためのガード（#893。Drop で必ず戻す）
 #[cfg(test)]
 mod test_home;

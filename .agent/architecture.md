@@ -4830,14 +4830,20 @@ A/B は `TAKO_1038_LEGACY=1`（UDS 固定 + 自己疎通チェック無し = #10
 | 口 | unix | Windows |
 |---|---|---|
 | `adopt_listener(endpoint)` | 開いている fd から、自分側の名前が待ち受けの名前（ポート・パス）で**相手を持たない**（`getpeername` が ENOTCONN）ソケットを引き当てて `F_DUPFD_CLOEXEC` で複製する。macOS は `getsockopt(SO_ACCEPTCONN)` を読めない（ENOPROTOOPT = 実測）ので相手の有無で見分ける | **None**（ハンドルを列挙する口が無い = `adopt_upgraded_socket` と同じ理由） |
-| `ListenerKeeper::spawn_server` | 持ち手をもう 1 本複製して `tiny_http::Server::from_listener` へ渡す（ポートもパスも変わらない = port ファイル・tailscale serve の向き先はそのまま） | — |
+| `ListenerKeeper::spawn_server` / `prepare_server` → `PreparedServer::start` | 持ち手をもう 1 本複製して `tiny_http::Server::from_listener` へ渡す（ポートもパスも変わらない = port ファイル・tailscale serve の向き先はそのまま）。監督は 2 段（複製 → 受け入れのスレッドを立てる）に分けて使い、間で張り直しの 1 行を書く（立てた直後の accept が、待ち行列の接続のために予備を手放して空いた fd を先に取るので。#3067） | — |
 | `listener_alive(watch)` | tiny_http が持つ待ち受けの fd が同じ名前の待ち受けのままか（閉じれば EBADF で false） | **None**（見られない） |
-| `rebind_same(endpoint)` | 持ち手が無いときの張り直し（ループバックだけ・同じポート。UDS は `Unsupported` = 張り直さずに降りる） | 同じ（Windows はこれが張り直しの経路） |
+| `rebind_same(endpoint, send_stall)` | 持ち手が無いときの張り直し（ループバックだけ・同じポート。UDS は `Unsupported` = 張り直さずに降りる）。送信の期限は最初の bind と同じ値を呼び手が渡す（監督の `with_rebind_send_stall`。remote daemon は #3047 の期限・MCP の HTTP は当てない） | 同じ（Windows はこれが張り直しの経路） |
 | `release_retired(server, endpoint)` | 張り直す前の Server を手放す。ループバックは drop、**UDS は drop しない**（tiny_http の Server は drop でソケットのパスを消す） | 同じ |
 | `os_error_name(e)` | errno の短い名前（`EMFILE` 等） | Winsock の名前（`WSAEMFILE` 等） |
 
 XNU の accept は EMFILE のとき、待ち行列から取り出した接続を戻さずに捨てる（相手は切られる）ので、救えるのは
-張り直した後に来る接続。Windows は誤りを積まずに居なくなる形（panic）を見張れない（既知の制約）。全体は FR-6.32。
+張り直した後に来る接続。Windows は誤りを積まずに居なくなる形（panic）を見張れない（既知の制約・#3073）。全体は FR-6.32。
+
+監督は待ち受けの種類を問わない 1 実装で、GUI 内蔵の MCP の HTTP（`TAKO_MCP_URL`・`mcp/http.rs` の
+`serve_mcp_requests`）も同じ監督から受ける（#3067・FR-2.3.6）。呼び手ごとに違うのは記録の書き先（remote daemon =
+audit.log / MCP の HTTP = persist.log）・A/B（`AcceptConfig::current_for` = `TAKO_3060_LEGACY` / `TAKO_3067_LEGACY`）・
+同じ場所へ張り直すときの送信の期限・諦めた後（remote daemon は GUI が起こし直す / MCP の HTTP は起こし直す者が
+居ないので理由を残すまで）。fd 表を埋めるテストの注入は `test_fd_fill`（unix のテスト専用）を両方が使う。
 
 ### remote の秘密のファイルの置き場（境界 B32。#1632 / #2581）
 

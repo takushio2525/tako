@@ -126,6 +126,12 @@ pub fn format_machine_load(load: Option<MachineLoad>) -> String {
     }
 }
 
+/// テストが一時の置き場へ本番と同じ書き手（1 行ごとに開いて閉じる）で書く入口（#3067）
+#[cfg(all(test, unix))]
+pub(crate) fn append_log_at(path: &std::path::Path, msg: &str) {
+    append_log(Some(path.to_path_buf()), msg);
+}
+
 fn append_log(path: Option<PathBuf>, msg: &str) {
     let Some(path) = path else {
         return;
