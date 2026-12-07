@@ -456,3 +456,10 @@ included) is in `tako_orchestrator_workers` (`resident.memory_mb` / `agent_mb` /
   `tako_orchestrator_respond` and an explicit `choice`. To just close it, send
   `keys: ["Escape"]` (CLI: the `close:` line) — that is the one key
   `tako_send_input` lets through while the window is open.
+
+<!-- #3087: 選択肢として読めない窓の間の送信の断りと送達フローの待ち。monitoring の command_window の対処へ追加 -->
+  Windows that are not a choice list (`/hooks`, `/permissions`, `/resume`, …)
+  read as `choice_dialog: null`, yet `tako_send_input` is refused all the same
+  (`await_prompt` too; the error names the command and `command_window`). A
+  send queued before such a window opened waits with the delivery reason
+  `command_window` and goes out once the window is closed.

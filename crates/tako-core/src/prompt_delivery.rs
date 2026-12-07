@@ -112,6 +112,9 @@ pub enum Stall {
     /// 起動コマンドは実行されたが、エージェントがすぐ終わってシェルへ戻った（#1940）。
     /// 依頼文を送る相手が居ない（起動からやり直す）
     AgentExited,
+    /// スラッシュコマンドの窓（`/theme`・`/hooks` ほか）が入力欄を隠している（#3087）。
+    /// 窓へ本文も Enter も入れず、Esc で閉じられるまで待つ
+    CommandWindow,
 }
 
 impl Stall {
@@ -132,6 +135,7 @@ impl Stall {
             Stall::EnterResend => "enter_resend",
             Stall::PaneTooShort => "pane_too_short",
             Stall::AgentExited => "agent_exited",
+            Stall::CommandWindow => "command_window",
         }
     }
 
@@ -194,6 +198,10 @@ impl Stall {
                 "起動したエージェントがすぐ終わってシェルへ戻った（起動からやり直す）",
                 "the agent exited right after launch and the shell is back (relaunch it)",
             ),
+            Stall::CommandWindow => Text::new(
+                "スラッシュコマンドの窓が入力欄を隠している（窓へは送らない。Esc で閉じれば送る）",
+                "a slash command window hides the input box (nothing is typed into it; close it with Esc to send)",
+            ),
         }
     }
 
@@ -213,7 +221,8 @@ impl Stall {
             | Stall::ChoiceDialog
             | Stall::PeerSendStalled
             | Stall::PaneTooShort
-            | Stall::AgentExited => false,
+            | Stall::AgentExited
+            | Stall::CommandWindow => false,
         }
     }
 }
@@ -693,6 +702,7 @@ mod tests {
             Stall::EnterResend,
             Stall::PaneTooShort,
             Stall::AgentExited,
+            Stall::CommandWindow,
         ];
         let mut codes: Vec<&str> = all.iter().map(|s| s.code()).collect();
         codes.sort_unstable();

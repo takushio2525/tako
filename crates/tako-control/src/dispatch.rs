@@ -707,6 +707,12 @@ pub enum Reason {
         options: String,
         pane: Option<u64>,
     },
+    /// 選択肢として読めないスラッシュコマンドの窓（#3087。`/hooks`・`/permissions`・`/resume` ほか =
+    /// `choice_dialog` が null のもの）の表示中に送信を断った。`command` は窓を開いたコマンド
+    CommandWindowHidesInput {
+        command: String,
+        pane: Option<u64>,
+    },
     // ---- #2365 の続き: orchestrator（adopt・profiles・accounts・role の解決・report・spawn・引き継ぎ）の断り ----
     /// `ペイン <pane> は master ではない（role=<role>）。adopt は master のペインにだけ効く`
     NotMasterPane {
@@ -2393,6 +2399,27 @@ impl Reason {
                      the login, the model, settings and so on). Choices: {options}. To close it: \
                      `tako send {pane_arg} --key Escape`; if you opened it to choose: \
                      `tako orchestrator respond {pane_arg} --choice <number|label>`"
+                )
+            }
+            (Self::CommandWindowHidesInput { command, pane }, Ja) => {
+                let pane_arg = pane.map_or_else(|| "--pane <N>".to_string(), |p| format!("--pane {p}"));
+                format!(
+                    "スラッシュコマンド {command} の窓（command_window）が開いているため送信を中止した。\
+                     AI の問いではなく打ったコマンドの窓で、入力欄は窓に隠れている\
+                     （テキストは窓の検索欄・パスの欄などへ入り、Enter は窓の選択や確定になる）。\
+                     Esc で閉じてから送る: `tako send {pane_arg} --key Escape` の後に送り直す\
+                     （人が開いた窓なら、閉じてよいか先に確かめる）"
+                )
+            }
+            (Self::CommandWindowHidesInput { command, pane }, En) => {
+                let pane_arg = pane.map_or_else(|| "--pane <N>".to_string(), |p| format!("--pane {p}"));
+                format!(
+                    "sending was cancelled because the window of the slash command {command} \
+                     (command_window) is open. It is not a question from the AI but the window of a \
+                     typed command, and it hides the input box (text would go into the window's search \
+                     or path field, and Enter would choose or confirm in the window). Close it with Esc \
+                     before sending: `tako send {pane_arg} --key Escape`, then send again (if a person \
+                     opened the window, check first that it may be closed)"
                 )
             }
             (Self::NotMasterPane { pane, role }, Ja) => format!(
@@ -25292,11 +25319,60 @@ fn dialog_blocks_input(
     keys: &[String],
 ) -> Option<DispatchError> {
     let (pane_id, lines) = send_target_screen(host, pane, tmux_session)?;
-    let dialog = crate::claude_tui::detect_choice_dialog(&lines)?;
+    let Some(dialog) = crate::claude_tui::detect_choice_dialog(&lines) else {
+        // #3087: 選択肢として読めない窓（/hooks・/permissions・/resume ほか）も同じく断る
+        return hidden_window_refusal(&lines, keys, pane_id).map(Reason::operation);
+    };
     if keys_close_command_window(&dialog, keys) {
         return None;
     }
     dialog_send_refusal(&dialog, pane_id).map(Reason::operation)
+}
+
+/// `await_prompt: true` の送信の入口（#3087）: スラッシュコマンドの窓（選択肢として読める窓も
+/// 読めない窓も）の表示中は断る。窓は人が打ったコマンドが開いたもので、送達フローで黙って
+/// 待つと（総合 120 秒）master から窓が見えない。選択肢ダイアログ（AI の問い・承認・起動直後の
+/// テーマ / ログインの選択 = #530）は今までどおり断らず、送達フローが消えるまで待つ。
+/// ESC を含む送信は窓を閉じる操作として通す（[`dialog_blocks_send`] と同じ）
+fn command_window_blocks_await(
+    host: &dyn ControlHost,
+    pane: Option<u64>,
+    tmux_session: Option<&str>,
+    text: &str,
+) -> Option<DispatchError> {
+    if text.contains('\u{1b}') || tako_core::screen::issue3087_legacy() {
+        return None;
+    }
+    let (pane_id, lines) = send_target_screen(host, pane, tmux_session)?;
+    match crate::claude_tui::detect_choice_dialog(&lines) {
+        Some(dialog) if dialog.kind == crate::claude_tui::DialogKind::CommandWindow => {
+            dialog_send_refusal(&dialog, pane_id).map(Reason::operation)
+        }
+        Some(_) => None,
+        None => hidden_window_refusal(&lines, &[], pane_id).map(Reason::operation),
+    }
+}
+
+/// 選択肢として読めないスラッシュコマンドの窓の表示中の断り（#3087。純関数。`None` = 送ってよい）。
+///
+/// 窓の検知は #3086 の 1 実装 [`crate::claude_tui::command_window`]。窓を閉じるだけの
+/// `keys: ["Escape"]` は通す（[`keys_close_command_window`] と同じ規則）
+fn hidden_window_refusal(
+    lines: &[String],
+    keys: &[String],
+    pane_id: Option<u64>,
+) -> Option<Reason> {
+    if tako_core::screen::issue3087_legacy() {
+        return None;
+    }
+    let window = crate::claude_tui::command_window(lines)?;
+    if !keys.is_empty() && keys.iter().all(|k| k == "Escape") {
+        return None;
+    }
+    Some(Reason::CommandWindowHidesInput {
+        command: window.command,
+        pane: pane_id,
+    })
 }
 
 /// スラッシュコマンドの窓を閉じるだけのキーか（#3086。純関数）: 窓（kind = command_window）で、
@@ -29821,6 +29897,10 @@ fn send_to_pane(
     // await_prompt: claude TUI の起動（❯ 表示）を待ってから送達確認つきで送信する。
     // pane が解決できず tmux_session がある場合はバックグラウンドの tmux 経路で同等を行う
     if await_prompt {
+        // #3087: スラッシュコマンドの窓の表示中は積まずに断る（窓へ本文も Enter も入れない）
+        if let Some(err) = command_window_blocks_await(host, pane, tmux_session.as_deref(), &text) {
+            return Err(err);
+        }
         return match resolve_pane(host.workspace(), pane) {
             Ok((_, target)) => {
                 // #1259: 既に未決着のフローがあるなら、この送達はその後ろに並ぶ。
@@ -49817,6 +49897,155 @@ tako | pane 2 [ compact ]       [-]
         host.sessions[&window].write(b"Z".to_vec());
         assert_eq!(i2743_received(&out, 1), b"Z", "断った Escape が届いた");
         std::env::remove_var(crate::claude_tui::ISSUE3086_LEGACY_ENV);
+    }
+
+    /// 選択肢として読めないスラッシュコマンドの窓（#3087。Claude Code 2.1.323 の `/hooks` の写しを
+    /// 80 桁に収めた形。`choice_dialog` は null・窓のカーソル行 `  ❯ All events` だけが記号の行）
+    const HOOKS_WINDOW_3087: &str = "❯ /usage
+  ⎿  Settings dialog dismissed
+
+❯ /hooks
+
+────────────────────────────────────────────────────────────
+  Hooks
+  no hooks yet
+
+  This menu is read-only. To add or change a hook, edit settings.json.
+
+  ❯ All events
+
+  Enter to view · Esc to close";
+
+    fn i3087_send(pane: u64, text: &str, newline: bool, await_prompt: bool) -> Request {
+        Request::Send {
+            pane: Some(pane),
+            text: text.into(),
+            newline,
+            tmux_session: None,
+            await_prompt,
+            paste_guard: None,
+            attachments: Vec::new(),
+        }
+    }
+
+    /// #3087 の受け入れ条件 2: 選択肢として読めない窓の間の ESC を含まない送信（改行つき・改行なし・
+    /// Enter 単独・`await_prompt: true`）と、窓を操作する keys は断る。ESC の字（`text: "\x1b"`）と
+    /// `keys: ["Escape"]` は通る（窓を閉じるだけ）。断りは開いたコマンドと閉じ方を案内する
+    #[test]
+    fn issue3087_選択肢の無い窓の間の送信は断りescapeだけが通る() {
+        let tmp = tako_core::test_residue::ScratchDir::new("i3087-window");
+        let out = tmp.path().join("got");
+        let mut host = MockHost::new();
+        let pane = i2743_recorder(&mut host, HOOKS_WINDOW_3087, &out, 2, None);
+        let lines = host.sessions[&pane].visible_lines();
+        assert!(
+            crate::claude_tui::detect_choice_dialog(&lines).is_none(),
+            "前提: /hooks の窓は choice_dialog が null（#3086 の残り）"
+        );
+        for (what, req) in [
+            ("改行つき", i3087_send(pane, "hello", true, false)),
+            ("改行なし", i3087_send(pane, "hello", false, false)),
+            ("Enter 単独", i3087_send(pane, "", true, false)),
+            ("await_prompt", i3087_send(pane, "hello", true, true)),
+            ("keys Enter", i2743_keys(pane, &["Enter"])),
+            ("keys Down", i2743_keys(pane, &["Down", "Enter"])),
+            ("keys Escape の後に番号", i2743_keys(pane, &["Escape", "1"])),
+        ] {
+            let err = dispatch(&mut host, req, PaneOrigin::Mcp)
+                .expect_err("窓の間の送信は断る")
+                .to_string();
+            assert!(err.contains("/hooks"), "{what}: {err}");
+            assert!(err.contains("command_window"), "{what}: {err}");
+            assert!(
+                err.contains(&format!("--pane {pane} --key Escape")),
+                "{what}: Esc で閉じる案内が無い: {err}"
+            );
+            assert!(
+                !err.contains("respond"),
+                "{what}: 選べない窓に respond を勧めた: {err}"
+            );
+        }
+        assert!(
+            host.prompt_flows.is_empty(),
+            "await_prompt の送信を積んだ: {:?}",
+            host.prompt_flows
+        );
+        // ESC の字（改行なし）と keys Escape は通る
+        dispatch(
+            &mut host,
+            i3087_send(pane, "\x1b", false, false),
+            PaneOrigin::Mcp,
+        )
+        .expect("ESC の字は通る");
+        dispatch(&mut host, i2743_keys(pane, &["Escape"]), PaneOrigin::Mcp)
+            .expect("keys Escape は通る");
+        // 断った送信は 1 バイトも届かず、届いたのは ESC の 2 つだけ（PTY は順を保つ）
+        assert_eq!(i2743_received(&out, 2), b"\x1b\x1b");
+    }
+
+    /// `await_prompt: true` の入口（#3087）: 選択肢として読める窓（#3086 の kind command_window）も断る。
+    /// 窓でない選択肢ダイアログは今までどおり断らずに積む（送達フローが消えるまで待つ = #530）
+    #[test]
+    fn issue3087_await_promptは窓を断り窓でないダイアログは積む() {
+        let tmp = tako_core::test_residue::ScratchDir::new("i3087-await");
+        let mut host = MockHost::new();
+        let window = i2743_recorder(
+            &mut host,
+            LOGIN_WINDOW_3086,
+            &tmp.path().join("window"),
+            1,
+            None,
+        );
+        let err = dispatch(
+            &mut host,
+            i3087_send(window, "hello", true, true),
+            PaneOrigin::Mcp,
+        )
+        .expect_err("窓の間の await_prompt は断る")
+        .to_string();
+        assert!(
+            err.contains("/login") && err.contains("command_window"),
+            "{err}"
+        );
+        assert!(host.prompt_flows.is_empty(), "{:?}", host.prompt_flows);
+
+        let mut host = MockHost::new();
+        let limit = i2743_recorder(
+            &mut host,
+            LIMIT_DIALOG_748,
+            &tmp.path().join("limit"),
+            1,
+            None,
+        );
+        dispatch(
+            &mut host,
+            i3087_send(limit, "hello", true, true),
+            PaneOrigin::Mcp,
+        )
+        .expect("窓でないダイアログの await_prompt は積む（今までどおり）");
+        assert_eq!(host.prompt_flows.len(), 1);
+    }
+
+    /// 同一バイナリの A/B: `TAKO_3087_LEGACY=1` では選択肢の無い窓を見ず、字が窓へ届く（修正前の症状）
+    #[test]
+    fn issue3087_修正前の腕では窓へ字が届く() {
+        if tako_core::run_alone!(issue3087_修正前の腕では窓へ字が届く) {
+            return;
+        }
+        std::env::set_var(tako_core::screen::ISSUE3087_LEGACY_ENV, "1");
+        assert!(tako_core::screen::issue3087_legacy());
+        let tmp = tako_core::test_residue::ScratchDir::new("i3087-legacy");
+        let out = tmp.path().join("got");
+        let mut host = MockHost::new();
+        let pane = i2743_recorder(&mut host, HOOKS_WINDOW_3087, &out, 2, None);
+        dispatch(
+            &mut host,
+            i3087_send(pane, "hi", false, false),
+            PaneOrigin::Mcp,
+        )
+        .expect("修正前は窓の間の送信を断らない");
+        assert_eq!(i2743_received(&out, 2), b"hi", "字が窓へ届く（修正前）");
+        std::env::remove_var(tako_core::screen::ISSUE3087_LEGACY_ENV);
     }
 
     /// keys は名前の順にバイト列で届く。知らない名前・空の列は 1 バイトも送らずに断る
