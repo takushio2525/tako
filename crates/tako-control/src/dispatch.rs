@@ -25495,6 +25495,19 @@ pub struct SetupMcpResult {
     pub target_path: std::path::PathBuf,
     /// 旧 settings.json の誤設定を掃除した
     pub legacy_cleaned: bool,
+    /// 旧 settings.json の誤設定を掃除できなかった理由（#3061。登録そのものは済んでいる。
+    /// 修正前は書き込みの失敗を `let _ =` で捨て、書けなくても `legacy_cleaned = true` と言っていた）
+    pub legacy_clean_error: Option<SetupRefusal>,
+}
+
+impl SetupMcpResult {
+    /// [`clean_legacy_settings_json`] の結果を `legacy_cleaned` / `legacy_clean_error` へ分ける
+    fn legacy_clean_fields(r: Result<bool, SetupRefusal>) -> (bool, Option<SetupRefusal>) {
+        match r {
+            Ok(cleaned) => (cleaned, None),
+            Err(e) => (false, Some(e)),
+        }
+    }
 }
 
 /// MCP 設定のスコープ
@@ -25529,7 +25542,8 @@ pub fn setup_mcp_typed(
     let existing = read_mcp_registration(scope);
     if let Some(ref cmd) = existing {
         if !cmd.is_empty() && std::path::Path::new(cmd).is_file() {
-            let legacy_cleaned = clean_legacy_settings_json();
+            let (legacy_cleaned, legacy_clean_error) =
+                SetupMcpResult::legacy_clean_fields(clean_legacy_settings_json());
             return Ok(SetupMcpResult {
                 configured: false,
                 already_existed: true,
@@ -25537,6 +25551,7 @@ pub fn setup_mcp_typed(
                 old_command: None,
                 target_path: mcp_target_path(scope),
                 legacy_cleaned,
+                legacy_clean_error,
             });
         }
     }
@@ -25551,7 +25566,8 @@ pub fn setup_mcp_typed(
         setup_mcp_direct(tako_binary, scope)?;
     }
 
-    let legacy_cleaned = clean_legacy_settings_json();
+    let (legacy_cleaned, legacy_clean_error) =
+        SetupMcpResult::legacy_clean_fields(clean_legacy_settings_json());
 
     Ok(SetupMcpResult {
         configured: true,
@@ -25560,6 +25576,7 @@ pub fn setup_mcp_typed(
         old_command,
         target_path: mcp_target_path(scope),
         legacy_cleaned,
+        legacy_clean_error,
     })
 }
 
@@ -25613,6 +25630,10 @@ pub fn setup_mcp_agents(
             }
             if result.legacy_cleaned {
                 entry["legacy_cleaned"] = json!(true);
+            }
+            // #3061: 掃除できなかった理由（表示言語）。登録は済んでいるので断りにはしない
+            if let Some(e) = &result.legacy_clean_error {
+                entry["legacy_clean_error"] = json!(e.to_string());
             }
             claude_flat = Some(entry.clone());
             entries.push(entry);
@@ -25815,94 +25836,114 @@ fn claude_mcp_output(
 }
 
 fn setup_mcp_direct(tako_binary: &str, scope: &McpScope) -> Result<(), SetupRefusal> {
+    setup_mcp_direct_with(
+        tako_binary,
+        scope,
+        &crate::config_io::AgentConfigWrite::from_env(),
+        crate::config_io::mcp_write_legacy(),
+    )
+}
+
+/// [`setup_mcp_direct`] の書き方を引数で受ける版（テストが A/B の腕と注入を渡す口）。
+///
+/// `.claude.json` は claude 本体と事前信頼（`claude_tui::write_claude_json`）も書くので、共通の書き手
+/// （書き込みごとに固有の tmp 名・`sync_all`・mode の引き継ぎ・パスごとの錠・置き換える直前の読み直し）を通す
+/// （#3061。修正前は `std::fs::write` の直書きで、読んでから書くまでに claude 本体が書いた変更を消しえた）
+fn setup_mcp_direct_with(
+    tako_binary: &str,
+    scope: &McpScope,
+    w: &crate::config_io::AgentConfigWrite<'_>,
+    legacy: bool,
+) -> Result<(), SetupRefusal> {
     let path = mcp_target_path(scope);
-    let mut data: serde_json::Map<String, Value> = if path.is_file() {
-        let content = std::fs::read_to_string(&path).map_err(|e| SetupRefusal::McpConfigRead {
-            path: path.display().to_string(),
-            error: e.to_string(),
-        })?;
-        // **既定値へ落として書き戻してはいけない**（#916）: ここは claude 自身の
-        // 設定ファイル（`~/.claude.json` / `.mcp.json`）で、空 map から書き直すと
-        // 利用者の MCP 登録・信頼済みフォルダ・履歴がまとめて消える。
-        // 読めないなら手を出さず理由を返す（旧実装は unwrap_or_default で全消しだった）。
-        // 中身が空（`touch` しただけ）のときだけは失うものが無いので新規扱いにする
-        if content.trim().is_empty() {
-            serde_json::Map::new()
-        } else {
-            serde_json::from_str(&content).map_err(|e| SetupRefusal::McpConfigNotJson {
-                path: path.display().to_string(),
-                reason: tako_core::load_issue::JsonReason::of(&e),
-            })?
-        }
-    } else {
-        serde_json::Map::new()
-    };
-
-    let servers = data.entry("mcpServers").or_insert_with(|| json!({}));
-    let servers_obj = servers
-        .as_object_mut()
-        .ok_or(SetupRefusal::McpServersNotObject)?;
-    servers_obj.insert(
-        "tako".to_string(),
-        json!({
-            "type": "stdio",
-            "command": tako_binary,
-            "args": ["mcp", "serve"],
-            "env": {},
-        }),
-    );
-
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| SetupRefusal::McpConfigDirCreate {
             path: parent.display().to_string(),
             error: e.to_string(),
         })?;
     }
-    let json = serde_json::to_string_pretty(&data)
-        .map_err(|e| SetupRefusal::McpConfigSerialize(e.to_string()))?;
-    std::fs::write(&path, json).map_err(|e| SetupRefusal::McpConfigWrite {
-        path: path.display().to_string(),
-        error: e.to_string(),
-    })?;
-    Ok(())
+    let entry = json!({
+        "type": "stdio",
+        "command": tako_binary,
+        "args": ["mcp", "serve"],
+        "env": {},
+    });
+    crate::config_io::update_mcp_config_with(&path, w, legacy, |text| {
+        // **既定値へ落として書き戻してはいけない**（#916）: ここは claude 自身の
+        // 設定ファイル（`~/.claude.json` / `.mcp.json`）で、空 map から書き直すと
+        // 利用者の MCP 登録・信頼済みフォルダ・履歴がまとめて消える。
+        // 読めないなら手を出さず理由を返す（旧実装は unwrap_or_default で全消しだった）。
+        // 中身が空（`touch` しただけ）のときだけは失うものが無いので新規扱いにする
+        let mut data: serde_json::Map<String, Value> = match text {
+            Some(content) if !content.trim().is_empty() => {
+                serde_json::from_str(content).map_err(|e| SetupRefusal::McpConfigNotJson {
+                    path: path.display().to_string(),
+                    reason: tako_core::load_issue::JsonReason::of(&e),
+                })?
+            }
+            _ => serde_json::Map::new(),
+        };
+        let servers = data.entry("mcpServers").or_insert_with(|| json!({}));
+        let servers_obj = servers
+            .as_object_mut()
+            .ok_or(SetupRefusal::McpServersNotObject)?;
+        servers_obj.insert("tako".to_string(), entry.clone());
+        serde_json::to_string_pretty(&data)
+            .map(Some)
+            .map_err(|e| SetupRefusal::McpConfigSerialize(e.to_string()))
+    })
+    .map(|_| ())
+    .map_err(|e| SetupRefusal::from_config_write(&path, e))
 }
 
 /// 旧バージョンが ~/.claude/settings.json の mcpServers.tako に残した誤設定を掃除する。
-/// 掃除した場合 true を返す。
-pub fn clean_legacy_settings_json() -> bool {
+///
+/// 掃除した（書いた）とき `Ok(true)`。ファイルが無い・tako の登録が無い・JSON として読めない
+/// （利用者のファイルなので触らない）ときは `Ok(false)`。読めない・書けない・本体と競合したときは
+/// `Err`（#3061。修正前は書き込みの失敗を `let _ =` で捨て、書けなくても `true` を返していた）
+pub fn clean_legacy_settings_json() -> Result<bool, SetupRefusal> {
     let Some(home) = home_dir() else {
-        return false;
+        return Ok(false);
     };
-    let path = home.join(".claude").join("settings.json");
-    let content = match std::fs::read_to_string(&path) {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    let mut settings: serde_json::Map<String, Value> = match serde_json::from_str(&content) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    let removed = if let Some(servers) = settings.get_mut("mcpServers") {
-        if let Some(obj) = servers.as_object_mut() {
-            obj.remove("tako").is_some()
-        } else {
-            false
+    clean_legacy_settings_json_at(
+        &home.join(".claude").join("settings.json"),
+        &crate::config_io::AgentConfigWrite::from_env(),
+        crate::config_io::mcp_write_legacy(),
+    )
+}
+
+/// [`clean_legacy_settings_json`] の書き先と書き方を引数で受ける版（テストが A/B の腕と注入を渡す口）。
+/// `~/.claude/settings.json` は claude 本体も書くので、共通の書き手を通す（#3061）
+fn clean_legacy_settings_json_at(
+    path: &std::path::Path,
+    w: &crate::config_io::AgentConfigWrite<'_>,
+    legacy: bool,
+) -> Result<bool, SetupRefusal> {
+    crate::config_io::update_mcp_config_with(path, w, legacy, |text| {
+        let Some(Ok(mut settings)) =
+            text.map(serde_json::from_str::<serde_json::Map<String, Value>>)
+        else {
+            return Ok(None);
+        };
+        let removed = settings
+            .get_mut("mcpServers")
+            .and_then(Value::as_object_mut)
+            .is_some_and(|servers| servers.remove("tako").is_some());
+        if !removed {
+            return Ok(None);
         }
-    } else {
-        false
-    };
-    if !removed {
-        return false;
-    }
-    if let Some(servers) = settings.get("mcpServers") {
-        if servers.as_object().is_some_and(|o| o.is_empty()) {
+        if settings
+            .get("mcpServers")
+            .and_then(Value::as_object)
+            .is_some_and(|servers| servers.is_empty())
+        {
             settings.remove("mcpServers");
         }
-    }
-    if let Ok(json) = serde_json::to_string_pretty(&settings) {
-        let _ = std::fs::write(&path, json);
-    }
-    true
+        serde_json::to_string_pretty(&settings)
+            .map(Some)
+            .map_err(|e| SetupRefusal::McpConfigSerialize(e.to_string()))
+    })
+    .map_err(|e| SetupRefusal::from_config_write(path, e))
 }
 
 /// MCP 登録に使う安定パス。/Applications/tako.app がある場合に最優先
@@ -55171,7 +55212,7 @@ tako | pane 2 [ compact ]       [-]
         .unwrap();
 
         let cleaned = clean_legacy_settings_json();
-        assert!(cleaned, "tako キーがある場合は true を返す");
+        assert_eq!(cleaned, Ok(true), "tako キーがある場合は true を返す");
 
         let content: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(dir.join(".claude").join("settings.json")).unwrap(),
@@ -55192,7 +55233,211 @@ tako | pane 2 [ compact ]       [-]
 
         // 2 回目は false
         let cleaned2 = clean_legacy_settings_json();
-        assert!(!cleaned2, "既に掃除済みなら false");
+        assert_eq!(cleaned2, Ok(false), "既に掃除済みなら false");
+    }
+
+    // ------------------------------------------- #3061: MCP の登録の書き手（claude）
+
+    /// 窓に割り込む別の書き手が足す鍵（既にあれば書かない）
+    fn issue3061_add_other_key(text: Option<&str>) -> Option<String> {
+        let mut root: serde_json::Value = serde_json::from_str(text.unwrap_or("{}")).unwrap();
+        if root.get("otherWrote").is_some() {
+            return None;
+        }
+        root["otherWrote"] = json!(true);
+        Some(root.to_string())
+    }
+
+    /// #3061 の書き手（claude の直書きと旧 settings.json の掃除）
+    #[derive(Clone, Copy, Debug)]
+    enum Issue3061Writer {
+        Direct,
+        CleanLegacy,
+    }
+
+    /// `writer` が読んだ後・書く前に `other` が `otherWrote` を足したときの結果と最後の中身
+    fn issue3061_claude_race(
+        writer: Issue3061Writer,
+        legacy: bool,
+        other: crate::config_io::agent_config_testing::OtherWriter,
+    ) -> (Result<bool, SetupRefusal>, serde_json::Value) {
+        use crate::config_io::agent_config_testing::{assert_no_tmp, race_in_window};
+        let dir = tako_core::test_residue::ScratchDir::new("issue3061-claude-race");
+        let (path, before) = match writer {
+            Issue3061Writer::Direct => (
+                dir.join(MCP_TARGET_FILE_PROJECT),
+                json!({ "projects": { "/w": { "hasTrustDialogAccepted": true } } }),
+            ),
+            Issue3061Writer::CleanLegacy => (
+                dir.join("settings.json"),
+                json!({ "mcpServers": { "tako": { "command": "/old/tako" } }, "model": "opus" }),
+            ),
+        };
+        std::fs::write(&path, before.to_string()).unwrap();
+        let scope = McpScope::Project(dir.to_path_buf());
+        let r = race_in_window(&path, other, issue3061_add_other_key, |hook| {
+            let w = crate::config_io::AgentConfigWrite {
+                hook: Some(hook),
+                ..Default::default()
+            };
+            match writer {
+                Issue3061Writer::Direct => {
+                    setup_mcp_direct_with("/usr/local/bin/tako", &scope, &w, legacy).map(|()| true)
+                }
+                Issue3061Writer::CleanLegacy => clean_legacy_settings_json_at(&path, &w, legacy),
+            }
+        });
+        assert_no_tmp(&dir);
+        let now = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        (r, now)
+    }
+
+    /// 書き手ごとの「自分の書き込みが入った」
+    fn issue3061_own_write_done(writer: Issue3061Writer, now: &serde_json::Value) -> bool {
+        match writer {
+            Issue3061Writer::Direct => {
+                now["mcpServers"]["tako"]["command"] == "/usr/local/bin/tako"
+                    && now["projects"]["/w"]["hasTrustDialogAccepted"] == true
+            }
+            Issue3061Writer::CleanLegacy => {
+                now.get("mcpServers").is_none() && now["model"] == "opus"
+            }
+        }
+    }
+
+    /// 受け入れ条件 2（claude）: claude の CLI が無いときの直書きと旧 settings.json の掃除が、読んだ後に
+    /// 足された鍵（claude 本体 = 別のプロセス・事前信頼 = 同じプロセスの別スレッド）を消さない。
+    /// 腕は env（`TAKO_3061_LEGACY=1` で修正前の直書き = ここが落ちる）
+    #[test]
+    fn issue3061_claudeの設定を書く間に足された鍵を消さない() {
+        use crate::config_io::agent_config_testing::OtherWriter;
+        let legacy = crate::config_io::mcp_write_legacy();
+        for writer in [Issue3061Writer::Direct, Issue3061Writer::CleanLegacy] {
+            for other in [OtherWriter::Thread, OtherWriter::Process] {
+                let (r, now) = issue3061_claude_race(writer, legacy, other);
+                assert_eq!(r, Ok(true), "{writer:?} / {other:?}");
+                assert!(
+                    issue3061_own_write_done(writer, &now),
+                    "{writer:?} / {other:?}: 自分の書き込みが入っていない: {now}"
+                );
+                assert_eq!(
+                    now["otherWrote"], true,
+                    "{writer:?} / {other:?}: 読んだ後に足された鍵が消えた（lost update）: {now}"
+                );
+            }
+        }
+    }
+
+    /// 番犬自身の検査: 修正前の直書き（`TAKO_3061_LEGACY` の旧アーム）は同じ注入で足された鍵を消す
+    #[test]
+    fn issue3061_claudeの修正前の直書きは足された鍵を消す() {
+        use crate::config_io::agent_config_testing::OtherWriter;
+        for writer in [Issue3061Writer::Direct, Issue3061Writer::CleanLegacy] {
+            for other in [OtherWriter::Thread, OtherWriter::Process] {
+                let (r, now) = issue3061_claude_race(writer, true, other);
+                assert_eq!(r, Ok(true), "{writer:?} / {other:?}");
+                assert!(
+                    issue3061_own_write_done(writer, &now) && now.get("otherWrote").is_none(),
+                    "{writer:?} / {other:?}: 修正前の腕なのに足された鍵が残った（注入の窓が効いていない）: {now}"
+                );
+            }
+        }
+    }
+
+    /// 受け入れ条件 3: 旧 settings.json の掃除は、無い・tako の登録が無い・JSON でない（利用者のファイル）
+    /// なら書かずに `Ok(false)`
+    #[test]
+    fn issue3061_旧settings_jsonの掃除は無いときと読めないときは触らない() {
+        let dir = tako_core::test_residue::ScratchDir::new("issue3061-clean-untouched");
+        let w = crate::config_io::AgentConfigWrite::default();
+        let missing = dir.join("missing.json");
+        assert_eq!(
+            clean_legacy_settings_json_at(&missing, &w, false),
+            Ok(false)
+        );
+        assert!(!missing.exists(), "無いファイルを作った");
+        for (name, body) in [
+            ("broken.json", "{ \"mcpServers\": "),
+            ("no-tako.json", r#"{"mcpServers":{"other":{}}}"#),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            assert_eq!(
+                clean_legacy_settings_json_at(&path, &w, false),
+                Ok(false),
+                "{name}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), body, "{name}");
+        }
+        crate::config_io::agent_config_testing::assert_no_tmp(&dir);
+    }
+
+    /// 受け入れ条件 3（unix）: 旧 settings.json を掃除できなかったら、捨てずに理由を返す
+    /// （修正前は `let _ = std::fs::write` で捨て、書けなくても `true` = 「除去しました」と言っていた）。
+    /// 修正後も旧アームも `Err` で返り、元の中身は 1 バイトも変わらない。`SetupMcpResult` へは
+    /// `legacy_cleaned = false` + `legacy_clean_error` で載る
+    #[cfg(unix)]
+    #[test]
+    fn issue3061_旧settings_jsonの掃除の失敗を呼び手へ返す() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tako_core::test_residue::ScratchDir::new("issue3061-clean-fail");
+        let claude = dir.join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        let path = claude.join("settings.json");
+        let body = r#"{"mcpServers":{"tako":{"command":"/old/tako"}}}"#;
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let _restore = crate::config_io::agent_config_testing::readonly_dir(&claude);
+        if std::fs::File::create(claude.join("probe")).is_ok() {
+            eprintln!("skip: 読み取り専用の置き場へ書けてしまう（root で走っている）");
+            return;
+        }
+        let w = crate::config_io::AgentConfigWrite::default();
+        for legacy in [false, true] {
+            let r = clean_legacy_settings_json_at(&path, &w, legacy);
+            assert!(
+                matches!(r, Err(SetupRefusal::McpConfigWrite { .. })),
+                "legacy={legacy}: 掃除の失敗を返していない: {r:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+            let (cleaned, error) = SetupMcpResult::legacy_clean_fields(r);
+            assert!(!cleaned && error.is_some(), "legacy={legacy}");
+        }
+    }
+
+    /// #3061（unix）: dotfiles で張った symlink の settings.json は辿った先を掃除し、symlink を残す
+    /// （修正前の `fs::write` の直書きは symlink を辿っていた = 共通の書き手へ寄せても退行させない）
+    #[cfg(unix)]
+    #[test]
+    fn issue3061_旧settings_jsonがsymlinkなら辿った先を掃除する() {
+        let dir = tako_core::test_residue::ScratchDir::new("issue3061-clean-symlink");
+        let dotfiles = dir.join("dotfiles");
+        let claude = dir.join(".claude");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        std::fs::create_dir_all(&claude).unwrap();
+        let real = dotfiles.join("settings.json");
+        std::fs::write(
+            &real,
+            r#"{"mcpServers":{"tako":{"command":"/old/tako"}},"model":"opus"}"#,
+        )
+        .unwrap();
+        let link = claude.join("settings.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let w = crate::config_io::AgentConfigWrite::default();
+        assert_eq!(clean_legacy_settings_json_at(&link, &w, false), Ok(true));
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "dotfiles の symlink が実体のファイルで置き換わった"
+        );
+        let now: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&real).unwrap()).unwrap();
+        assert!(
+            now.get("mcpServers").is_none() && now["model"] == "opus",
+            "{now}"
+        );
     }
 
     #[test]

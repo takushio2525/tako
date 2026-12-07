@@ -5335,8 +5335,27 @@ fn setup_mcp_report_lines(resp: &serde_json::Value, home: Option<&std::path::Pat
                 "         旧 ~/.claude/settings.json の無効な MCP 設定を除去しました".to_string(),
             );
         }
+        // #3061: 掃除できなかった理由を捨てない（登録は済んでいる）。理由の文の中のパスもほかの行と
+        // 同じくホームを `~` に縮める（#2892。JSON の値は絶対パスのまま）
+        if let Some(msg) = entry.get("legacy_clean_error").and_then(|m| m.as_str()) {
+            lines.push(format!(
+                "         [警告] 旧 ~/.claude/settings.json の無効な MCP 設定を除去できませんでした: {}",
+                shorten_home_in_text(msg, home)
+            ));
+        }
     }
     lines
+}
+
+/// 文の中に現れるホームの下のパスを `~` に縮める（表示用。#2892 / #3061）。
+/// 空白で区切った語ごとに短縮の 1 実装 `tako_core::paths::shorten_home_with` を通す（`~` を自分で
+/// 組み立てない = #893。`/Users/alice2/…` をホーム `/Users/alice` として縮めない・ホームが無い・空・
+/// ルートなら縮めない、もそちらが持つ）
+fn shorten_home_in_text(text: &str, home: Option<&std::path::Path>) -> String {
+    text.split(' ')
+        .map(|word| tako_core::paths::shorten_home_with(word, home))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// MCP 登録パスの存在を確認し、不在なら警告を出す（master/solo 起動前のガード）。

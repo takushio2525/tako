@@ -63,6 +63,10 @@ pub enum SetupRefusal {
     McpConfigSerialize(String),
     /// MCP の設定ファイルへ書けない
     McpConfigWrite { path: String, error: String },
+    /// MCP の設定ファイル（claude の `.claude.json` / `.mcp.json` / 旧 `~/.claude/settings.json`）を置き換える
+    /// 直前に読み直すたびに claude 本体が書き換えていたので、本体の書き込みを消さないよう書かずに諦めた
+    /// （#3061。共通の書き手の `Contended`）
+    McpConfigContended { path: String, attempts: u32 },
 
     // ---- `tako setup` の非対話実行（MCP の `tako_setup`） ----
     /// answers が JSON の形として読めない（`error` は serde の文）
@@ -236,6 +240,32 @@ impl FetchDetail {
 }
 
 impl SetupRefusal {
+    /// 共通の書き手（`config_io::update_mcp_config_with`）の断りをこの型へ写す（#3061）。
+    /// 組み立ての断り（`Edit`）はそのまま返す。一時ファイルへ書けないときは一時ファイルのパスを載せる
+    pub(crate) fn from_config_write(
+        path: &std::path::Path,
+        e: crate::config_io::AgentConfigError<SetupRefusal>,
+    ) -> Self {
+        use crate::config_io::AgentConfigError as E;
+        let shown = || path.display().to_string();
+        match e {
+            E::Edit(e) => e,
+            E::Read(error) => Self::McpConfigRead {
+                path: shown(),
+                error,
+            },
+            E::TmpWrite { tmp, error } => Self::McpConfigWrite { path: tmp, error },
+            E::Rename(error) => Self::McpConfigWrite {
+                path: shown(),
+                error,
+            },
+            E::Contended { attempts } => Self::McpConfigContended {
+                path: shown(),
+                attempts,
+            },
+        }
+    }
+
     /// 表示言語を明示しての文言。(バリアント, 言語) の網羅 match なので、バリアントを足すと
     /// 日英の両方を書くまでコンパイルが通らない。日本語は #2365 より前の固定文とバイト一致
     pub fn text_in(&self, lang: Lang) -> String {
@@ -288,6 +318,16 @@ impl SetupRefusal {
             (Self::McpConfigWrite { path, error }, En) => {
                 format!("failed to write {path}: {error}")
             }
+            (Self::McpConfigContended { path, attempts }, Ja) => format!(
+                "{path} を書き換えようとするたびに claude 自身が書き換えていたので、{attempts} 回で諦めました\
+                 （claude の書き込みを消さないため、何も書いていません）。\
+                 次の一手: 動いている claude が落ち着いてから tako setup-mcp をやり直してください"
+            ),
+            (Self::McpConfigContended { path, attempts }, En) => format!(
+                "claude kept rewriting {path} each time tako tried to update it, so tako gave up after {attempts} attempts \
+                 (nothing was written, so claude's own changes are kept). \
+                 Next step: wait until the running claude settles, then run tako setup-mcp again"
+            ),
 
             (Self::AnswersMalformed(e), Ja) => format!("setup answers が不正: {e}"),
             (Self::AnswersMalformed(e), En) => format!("the setup answers are malformed: {e}"),

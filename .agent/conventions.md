@@ -5600,9 +5600,20 @@ fsync も mode の引き継ぎも無い）。
   組み直すときにもう一度呼ばれるので、副作用は置き場の dir を作るような冪等なものだけにする
 - `<path>.lock` の flock は使わない（本体の錠と衝突しうる名前を利用者の dir に置かない）。tako の中は
   パスごとの錠、本体との競合は置き換える直前の読み直しで守る
-- 番犬 `crates/tako-control/tests/issue3045_agent_config_write_watchdog.rs` が、3 系統の書き手の素の書き込みと、
-  `config_io.rs` の外で設定の印（`.claude.json` / `hasTrustDialogAccepted` / `trust_level` / `trustedWorkspaces` ほか）を
-  持つ関数の `rename(`・固定の tmp 名 `tako-tmp` を file:line で名指す
+- MCP の登録で同じファイルを書くとき（codex の `env_vars`・claude CLI が無いときの直書き・旧 `settings.json` の掃除）も
+  同じ 1 実装を通す。入口は `config_io::update_mcp_config_with(path, w, legacy, edit)`（`legacy` は #3061 の A/B の
+  旧アーム = 修正前の `std::fs::write` の直書き。呼び手は `AgentConfigWrite::from_env()` と `mcp_write_legacy()` を渡す）。
+  `std::fs::write` でその場を切り詰めて直に書かない（#3061。錠も読み直しも無く、読んだ後に足された事前信頼の行や
+  本体の書き込みを消し、途中で失敗すると空か途中までの設定が残る）
+- 書き先が symlink なら共通の書き手が辿った先を置き換える（#3061。利用者の dotfiles の symlink を実体で置き換えない）。
+  呼び手が自分で `canonicalize` しない
+- 失敗は捨てずに呼び手へ返す（`let _ =` で落とさない）。断りの型へは `from_config_write`（`TrustWriteError` /
+  `SetupRefusal` / `AgentMcpError`）で写す
+- 番犬 `crates/tako-control/tests/issue3045_agent_config_write_watchdog.rs` が、6 つの書き手の素の書き込みと、
+  `config_io.rs` の外で設定の印（`.claude.json` / `hasTrustDialogAccepted` / `trust_level` / `trustedWorkspaces` /
+  `mcpServers` / `mcp_servers` ほかの文字列・`mcp_target_path(` / `config_path(agent` ほかの書き先を引く呼び出し）を
+  持つ関数の素の書き込み（`rename(` / `fs::write(` / `File::create(` / `OpenOptions`。#3061 で `rename(` から広げた）・
+  固定の tmp 名 `tako-tmp` を file:line で名指す。外すなら番犬の `ALLOWED` へ理由つきで書く
 
 ### tako 自身のデータファイルは共通の書き手で書き、読んで変えて書くなら錠の内側で（#3046）
 
