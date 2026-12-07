@@ -154,7 +154,10 @@ run_arm() {
   # Escape で閉じる（窓の間でも通る）→ 閉じた直後の送信は届く
   out="$(T send --pane "$pane" --key Escape)"; rc=$?
   echo "hooks.escape.rc=$rc" >> "$d/result"
-  wait_screen "$pane" "dismissed" || true
+  # 偽の claude は単独の ESC を 1 秒待って見分ける。会話に元からある「Settings dialog dismissed」と
+  # 取り違えないよう、閉じた後の行と記録で待つ
+  wait_screen "$pane" "Hooks dialog dismissed" || true
+  wait_log "^$arm ESCAPE\$" "$log" || true
   echo "hooks.escape.logged=$(count "$arm" ESCAPE "$log")" >> "$d/result"
   T send --pane "$pane" "after-hooks" >/dev/null
   wait_log "^$arm SUBMIT after-hooks\$" "$log" || true
@@ -181,7 +184,7 @@ run_arm() {
   # Escape で閉じると、待っていた hello-theme が入力欄へ届く
   if [[ "$(T read --pane "$pane")" == *"Choose the text style"* ]]; then
     T send --pane "$pane" --key Escape >/dev/null
-    wait_screen "$pane" "dismissed" || true
+    wait_screen "$pane" "Theme picker dismissed" || true
   fi
   wait_log "^$arm SUBMIT hello-theme\$" "$log" 60 || true
   echo "theme.submit_after_close=$(count "$arm" "SUBMIT hello-theme" "$log")" >> "$d/result"
