@@ -29,9 +29,10 @@
 //! 検証プロセスの門（`tako_core::paths::is_verification_process`）の内側でだけ読む。
 //! 番犬は `tests/issue3056_http_send_stall_watchdog.rs`。
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::{self, Write as _};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
+use std::rc::Rc;
 use std::time::Duration;
 
 use crate::platform::local_endpoint::{self, Endpoint};
@@ -72,6 +73,9 @@ pub struct SendConfig {
     pub legacy: bool,
     /// 送信の期限
     pub stall: Duration,
+    /// 同じ引き当てに当てる受信の期限（#3068。`remote_http_recv::RecvConfig::request_stall`。None = 当てない）。
+    /// 引き当ては送信の期限のためのものなので、#3056 の旧アーム（引き当てない）では当たらない
+    pub recv_stall: Option<Duration>,
 }
 
 impl SendConfig {
@@ -83,9 +87,19 @@ impl SendConfig {
         )
     }
 
-    /// 腕と期限を指定して作る
+    /// 腕と期限を指定して作る（受信の期限は当てない）
     pub fn for_arm(legacy: bool, stall: Duration) -> Self {
-        Self { legacy, stall }
+        Self {
+            legacy,
+            stall,
+            recv_stall: None,
+        }
+    }
+
+    /// 要求の頭で引き当てたソケットへ受信の期限も当てる（#3068）
+    pub fn with_recv_stall(mut self, recv_stall: Option<Duration>) -> Self {
+        self.recv_stall = recv_stall;
+        self
     }
 }
 
@@ -97,6 +111,36 @@ thread_local! {
     /// いまこのスレッドで捌いている要求の接続に、[`serve`] が送信の期限を当てたか（[`respond`] が
     /// 見切りの止め（[`StallGuard`]）を挟むかを決める。`serve` の外 = `/ws` の断り等では立たない）
     static GUARDED: Cell<bool> = const { Cell::new(false) };
+    /// いまこのスレッドで捌いている要求の、[`serve`] が引き当てたソケット（[`abandon_request_body`] が受信側を畳む。
+    /// `serve` の外・引き当てない形では None）
+    static ARMED: RefCell<Option<Rc<TcpStream>>> = const { RefCell::new(None) };
+}
+
+/// 要求の本文を諦めた（受信の期限切れ・読みの誤り・上限超え）ときに、ハンドラが応答の**前に**呼ぶ（#3068）。
+///
+/// [`serve`] が引き当てた接続の受信側を畳む。tiny_http は要求を捨てるときに残りの本文を読み切ろうとする
+/// （`EqualReader` の drop。見切りの止め [`respond_guarded`] は書く前に要求を捨てるので、応答の前に読む）ので、
+/// 畳まなければ止まった相手を受信の期限ぶんもう一度待ち、応答が遅れてワーカーも戻らない。畳めば残りの読みは
+/// すぐ EOF で終わり、応答は書ける（送信側は開いたまま）。接続は応答の後で tiny_http が閉じる
+/// （次の要求のヘッダの読みも EOF になる）。引き当てていない形（Windows・UDS・`serve` の外）では何もしない
+/// （Windows の残りの読みは待ち受けから受け継いだ受信の期限で戻る）。畳んだら true
+pub fn abandon_request_body() -> bool {
+    ARMED.with(|a| {
+        a.borrow()
+            .as_ref()
+            .is_some_and(|s| s.shutdown(Shutdown::Read).is_ok())
+    })
+}
+
+/// いまこのスレッドで捌いている要求の接続に当たっている受信の期限（#3068。[`serve`] が引き当てたソケットの
+/// SO_RCVTIMEO。引き当てていない・当てていなければ None）。断りの文と audit.log に載せる期限の値を、
+/// 実際に当たっている値から取る
+pub fn armed_read_timeout() -> Option<Duration> {
+    ARMED.with(|a| {
+        a.borrow()
+            .as_ref()
+            .and_then(|s| s.read_timeout().ok().flatten())
+    })
 }
 
 /// 応答を書く（remote daemon の HTTP 応答の送り口は**ここ 1 か所**。番犬が名指す）。
@@ -247,9 +291,9 @@ pub fn serve(
     armed.finish()
 }
 
-/// 1 本の要求の送信の見張り（引き当てたソケットの複製を要求の間だけ持つ）
+/// 1 本の要求の送信の見張り（引き当てたソケットの複製を要求の間だけ持つ。同じ複製を [`ARMED`] にも置く = #3068）
 struct Armed {
-    sock: Option<TcpStream>,
+    sock: Option<Rc<TcpStream>>,
 }
 
 /// 受け入れた接続のソケットを引き当てて送信の期限を当てる（引き当てられなければ何もしない）
@@ -269,8 +313,15 @@ fn arm(endpoint: &Endpoint, peer: Option<SocketAddr>, cfg: &SendConfig) -> Armed
         _ => None,
     };
     let sock = sock.filter(|s| s.set_write_timeout(Some(cfg.stall)).is_ok());
+    // #3068: 同じ引き当てに受信の期限も当てる（本文の読み・tiny_http が要求を捨てるときの残りの本文の読み・
+    // 同じ接続の次の要求のヘッダの読み。macOS は待ち受けの期限を受け入れた接続が受け継がないので要求ごとに当てる）
+    if let (Some(s), Some(recv)) = (&sock, cfg.recv_stall) {
+        let _ = s.set_read_timeout(Some(recv));
+    }
     // 期限を当てた接続だけ、送り口が見切りの止めを挟む（Windows・UDS は修正前と同じ書き方のまま）
     GUARDED.with(|g| g.set(sock.is_some()));
+    let sock = sock.map(Rc::new);
+    ARMED.with(|a| *a.borrow_mut() = sock.clone());
     Armed { sock }
 }
 
@@ -278,6 +329,8 @@ impl Drop for Armed {
     fn drop(&mut self) {
         // 要求の外（`/ws` の断り等）の応答へ止めを持ち越さない（ハンドラが panic しても戻す）
         GUARDED.with(|g| g.set(false));
+        // 引き当てたソケットの複製を要求の外へ持ち越さない（#3068）
+        ARMED.with(|a| a.borrow_mut().take());
     }
 }
 

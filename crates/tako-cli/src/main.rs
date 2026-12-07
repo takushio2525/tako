@@ -6165,6 +6165,14 @@ fn orchestrator_watch(
                 .and_then(|v| v.as_str())
                 .unwrap_or("select");
             println!("WORKER_DIALOG: tako:{pane} ({kind})");
+            // #3086: スラッシュコマンドの窓は、開いたコマンドを見出しの直後に出す（AI の問いと分ける印）
+            let slash_command = choice_dialog
+                .get("slash_command")
+                .and_then(|v| v.as_str())
+                .filter(|c| !c.is_empty());
+            if let Some(command) = slash_command {
+                println!("  command: {command}");
+            }
             if let Some(title) = choice_dialog.get("title").and_then(|v| v.as_str()) {
                 if !title.is_empty() {
                     println!("  title: {title}");
@@ -6244,6 +6252,10 @@ fn orchestrator_watch(
                     .and_then(|v| v.as_str())
                     .unwrap_or("respond")
             );
+            // #3086: 窓は閉じる（Escape = 何も選ばない）一手を respond より先に出す
+            if slash_command.is_some() {
+                println!("  close: tako send --pane {pane} --key Escape");
+            }
             println!(
                 "  respond: tako orchestrator respond --pane {pane} --choice {}",
                 ReplyNote::WatchChoicePlaceholder.text_in(lang)
@@ -13848,6 +13860,22 @@ fn gate_evidence_preview(ev: &str) -> String {
     tako_core::text::truncate_chars(ev, GATE_EVIDENCE_PREVIEW_CHARS)
 }
 
+/// `tako read` の選択肢ダイアログの 1 行（#3086。MCP の read_pane の `choice_dialog` と同じ値）。
+/// `kind` / `action`（recommended_action）/ `options`（数）と、窓なら `slash_command`。
+/// 語はすべて応答の値のまま（master と外部の読み手が grep する印なので訳さない）
+fn choice_dialog_line(dialog: &Value) -> String {
+    let mut line = format!(
+        "[choice_dialog] kind={} action={} options={}",
+        dialog["kind"].as_str().unwrap_or("?"),
+        dialog["recommended_action"].as_str().unwrap_or("?"),
+        dialog["options"].as_array().map_or(0, Vec::len),
+    );
+    if let Some(command) = dialog["slash_command"].as_str() {
+        line.push_str(&format!(" slash_command={command}"));
+    }
+    line
+}
+
 /// 送達フローの顛末を 1 行で出す（Issue #1259。MCP の `delivery` と同じ材料）。
 ///
 /// `tako_send_input` / `tako send --await-prompt` は `queued: true` を即返すので、
@@ -14929,6 +14957,11 @@ fn print_result(command: &Command, result: &Value) {
                     status["style"].as_str().unwrap_or("?"),
                     status["text"].as_str().unwrap_or(""),
                 );
+            }
+            // #3086: 選択肢ダイアログ（MCP の read_pane の `choice_dialog` と同じ値 = CLI / MCP 1:1）。
+            // 種別・推奨・選択肢の数と、窓ならそれを開いたスラッシュコマンド。全体は respond の下見で読む
+            if let Some(dialog) = result.get("choice_dialog").filter(|v| !v.is_null()) {
+                eprintln!("{}", choice_dialog_line(dialog));
             }
             print_delivery(result);
         }
@@ -16150,6 +16183,32 @@ mod tests {
             }
             _ => panic!("想定外の Command（run 以外にパースされた）"),
         }
+    }
+
+    /// #3086: `tako read` も MCP の read_pane と同じ `choice_dialog` の印を 1 行で出す（1:1）。
+    /// スラッシュコマンドの窓は kind・推奨・開いたコマンドで AI の問いと分かる
+    #[test]
+    fn issue3086_readの選択肢ダイアログの1行が窓の印を出す() {
+        let window = serde_json::json!({
+            "kind": "command_window",
+            "recommended_action": "needs_human",
+            "options": [{ "number": 1 }, { "number": 2 }, { "number": 3 }],
+            "slash_command": "/login",
+        });
+        assert_eq!(
+            choice_dialog_line(&window),
+            "[choice_dialog] kind=command_window action=needs_human options=3 slash_command=/login"
+        );
+        let select = serde_json::json!({
+            "kind": "select",
+            "recommended_action": "respond",
+            "options": [{ "number": 1 }, { "number": 2 }],
+            "slash_command": null,
+        });
+        assert_eq!(
+            choice_dialog_line(&select),
+            "[choice_dialog] kind=select action=respond options=2"
+        );
     }
 
     /// #1259: MCP の `delivery` と同じ材料を CLI も 1 行で出す（1:1）。

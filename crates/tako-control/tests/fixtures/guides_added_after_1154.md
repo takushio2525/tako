@@ -441,3 +441,18 @@ included) is in `tako_orchestrator_workers` (`resident.memory_mb` / `agent_mb` /
   and stop" (shift+Tab) changes the worker's permission mode — ask the user
   first. "cancel" (Esc) stops the turn, and the same dialog comes back at the
   next action that needs the check.
+
+<!-- #3086: 人が打ったスラッシュコマンドの窓（command_window）。monitoring の WORKER_DIALOG の説明と種別ごとの対処へ追加 -->
+  With `(command_window)` it is a window opened by a slash command someone
+  typed (`/login`, `/model`, `/config`, …), not a question from the AI: a
+  `command:` line names it and a `close:` line gives the Escape.
+- `command_window` (action: needs_human) — a local Claude Code window opened by
+  a slash command someone typed in the worker's pane (`slash_command` /
+  `command:` names it: `/login`, `/model`, `/config`, `/export`, `/memory`, …).
+  It is **not** the worker asking anything, and choosing an option changes the
+  login, the default model or a setting. If a human opened it, leave it alone
+  (they may be in the middle of it) and tell the user if the worker stays
+  blocked. Only if **you** sent that command on purpose, answer it with
+  `tako_orchestrator_respond` and an explicit `choice`. To just close it, send
+  `keys: ["Escape"]` (CLI: the `close:` line) — that is the one key
+  `tako_send_input` lets through while the window is open.

@@ -102,6 +102,8 @@ pub mod remote_backend_gate;
 pub mod remote_cards;
 pub mod remote_files;
 pub mod remote_generation;
+/// remote daemon の受信の期限（要求の頭が届かない接続の見張り・添付の本文の読み。#3068）
+pub mod remote_http_recv;
 /// remote daemon の `/ws` 以外の HTTP 応答の送信の期限と応答の送り口（#3056）
 pub mod remote_http_send;
 /// 隔離中（`TAKO_ISOLATED`）は本物の tailscale の serve を張らない門（#2619）

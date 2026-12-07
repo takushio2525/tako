@@ -4843,6 +4843,7 @@ A/B は `TAKO_1038_LEGACY=1`（UDS 固定 + 自己疎通チェック無し = #10
 | `listener_alive(watch)` | tiny_http が持つ待ち受けの fd が同じ名前の待ち受けのままか（閉じれば EBADF で false） | **None**（見られない） |
 | `rebind_same(endpoint, send_stall)` | 持ち手が無いときの張り直し（ループバックだけ・同じポート。UDS は `Unsupported` = 張り直さずに降りる）。送信の期限は最初の bind と同じ値を呼び手が渡す（監督の `with_rebind_send_stall`。remote daemon は #3047 の期限・MCP の HTTP は当てない） | 同じ（Windows はこれが張り直しの経路） |
 | `release_retired(server, endpoint)` | 張り直す前の Server を手放す。ループバックは drop、**UDS は drop しない**（tiny_http の Server は drop でソケットのパスを消す） | 同じ |
+| `release_retired_detached(servers, endpoint)` | 同じことを呼び手のスレッドで待たずに行う（#3079 の立て直し）。tiny_http の Server は drop で自分の待ち受けへ connect するので、共有のソケットの待ち行列が埋まっていると新しい受け入れのスレッドが捌くまで返らない（隔離 GUI で張り直しが 23 秒止まった）。ループバックは背景のスレッドで drop（立てられなければその場で） | 同じ |
 | `os_error_name(e)` | errno の短い名前（`EMFILE` 等） | Winsock の名前（`WSAEMFILE` 等） |
 
 XNU の accept は EMFILE のとき、待ち行列から取り出した接続を戻さずに捨てる（相手は切られる）ので、救えるのは
@@ -4851,8 +4852,26 @@ XNU の accept は EMFILE のとき、待ち行列から取り出した接続を
 監督は待ち受けの種類を問わない 1 実装で、GUI 内蔵の MCP の HTTP（`TAKO_MCP_URL`・`mcp/http.rs` の
 `serve_mcp_requests`）も同じ監督から受ける（#3067・FR-2.3.6）。呼び手ごとに違うのは記録の書き先（remote daemon =
 audit.log / MCP の HTTP = persist.log）・A/B（`AcceptConfig::current_for` = `TAKO_3060_LEGACY` / `TAKO_3067_LEGACY`）・
-同じ場所へ張り直すときの送信の期限・諦めた後（remote daemon は GUI が起こし直す / MCP の HTTP は起こし直す者が
-居ないので理由を残すまで）。fd 表を埋めるテストの注入は `test_fd_fill`（unix のテスト専用）を両方が使う。
+同じ場所へ張り直すときの送信の期限・諦めた後。remote daemon は降り、GUI が新しいプロセス（空いた fd 表）で
+起こし直す。MCP の HTTP は GUI の中にあって起こし直す者が居ないので、受けのループが抜けずに待ち受けの持ち手を
+持ったまま（= ポートを閉じずに）待ち、fd 表に空きが戻ったら同じソケットで立て直す（`AcceptSupervisor::revive`。
+諦めの印と誤りの連続を消し、張り直す前の Server を手放して `too_many_rearms` を数え直し、持ち手からの張り直しを
+予定する。呼ぶのは MCP の HTTP だけ。#3079）。fd 表を埋めるテストの注入は `test_fd_fill`（unix のテスト専用）を
+両方が使う。
+
+**受け入れた接続の受信の期限（#3068）**: tiny_http は要求のヘッダを期限なしで読み、受け入れた接続を外から見せない。
+macOS は待ち受けの受信の期限も受け入れた接続が受け継がないので、unix は「要求の頭が期限のうちに届かない接続」を
+外から列挙して畳む（見張りは `remote_http_recv::ConnWatch` + `spawn_watch`。HTTP ワーカーは要求の頭で `begin`、
+`/ws` は upgrade の前に `hold_ws` で印を付ける = 捌いている間と購読の間は見張りの外）。要求の頭の後は
+`remote_http_send::serve` の引き当て（上の #3056）に受信の期限を載せる。同じ境界に足した口:
+
+| 口 | unix | Windows |
+|---|---|---|
+| `bind` / `bind_with_stalls` の待ち受けの受信の期限 | **当てない**（macOS は受け継がない = 単体テスト `issue3068_macosは待ち受けの受信の期限を受け継がない`） | 待ち受けに `SO_RCVTIMEO` を当て、受け入れた接続が受け継ぐ（`issue3068_windowsは…受け継ぐ`）。tiny_http はヘッダの読みの期限切れに 408 を返して閉じる。`rebind_same` は最初の bind がそのポートへ当てた値を引き継ぐ（張り直しの呼び手 `remote_accept` は送信の期限だけを持つので境界の中で覚える） |
+| `accepted_conns(local)` / `can_list_accepted()` | 開いている fd から、自分側の名前が待ち受けの名前で相手を持つソケットを列挙する（tiny_http は 1 接続に 2 本 = 同じ 4 つ組が 2 つ並ぶ）。`/dev/fd` を開けない（fd 表が満杯）ときは soft の上限（65536 まで）を総当たりする（修正前の `open_fds` の総当たりは 0..1024 だけ） | 空・false（ハンドルを列挙する口が無い） |
+| `CloseSlot` / `shutdown_accepted(conn, local, slot)` | 取っておきの fd（`/dev/null` を 2 本）へ `dup2` で接続を掴み（空いた fd を要らない = fd 表が満杯でも掴める。`dup2` は FD_CLOEXEC を落とすので戻す）、4 つ組を確かめてから `shutdown(SHUT_RDWR)`、取っておきの fd を `/dev/null` へ戻す（列挙の後に番号が使い回されても別の接続は畳まない） | `Unsupported`（列挙しない） |
+
+畳む規則・添付の受け口の (a)〜(d)・A/B と注入の全体は FR-6.35。
 
 ### remote の秘密のファイルの置き場（境界 B32。#1632 / #2581）
 

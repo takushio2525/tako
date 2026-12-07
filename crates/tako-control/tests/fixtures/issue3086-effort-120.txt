@@ -1,0 +1,20 @@
+
+❯ /plugin
+
+❯ /resume
+  ⎿  Resume cancelled
+
+❯ /theme
+  ⎿  Theme picker dismissed
+
+❯ /effort
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Effort
+
+                             Faster                             Smarter
+                             ──────────▲───────────────────────────────      Ultracode  off
+                             low     medium     high     xhigh      max      Tab to toggle
+
+
+  ←/→ to adjust · Enter to confirm · s for this session only · Esc to cancel

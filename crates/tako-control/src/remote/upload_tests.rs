@@ -265,7 +265,13 @@ impl UploadServer {
         let handle = std::thread::spawn(move || {
             for _ in 0..requests {
                 match server.recv_timeout(std::time::Duration::from_secs(10)) {
-                    Ok(Some(req)) => handle_upload(req, &ctx, &device, &pane_mapping),
+                    Ok(Some(req)) => handle_upload(
+                        req,
+                        &ctx,
+                        &device,
+                        &pane_mapping,
+                        crate::remote_http_recv::issue3068_legacy(),
+                    ),
                     _ => break,
                 }
             }

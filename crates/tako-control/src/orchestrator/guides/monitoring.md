@@ -30,6 +30,9 @@ The watch command will output when the worker stops:
   (plan mode execution approval), `select` (model picker, `/mcp` list,
   AskUserQuestion). `title:`, the numbered options (with `← 現在の選択`),
   `action:` and a ready-to-run `respond:` line follow.
+  With `(command_window)` it is a window opened by a slash command someone
+  typed (`/login`, `/model`, `/config`, …), not a question from the AI: a
+  `command:` line names it and a `close:` line gives the Escape.
 - `WORKER_GONE: tako:<pane>` — pane was closed
 
 After WORKER_IDLE, WORKER_ERROR, or WORKER_PERMISSION, `event:` lines may
@@ -208,6 +211,16 @@ Per kind:
   If it came from AskUserQuestion, this is the worker asking **you**: answer it
   from the task context, or relay to the user when it is genuinely their call.
   Do not silently change a worker's model or configuration.
+- `command_window` (action: needs_human) — a local Claude Code window opened by
+  a slash command someone typed in the worker's pane (`slash_command` /
+  `command:` names it: `/login`, `/model`, `/config`, `/export`, `/memory`, …).
+  It is **not** the worker asking anything, and choosing an option changes the
+  login, the default model or a setting. If a human opened it, leave it alone
+  (they may be in the middle of it) and tell the user if the worker stays
+  blocked. Only if **you** sent that command on purpose, answer it with
+  `tako_orchestrator_respond` and an explicit `choice`. To just close it, send
+  `keys: ["Escape"]` (CLI: the `close:` line) — that is the one key
+  `tako_send_input` lets through while the window is open.
 - `auto_mode_unchecked` (action: respond) — Claude Code's auto mode cannot run
   its server-side safety check in this session (e.g. requests go through a
   gateway via `ANTHROPIC_BASE_URL`; `title:` says why). It has no numbers and

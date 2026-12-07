@@ -700,6 +700,13 @@ pub enum Reason {
         options: String,
         pane: Option<u64>,
     },
+    /// スラッシュコマンドの窓（#3086。kind = command_window）の表示中に送信を断った。`command` は
+    /// 窓を開いたコマンド（`/login`）、`options` と `pane` は [`Self::DialogBlocksSend`] と同じ
+    CommandWindowBlocksSend {
+        command: String,
+        options: String,
+        pane: Option<u64>,
+    },
     // ---- #2365 の続き: orchestrator（adopt・profiles・accounts・role の解決・report・spawn・引き継ぎ）の断り ----
     /// `ペイン <pane> は master ではない（role=<role>）。adopt は master のペインにだけ効く`
     NotMasterPane {
@@ -2351,6 +2358,41 @@ impl Reason {
                      as dialog keys (a digit would confirm a choice). Choices: {options}. \
                      Answer with `tako orchestrator respond {pane_arg} --choice <number|label>` \
                      (omit choice to see only the structure)"
+                )
+            }
+            (
+                Self::CommandWindowBlocksSend {
+                    command,
+                    options,
+                    pane,
+                },
+                Ja,
+            ) => {
+                let pane_arg = pane.map_or_else(|| "--pane <N>".to_string(), |p| format!("--pane {p}"));
+                format!(
+                    "スラッシュコマンド {command} の窓（command_window）が開いているため送信を中止した。\
+                     AI の問いではなく打ったコマンドの窓で、テキストや Enter は窓のキー操作として食われる\
+                     （選ぶとログイン・モデル・設定などが替わる）。選択肢: {options}。\
+                     閉じるなら `tako send {pane_arg} --key Escape`、自分で開いて選ぶなら \
+                     `tako orchestrator respond {pane_arg} --choice <番号|ラベル>`"
+                )
+            }
+            (
+                Self::CommandWindowBlocksSend {
+                    command,
+                    options,
+                    pane,
+                },
+                En,
+            ) => {
+                let pane_arg = pane.map_or_else(|| "--pane <N>".to_string(), |p| format!("--pane {p}"));
+                format!(
+                    "sending was cancelled because the window of the slash command {command} \
+                     (command_window) is open. It is not a question from the AI but the window of a \
+                     typed command, and text and Enter would be eaten as window keys (choosing changes \
+                     the login, the model, settings and so on). Choices: {options}. To close it: \
+                     `tako send {pane_arg} --key Escape`; if you opened it to choose: \
+                     `tako orchestrator respond {pane_arg} --choice <number|label>`"
                 )
             }
             (Self::NotMasterPane { pane, role }, Ja) => format!(
@@ -25292,18 +25334,34 @@ fn dialog_blocks_send(
     if text.contains('\u{1b}') {
         return None;
     }
-    dialog_blocks_input(host, pane, tmux_session)
+    dialog_blocks_input(host, pane, tmux_session, &[])
 }
 
-/// 選択肢ダイアログの表示中なら断る（`Send` と `SendKeys` = #2743 の共通部。例外なし）
+/// 選択肢ダイアログの表示中なら断る（`Send` と `SendKeys` = #2743 の共通部）。
+///
+/// 例外は 1 つ: スラッシュコマンドの窓（#3086）の間の `keys` が**すべて `Escape`** なら通す
+/// （窓を閉じるだけで何も選ばない。`Send` は `keys` を持たないので `&[]`）
 fn dialog_blocks_input(
     host: &dyn ControlHost,
     pane: Option<u64>,
     tmux_session: Option<&str>,
+    keys: &[String],
 ) -> Option<DispatchError> {
     let (pane_id, lines) = send_target_screen(host, pane, tmux_session)?;
     let dialog = crate::claude_tui::detect_choice_dialog(&lines)?;
+    if keys_close_command_window(&dialog, keys) {
+        return None;
+    }
     dialog_send_refusal(&dialog, pane_id).map(Reason::operation)
+}
+
+/// スラッシュコマンドの窓を閉じるだけのキーか（#3086。純関数）: 窓（kind = command_window）で、
+/// `keys` が空でなく**すべて** `Escape`。承認・AI の問いなど他の種別の Escape は今までどおり断る
+/// （Escape は承認の拒否・ターンの中止になる）
+fn keys_close_command_window(dialog: &crate::claude_tui::ChoiceDialog, keys: &[String]) -> bool {
+    dialog.kind == crate::claude_tui::DialogKind::CommandWindow
+        && !keys.is_empty()
+        && keys.iter().all(|k| k == "Escape")
 }
 
 /// 送信拒否の文面（純関数。`None` = 送信して良い）。
@@ -25322,6 +25380,18 @@ fn dialog_send_refusal(
         .map(|(i, o)| format!("{}. {}", o.number.unwrap_or((i + 1) as u32), o.label))
         .collect::<Vec<_>>()
         .join(" / ");
+    // #3086: スラッシュコマンドの窓は「閉じる（Escape）か人に任せる」を案内する
+    if let Some(command) = dialog
+        .slash_command
+        .as_ref()
+        .filter(|_| dialog.kind == crate::claude_tui::DialogKind::CommandWindow)
+    {
+        return Some(Reason::CommandWindowBlocksSend {
+            command: command.clone(),
+            options,
+            pane: pane_id,
+        });
+    }
     Some(Reason::DialogBlocksSend {
         kind: dialog.kind.as_str(),
         options,
@@ -29847,7 +29917,7 @@ fn send_keys_to_pane(
     };
     // 名前の検証は送り先を引く前（知らない名前は器に依らず断る）
     encode(true)?;
-    if let Some(err) = dialog_blocks_input(host, pane, tmux_session) {
+    if let Some(err) = dialog_blocks_input(host, pane, tmux_session, keys) {
         return Err(err);
     }
     let reply = json!({ "keys": keys });
@@ -49038,6 +49108,31 @@ tako | pane 2 [ compact ]       [-]
         );
     }
 
+    /// #3086: worker_status（MCP `tako_orchestrator_worker_status` / CLI `tako orchestrator status`）も
+    /// 人の打ったスラッシュコマンドの窓を窓の印つきで返す（waiting・events は choice_dialog のまま）
+    #[test]
+    fn issue3086_worker_statusは窓をcommand_windowで返す() {
+        let login = include_str!("../tests/fixtures/issue3086-login-120.txt");
+        let v = apply_worker_status_corrections(resolved_with_screen("idle", "agents-auto", login))
+            .unwrap();
+        assert_eq!(v["status"], "waiting");
+        assert!(v["permission_dialog"].is_null(), "permission ではない");
+        let dialog = &v["choice_dialog"];
+        assert_eq!(dialog["kind"], "command_window", "{dialog}");
+        assert_eq!(dialog["slash_command"], "/login");
+        assert_eq!(dialog["recommended_action"], "needs_human");
+        assert_eq!(dialog["options"].as_array().unwrap().len(), 3);
+        let event = v["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "choice_dialog")
+            .cloned()
+            .expect("choice_dialog の event");
+        assert_eq!(event["dialog_kind"], "command_window");
+        assert_eq!(event["recommended_action"], "needs_human");
+    }
+
     #[test]
     fn issue748_limitダイアログはerrorのままchoice_dialogが付く() {
         // 「解除まで待つ」復旧は error 側（#157 / #401 の supervisor）が持っている。
@@ -49797,6 +49892,94 @@ tako | pane 2 [ compact ]       [-]
         // 1 バイトも届いていない（PTY は順を保つ）
         host.sessions[&pane].write(b"Z".to_vec());
         assert_eq!(i2743_received(&out, 1), b"Z");
+    }
+
+    /// スラッシュコマンドの窓（#3086。Claude Code 2.1.323 の `/login` を 80 桁に収めた形）
+    const LOGIN_WINDOW_3086: &str = "❯ /config
+  ⎿  Config dialog dismissed
+
+❯ /login
+
+────────────────────────────────────────────────────────────
+  Login
+
+  Select login method:
+
+  ❯ 1. Claude account with subscription
+    2. Anthropic Console account
+    3. 3rd-party platform
+
+  Esc to cancel";
+
+    /// #3086 の受け入れ条件 3: 窓の間の `keys: ["Escape"]` は通り（窓を閉じるだけ・何も選ばない）、
+    /// 番号・Enter・矢印・Escape に続くキーと字の送信は今までどおり断る（断りは窓の閉じ方を案内する）
+    #[test]
+    fn issue3086_窓の間はkeys_escapeだけが通る() {
+        let tmp = tako_core::test_residue::ScratchDir::new("i3086-escape");
+        let out = tmp.path().join("got");
+        let mut host = MockHost::new();
+        let pane = i2743_recorder(&mut host, LOGIN_WINDOW_3086, &out, 1, None);
+        for keys in [&["1"][..], &["Enter"], &["Down", "Enter"], &["Escape", "1"]] {
+            let err = dispatch(&mut host, i2743_keys(pane, keys), PaneOrigin::Mcp)
+                .expect_err("窓を確定させるキーは断る")
+                .to_string();
+            assert!(err.contains("/login"), "{keys:?}: {err}");
+            assert!(err.contains("command_window"), "{keys:?}: {err}");
+            assert!(
+                err.contains(&format!("--pane {pane} --key Escape")),
+                "閉じ方を案内する: {err}"
+            );
+        }
+        let err = dispatch(&mut host, i2743_send(pane, "hello", &[]), PaneOrigin::Mcp)
+            .expect_err("字の送信は断る")
+            .to_string();
+        assert!(err.contains("command_window"), "{err}");
+        let reply = dispatch(&mut host, i2743_keys(pane, &["Escape"]), PaneOrigin::Mcp)
+            .expect("窓の間の Escape は通る");
+        assert_eq!(reply, json!({ "keys": ["Escape"] }));
+        // 断ったキーは 1 バイトも届かず、最初に届いたのが Escape（PTY は順を保つ）
+        assert_eq!(i2743_received(&out, 1), b"\x1b");
+    }
+
+    /// 窓でないダイアログの Escape は今までどおり断る（承認の拒否・ターンの中止になる = #2743）。
+    /// `TAKO_3086_LEGACY=1` の腕では窓の Escape も断る（修正前）
+    #[test]
+    fn issue3086_窓でないダイアログと修正前の腕ではescapeを断る() {
+        if tako_core::run_alone!(issue3086_窓でないダイアログと修正前の腕ではescapeを断る)
+        {
+            return;
+        }
+        let tmp = tako_core::test_residue::ScratchDir::new("i3086-escape-ab");
+        let mut host = MockHost::new();
+        let permission = i2743_recorder(
+            &mut host,
+            PERMISSION_SCREEN_577,
+            &tmp.path().join("permission"),
+            1,
+            None,
+        );
+        let err = dispatch(
+            &mut host,
+            i2743_keys(permission, &["Escape"]),
+            PaneOrigin::Mcp,
+        )
+        .expect_err("承認の Escape は断る")
+        .to_string();
+        assert!(err.contains("permission"), "{err}");
+
+        std::env::set_var(crate::claude_tui::ISSUE3086_LEGACY_ENV, "1");
+        let out = tmp.path().join("legacy");
+        let window = i2743_recorder(&mut host, LOGIN_WINDOW_3086, &out, 1, None);
+        let err = dispatch(&mut host, i2743_keys(window, &["Escape"]), PaneOrigin::Mcp)
+            .expect_err("修正前の腕は窓の Escape も断る")
+            .to_string();
+        assert!(
+            err.contains("(select)") || err.contains("（select）"),
+            "{err}"
+        );
+        host.sessions[&window].write(b"Z".to_vec());
+        assert_eq!(i2743_received(&out, 1), b"Z", "断った Escape が届いた");
+        std::env::remove_var(crate::claude_tui::ISSUE3086_LEGACY_ENV);
     }
 
     /// keys は名前の順にバイト列で届く。知らない名前・空の列は 1 バイトも送らずに断る
