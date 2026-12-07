@@ -5335,8 +5335,27 @@ fn setup_mcp_report_lines(resp: &serde_json::Value, home: Option<&std::path::Pat
                 "         旧 ~/.claude/settings.json の無効な MCP 設定を除去しました".to_string(),
             );
         }
+        // #3061: 掃除できなかった理由を捨てない（登録は済んでいる）。理由の文の中のパスもほかの行と
+        // 同じくホームを `~` に縮める（#2892。JSON の値は絶対パスのまま）
+        if let Some(msg) = entry.get("legacy_clean_error").and_then(|m| m.as_str()) {
+            lines.push(format!(
+                "         [警告] 旧 ~/.claude/settings.json の無効な MCP 設定を除去できませんでした: {}",
+                shorten_home_in_text(msg, home)
+            ));
+        }
     }
     lines
+}
+
+/// 文の中に現れるホームの下のパスを `~` に縮める（表示用。#2892 / #3061）。
+/// 空白で区切った語ごとに短縮の 1 実装 `tako_core::paths::shorten_home_with` を通す（`~` を自分で
+/// 組み立てない = #893。`/Users/alice2/…` をホーム `/Users/alice` として縮めない・ホームが無い・空・
+/// ルートなら縮めない、もそちらが持つ）
+fn shorten_home_in_text(text: &str, home: Option<&std::path::Path>) -> String {
+    text.split(' ')
+        .map(|word| tako_core::paths::shorten_home_with(word, home))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// MCP 登録パスの存在を確認し、不在なら警告を出す（master/solo 起動前のガード）。
@@ -6877,11 +6896,11 @@ fn remote_scrollback(pane_id: &str, lines: u32) -> Result<(), String> {
 
 fn telemetry_local(sub: &TelemetryCommand) -> Result<(), String> {
     local_data_gate()?;
-    let mut settings = tako_control::settings::load();
     // 状態の行と保存の断りは表示言語（#2365）
     let lang = cli_lang();
     match sub {
         TelemetryCommand::Status => {
+            let settings = tako_control::settings::load();
             let recent = tako_control::telemetry::recent_count();
             let queued = tako_control::telemetry::queue_count();
             let log_path = tako_control::telemetry::log_file_path()
@@ -6910,16 +6929,15 @@ fn telemetry_local(sub: &TelemetryCommand) -> Result<(), String> {
             Ok(())
         }
         TelemetryCommand::On => {
-            settings.telemetry = true;
-            tako_control::settings::save(&settings)
+            // GUI と同じファイルを別プロセスから書くので、錠の内側で読み・変え・書く（#3046）
+            tako_control::settings::mutate(|s| s.telemetry = true)
                 .map_err(|e| Reason::settings_save_failed(&e).text_in(lang))?;
             tako_control::telemetry::set_enabled(true);
             eprintln!("telemetry: ON");
             Ok(())
         }
         TelemetryCommand::Off => {
-            settings.telemetry = false;
-            tako_control::settings::save(&settings)
+            tako_control::settings::mutate(|s| s.telemetry = false)
                 .map_err(|e| Reason::settings_save_failed(&e).text_in(lang))?;
             tako_control::telemetry::set_enabled(false);
             eprintln!("telemetry: OFF");
@@ -9808,30 +9826,36 @@ fn sleep_guard_local(sub: &SleepGuardCommand) -> Result<(), String> {
                     allowed,
                 })
             };
-            let mut settings = tako_control::settings::load();
-            if let Some(m) = mode {
-                settings.sleep_guard_mode = sg::SleepGuardMode::from_str_opt(m)
-                    .ok_or_else(|| unknown("mode", m, "off / on / while-agents-running"))?;
-            }
-            if let Some(pc) = power_condition {
-                settings.sleep_guard_power = sg::PowerCondition::from_str_opt(pc)
-                    .ok_or_else(|| unknown("power", pc, "ac-only / always"))?;
-            }
-            if let Some(lsm) = lid_sleep_mode {
-                settings.lid_sleep_mode = sg::LidSleepMode::from_str_opt(lsm)
-                    .ok_or_else(|| unknown("lid-sleep-mode", lsm, "off / while-agents-running"))?;
-            }
-            // #1473: 蓋閉じ継続の電源条件と残量下限（アイドルスリープ側とは別の軸）
-            if let Some(pc) = lid_power_condition {
-                settings.lid_sleep_power = sg::PowerCondition::from_str_opt(pc)
-                    .ok_or_else(|| front_err(Reason::SleepGuardUnknownLidPower(pc.to_string())))?;
-            }
-            if let Some(floor) = lid_battery_floor {
-                settings.lid_battery_floor =
-                    sg::parse_battery_floor_typed(*floor).map_err(|e| e.text_in(lang))?;
-            }
-            tako_control::settings::save(&settings)
-                .map_err(|e| front_err(Reason::settings_save_failed(&e)))?;
+            // GUI と同じファイルを別プロセスから書くので、錠の内側で読み・検証し・書く（#3046）
+            let settings = tako_control::settings::try_mutate(|settings| -> Result<_, String> {
+                if let Some(m) = mode {
+                    settings.sleep_guard_mode = sg::SleepGuardMode::from_str_opt(m)
+                        .ok_or_else(|| unknown("mode", m, "off / on / while-agents-running"))?;
+                }
+                if let Some(pc) = power_condition {
+                    settings.sleep_guard_power = sg::PowerCondition::from_str_opt(pc)
+                        .ok_or_else(|| unknown("power", pc, "ac-only / always"))?;
+                }
+                if let Some(lsm) = lid_sleep_mode {
+                    settings.lid_sleep_mode =
+                        sg::LidSleepMode::from_str_opt(lsm).ok_or_else(|| {
+                            unknown("lid-sleep-mode", lsm, "off / while-agents-running")
+                        })?;
+                }
+                // #1473: 蓋閉じ継続の電源条件と残量下限（アイドルスリープ側とは別の軸）
+                if let Some(pc) = lid_power_condition {
+                    settings.lid_sleep_power =
+                        sg::PowerCondition::from_str_opt(pc).ok_or_else(|| {
+                            front_err(Reason::SleepGuardUnknownLidPower(pc.to_string()))
+                        })?;
+                }
+                if let Some(floor) = lid_battery_floor {
+                    settings.lid_battery_floor =
+                        sg::parse_battery_floor_typed(*floor).map_err(|e| e.text_in(lang))?;
+                }
+                Ok(settings.clone())
+            })
+            .map_err(|e| front_err(Reason::settings_save_failed(&e)))??;
             line(ReplyNote::SleepGuardSettingsChanged {
                 mode: settings.sleep_guard_mode.as_str().to_string(),
                 power: settings.sleep_guard_power.as_str().to_string(),
@@ -9858,26 +9882,20 @@ fn sleep_guard_local(sub: &SleepGuardCommand) -> Result<(), String> {
             }
             let done = sg::prepare_lid_control_done().map_err(|e| e.text_in(lang))?;
             eprintln!("  {}", done.text_in(lang));
-            let mut settings = tako_control::settings::load();
-            settings.lid_sleep_mode = sg::LidSleepMode::WhileAgentsRunning;
-            tako_control::settings::save(&settings)
+            let mode = sg::LidSleepMode::WhileAgentsRunning;
+            tako_control::settings::mutate(|s| s.lid_sleep_mode = mode)
                 .map_err(|e| front_err(Reason::settings_save_failed(&e)))?;
-            line(ReplyNote::LidSleepModeSet(
-                settings.lid_sleep_mode.as_str().to_string(),
-            ));
+            line(ReplyNote::LidSleepModeSet(mode.as_str().to_string()));
             line(ReplyNote::LidRemoveHint);
             Ok(())
         }
         SleepGuardCommand::RemoveLidSleep => {
             let done = sg::teardown_lid_control_done().map_err(|e| e.text_in(lang))?;
             eprintln!("  {}", done.text_in(lang));
-            let mut settings = tako_control::settings::load();
-            settings.lid_sleep_mode = sg::LidSleepMode::Off;
-            tako_control::settings::save(&settings)
+            let mode = sg::LidSleepMode::Off;
+            tako_control::settings::mutate(|s| s.lid_sleep_mode = mode)
                 .map_err(|e| front_err(Reason::settings_save_failed(&e)))?;
-            line(ReplyNote::LidSleepModeSet(
-                settings.lid_sleep_mode.as_str().to_string(),
-            ));
+            line(ReplyNote::LidSleepModeSet(mode.as_str().to_string()));
             Ok(())
         }
     }

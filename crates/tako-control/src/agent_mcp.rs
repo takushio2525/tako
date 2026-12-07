@@ -77,6 +77,20 @@ pub enum AgentMcpError {
         step: String,
         waited_secs: u64,
     },
+    /// `mcp add` の後の設定ファイル（codex の `config.toml`）を読めない・書けない・置き換えられない（#3061）。
+    /// `path` は書いた先（一時ファイルのこともある）、`error` は OS のエラー文
+    ConfigWrite {
+        agent: WorkerAgent,
+        path: String,
+        error: String,
+    },
+    /// 置き換える直前に読み直すたびに本体（codex）が書き換えていたので、本体の書き込みを消さないよう
+    /// 書かずに諦めた（#3061。共通の書き手の `Contended`）
+    ConfigContended {
+        agent: WorkerAgent,
+        path: String,
+        attempts: u32,
+    },
 }
 
 impl AgentMcpError {
@@ -90,6 +104,37 @@ impl AgentMcpError {
             Self::NotReflected { .. } => "not_reflected",
             Self::NotSupportedHere { .. } => "not_supported_here",
             Self::TimedOut { .. } => "timed_out",
+            Self::ConfigWrite { .. } => "config_write_failed",
+            Self::ConfigContended { .. } => "config_contended",
+        }
+    }
+
+    /// 共通の書き手（`config_io::update_mcp_config_with`）の断りをこの型へ写す（#3061）。
+    /// 組み立ての断り（`Edit`）はそのまま返す
+    fn from_config_write(
+        agent: WorkerAgent,
+        path: &std::path::Path,
+        e: crate::config_io::AgentConfigError<AgentMcpError>,
+    ) -> Self {
+        use crate::config_io::AgentConfigError as E;
+        let shown = || path.display().to_string();
+        match e {
+            E::Edit(e) => e,
+            E::Read(error) | E::Rename(error) => Self::ConfigWrite {
+                agent,
+                path: shown(),
+                error,
+            },
+            E::TmpWrite { tmp, error } => Self::ConfigWrite {
+                agent,
+                path: tmp,
+                error,
+            },
+            E::Contended { attempts } => Self::ConfigContended {
+                agent,
+                path: shown(),
+                attempts,
+            },
         }
     }
 }
@@ -221,6 +266,42 @@ impl AgentMcpError {
                  (the MCP registration could not be confirmed). \
                  Next step: run the same command ({a} {step}) by hand in a terminal to see what it waits on \
                  (login, network, a lock on its config file), then run tako setup-mcp --agent {a} again",
+                a = agent.as_str(),
+            ),
+            (Self::ConfigWrite { agent, path, error }, Ja) => format!(
+                "{a} の設定ファイル {path} を更新できませんでした（{error}）。元の設定はそのまま残っています。\
+                 次の一手: 置き場の権限とディスクの空きを確かめてから tako setup-mcp --agent {a} をやり直してください",
+                a = agent.as_str(),
+            ),
+            (Self::ConfigWrite { agent, path, error }, En) => format!(
+                "could not update {a}'s settings file {path} ({error}). The original settings are left as they were. \
+                 Next step: check the folder's permissions and the free disk space, then run tako setup-mcp --agent {a} again",
+                a = agent.as_str(),
+            ),
+            (
+                Self::ConfigContended {
+                    agent,
+                    path,
+                    attempts,
+                },
+                Ja,
+            ) => format!(
+                "{a} の設定ファイル {path} を書き換えようとするたびに {a} 自身が書き換えていたので、\
+                 {attempts} 回で諦めました（{a} の書き込みを消さないため、何も書いていません）。\
+                 次の一手: 動いている {a} が落ち着いてから tako setup-mcp --agent {a} をやり直してください",
+                a = agent.as_str(),
+            ),
+            (
+                Self::ConfigContended {
+                    agent,
+                    path,
+                    attempts,
+                },
+                En,
+            ) => format!(
+                "{a} kept rewriting its settings file {path} each time tako tried to update it, so tako gave up after \
+                 {attempts} attempts (nothing was written, so {a}'s own changes are kept). \
+                 Next step: wait until the running {a} settles, then run tako setup-mcp --agent {a} again",
                 a = agent.as_str(),
             ),
         }
@@ -877,19 +958,34 @@ fn apply_env_allowlist(agent: WorkerAgent) -> Result<(), AgentMcpError> {
         return Ok(());
     }
     let path = config_path(agent).ok_or(AgentMcpError::NotReflected { agent })?;
-    let text = std::fs::read_to_string(&path).map_err(|e| AgentMcpError::Spawn {
+    apply_env_allowlist_at(
         agent,
-        detail: format!("{} を読めない: {e}", path.display()),
-    })?;
-    let updated = upsert_env_vars_toml(&text, SERVER_NAME, CODEX_FORWARD_ENV)
-        .ok_or(AgentMcpError::NotReflected { agent })?;
-    if updated == text {
-        return Ok(());
-    }
-    std::fs::write(&path, updated).map_err(|e| AgentMcpError::Spawn {
-        agent,
-        detail: format!("{} へ書けない: {e}", path.display()),
+        &path,
+        &crate::config_io::AgentConfigWrite::from_env(),
+        crate::config_io::mcp_write_legacy(),
+    )
+}
+
+/// [`apply_env_allowlist`] の書き先と書き方を引数で受ける版（テストが A/B の腕と注入を渡す口）。
+///
+/// `config.toml` は codex 本体と事前信頼（`ensure_codex_trusted_at`）も書くので、共通の書き手
+/// （書き込みごとに固有の tmp 名・`sync_all`・mode の引き継ぎ・パスごとの錠・置き換える直前の読み直し）を通す
+/// （#3061。修正前は `std::fs::write` の直書きで、読んでから書くまでに足された信頼の行を消しえた）。
+/// 無い（`mcp add` が書いたはずのファイルが無い）・tako の節が無いときは `NotReflected`
+fn apply_env_allowlist_at(
+    agent: WorkerAgent,
+    path: &std::path::Path,
+    w: &crate::config_io::AgentConfigWrite<'_>,
+    legacy: bool,
+) -> Result<(), AgentMcpError> {
+    crate::config_io::update_mcp_config_with(path, w, legacy, |text| {
+        let text = text.ok_or(AgentMcpError::NotReflected { agent })?;
+        let updated = upsert_env_vars_toml(text, SERVER_NAME, CODEX_FORWARD_ENV)
+            .ok_or(AgentMcpError::NotReflected { agent })?;
+        Ok((updated != text).then_some(updated))
     })
+    .map(|_| ())
+    .map_err(|e| AgentMcpError::from_config_write(agent, path, e))
 }
 
 /// codex / agy へ tako MCP サーバーを登録する。
@@ -1842,6 +1938,158 @@ mod tests {
         assert_eq!(
             toml_header_keys("[[ a . \"b.c\" ]] # x"),
             Some(vec!["a".to_string(), "b.c".to_string()])
+        );
+    }
+
+    // ------------------------------------------- #3061: codex の env_vars の書き込み
+
+    /// `codex mcp add` の直後の形（tako の節だけ・`env_vars` なし）
+    const ISSUE3061_REGISTERED: &str =
+        "[mcp_servers.tako]\ncommand = \"/usr/local/bin/tako\"\nargs = [\"mcp\", \"serve\"]\n";
+
+    /// 事前信頼（`ensure_codex_trusted_at`）が足す行
+    const ISSUE3061_TRUST: &str = "[projects.\"/w/issue3061\"]\ntrust_level = \"trusted\"\n";
+
+    /// 事前信頼と同じく信頼の行を足す組み立て（既にあれば書かない）
+    fn issue3061_add_trust(text: Option<&str>) -> Option<String> {
+        let text = text.unwrap_or("");
+        (!text.contains(ISSUE3061_TRUST)).then(|| format!("{text}\n{ISSUE3061_TRUST}"))
+    }
+
+    /// `apply_env_allowlist` が読んだ後・書く前に `other` が信頼の行を足したときの最後の中身
+    fn issue3061_codex_race(
+        name: &str,
+        legacy: bool,
+        other: crate::config_io::agent_config_testing::OtherWriter,
+    ) -> (Result<(), AgentMcpError>, String) {
+        use crate::config_io::agent_config_testing::{assert_no_tmp, race_in_window};
+        let dir = tako_core::test_residue::ScratchDir::new(name);
+        let path = dir.join("config.toml");
+        std::fs::write(&path, ISSUE3061_REGISTERED).unwrap();
+        let r = race_in_window(&path, other, issue3061_add_trust, |hook| {
+            let w = crate::config_io::AgentConfigWrite {
+                hook: Some(hook),
+                ..Default::default()
+            };
+            apply_env_allowlist_at(WorkerAgent::Codex, &path, &w, legacy)
+        });
+        assert_no_tmp(&dir);
+        (r, std::fs::read_to_string(&path).unwrap())
+    }
+
+    /// 受け入れ条件 2（codex）: `env_vars` を足す書き込みが、読んだ後に足された事前信頼の行を消さない。
+    /// 別スレッドの事前信頼（同じプロセス = 錠）と別のプロセスの書き込み（読み直し）の両方で見る。
+    /// 腕は env（`TAKO_3061_LEGACY=1` で修正前の直書き = ここが落ちる）
+    #[test]
+    fn issue3061_codexのenv_varsを足す間に足された信頼の行を消さない() {
+        use crate::config_io::agent_config_testing::OtherWriter;
+        let legacy = crate::config_io::mcp_write_legacy();
+        for other in [OtherWriter::Thread, OtherWriter::Process] {
+            let (r, now) = issue3061_codex_race("issue3061-codex-race", legacy, other);
+            assert!(r.is_ok(), "{other:?}: 断られた: {r:?}");
+            assert!(
+                now.contains(ISSUE3061_TRUST),
+                "{other:?}: 読んだ後に足された事前信頼の行が消えた（lost update）:\n{now}"
+            );
+            assert!(
+                now.contains("env_vars = [\"TAKO_SOCKET\""),
+                "{other:?}: env_vars が入っていない:\n{now}"
+            );
+        }
+    }
+
+    /// 番犬自身の検査: 修正前の直書き（`TAKO_3061_LEGACY` の旧アーム）は同じ注入で信頼の行を消す
+    /// （= 上の検査の窓が本物）
+    #[test]
+    fn issue3061_codexの修正前の直書きは足された信頼の行を消す() {
+        use crate::config_io::agent_config_testing::OtherWriter;
+        for other in [OtherWriter::Thread, OtherWriter::Process] {
+            let (r, now) = issue3061_codex_race("issue3061-codex-race-legacy", true, other);
+            assert!(r.is_ok(), "{other:?}: {r:?}");
+            assert!(
+                !now.contains(ISSUE3061_TRUST) && now.contains("env_vars = ["),
+                "{other:?}: 修正前の腕なのに信頼の行が残った（注入の窓が効いていない）:\n{now}"
+            );
+        }
+    }
+
+    /// 既に `env_vars` が揃っていれば触らない・無いファイルは作らず `NotReflected`・tako の節が無ければ
+    /// `NotReflected`（どれも書かない）
+    #[test]
+    fn issue3061_codexの書かなくてよいときと反映されていないときは触らない() {
+        let dir = tako_core::test_residue::ScratchDir::new("issue3061-codex-untouched");
+        let w = crate::config_io::AgentConfigWrite::default();
+        let missing = dir.join("missing.toml");
+        assert!(matches!(
+            apply_env_allowlist_at(WorkerAgent::Codex, &missing, &w, false),
+            Err(AgentMcpError::NotReflected { .. })
+        ));
+        assert!(!missing.exists(), "無いファイルを作った");
+
+        let other = dir.join("other.toml");
+        std::fs::write(&other, "[mcp_servers.other]\ncommand = \"x\"\n").unwrap();
+        assert!(matches!(
+            apply_env_allowlist_at(WorkerAgent::Codex, &other, &w, false),
+            Err(AgentMcpError::NotReflected { .. })
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&other).unwrap(),
+            "[mcp_servers.other]\ncommand = \"x\"\n"
+        );
+
+        let done = dir.join("done.toml");
+        std::fs::write(&done, ISSUE3061_REGISTERED).unwrap();
+        apply_env_allowlist_at(WorkerAgent::Codex, &done, &w, false).unwrap();
+        let first = std::fs::read_to_string(&done).unwrap();
+        let past =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&done)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        apply_env_allowlist_at(WorkerAgent::Codex, &done, &w, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&done).unwrap(), first);
+        assert_eq!(
+            std::fs::metadata(&done).unwrap().modified().unwrap(),
+            past,
+            "揃っているのに置き換えた"
+        );
+        crate::config_io::agent_config_testing::assert_no_tmp(&dir);
+    }
+
+    /// 受け入れ条件 1（unix）: codex の `config.toml` の mode（0600）を変えない。書けない置き場では
+    /// 理由（`ConfigWrite`）を返し、元の中身を 1 バイトも切り詰めない
+    #[cfg(unix)]
+    #[test]
+    fn issue3061_codexのmodeを保ち書けない置き場では元の中身を残す() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tako_core::test_residue::ScratchDir::new("issue3061-codex-mode");
+        let w = crate::config_io::AgentConfigWrite::default();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, ISSUE3061_REGISTERED).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        apply_env_allowlist_at(WorkerAgent::Codex, &path, &w, false).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "0600 の config.toml が {mode:o} になった");
+
+        // 置き場を読み取り専用にする（一時ファイルを作れない = 書き込みの途中の失敗）
+        let locked = dir.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let path = locked.join("config.toml");
+        std::fs::write(&path, ISSUE3061_REGISTERED).unwrap();
+        let _restore = crate::config_io::agent_config_testing::readonly_dir(&locked);
+        if std::fs::File::create(locked.join("probe")).is_ok() {
+            eprintln!("skip: 読み取り専用の置き場へ書けてしまう（root で走っている）");
+            return;
+        }
+        let err = apply_env_allowlist_at(WorkerAgent::Codex, &path, &w, false).unwrap_err();
+        assert_eq!(err.kind(), "config_write_failed", "{err:?}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            ISSUE3061_REGISTERED,
+            "書けなかったのに元の中身が変わった"
         );
     }
 }

@@ -3131,13 +3131,13 @@ impl Shared {
                 Ok::<(), String>(())
             };
             if self.overrides_from_settings {
-                let mut settings = crate::settings::load();
-                apply(&mut settings.lsp_init_options)?;
-                crate::settings::save(&settings).map_err(|e| {
-                    // 置き場の口の印は枠（Note）と同じ表示言語で引く（#2365）
-                    let error = crate::config_io::IoCause::of(&e).to_string();
-                    text::fill(text::OPTIONS_SAVE_FAILED, &[("error", &error)])
-                })?;
+                // 錠の内側で読み・当て・書く（#3046）。当てられない変更は書かない
+                crate::settings::try_mutate(|settings| apply(&mut settings.lsp_init_options))
+                    .map_err(|e| {
+                        // 置き場の口の印は枠（Note）と同じ表示言語で引く（#2365）
+                        let error = crate::config_io::IoCause::of(&e).to_string();
+                        text::fill(text::OPTIONS_SAVE_FAILED, &[("error", &error)])
+                    })??;
             } else {
                 apply(&mut self.lock().init_overrides)?;
             }

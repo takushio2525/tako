@@ -951,12 +951,21 @@ fn admits(pid: u32) -> bool {
     })
 }
 
-/// 打ち切った子の刈り取りを別スレッドへ渡す（#1979）。
+/// 子の刈り取りを別スレッドへ渡す（**刈り取り係の 1 実装**。#1979 / #3048）。
 ///
-/// kill した子は普通はすぐ終わるが、カーネルの中で止まっている子は出てくるまで
-/// 終わらない。呼び手（UI スレッドのこともある）をそこで待たせないため、`wait` は
-/// 刈り取り係が持つ。刈り取らないとゾンビが残るので、手放しはしない
-fn reap_in_background(mut child: Child) {
+/// 呼び手は 2 つ:
+///
+/// - 打ち切った子（#1979）: kill した子は普通はすぐ終わるが、カーネルの中で止まっている子は
+///   出てくるまで終わらない。呼び手（UI スレッドのこともある）をそこで待たせないため、`wait` は
+///   刈り取り係が持つ
+/// - 待たずに起こす子（#3048）: 境界 B8（`tako_control::platform::os_integration`）が起こす
+///   `open` / `osascript` / `explorer.exe` / `xdg-open`。呼び手は結果を待たないが、`Child` は drop で
+///   wait しない（std の仕様）。tako には子をまとめて刈る仕組み（`waitpid(-1)`・SIGCHLD の無視）が
+///   無いので、捨てると unix では終わった子がゾンビ（`<defunct>`）として親（GUI / remote daemon）の
+///   終了まで残り、利用者ごとのプロセス数の上限の枠を 1 つずつ占める
+///
+/// 刈り取らないとゾンビが残るので、手放しはしない
+pub fn reap_in_background(mut child: Child) {
     let spawned = std::thread::Builder::new()
         .name("tako-probe-reap".into())
         .spawn(move || {

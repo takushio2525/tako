@@ -1559,6 +1559,19 @@ Windows の `ShellExecuteW`）で、これは「URL を開く API」ではなく
 - 「シェルを経路に置かない」（#1371）はこれとは**別の話**。あちらは URL が途中で
   切れない話で、スキームの検査にはならない。両方が要る
 
+## 起こした子は `Child` ごと捨てない（Issue #3048）
+
+std の `Child` は drop で wait しない。tako には子をまとめて刈る仕組み（`waitpid(-1)`・SIGCHLD の無視）が
+無いので、長生きするプロセス（GUI・remote daemon）が `.spawn()` の結果を捨てると、unix では終わった子が
+ゾンビ（`<defunct>`）として親の終了まで残る（境界 B8 の `open` / `osascript` がリンクの ⌘クリック・通知の
+1 回ごとに 1 つ残していた）。
+
+- 待つなら上限つきの待ち（`tako_core::probe::wait_with_timeout`）、待たずに起こすなら刈り取り係
+  （`tako_core::probe::reap_in_background`）へ渡す。境界 B8 は `os_integration::spawn_reaped` の 1 実装を通す
+- 捨てる形（`.spawn()…map(|_| ())` / `.is_ok()` / `.is_err()`・`let _ = ….spawn()`・束縛しない
+  `….spawn()?;`・`Ok(_)` で受ける `if let` / `match`）は番犬 `issue3048_spawn_reap_watchdog` が
+  file:line で名指す。捨ててよい理由があるなら `// tako:spawn-drop-ok <理由>` を同じ行か 3 行上までに書く
+
 ## 他人の設定ファイルを読むときは「属さない位置」を持つ（Issue #1400）
 
 `~/.ssh/config` のような**行の並びで塊が切り替わる**設定を読むとき、状態を
@@ -5600,9 +5613,38 @@ fsync も mode の引き継ぎも無い）。
   組み直すときにもう一度呼ばれるので、副作用は置き場の dir を作るような冪等なものだけにする
 - `<path>.lock` の flock は使わない（本体の錠と衝突しうる名前を利用者の dir に置かない）。tako の中は
   パスごとの錠、本体との競合は置き換える直前の読み直しで守る
-- 番犬 `crates/tako-control/tests/issue3045_agent_config_write_watchdog.rs` が、3 系統の書き手の素の書き込みと、
-  `config_io.rs` の外で設定の印（`.claude.json` / `hasTrustDialogAccepted` / `trust_level` / `trustedWorkspaces` ほか）を
-  持つ関数の `rename(`・固定の tmp 名 `tako-tmp` を file:line で名指す
+- MCP の登録で同じファイルを書くとき（codex の `env_vars`・claude CLI が無いときの直書き・旧 `settings.json` の掃除）も
+  同じ 1 実装を通す。入口は `config_io::update_mcp_config_with(path, w, legacy, edit)`（`legacy` は #3061 の A/B の
+  旧アーム = 修正前の `std::fs::write` の直書き。呼び手は `AgentConfigWrite::from_env()` と `mcp_write_legacy()` を渡す）。
+  `std::fs::write` でその場を切り詰めて直に書かない（#3061。錠も読み直しも無く、読んだ後に足された事前信頼の行や
+  本体の書き込みを消し、途中で失敗すると空か途中までの設定が残る）
+- 書き先が symlink なら共通の書き手が辿った先を置き換える（#3061。利用者の dotfiles の symlink を実体で置き換えない）。
+  呼び手が自分で `canonicalize` しない
+- 失敗は捨てずに呼び手へ返す（`let _ =` で落とさない）。断りの型へは `from_config_write`（`TrustWriteError` /
+  `SetupRefusal` / `AgentMcpError`）で写す
+- 番犬 `crates/tako-control/tests/issue3045_agent_config_write_watchdog.rs` が、6 つの書き手の素の書き込みと、
+  `config_io.rs` の外で設定の印（`.claude.json` / `hasTrustDialogAccepted` / `trust_level` / `trustedWorkspaces` /
+  `mcpServers` / `mcp_servers` ほかの文字列・`mcp_target_path(` / `config_path(agent` ほかの書き先を引く呼び出し）を
+  持つ関数の素の書き込み（`rename(` / `fs::write(` / `File::create(` / `OpenOptions`。#3061 で `rename(` から広げた）・
+  固定の tmp 名 `tako-tmp` を file:line で名指す。外すなら番犬の `ALLOWED` へ理由つきで書く
+
+### tako 自身のデータファイルは共通の書き手で書き、読んで変えて書くなら錠の内側で（#3046）
+
+settings.json / layout.json / recent.json / remote/shortcuts.json は GUI のスレッド・CLI・remote daemon・
+`tako migrate` が別々に書く。書き手に `std::fs::write(<固定の tmp>)` → `rename` や本体への直書きを置かず、
+`config_io::write_data_file` を通す（固有の tmp 名・`sync_all`。A/B の旧アームの形もここだけが持つ）。
+
+- **settings.json を読んで欄を変えて書くなら `settings::mutate(|s| …)`**（断る・書かずに済ませるなら
+  `settings::try_mutate` で `Err` を返す）。`let mut s = settings::load(); s.x = y; settings::save(&s)` と書かない
+  （間に入った別の保存を黙って消す）。`settings::save` は読まずに丸ごと置き換える口（設定画面の直接編集）だけに使う
+- recent.json / remote/shortcuts.json の書く口は `data_files::mutate_recent` / `try_mutate_remote_shortcuts`
+  （core の型に書き手を置かない。検証の置き場へ丸ごと書くのは `save_recent_to` / `save_remote_shortcuts_to`）
+- 閉包の中で同じファイルの `mutate` を呼ばない（錠を取り直して上限まで待つ）。閉包は欄の代入と検証だけにし、
+  外部プロセス・対話の入力待ちを入れない（`tako setup` の対話は入力を受けてから `mutate` で欄だけ当てる）
+- 閉包の中で `?` を使うときは戻り型を書く（`|s| -> Result<_, DispatchError> { … }`。`try_mutate` の `E` が決まらない）
+- 番犬 `crates/tako-control/tests/issue3046_data_file_writer_watchdog.rs` が、書き手の素の書き込み・固定の tmp 名・
+  錠を取る前の読み・全 crate の本番コードの「`settings::load()` の後に同じ関数の中で `settings::save(`」
+  （recent / shortcuts の同じ形も）を file:line で名指す。A/B `TAKO_3046_LEGACY=1`
 
 ### テストが本番の設定を触らないこと
 

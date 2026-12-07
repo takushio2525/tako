@@ -1909,29 +1909,30 @@ fn run_sleep_guard_check(interactive: bool, answered: Option<SleepGuardValues>) 
         eprintln!("      現在の設定を維持します");
         return;
     }
-    let mut new_settings = settings;
-    match choice {
+    use tako_control::sleep_guard::{PowerCondition, SleepGuardMode};
+    // キー入力を待つ前に読んだ値へ重ねて書くと、待つ間の GUI の保存を消す。選んだ欄だけを
+    // 錠の内側で読み直した設定へ当てる（#3046）。L0 は電源の条件を変えない（修正前と同じ）
+    let (mode, power): (SleepGuardMode, Option<PowerCondition>) = match choice {
         "0" => {
-            new_settings.sleep_guard_mode = tako_control::sleep_guard::SleepGuardMode::Off;
             eprintln!("      [OK] L0: スリープ防止を無効にしました（OS 任せ）");
+            (SleepGuardMode::Off, None)
         }
         "1" => {
-            new_settings.sleep_guard_mode =
-                tako_control::sleep_guard::SleepGuardMode::WhileAgentsRunning;
-            new_settings.sleep_guard_power = tako_control::sleep_guard::PowerCondition::AcOnly;
             eprintln!("      [OK] L1: AC 接続時のみ、エージェント稼働中にスリープを防止します");
+            (
+                SleepGuardMode::WhileAgentsRunning,
+                Some(PowerCondition::AcOnly),
+            )
         }
         "2" => {
-            new_settings.sleep_guard_mode =
-                tako_control::sleep_guard::SleepGuardMode::WhileAgentsRunning;
-            new_settings.sleep_guard_power = tako_control::sleep_guard::PowerCondition::Always;
             eprintln!("      [OK] L2: バッテリー時もエージェント稼働中にスリープを防止します");
             eprintln!("      [警告] 電池消耗が速くなります。AC 接続での利用を推奨します");
+            (
+                SleepGuardMode::WhileAgentsRunning,
+                Some(PowerCondition::Always),
+            )
         }
         "3" => {
-            new_settings.sleep_guard_mode =
-                tako_control::sleep_guard::SleepGuardMode::WhileAgentsRunning;
-            new_settings.sleep_guard_power = tako_control::sleep_guard::PowerCondition::AcOnly;
             eprintln!("      [OK] L3: L1 の設定を適用しました（AC 接続時のみ防止）");
             eprintln!();
             eprintln!("      蓋閉じでの継続稼働:");
@@ -1941,13 +1942,23 @@ fn run_sleep_guard_check(interactive: bool, answered: Option<SleepGuardValues>) 
             eprintln!("        エージェント稼働中だけ自動で蓋閉じ継続を有効にします。");
             eprintln!("        解除: tako sleep-guard remove-lid-sleep");
             eprintln!("      ─────────────────────────────────────────────");
+            (
+                SleepGuardMode::WhileAgentsRunning,
+                Some(PowerCondition::AcOnly),
+            )
         }
         other => {
             eprintln!("      不明な選択: {other}。現在の設定を維持します");
             return;
         }
-    }
-    if let Err(e) = tako_control::settings::save(&new_settings) {
+    };
+    let saved = tako_control::settings::mutate(|s| {
+        s.sleep_guard_mode = mode;
+        if let Some(power) = power {
+            s.sleep_guard_power = power;
+        }
+    });
+    if let Err(e) = saved {
         eprintln!("      [警告] 設定の保存に失敗: {e}");
     }
 }
@@ -2063,7 +2074,39 @@ fn claude_mcp_lines(
     if result.legacy_cleaned {
         lines.push("  [掃除] 旧 settings.json の無効な MCP 設定を除去しました".to_string());
     }
+    // #3061: 掃除できなかった理由を捨てない（登録は済んでいるので setup は止めない）。
+    // 理由の文のパスもほかの行と同じくホームを `~` に縮める（#2892）
+    if let Some(e) = &result.legacy_clean_error {
+        lines.push(format!(
+            "  [警告] 旧 settings.json の無効な MCP 設定を除去できませんでした: {}",
+            refusal_with_short_paths(e, &short).text_in(tako_core::i18n::Lang::Ja)
+        ));
+    }
     lines
+}
+
+/// 断りのパスの欄だけホームを `~` に縮めた写し（表示用。#2892 / #3061）。
+/// 旧 settings.json の掃除が返しうる断り（読めない・書けない・競合）だけを縮め、ほかはそのまま
+fn refusal_with_short_paths(
+    e: &tako_control::SetupRefusal,
+    short: &dyn Fn(&str) -> String,
+) -> tako_control::SetupRefusal {
+    use tako_control::SetupRefusal as S;
+    match e.clone() {
+        S::McpConfigRead { path, error } => S::McpConfigRead {
+            path: short(&path),
+            error,
+        },
+        S::McpConfigWrite { path, error } => S::McpConfigWrite {
+            path: short(&path),
+            error,
+        },
+        S::McpConfigContended { path, attempts } => S::McpConfigContended {
+            path: short(&path),
+            attempts,
+        },
+        other => other,
+    }
 }
 
 /// 検出済みの全エージェントへ tako MCP を登録する（#979）。
@@ -3349,11 +3392,11 @@ fn apply_sleep_guard_answers(answered: Option<SleepGuardValues>) -> Result<(), S
     let Some((mode, power)) = answered else {
         return Ok(());
     };
-    let mut settings = tako_control::settings::load();
-    settings.sleep_guard_mode = mode;
-    settings.sleep_guard_power = power;
-    tako_control::settings::save(&settings)
-        .map_err(|e| format!("スリープ防止設定の保存に失敗: {e}"))?;
+    tako_control::settings::mutate(|s| {
+        s.sleep_guard_mode = mode;
+        s.sleep_guard_power = power;
+    })
+    .map_err(|e| format!("スリープ防止設定の保存に失敗: {e}"))?;
     Ok(())
 }
 
@@ -4221,6 +4264,7 @@ mod tests {
             old_command: old.map(str::to_string),
             target_path: PathBuf::from(target),
             legacy_cleaned: false,
+            legacy_clean_error: None,
         };
         let added = |target: &str| format!("  MCP: 設定を追加しました（{target}）");
         let bin = "/Users/testuser/Applications/tako.app/Contents/MacOS/tako";
@@ -4295,6 +4339,22 @@ mod tests {
             ),
             vec![added(r"~\.claude.json")]
         );
+        // 5b) #3061: 旧 settings.json を掃除できなかった理由を捨てずに出し、理由の中のパスも縮める
+        let mut failed = result("/Users/testuser/.claude.json", None);
+        failed.legacy_clean_error = Some(tako_control::SetupRefusal::McpConfigWrite {
+            path: "/Users/testuser/.claude/settings.json".into(),
+            error: "Permission denied (os error 13)".into(),
+        });
+        assert_eq!(
+            claude_mcp_lines(&failed, bin, Some(home)),
+            vec![
+                added("~/.claude.json"),
+                "  [警告] 旧 settings.json の無効な MCP 設定を除去できませんでした: \
+                 ~/.claude/settings.json への書き込みに失敗: Permission denied (os error 13)"
+                    .to_string(),
+            ],
+            "#3061: 掃除の失敗が表示されないか、理由のパスがホームの絶対パスのまま"
+        );
 
         // 6) `tako setup-mcp` の要約（claude / codex / agy の書き先と、修復の旧 / 新）
         let resp = serde_json::json!({
@@ -4319,6 +4379,48 @@ mod tests {
                 "         新: ~/Applications/tako.app/Contents/MacOS/tako".to_string(),
             ],
             "#2892: tako setup-mcp の要約の行がホームを ~ に縮めていない"
+        );
+
+        // 7) #3061: 旧 settings.json を掃除できなかった理由を出し、文の中のパスも縮める
+        //    （ホームと途中だけ一致するパス = alice / alice2 は縮めない）
+        let resp = serde_json::json!({
+            "agents": [
+                { "agent": "claude", "configured": false, "already_existed": true,
+                  "target_path": "/Users/testuser/.claude.json", "command": bin,
+                  "legacy_clean_error": "/Users/testuser/.claude/settings.json.tako.tmp.1.0 への書き込みに失敗: Permission denied (os error 13)" },
+            ]
+        });
+        assert_eq!(
+            crate::setup_mcp_report_lines(&resp, Some(home)),
+            vec![
+                "  [OK] claude: 既に設定されています（~/.claude.json）".to_string(),
+                "         [警告] 旧 ~/.claude/settings.json の無効な MCP 設定を除去できませんでした: \
+                 ~/.claude/settings.json.tako.tmp.1.0 への書き込みに失敗: Permission denied (os error 13)"
+                    .to_string(),
+            ],
+            "#3061: 掃除の失敗が出ないか、理由のパスがホームの絶対パスのまま"
+        );
+        assert_eq!(
+            crate::shorten_home_in_text(
+                "/Users/alice2/x と /Users/alice/y",
+                Some(Path::new("/Users/alice/"))
+            ),
+            "/Users/alice2/x と ~/y"
+        );
+        assert_eq!(
+            crate::shorten_home_in_text(
+                r"C:\Users\winuser\.claude\settings.json",
+                Some(Path::new(r"C:\Users\winuser"))
+            ),
+            r"~\.claude\settings.json"
+        );
+        assert_eq!(
+            crate::shorten_home_in_text("/x", Some(Path::new("/"))),
+            "/x"
+        );
+        assert_eq!(
+            crate::shorten_home_in_text("/Users/testuser/x", None),
+            "/Users/testuser/x"
         );
     }
 

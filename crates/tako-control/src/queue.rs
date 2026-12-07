@@ -1269,19 +1269,23 @@ fn limits_json(limits: &Limits, configured: &LimitSettings) -> Value {
 
 /// 上限の読み書き（`settings.json` の `resources` 節）。空の変更は読むだけ
 fn set_limits(patch: LimitsPatch) -> Result<Value, DispatchError> {
-    let mut settings = crate::settings::load();
-    if !patch.is_empty() {
-        settings
-            .resources
-            .apply(&patch)
-            .map_err(DispatchError::InvalidParams)?;
-        crate::settings::save(&settings)
-            .map_err(|e| DispatchError::Operation(format!("設定を保存できない: {e}")))?;
+    let settings = if patch.is_empty() {
+        crate::settings::load()
+    } else {
+        // 錠の内側で読み・当て・書く（#3046）。当てられない変更は書かない
+        let settings = crate::settings::try_mutate(|s| -> Result<_, DispatchError> {
+            s.resources
+                .apply(&patch)
+                .map_err(DispatchError::InvalidParams)?;
+            Ok(s.clone())
+        })
+        .map_err(|e| DispatchError::Operation(format!("設定を保存できない: {e}")))??;
         // 札の番人へすぐ反映する（GUI が居ないときの書き込みは番人が mtime で拾う）
         if patch.jobserver.is_some() || patch.reset {
             crate::jobserver::apply_setting(settings.resources.jobserver_on());
         }
-    }
+        settings
+    };
     let mut a = lock();
     a.settings = settings.resources.clone();
     a.settings_seen = Some((Instant::now(), settings_mtime()));

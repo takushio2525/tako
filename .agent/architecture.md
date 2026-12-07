@@ -1693,6 +1693,7 @@ MCP / CLI から受け、UI 層がレイアウト矩形に変換して描画す�
 | プロセスツリー / listen ポート | libproc | Toolhelp32 / GetExtendedTcpTable |
 | プロセスの停止（B5 の制御側 `platform::process::terminate`） | SIGTERM / SIGKILL | `TerminateProcess`（穏当な終了要求は無い = `force` に関わらず強制。#1599） |
 | プロセスグループ・打ち切り・終了シグナル・daemon 化（B5。`tako_core::platform::process` の `lead_own_group` / `spawn_with_default_sigmask` / `signal_own_group` / `await_group_or_kill` / `kill_group` / `exit_signal` / `force_kill_pid` = probe のログインシェルの打ち切り・待つ子のシグナルマスク（#2979）・attach クライアントの終わり方・器の回収、`tako_control::platform::process` の `watch_shutdown_signals` / `configure_daemon_child` / `signal_relay` / `terminate_child_tree` = remote daemon・`tako queue` の包み。呼び手は境界の口を 1 本呼ぶだけで、`cfg` はこの 2 ファイルの中だけ。#2860） | `process_group(0)` で頭として起こし、打ち切りはグループへ SIGTERM 1 回 → 猶予の後に SIGKILL（#2633）・待つ子は `spawn` の間だけ起こすスレッドのマスクを空にして既定のマスクで起こす（posix_spawn のまま。#2979）・終了シグナルは `ExitStatusExt::signal`・器の回収は `kill(pid, SIGKILL)`・daemon は `pre_exec` で `setsid` + シグナルマスクを空に・SIGTERM / SIGINT を受けて止まる・queue の包みは INT / TERM / HUP / QUIT を子へ転送し、取り消しは子と子孫へ送る | グループは分けない（打ち切りは直接の子だけ。孫は B30 の入れ物）・シグナルマスクは無い（そのまま起こす）・終了シグナルは `None`・器の回収は `taskkill /PID <pid> /T /F`・daemon の切り離しとシグナルの受け口は何もしない（停止は admin API）・queue の包みの転送は何もしない（Ctrl+C はコンソールの全員に届く）で、取り消しは入れ物（B30）ごと止める。どれも #2860 の前の挙動のまま（Job Object へ寄せるかは別 Issue） |
+| 待たずに起こす子の刈り取り（B8 `tako_control::platform::os_integration::spawn_reaped` → `tako_core::probe::reap_in_background`。`open` / 通知の `osascript` / `explorer.exe` / `xdg-open`。#3048 = 「待たずに起こす子は刈り取り係へ」の節） | 刈り取り係のスレッドが wait する（捨てると終わった子がゾンビで親の終了まで残る） | 同じ口（drop でハンドルを閉じるだけでも枠は残らないが、起こし方は OS で分けない） |
 | 子孫の回収（B30 `platform::job`。ペインを閉じる・言語サーバを止める・打ち切り / 取り消し / 再起動） | 何もしない（PTY の HUP / stdin の EOF と kill / プロセスグループ・木への SIGTERM） | Job Object（`KILL_ON_JOB_CLOSE`。#2454 / #2462） |
 | cargo の共有 jobserver（B31 `platform::jobserver`。fifo の作成・`FIONREAD` で札を数える・札の出し入れ。#1998） | fifo（`mkfifo` + `O_RDWR \| O_NONBLOCK \| O_CLOEXEC`） | 対象外（`Unsupported`。名前付きセマフォは #2000） |
 | 8.3 の短い形を長い形へ戻す（B34 `platform::long_path`。claude の事前信頼の鍵を作る前。#2843） | 何もしない（8.3 の名前が無い） | `GetLongPathNameW`（`~` を含むときだけ問い合わせる。存在しない・8.3 の名前が無いボリュームは入力のまま。symlink は辿らない。A/B `TAKO_2843_LEGACY=1`） |
@@ -1847,6 +1848,37 @@ lid-guard.json が使う）:
   （変わっていたら読み直した中身から組み直す。5 回続けば書かずに断る = 本体の書き込みを消さない）。
   修正前は固定の `<名前>.tako-tmp`・錠なし・fsync なし・umask の 0644 で、並べた spawn が `.claude.json` を
   壊しえた。A/B `TAKO_3045_LEGACY=1`・番犬 `issue3045_agent_config_write_watchdog`
+- **同じファイルを MCP の登録で書く 3 か所**（#3061）も同じ 1 実装を通す（入口は `update_mcp_config_with` =
+  中身は `update_agent_config_with`。A/B の旧アームだけを持つ）。書き手の表（どれも本体が読み書きする利用者のファイル）:
+
+  | 書き手 | 書く先 | 呼ばれるとき |
+  |---|---|---|
+  | `claude_tui::write_claude_json` | claude の `.claude.json` | 事前信頼・Bypass Permissions の事前承認（#3045） |
+  | `orchestrator::agent::ensure_codex_trusted_at` | codex の `config.toml` | 事前信頼（#3045） |
+  | `orchestrator::agent::ensure_agy_trusted_at` | agy の `settings.json` | 事前信頼（#3045） |
+  | `agent_mcp::apply_env_allowlist_at` | codex の `config.toml`（`[mcp_servers.tako]` の `env_vars`） | `codex mcp add` の後（#3061） |
+  | `dispatch::setup_mcp_direct_with` | claude の `.claude.json` / `<cwd>/.mcp.json` | claude CLI が引けないときの登録（#3061） |
+  | `dispatch::clean_legacy_settings_json_at` | claude の旧 `~/.claude/settings.json` | `setup_mcp` のたび（旧版の `mcpServers.tako` があるときだけ書く。#3061） |
+
+  修正前の 3 か所は `std::fs::write` でその場を切り詰めて直に書き（錠・tmp・fsync・読み直しなし）、setup-mcp と
+  並べた spawn が重なると事前信頼の行や claude 本体の書き込みを消し、途中で失敗すると空か途中までの設定を残しえた。
+  **symlink は辿った先を置き換える**（#3061。dotfiles で張った `settings.json` ほかを実体で置き換えない。
+  修正前の直書きも symlink を辿っていた）。旧 settings.json の掃除の失敗は `SetupMcpResult::legacy_clean_error` で
+  返す（修正前は捨てて「除去しました」と言っていた）。A/B `TAKO_3061_LEGACY=1`（修正前の直書き。検証プロセスでだけ読む）。
+  下の #3046 の `write_data_file` / `lock_data_file` は使わない: `<path>.lock` を利用者の設定 dir に作ると本体の錠と
+  衝突しうる（#3045 の方針）ので、利用者のファイルはプロセス内の錠 + 置き換える直前の読み直しで守る
+- **tako 自身のデータファイル**（#3046）: settings.json / layout.json / recent.json / remote/shortcuts.json は
+  `config_io::write_data_file`（`atomic_write` と同じ本体 = 書き込みごとに固有の tmp 名 + `sync_all` + rename）で書き、
+  読んで変えて書く口は `config_io::lock_data_file`（`<path>.lock` の flock・上限 `DATA_FILE_LOCK_WAIT` = 2 秒）を
+  取ってから読む。settings.json は `settings::mutate` / `try_mutate`（閉包が `Err` なら書かない）、丸ごとの
+  置き換え（設定画面の直接編集）は錠の内側の `settings::save`。recent / shortcuts の書く口は core ではなく
+  tako-control の `data_files`（`mutate_recent` / `try_mutate_remote_shortcuts`。core は `config_io` を呼べない）。
+  layout.json は GUI の書き手が `layout_writer` の 1 本なので錠は取らず、固有の tmp 名と `sync_all` で
+  `tako recover --apply` との重なりと電源断に耐える。錠は UI スレッドからも取るので上限つきで、超えたら
+  persist.log へ 1 行残して錠なしで書く（修正前と同じ書き方 = それより悪くしない）。修正前は固定の
+  `<名前>.json.tmp` か本体への直書き・fsync なし・錠なしで、GUI・CLI・remote daemon の約 60 か所の
+  `load()` → 1 欄を変える → `save()` が重なると片方の変更が黙って消えた。A/B `TAKO_3046_LEGACY=1`・
+  窓の注入 `TAKO_3046_WINDOW_MS`（どちらも検証プロセスでだけ読む）・番犬 `issue3046_data_file_writer_watchdog`
 
 **プロセス間で共有する記録には所有者（pid + 起動時刻）も要る**（#1373）。
 原子書き込みは「壊れた内容を読ませない」までしか守らないので、
@@ -2307,7 +2339,7 @@ lid-guard.json が使う）:
   `lines().map_while(Result::ok)` / `read_line` / `std::fs::read_to_string` は壊れた行より後ろを見ず（公式リンクの走査は読み位置が
   壊れた行の頭に止まり続けた）、末尾読みは打ち切りを再現するため窓より前を UTF-8 として検査していた。A/B は `TAKO_3050_LEGACY=1`
   （門は `transcript_lines::issue3050_legacy()` の 1 か所。末尾読みは全行の読みで答える）・番犬 `issue3050_transcript_line_read_watchdog`
-  （読み手 12 か所の本体が 1 実装を通る・打ち切る形を持たない）・実経路と計測 `scripts/test-transcript-nonutf8-3050.sh`（FR-2.14.37）
+  （読み手 12 か所の本体が 1 実装を通る・打ち切る形を持たない）・実経路と計測 `scripts/test-transcript-nonutf8-3050.sh`（FR-2.14.38）
 - **MCP の登録とリモートフォルダの外部コマンドは上限つきで待つ**（#2967 / #2973）: #2961 で UI スレッドからは出したが、background の待ち自体に上限が無かった（返らない CLI で応答と setup の書き込みの錠が止まる）。エージェント CLI の書き込み（`claude mcp remove` / `add`・`codex mcp list` / `add`・`agy mcp add`）は門番 `agent_probe::command_with_timeout`（組み立て済みの `Command` = cwd を持てる・名札を呼び手が決める = 実体のパスを載せない。上限 `probe_timeout`・孫まで止める）、ssh / sftp は `remote_fs::spawn_capture` が `probe::wait_with_timeout` で待つ（上限は `remote_timeout` 30 秒・`ssh -O` 5 秒・転送は大きさから）。打ち切りは `SetupRefusal::ClaudeMcpTimedOut` / `AgentMcpError::TimedOut` / `RemoteErrorKind::NoResponse` で理由と次の一手を返す。番犬 `issue2967_unbounded_cli_wait_watchdog.rs` が入口から辿って上限なしの `.output()` / `.wait_with_output()` を名指す（FR-2.14.30）
 - **リモートフォルダの自動復帰の見張りも UI スレッドで ssh を待たない**（#2976）: 定期の tick の `drive_remote_recovery` は積み込みだけ（判定の最中の印の無いホストを選び、ホストごとの背景の仕事を切り離して投げる）。生死の判定 `remote_fs::liveness`（ログインシェルで ssh を引き `ssh -O check`）は背景の `judge_remote_host`、着地 `land_remote_liveness` が修正前と同じ判断の 1 実装 `advance_recovery` で進める。同じホストの判定は重ねない。tako-app の着地なので番犬 #2956 の `TAKO_APP_UI_LANDINGS` が本文で見る（FR-2.14.31）
 - **残骸の掃除・設定の移行・ペインログの一覧と読みも UI スレッドでディスクを走査・削除しない**（#3029）: MCP `tako_test_residue` / `tako_migrate` と `tako logs list` / `show`（MCP `tako_logs` の list / read）は `prepare_offload` の腕（A/B の門 `disk_scan_offload_legacy`）が `OffloadJob::TestResidue` / `Migrate` / `LogsScan` にし、background が同期の腕と同じ `test_residue_reply` / `migrate_reply` / `logs_scan_reply` で答える。UI スレッドで写すのはログの読みのライブのペインの現行ファイルの名前だけ（`logs_scan_prepare`）。並ぶ掃除・移行は錠 `TEST_RESIDUE_SERIAL` / `MIGRATE_SERIAL` で 1 本ずつ（UI スレッドの直列と同じ結果）。番犬 #2956 の 5 節（`DISK_TARGETS`）が UI スレッドで回る段からディスクの走査・削除へ届く行を名指す（FR-2.14.35）
@@ -4715,6 +4747,32 @@ Markdown / PDF のリンク注釈 / ポート検知の提案チップ）。OS �
 - 弾いたときは**黙って捨てず**通知へ出す（共有の通知欄 = `remote_notice`）。
   診断に残すのは理由の分類（`UrlBlocked`）だけで、**リンク文字列そのものは出さない**
   （PDF の中身はペイン内容に相当する）
+
+### 待たずに起こす子は刈り取り係へ（境界 B8。#3048）
+
+境界 B8 が結果を待たずに起こす子（macOS の `open` / 通知の `osascript`・Windows の `explorer.exe /select,`・
+その他 unix の `xdg-open`）は、すべて `os_integration::spawn_reaped` の 1 実装で起こし、起こした子は
+刈り取り係 `tako_core::probe::reap_in_background`（#1979 で打ち切った子を看取るのと同じ口）へ渡す。
+呼び手（リンクの ⌘クリック・既定のアプリで開く・Finder で表示の A/B・設定画面・remote daemon の
+デスクトップ通知）には今すぐ返り、戻り値の意味（`Ok` = 頼んだ / 通知は `true` = 出せた）は変わらない。
+
+- **なぜ要るか**: std の `Child` は drop で wait しない。tako には子をまとめて刈る仕組み
+  （`waitpid(-1)`・SIGCHLD の無視）が無く、alacritty_terminal が SIGCHLD で刈るのも自分のシェルの子だけ。
+  修正前は `.spawn().map(|_| ())` / `.spawn().is_ok()` で捨てていたので、unix では終わった子がゾンビ
+  （`<defunct>`）として GUI / remote daemon の終了まで残り、1 回ごとに利用者ごとのプロセス数の上限
+  （`kern.maxprocperuid`）の枠を 1 つ占めた。Windows は drop でハンドルを閉じれば枠は残らないが、
+  起こし方は OS で分けない（刈り取り係は wait してからハンドルを閉じる）
+- **刈り取りのスレッドは短命**: `open` はハンドラへ渡した時点で終わる。`xdg-open` はブラウザが終わるまで
+  居座ることがあるが、待つのは刈り取り係のスレッドだけ
+- **検証で本物を起こさない口**: `TAKO_3048_INJECT_LAUNCHER=<実行ファイル>` で、`spawn_reaped` は本物の代わりに
+  その実行ファイルを同じ引数で起こす（利用者の画面にブラウザ・アプリ・通知を出さない）。A/B は
+  `TAKO_3048_LEGACY=1`（刈り取らずに捨てる修正前の形）。どちらも検証プロセスの門
+  （`tako_core::paths::is_verification_process()`）の内側でだけ読む = 本番の GUI では効かない
+- 番犬 `crates/tako-control/tests/issue3048_spawn_reap_watchdog.rs` が、4 クレートの本番コードで `.spawn()` の
+  結果を捨てる形（`.map(|_| ())` / `.is_ok()` / `.is_err()`・`let _ =`・束縛しない `….spawn()?;`・
+  `Ok(_)` で受ける `if let` / `match`）を file:line で名指し、`os_integration.rs` の `.spawn()` が
+  `spawn_reaped` の本文の中だけにあることを縛る（例外は `// tako:spawn-drop-ok <理由>`）。子の行方
+  （修正前は `ps -o stat=` が Z のまま・後は居なくなる）は `os_integration` の単体テストが偽物で実測する
 
 ### remote デーモンのローカルエンドポイント（#1038 / #971）
 

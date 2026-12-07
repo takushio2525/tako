@@ -483,7 +483,7 @@ pub(super) async fn preview_reveal_visual(
     });
     // 隔離 GUI の data dir に設定ファイルがまだ無ければ置く（中身は今の設定 = 何も変えない）
     if !file.exists() {
-        tako_control::settings::save(&tako_control::settings::load()).unwrap_or_else(|e| {
+        tako_control::settings::mutate(|_| ()).unwrap_or_else(|e| {
             fail(&format!(
                 "visual-test {LABEL} ⑦: 設定ファイルを置けない: {e}"
             ))

@@ -356,12 +356,12 @@ mod tests {
 
         // 4b. 最近開いた項目（<data_dir>/recent.json）。#1811 の実害はここで、
         //     deps/ の外へコピーしたテストバイナリが本番の一覧を 1 件で上書きした
-        //     （復元元なし）。tako-core 側の書き込みなので cfg(test) は届かない
-        let mut recent = tako_core::recent::RecentList::default();
-        recent.push(tako_core::recent::RecentEntry::Ssh {
-            host: "tako-1811-probe".into(),
+        //     （復元元なし）。書く口は #3046 で `data_files::mutate_recent` へ移った（既定の置き場 = data dir）
+        let _ = crate::data_files::mutate_recent(|recent| {
+            recent.push(tako_core::recent::RecentEntry::Ssh {
+                host: "tako-1811-probe".into(),
+            })
         });
-        recent.save();
 
         // 4c. Web ビューの生成中の印（<data_dir>/webview-guard.json と .lock。#724 の W4）。
         //     足して外す = 平常時と同じくファイルは残らないが、排他の .lock と書き先は見る
