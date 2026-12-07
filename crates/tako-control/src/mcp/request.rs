@@ -66,9 +66,9 @@ pub(super) fn build_request(
         }
         // #2743: `keys` を渡すと文字の代わりに生のキーを名前で送る（ツールは増やさない。
         // 語彙は `tako_core::backend::key_name_bytes` の 1 か所 = 名前の検証は dispatch）
-        "tako_send_input" if args.get("keys").is_some_and(|v| !v.is_null()) => {
+        "tako_send_input" if given(args, "keys") => {
             for other in ["text", "click", "attachments"] {
-                if args.get(other).is_some_and(|v| !v.is_null()) {
+                if given(args, other) {
                     return Err(Reason::NotTogether("keys", other).to_string());
                 }
             }
@@ -82,15 +82,14 @@ pub(super) fn build_request(
             }
         }
         // #1961: `click` を渡すと文字の代わりに左クリック（ツールは増やさない）
-        "tako_send_input" if args.get("click").is_some() => {
-            if args.get("text").is_some() {
+        "tako_send_input" if given(args, "click") => {
+            if given(args, "text") {
                 return Err(Reason::NotTogether("click", "text").to_string());
             }
-            if args.get("attachments").is_some_and(|v| !v.is_null()) {
+            if given(args, "attachments") {
                 return Err(Reason::NotTogether("click", "attachments").to_string());
             }
-            let click = args
-                .get("click")
+            let click = arg(args, "click")
                 .and_then(Value::as_object)
                 .ok_or_else(|| Reason::ClickShape.to_string())?;
             let cell = |key: &str| -> Result<usize, String> {
@@ -792,8 +791,8 @@ pub(super) fn build_request(
             // #1996: 呼び出し元のペインで補わない（受付番号と排他。明示したときだけ）
             pane: u64_arg(args, "pane")?,
             priority: str_arg(args, "priority")?,
-            limits: match args.get("limits") {
-                None | Some(Value::Null) => None,
+            limits: match arg(args, "limits") {
+                None => None,
                 Some(v) => Some(
                     serde_json::from_value(v.clone())
                         .map_err(|e| Reason::CannotParse("limits", e.to_string()).to_string())?,
@@ -1022,8 +1021,8 @@ pub(super) fn build_request(
             action: str_arg(args, "action")?.unwrap_or_else(|| "status".to_string()),
             name: str_arg(args, "name")?,
             // #2035: action=options の上書き（オブジェクト以外は断る）
-            set: match args.get("set") {
-                None | Some(Value::Null) => None,
+            set: match arg(args, "set") {
+                None => None,
                 Some(Value::Object(map)) => Some(map.clone()),
                 Some(_) => return Err(Reason::SetNotObject.to_string()),
             },
@@ -1131,7 +1130,7 @@ pub(super) fn build_request(
                 }
                 .to_string()
             })?,
-            answers: args.get("answers").cloned(),
+            answers: arg(args, "answers").cloned(),
         },
         "tako_remote_scrollback" => Request::RemoteScrollback {
             pane_id: str_arg(args, "pane_id")?
@@ -1241,7 +1240,8 @@ pub(super) fn build_request(
             // #1960: action=ui の引数（op / key / value / kind / id / label / hotkey / to）は
             // CLI `tako mod ui` と同じ形（`UiRequest`）へそのまま写す。検証は dispatch の 1 実装
             let ui = if action.as_deref() == Some("ui") {
-                let mut fields = args.as_object().cloned().unwrap_or_default();
+                // null の欄は渡していない（#3072。UiRequest は知らない鍵を断るので、null の dry_run も落とす）
+                let mut fields = given_fields(args);
                 fields.remove("action");
                 Some(
                     serde_json::from_value::<tako_core::claude_mod_ui::UiRequest>(Value::Object(
@@ -1312,8 +1312,8 @@ pub(super) fn build_request(
         // #2046: 貼り付けの確認はツールを増やさず action で載せる（カタログの予算 = #1139）
         "tako_settings" if str_arg(args, "action")?.as_deref() == Some("paste_guard") => {
             // #2050: 規則名 → 有効か（例 {"high_entropy": false}）
-            let rules = match args.get("rules") {
-                None | Some(Value::Null) => None,
+            let rules = match arg(args, "rules") {
+                None => None,
                 Some(Value::Object(map)) => Some(
                     map.iter()
                         .map(|(name, on)| {
@@ -1342,7 +1342,7 @@ pub(super) fn build_request(
                 "enabled", "text", "respond", "mode", "allow", "unallow", "rules", "pane",
             ]
             .into_iter()
-            .find(|k| args.get(*k).is_some())
+            .find(|k| given(args, k))
             {
                 return Err(Reason::PasteGuardOnly(key.to_string()).to_string());
             }
@@ -1370,11 +1370,11 @@ pub(super) fn build_request(
         // #2788: `undo: true` は setup の逆 = tako が外へ書いた連携を外す（ツールは増やさない）。
         // 答え（answers）と一緒には受けない（片付けと setup を 1 回で両方やる意味は無い）
         "tako_setup" if bool_arg(args, "undo")? == Some(true) => {
-            let other = args.as_object().and_then(|o| {
-                o.iter()
-                    .find(|(k, v)| !v.is_null() && !matches!(k.as_str(), "undo" | "dry_run"))
-            });
-            if let Some((key, _)) = other {
+            let other = given_fields(args)
+                .into_iter()
+                .map(|(k, _)| k)
+                .find(|k| !matches!(k.as_str(), "undo" | "dry_run"));
+            if let Some(key) = other {
                 let name = SETUP_ANSWER_KEYS
                     .iter()
                     .find(|k| **k == key.as_str())
@@ -1394,20 +1394,19 @@ pub(super) fn build_request(
                 }
                 .to_string());
             }
-            // `undo: false` は素の setup（答えには載せない = SetupAnswers は知らない鍵を断る）
-            let mut answers = args.clone();
-            if let Some(o) = answers.as_object_mut() {
-                o.remove("undo");
-            }
+            // `undo: false` は素の setup（答えには載せない = SetupAnswers は知らない鍵を断る）。
+            // null の欄も載せない（#3072。null の dry_run を知らない鍵・null の provider_plans を map でないで断らない）
+            let mut answers = given_fields(args);
+            answers.remove("undo");
             Request::SetupRun {
-                answers: Some(answers),
+                answers: Some(Value::Object(answers)),
             }
         }
         "tako_agents_sync_rules" => Request::AgentsSyncRules {
             action: str_arg(args, "action")?.map(|s| s.to_string()),
             source: str_arg(args, "source")?.map(|s| s.to_string()),
             targets: {
-                let arr = args.get("targets").and_then(Value::as_array);
+                let arr = arg(args, "targets").and_then(Value::as_array);
                 arr.map(|a| {
                     a.iter()
                         .filter_map(Value::as_str)
@@ -1605,7 +1604,7 @@ pub(super) fn build_request(
             caller_role: caller_role.map(String::from),
         },
         "tako_task_gate" => {
-            let criteria_val = args.get("criteria").ok_or_else(|| missing("criteria"))?;
+            let criteria_val = arg(args, "criteria").ok_or_else(|| missing("criteria"))?;
             let criteria_json = serde_json::to_string(criteria_val).map_err(|e| {
                 Reason::JsonEncodeFailed {
                     key: Some("criteria"),
@@ -1836,9 +1835,32 @@ fn required_f32(args: &Value, key: &str) -> Result<f32, String> {
     f32_arg(args, key)?.ok_or_else(|| missing(key))
 }
 
+/// 渡された欄の値（#3072）。MCP の引数は **`null` = 渡していない** が契約で、`null` の欄は `None`。
+/// 引数の欄はすべてここ（と型つきの `*_arg` / [`given`] / [`given_fields`]）を通して読み、
+/// `args.get(..)` を直に書かない（`is_some()` で欄の有無を見ると `null` を「渡した」扱いにする。
+/// 番犬 `tests/issue3072_mcp_null_arg_watchdog.rs`）
+pub(super) fn arg<'a>(args: &'a Value, key: &str) -> Option<&'a Value> {
+    args.get(key).filter(|v| !v.is_null())
+}
+
+/// 欄が渡されたか（`null` は渡していない。#3072）
+fn given(args: &Value, key: &str) -> bool {
+    arg(args, key).is_some()
+}
+
+/// 渡された欄だけの object（`null` の欄を落とす。引数のまとまりを型へ写す腕が使う。#3072）
+fn given_fields(args: &Value) -> serde_json::Map<String, Value> {
+    args.as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 pub(super) fn u64_arg(args: &Value, key: &str) -> Result<Option<u64>, String> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match arg(args, key) {
+        None => Ok(None),
         Some(v) => v
             .as_u64()
             .map(Some)
@@ -1849,8 +1871,8 @@ pub(super) fn u64_arg(args: &Value, key: &str) -> Result<Option<u64>, String> {
 /// 非負整数の配列（1 つだけなら配列でなくてもよい）。省略は空
 fn u64_list_arg(args: &Value, key: &str) -> Result<Vec<u64>, String> {
     let not_int = || Reason::NotNonNegInt(key.to_string()).to_string();
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(Vec::new()),
+    match arg(args, key) {
+        None => Ok(Vec::new()),
         Some(Value::Array(items)) => items
             .iter()
             .map(|v| v.as_u64().ok_or_else(not_int))
@@ -1860,8 +1882,8 @@ fn u64_list_arg(args: &Value, key: &str) -> Result<Vec<u64>, String> {
 }
 
 fn i64_arg(args: &Value, key: &str) -> Result<Option<i64>, String> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match arg(args, key) {
+        None => Ok(None),
         Some(v) => v
             .as_i64()
             .map(Some)
@@ -1870,8 +1892,8 @@ fn i64_arg(args: &Value, key: &str) -> Result<Option<i64>, String> {
 }
 
 fn f32_arg(args: &Value, key: &str) -> Result<Option<f32>, String> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match arg(args, key) {
+        None => Ok(None),
         Some(v) => v
             .as_f64()
             .map(|f| Some(f as f32))
@@ -1880,8 +1902,8 @@ fn f32_arg(args: &Value, key: &str) -> Result<Option<f32>, String> {
 }
 
 fn f64_arg(args: &Value, key: &str) -> Result<Option<f64>, String> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match arg(args, key) {
+        None => Ok(None),
         Some(v) => v
             .as_f64()
             .map(Some)
@@ -1890,8 +1912,8 @@ fn f64_arg(args: &Value, key: &str) -> Result<Option<f64>, String> {
 }
 
 pub(super) fn str_arg(args: &Value, key: &str) -> Result<Option<String>, String> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match arg(args, key) {
+        None => Ok(None),
         Some(v) => v
             .as_str()
             .map(|s| Some(s.to_string()))
@@ -1900,8 +1922,8 @@ pub(super) fn str_arg(args: &Value, key: &str) -> Result<Option<String>, String>
 }
 
 pub(super) fn bool_arg(args: &Value, key: &str) -> Result<Option<bool>, String> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match arg(args, key) {
+        None => Ok(None),
         Some(v) => v
             .as_bool()
             .map(Some)
@@ -1913,8 +1935,8 @@ pub(super) fn bool_arg(args: &Value, key: &str) -> Result<Option<bool>, String> 
 /// エラーにする**（提示するコマンドを取りこぼすと、ユーザーへ渡る内容が変わってしまう）。
 /// 単一文字列も 1 件として受理する（配列を忘れた呼び出しを弾かない）
 fn command_array_arg(args: &Value, key: &str) -> Result<Vec<String>, String> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(Vec::new()),
+    match arg(args, key) {
+        None => Ok(Vec::new()),
         Some(Value::String(s)) => Ok(vec![s.clone()]),
         Some(Value::Array(arr)) => arr
             .iter()
@@ -1929,7 +1951,7 @@ fn command_array_arg(args: &Value, key: &str) -> Result<Vec<String>, String> {
 }
 
 fn str_array_arg(args: &Value, key: &str) -> Vec<String> {
-    match args.get(key) {
+    match arg(args, key) {
         Some(Value::Array(arr)) => arr
             .iter()
             .filter_map(|v| v.as_str().map(|s| s.to_string()))
@@ -1955,8 +1977,8 @@ fn env_map_arg(
     args: &Value,
     key: &str,
 ) -> Result<Option<std::collections::BTreeMap<String, Option<String>>>, String> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match arg(args, key) {
+        None => Ok(None),
         Some(Value::Object(map)) => map
             .iter()
             .map(|(k, v)| match v {
@@ -1975,8 +1997,8 @@ fn env_map_arg(
 }
 
 fn str_vec_arg(args: &Value, key: &str) -> Result<Option<Vec<String>>, String> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match arg(args, key) {
+        None => Ok(None),
         Some(Value::Array(items)) => items
             .iter()
             .map(|v| {
