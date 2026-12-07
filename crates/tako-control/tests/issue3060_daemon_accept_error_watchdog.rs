@@ -30,6 +30,9 @@
 //!    - `fault` は張り直しを予定する（`st.pending = Some(`）。すぐ諦める（`GiveUpWhy::Legacy`）のは A/B の旧アーム
 //!      （`if self.cfg.legacy {`）の中だけ
 //!    - `watch` は受け入れのスレッドの生死を見る（`listener_alive`）
+//!    - 張り直し・立ち直りの 1 行は `emit` を通し、`emit` は予備の fd を手放して書く（`with_spare_fd(`）。
+//!      張り直すのは fd 表が満杯のときなので、予備が無いと audit.log を開けず理由が消える（実測で 6 回中 4 回）。
+//!      `run_daemon` の降りた理由も同じく `with_spare_fd(|| record_serve_exit(` で書く
 //! 4. GUI（`crates/tako-app/src/remote_panel.rs`）の 2 秒の確認（`refresh_remote_state`）は daemon が居ないときに
 //!    起こし直しを判断する（`maybe_recover_remote_daemon(`）。判断は `recover_decision(` の 1 実装で、起こすのは
 //!    起動時と同じ `spawn_remote_autostart(`
@@ -204,6 +207,10 @@ fn remote_offenders(raw: &str) -> Vec<String> {
                         "record_serve_exit(",
                         "降りた理由を audit.log・降りた記録へ残していない（GUI が起こし直せない）",
                     ),
+                    (
+                        "with_spare_fd(|| record_serve_exit(",
+                        "降りた理由を予備の fd を手放さずに書いている（fd 表が満杯で諦めたとき、記録を開けず GUI が起こし直せない）",
+                    ),
                 ],
                 forbid: &[(
                     "server.recv_timeout(",
@@ -298,8 +305,31 @@ fn accept_offenders(raw: &str) -> Vec<String> {
                 )],
                 forbid: &[],
             },
+            Rule {
+                owner: Some("AcceptSupervisor"),
+                name: "emit",
+                need: &[(
+                    "with_spare_fd(",
+                    "張り直しの 1 行を予備の fd を手放さずに書いている（張り直すのは fd 表が満杯のときなので、\
+                     audit.log を開けず理由が消える = 実測で 6 回中 4 回）",
+                )],
+                forbid: &[],
+            },
         ],
     );
+    // 張り直し・立ち直りの 1 行は `emit` を通す（予備の fd を手放して書く）
+    let src = source(ACCEPT, raw);
+    for (at, _) in src.code.match_indices("(self.audit)(") {
+        let inside_emit = fn_body(&src, Some("AcceptSupervisor"), "emit")
+            .is_some_and(|(s, e, _)| (s..e).contains(&at));
+        if !inside_emit {
+            out.push(format!(
+                "{ACCEPT}:{}: 記録を `emit` を通さずに書いている = 予備の fd を手放さず、fd 表が満杯の間は \
+                 audit.log を開けず理由が消える（#3060）",
+                src.line_of(at)
+            ));
+        }
+    }
     // すぐ諦める（GiveUpWhy::Legacy）のは A/B の旧アームの中だけ
     let src = source(ACCEPT, raw);
     match fn_body(&src, Some("AcceptSupervisor"), "fault") {
@@ -499,7 +529,7 @@ fn 修正前の形の注入を名指す() {
         (
             "降りた理由を残さない",
             REMOTE,
-            "    record_serve_exit(&exit);\n",
+            "    server.with_spare_fd(|| record_serve_exit(&exit));\n",
             "",
             false,
         ),
@@ -529,6 +559,27 @@ fn 修正前の形の注入を名指す() {
             ACCEPT,
             "            local_endpoint::adopt_listener(endpoint)\n",
             "            None\n",
+            false,
+        ),
+        (
+            "張り直しの 1 行を予備の fd を手放さずに書く",
+            ACCEPT,
+            "        self.with_spare_fd(|| (self.audit)(event, fields));\n",
+            "        (self.audit)(event, fields);\n",
+            false,
+        ),
+        (
+            "記録を emit を通さずに書く",
+            ACCEPT,
+            "        self.emit(\n            \"http_accept_recovered\",",
+            "        (self.audit)(\n            \"http_accept_recovered\",",
+            true,
+        ),
+        (
+            "降りた理由を予備の fd を手放さずに書く",
+            REMOTE,
+            "    server.with_spare_fd(|| record_serve_exit(&exit));\n",
+            "    record_serve_exit(&exit);\n",
             false,
         ),
         (

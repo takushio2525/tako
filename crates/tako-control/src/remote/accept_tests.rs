@@ -49,19 +49,27 @@ struct Daemon {
     port: u16,
     sup: Arc<AcceptSupervisor>,
     events: Events,
+    /// 本番と同じ書き手（`remote_auth::append_audit` = 1 行ごとにファイルを開く）で書いた audit.log
+    audit_log: std::path::PathBuf,
+    _scratch: tako_core::test_residue::ScratchDir,
     shutdown: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<ServeExit>>,
 }
 
 impl Daemon {
     fn start(cfg: AcceptConfig) -> Self {
+        let scratch = tako_core::test_residue::ScratchDir::new("accept-3060");
+        let audit_log = scratch.path().join("audit.log");
         let (server, endpoint) =
             local_endpoint::bind(&local_endpoint::EndpointSpec::Loopback).expect("待ち受け");
         let port = endpoint.port().expect("ポート");
         let events: Events = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
+        let log = audit_log.clone();
         let sup = Arc::new(AcceptSupervisor::new(server, &endpoint, cfg).with_audit(
             move |event, fields| {
+                // 本番の audit.log と同じ書き手（fd 表が満杯なら開けずに 1 行が消える形も同じ）
+                crate::remote_auth::append_audit(&log, event, fields.clone());
                 sink.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push((event.to_string(), fields))
@@ -87,9 +95,20 @@ impl Daemon {
             port,
             sup,
             events,
+            audit_log,
+            _scratch: scratch,
             shutdown,
             handle: Some(handle),
         }
+    }
+
+    /// audit.log（ファイル）に書けた `event` の行数
+    fn logged(&self, event: &str) -> usize {
+        std::fs::read_to_string(&self.audit_log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains(&format!("\"event\":\"{event}\"")))
+            .count()
     }
 
     /// `serve_http_requests` が返ったか（= daemon が降りたか）
@@ -335,6 +354,13 @@ fn issue3060_acceptがemfileを返しても降りず上限を戻すと答える(
     );
 
     filled.restore();
+    // fd 表が満杯の間も、張り直すたびに理由の 1 行が audit.log（ファイル）へ届いている（予備の fd を手放して書く）
+    let generation = daemon.sup.generation();
+    assert_eq!(
+        daemon.logged("http_accept_rearm") as u64,
+        generation,
+        "fd 表が満杯の間の張り直しの記録が audit.log から消えた（{generation} 回張り直した）"
+    );
     assert!(get_ok(daemon.port), "上限を戻した後の新しい接続に答えない");
     assert!(
         wait_until(
@@ -438,7 +464,15 @@ fn issue3060_誤りが続けば理由つきで降りる() {
     match daemon.join() {
         ServeExit::AcceptFailed(gave) => {
             assert_eq!(gave.why, GiveUpWhy::Budget);
-            assert_eq!(gave.cause.errno(), Some("EMFILE"));
+            // EMFILE の止まり方は fd の空きの偶奇で 2 つに分かれる（accept が EMFILE を返す /
+            // accept の直後の tiny_http の try_clone が EMFILE で panic する）。どちらでも理由を持って降りる
+            assert!(
+                matches!(
+                    &gave.cause,
+                    crate::remote_accept::Cause::AcceptError { errno } if errno == "EMFILE"
+                ) || gave.cause == crate::remote_accept::Cause::AcceptThreadGone,
+                "{gave:?}"
+            );
             assert!(gave.streak >= 2, "{gave:?}");
             assert!(!gave.legacy(), "理由を残す形で降りる");
         }

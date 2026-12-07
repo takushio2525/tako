@@ -8,7 +8,8 @@
 #   A. CLI から起きた daemon の soft の引き上げ（`ulimit -S -n 256` の下で起こし、audit.log の daemon_fd_limit）
 #   B. 修正後: EMFILE で降りず（PID が生きたまま）audit.log に http_accept_rearm（errno）を残し、接続を閉じると
 #      `/api/health` に答える（状態で待つ）
-#   C. A/B（`TAKO_3060_LEGACY=1`）: EMFILE 1 回で降り、理由を残さない（修正前の形）
+#   C. A/B（`TAKO_3060_LEGACY=1`）: 修正前の形は止まる（EMFILE 1 回で降りる・または受け入れのスレッドが panic で
+#      居なくなり PID は生きたまま答えない = fd の空きの偶奇で分かれる）。どちらも理由を残さない
 #   D. 誤りが続いて諦めて降りた daemon（`TAKO_3060_GIVE_UP_MS`）を、隔離 GUI の 2 秒の確認が起こし直す
 #   E. `tako remote stop` で止めた daemon は起こし直さない
 #
@@ -222,6 +223,11 @@ audit_lines() {
   grep -E "\"($(echo "$1" | sed 's/,/|/g'))\"" "$AUDIT" 2>/dev/null || true
 }
 
+# 回ごとの audit.log を証拠として控える（$1 = 回の名前）
+save_audit() {
+  command cp -f "$AUDIT" "$TMP/audit-$1.log" 2>/dev/null || true
+}
+
 # --- A. CLI から起きた daemon の soft の引き上げ ------------------------------------------
 echo
 echo "== A. CLI から起きた daemon の fd の soft（ulimit -S -n 256 の下で起こす）=="
@@ -237,6 +243,7 @@ if [ "$at_launch" = "256" ] && [ -n "$soft" ] && [ "$soft" -gt 256 ] && [ "$outc
 else
   fail "A. soft の引き上げ（起動時 ${at_launch:-?} → ${soft:-?}・${outcome:-?}）"
 fi
+save_audit A
 stop_daemon
 wait_for 20 pid_gone "$DPID" || fail "A. daemon が止まらない"
 
@@ -278,35 +285,61 @@ else
 fi
 audit_lines http_accept_recovered | sed -n '1p' | sed 's/^/    audit: /'
 token="$(cat "$TAKO_REMOTE_STATE_DIR/tako-remote.token" 2>/dev/null || true)"
-recorded="$(audit_lines "http_accept_rearm,http_accept_recovered,http_accept_rearm_failed")"
+# audit.log の全行に付く `exe`（書いた daemon の実行ファイル。#1049）は除いて、#3060 が足した欄だけを見る
+recorded="$(audit_lines "http_accept_rearm,http_accept_recovered,http_accept_rearm_failed" | sed 's/"exe":"[^"]*"//')"
 if [[ "$recorded" == *"$TMP"* ]] || { [ -n "$token" ] && [[ "$recorded" == *"$token"* ]]; }; then
   fail "B. 張り直しの記録にパス・トークンが載っている"
 else
   pass "B. 張り直しの記録にパス・トークンを載せない"
 fi
 rearms_b="$(audit_lines http_accept_rearm | wc -l | tr -d ' ')"
+# 張り直した回数（立ち直りの行の rearms）と、audit.log に届いた張り直しの行の数が一致する
+# （fd 表が満杯の間も予備の fd を手放して書く。予備が無い形は 6 回中 2 行しか残らなかった）
+rearms_said="$(audit_lines http_accept_recovered | perl -ne 'print "$1\n" if /"rearms":(\d+)/' | tail -1)"
+if [ -n "$rearms_said" ] && [ "$rearms_b" = "$rearms_said" ]; then
+  pass "B. 張り直した ${rearms_said} 回すべての理由が audit.log に届いた"
+else
+  fail "B. 張り直しの行 ${rearms_b} 本・張り直した回数 ${rearms_said:-?}（fd 表が満杯の間の行が消えた）"
+fi
+causes_b="$(audit_lines http_accept_rearm | perl -ne 'print "$1/" . ($2 // "-") . "\n" if /"cause":"([a-z_]+)","errno":(?:"([A-Z]+)"|null)/' | sort | uniq -c | tr -s ' ' | tr '\n' ' ')"
+echo "    張り直しの原因の内訳: ${causes_b}"
+save_audit B
 stop_daemon
 wait_for 20 pid_gone "$DPID" || fail "B. daemon が止まらない"
 
-# --- C. A/B: 修正前の形は EMFILE 1 回で降りる -------------------------------------------------
+# --- C. A/B: 修正前の形は EMFILE で止まる ------------------------------------------------------
 echo
 echo "== C. A/B（TAKO_3060_LEGACY=1）: soft ${NOFILE} の daemon の fd 表を接続で埋める =="
 : > "$AUDIT"
 start_daemon "$NOFILE" TAKO_2359_LEGACY=1 TAKO_3060_LEGACY=1
 hold_connections 120
-if wait_for "$CAP_S" pid_gone "$DPID"; then
-  pass "C. 修正前の形は accept の誤りで daemon が降りた（PID ${DPID}）"
-else
-  fail "C. 修正前の形なのに降りない（再現していない）"
+# 修正前の止まり方は fd の空きの偶奇で 2 つに分かれる（どちらも Issue の症状）:
+#   ・accept が EMFILE を返す → 全ワーカーが降りて daemon が終わる（根拠 1〜3）
+#   ・accept の直後の tiny_http の try_clone が EMFILE で panic → 受け入れのスレッドが居なくなり、
+#     PID は生きたまま何も受けない（根拠 5 と同じ形）
+c_form=""
+if wait_for 20 pid_gone "$DPID"; then
+  c_form="accept の誤りで daemon が降りた"
 fi
 stop_hold
+if [ -z "$c_form" ] && pid_alive "$DPID" && ! health_ok && ! health_ok; then
+  c_form="受け入れのスレッドが居なくなり、PID は生きたまま /api/health に答えない"
+fi
+if [ -n "$c_form" ]; then
+  pass "C. 修正前の形は止まる: ${c_form}（PID ${DPID}）"
+else
+  fail "C. 修正前の形なのに止まらない（再現していない）"
+fi
 if audit_has http_accept_rearm || audit_has daemon_serve_exit || [ -e "$TAKO_REMOTE_STATE_DIR/tako-remote.exit" ]; then
   fail "C. 修正前の形が理由を残している"
 else
   pass "C. 修正前の形は理由を残さない（audit.log・降りた記録ともに無し）"
 fi
+save_audit C
 # 「起動していた」の記録は残ったまま = 修正前は GUI を再起動するまで戻らない。後片付けに stop で消す
+# （生きたまま答えない形の daemon もここで止める）
 "$CLI" remote stop >/dev/null 2>&1 || true
+wait_for 20 pid_gone "$DPID" || fail "C. daemon が止まらない"
 
 # --- D. 諦めて降りた daemon を GUI の 2 秒の確認が起こし直す ---------------------------------
 echo
@@ -321,6 +354,7 @@ else
   fail "D. 諦めない"
 fi
 stop_hold
+save_audit D
 audit_lines daemon_serve_exit | tail -1 | sed 's/^/    audit: /'
 exit_out="$(audit_lines daemon_serve_exit)"
 if [[ "$exit_out" == *'"reason":"accept_failed"'* ]]; then
@@ -379,6 +413,9 @@ echo "B の張り直し: ${rearms_b:-0} 行"
 if [ -n "${TAKO_3060_EVIDENCE_DIR:-}" ]; then
   mkdir -p "$TAKO_3060_EVIDENCE_DIR"
   command cp -f "$AUDIT" "$TAKO_3060_EVIDENCE_DIR/audit-last.log" 2>/dev/null || true
+  for f in "$TMP"/audit-*.log; do
+    [ -f "$f" ] && command cp -f "$f" "$TAKO_3060_EVIDENCE_DIR/"
+  done
   grep "リモート自動復帰" "$TAKO_DATA_DIR/persist.log" > "$TAKO_3060_EVIDENCE_DIR/persist-autostart.log" 2>/dev/null || true
 fi
 echo "PASS=$PASS FAIL=$FAIL"

@@ -362,6 +362,52 @@ pub fn usage() -> Option<Usage> {
     sys::usage()
 }
 
+/// fd 表が満杯（EMFILE）でも 1 本だけ開けるように取っておく予備の fd（#3060）。
+///
+/// fd 表が満杯の間は記録 1 行（audit.log を開く）も書けず、いちばん要るときに理由が消える
+/// （#3060 の実経路: daemon が 6 回張り直して audit.log に残ったのは 2 行）。予備を 1 本持っておき、
+/// 書く間だけ手放す（[`SpareFd::lend`]）。unix は `/dev/null` を開いて持つ。fd の上限の仕組みが無い
+/// OS（Windows）は何も持たず、`lend` はそのまま走らせる
+pub struct SpareFd {
+    file: Option<std::fs::File>,
+}
+
+impl SpareFd {
+    /// 予備を 1 本開く（開けなければ持たない = `lend` はそのまま走らせる）
+    pub fn new() -> Self {
+        Self { file: open_spare() }
+    }
+
+    /// 予備を持っているか
+    pub fn held(&self) -> bool {
+        self.file.is_some()
+    }
+
+    /// 予備を手放して `f` を走らせ、終わったら取り直す（`f` が 1 本ずつ開いて閉じる書き込みなら満杯でも書ける）
+    pub fn lend<T>(&mut self, f: impl FnOnce() -> T) -> T {
+        self.file = None;
+        let out = f();
+        self.file = open_spare();
+        out
+    }
+}
+
+impl Default for SpareFd {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(unix)]
+fn open_spare() -> Option<std::fs::File> {
+    std::fs::File::open("/dev/null").ok()
+}
+
+#[cfg(not(unix))]
+fn open_spare() -> Option<std::fs::File> {
+    None
+}
+
 /// fork 後・exec 前の子で、soft を起動時の値へ戻す（引き上げていなければ何もしない）。
 ///
 /// **async-signal-safe**（確保しない・ロックを取らない。原子変数を読み getrlimit / setrlimit を
@@ -835,6 +881,23 @@ mod tests {
 
     /// この機の `kern.maxfilesperproc`（macOS 26 の実測）
     const MPP: Option<u64> = Some(138_240);
+
+    /// 予備の fd（#3060）: unix は 1 本持ち、貸している間は手放し、返ってきたら持ち直す。
+    /// Windows は持たずにそのまま走らせる（fd 表が満杯のときに書ける形は tako-control の
+    /// `remote::accept_tests::issue3060_acceptがemfileを返しても降りず上限を戻すと答える` が fd 表を埋めて見る）
+    #[test]
+    fn issue3060_予備のfdは貸している間だけ手放す() {
+        let mut spare = SpareFd::new();
+        assert_eq!(spare.held(), cfg!(unix));
+        let ran = Cell::new(false);
+        let out = spare.lend(|| {
+            ran.set(true);
+            7
+        });
+        assert!(ran.get(), "貸した先を走らせる");
+        assert_eq!(out, 7, "貸した先の戻り値を返す");
+        assert_eq!(spare.held(), cfg!(unix), "貸した後に持ち直す");
+    }
 
     #[test]
     fn 目標はhardとopen_maxとmaxfilesperprocの小さい方() {

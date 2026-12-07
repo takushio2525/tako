@@ -3236,8 +3236,9 @@ pub fn run_daemon() -> io::Result<()> {
     );
     // #3060: 降りた理由を残す。待ち受けを諦めたときは理由の記録（`tako-remote.exit`）も書き、
     // GUI の 2 秒の確認が「起動していた」の記録と合わせて起こし直す（`remote_autostart::recover_decision`）。
-    // 修正前の形（A/B の旧アーム）は理由を残さなかったので書かない
-    record_serve_exit(&exit);
+    // 修正前の形（A/B の旧アーム）は理由を残さなかったので書かない。fd 表が満杯で諦めたときも書けるよう、
+    // 監督の予備の fd を手放して書く
+    server.with_spare_fd(|| record_serve_exit(&exit));
 
     // クリーンアップ: 自分が公開に使った serve 設定のみ解除する（張った相手へ話す = #1049）
     // （test_mode ではガードが serve を持っていないので触らない = 本番設定を壊さない）。

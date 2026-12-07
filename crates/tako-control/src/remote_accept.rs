@@ -25,7 +25,9 @@
 //!   （tiny_http が持つ待ち受けの fd が閉じたか = `local_endpoint::listener_alive`）が受け入れのスレッドの
 //!   消えたことを見つけたら、間を置いて（[`BACKOFF_FIRST`] から倍々で [`BACKOFF_MAX`] まで）持ち手から新しい
 //!   tiny_http の Server を立てる。port ファイルも tailscale serve の向き先も変わらない。張り直すたびに
-//!   audit.log へ `http_accept_rearm`（原因・errno の名前・連続の回数・間）を 1 行残す
+//!   audit.log へ `http_accept_rearm`（原因・errno の名前・連続の回数・間）を 1 行残す。張り直すのは fd 表が
+//!   満杯のときなので、1 行を書く間だけ予備の fd（`fd_limit::SpareFd`）を手放す（予備が無いと audit.log を開けず
+//!   理由が消える = 隔離 daemon の実測で 6 回張り直して残ったのは 2 行）
 //! - **捨てる前の Server の待ち行列も読む**: 張り直す前に受け入れた接続（tailscale serve の keep-alive）は
 //!   古い Server の接続ごとのスレッドが読み続け、要求は古い待ち行列へ積まれる。ワーカーは古い待ち行列も
 //!   空読みして捌く（受け入れのスレッドが居なくなった Server は [`RETIRE_TTL`] で手放す）。
@@ -51,6 +53,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::platform::local_endpoint::{self, Endpoint, ListenerKeeper, ListenerWatch};
+use tako_core::platform::fd_limit::SpareFd;
 
 /// #3060 の A/B の env（`1` = 修正前の形 = 誤り 1 回で降りる）
 pub const ISSUE3060_LEGACY_ENV: &str = "TAKO_3060_LEGACY";
@@ -287,6 +290,8 @@ pub struct AcceptSupervisor {
     epoch: Instant,
     last_watch_ms: AtomicU64,
     audit: AuditSink,
+    /// fd 表が満杯でも理由の 1 行を書けるように取っておく予備の fd（修正前の形は持たない）
+    spare: Mutex<Option<SpareFd>>,
 }
 
 impl AcceptSupervisor {
@@ -304,6 +309,7 @@ impl AcceptSupervisor {
             None => (None, None),
         };
         let now = Instant::now();
+        let legacy = cfg.legacy;
         Self {
             endpoint: endpoint.clone(),
             cfg,
@@ -324,6 +330,7 @@ impl AcceptSupervisor {
             epoch: now,
             last_watch_ms: AtomicU64::new(0),
             audit: Box::new(|_, _| {}),
+            spare: Mutex::new((!legacy).then(SpareFd::new)),
         }
     }
 
@@ -362,6 +369,21 @@ impl AcceptSupervisor {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 予備の fd を手放して `f` を走らせる（fd 表が満杯でも、1 本ずつ開いて閉じる書き込みなら通る）。
+    /// `run_daemon` は降りた理由（audit.log と降りた記録）をこの中で書く
+    pub fn with_spare_fd<T>(&self, f: impl FnOnce() -> T) -> T {
+        let mut spare = self.spare.lock().unwrap_or_else(PoisonError::into_inner);
+        match spare.as_mut() {
+            Some(spare) => spare.lend(f),
+            None => f(),
+        }
+    }
+
+    /// 張り直し・立ち直りの 1 行（張り直すのは fd 表が満杯のときなので、予備の fd を手放して書く）
+    fn emit(&self, event: &str, fields: Value) {
+        self.with_spare_fd(|| (self.audit)(event, fields));
     }
 
     /// 次の要求を最長 `wait` 待つ。accept の誤り・受け入れのスレッドの消失を見つけたら、間を置いて張り直す
@@ -458,7 +480,7 @@ impl AcceptSupervisor {
         {
             return;
         }
-        (self.audit)(
+        self.emit(
             "http_accept_recovered",
             json!({
                 "streak": st.streak,
@@ -553,7 +575,7 @@ impl AcceptSupervisor {
                 st.gen_since = now;
                 st.dead_since = None;
                 st.rearms += 1;
-                (self.audit)(
+                self.emit(
                     "http_accept_rearm",
                     json!({
                         "cause": pending.cause.code(),
@@ -571,7 +593,7 @@ impl AcceptSupervisor {
         };
         let unsupported = error.kind() == io::ErrorKind::Unsupported;
         let name = local_endpoint::os_error_name(&error);
-        (self.audit)(
+        self.emit(
             "http_accept_rearm_failed",
             json!({
                 "cause": pending.cause.code(),
