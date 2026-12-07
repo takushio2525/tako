@@ -932,9 +932,11 @@ fn reason_index(r: &Reason) -> usize {
         // #3026: SSH 先のプレビューの保存の段（実行の前の保存の巡の上限・押し出しの最中に閉じられた）
         Reason::SaveBeforeRunRounds { .. } => 365,
         Reason::PreviewClosedDuringSave { .. } => 366,
+        // #3086: スラッシュコマンドの窓の表示中の送信の断り
+        Reason::CommandWindowBlocksSend { .. } => 367,
     }
 }
-const REASON_VARIANTS: usize = 367;
+const REASON_VARIANTS: usize = 368;
 
 /// 全バリアントの見本（値は ASCII。英語側の検査で値の日本語を拾わないため）
 fn reason_samples() -> Vec<Reason> {
@@ -1601,6 +1603,11 @@ fn reason_samples() -> Vec<Reason> {
             label: "host:/srv/a.txt".into(),
             error: "timed out".into(),
         },
+        Reason::CommandWindowBlocksSend {
+            command: "/login".into(),
+            options: "1. Claude account / 2. Console".into(),
+            pane: Some(7),
+        },
     ]
 }
 
@@ -2051,6 +2058,12 @@ const REASON_OLD_JA: [&str; REASON_VARIANTS] = [
     "実行前の保存の途中も編集が続いたので、8 回で保存を打ち切り実行しない（pane 7）。編集を止めてから走らせ直す",
     "保存の途中でプレビュー（ペイン 7）が閉じられた。host:/srv/a.txt への書き戻しは失敗した\
      （書きたかった内容は手元に退避した。`tako remote-folder push` で再試行できる）: timed out",
+    // #3086: 新しい理由（#2365 より前の文は無いので今の日本語）
+    "スラッシュコマンド /login の窓（command_window）が開いているため送信を中止した。\
+     AI の問いではなく打ったコマンドの窓で、テキストや Enter は窓のキー操作として食われる\
+     （選ぶとログイン・モデル・設定などが替わる）。選択肢: 1. Claude account / 2. Console。\
+     閉じるなら `tako send --pane 7 --key Escape`、自分で開いて選ぶなら \
+     `tako orchestrator respond --pane 7 --choice <番号|ラベル>`",
 ];
 
 /// [`REASON_OLD_JA`] の旧文。引き継ぎの材料が無い断りは、dispatch の固定文の後ろに tako-core の雛形
@@ -18952,9 +18965,11 @@ fn reply_note_index(n: &ReplyNote) -> usize {
         ReplyNote::McpLaunchNoDataDir => 344,
         // #3026: SSH 先のプレビューの押し出しの最中にペインが閉じられた（書き戻しは済んだ）
         ReplyNote::PreviewClosedDuringSave { .. } => 345,
+        // #3086: スラッシュコマンドの窓の案内
+        ReplyNote::DialogCommandWindow => 346,
     }
 }
-const REPLY_NOTE_VARIANTS: usize = 346;
+const REPLY_NOTE_VARIANTS: usize = 347;
 
 /// 見本の Remote Control の理由・次の一手（中身は `claude_remote` の日英の `Note`）
 const RC_REASON: tako_core::platform::support::Note =
@@ -21555,6 +21570,15 @@ fn reply_note_table() -> Vec<(ReplyNote, String)> {
                 label: "host:/srv/a.txt".into(),
             },
             "保存の途中でプレビュー（ペイン 7）が閉じられた。host:/srv/a.txt への書き戻しは済んでいる".into(),
+        ),
+        // #3086: 新しい注記（#2365 より前の文は無いので今の日本語）
+        (
+            ReplyNote::DialogCommandWindow,
+            "スラッシュコマンド（slash_command）が開いた Claude Code のローカルの窓で、AI の問いではない\
+             （人か送り手が打ったコマンド）。選ぶとログイン・既定のモデル・設定などが替わるので、自分で\
+             開いたのでなければ選ばず人に任せる。閉じるなら keys: [\"Escape\"]（CLI は \
+             tako send --pane <N> --key Escape）。自分で開いて選ぶなら respond で番号かラベルを明示する"
+                .into(),
         ),
     ]
 }

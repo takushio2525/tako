@@ -1,0 +1,19 @@
+     or edit the files directly:
+       • .claude/agents/       (this project)
+       • ~/.claude/agents/     (all projects)
+
+     Docs: https://code.claude.com/docs/en/sub-agents
+
+❯ /memory
+  ⎿  Cancelled memory editing
+
+❯ /export
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Export conversation
+  Select export method
+
+  ❯ 1. Copy to clipboard  Copy the conversation to your system clipboard
+    2. Save to file       Save the conversation to a file in the current directory
+
+  Esc to cancel

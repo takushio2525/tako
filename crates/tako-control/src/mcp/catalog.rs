@@ -154,7 +154,8 @@ pub fn tools() -> Vec<Value> {
                 作りたてのシェルへの改行つき 1 行は準備を待って送る（応答に shell_wait）。\
                 text を空にして newline: true で Enter 単独送信（入力欄が空へ戻るまで再送）。\
                 **選択肢ダイアログ表示中は送信を拒否してエラーを返す**（数字なら選択が確定してしまう）。\
-                エラー本文の選択肢を見て tako_orchestrator_respond で応答する。\
+                エラー本文の選択肢を見て tako_orchestrator_respond で応答する\
+                （kind=command_window の窓は keys [\"Escape\"] だけ通る）。\
                 click は text の代わりにその表示セル（0 始まり）を左クリックする（押す + 離す）。\
                 内側アプリがマウス報告を要求していなければ渡さずエラー。",
             "inputSchema": {
@@ -212,7 +213,8 @@ pub fn tools() -> Vec<Value> {
                 queued_messages_pending=true は busy 中に人が打った指示が claude のキューに未送信で残っている\
                 （入力欄は空なので Enter 代行は効かない）。tako が idle で送り出すので待つ（ペインを閉じると失われる）。\
                 choice_dialog が非 null なら**選択肢ダイアログ表示中**（input_status は null）で、応答は \
-                tako_orchestrator_respond。delivery が非 null なら**送達フローの顛末**: \
+                tako_orchestrator_respond（kind=command_window は人が打ったコマンドの窓で答えない）。\
+                delivery が非 null なら**送達フローの顛末**: \
                 state = queued / waiting / delivered / gave_up、reason = 止まっている理由（peer_pending / \
                 no_input_box / choice_dialog / hold_for_command_flow 等）、transient = 待てば解けるか、\
                 note = 説明、elapsed_secs。tako_send_input が queued: true なのに画面が動かないときは**ここを見る**\
@@ -2032,7 +2034,8 @@ pub fn tools() -> Vec<Value> {
                 （該当行 + 次の一手）。後ろ 2 つは時間でも resume でも解けないので error.account / \
                 error.config_dir を名指ししてユーザーへ回す。\
                 waiting は choice_dialog に構造が入り、応答は tako_orchestrator_respond で行う\
-                （kind=trust / bypass は tako が承諾する = auto_accepted: true なので触らない）。\
+                （kind=trust / bypass は tako が承諾する = auto_accepted: true なので触らない・\
+                command_window は人が打ったコマンドの窓なので人に任せる）。\
                 prompt_delivery=undelivered は spawn プロンプト未達 → tako_send_input で再送、\
                 unverified は届いた可能性があるので画面を見てから（二重指示になる。\
                 prompt_delivery_failure は tako_orchestrator_workers の説明）。\

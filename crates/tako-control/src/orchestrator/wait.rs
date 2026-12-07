@@ -2497,7 +2497,8 @@ pub enum WorkerEventKind {
     /// worker が permission ダイアログで停止している（#319）
     PermissionDialog,
     /// worker が permission 以外の選択肢ダイアログで停止している（#748）。
-    /// `dialog_kind` は種別 slug（usage_limit / plan_confirm / select / trust / bypass）
+    /// `dialog_kind` は種別 slug（usage_limit / plan_confirm / select / trust / bypass /
+    /// auto_mode_unchecked / command_window = 人が打ったスラッシュコマンドの窓 #3086）
     ChoiceDialog {
         dialog_kind: String,
         recommended_action: String,
@@ -4830,6 +4831,51 @@ Running 1 shell command...\n\
         assert_eq!(options[0]["number"], 1);
         assert_eq!(options[0]["label"], "Defaul…");
         assert_eq!(options[0]["label_truncated"], true);
+    }
+
+    /// #3086: idle の worker が人の打ったスラッシュコマンドの窓（Claude Code 2.1.323 の `/login` の写し）
+    /// で止まったら、watch は黙らずに WORKER_DIALOG を返し、kind で窓だと分かる（respond を勧めない）。
+    /// 選択肢は今までどおり返る（#748 / #1143 の「master が意図して respond で選べる」を残す）
+    #[test]
+    fn issue3086_人が開いた窓でwatchは窓と分かる形でdialog_waitingを返す() {
+        let login = include_str!("../../tests/fixtures/issue3086-login-120.txt");
+        let mut script = ExecScript::new(vec![
+            status("idle", login, "agents"),
+            status("idle", login, "agents"),
+            status("idle", login, "agents"),
+        ]);
+        let outcome = run_wait(&mut script, &watch_opts(7, None));
+        let WatchOutcome::ChoiceWaiting { choice_dialog } = outcome else {
+            panic!("窓でも黙らず ChoiceWaiting を返す: {outcome:?}");
+        };
+        assert_eq!(choice_dialog["kind"], "command_window");
+        assert_eq!(choice_dialog["slash_command"], "/login");
+        assert_eq!(choice_dialog["recommended_action"], "needs_human");
+        assert!(choice_dialog["note"]
+            .as_str()
+            .is_some_and(|n| !n.is_empty()));
+        assert_eq!(choice_dialog["options"].as_array().unwrap().len(), 3);
+        assert_eq!(choice_dialog["numbered"], true);
+        // worker_status の events も同じ種別・推奨（question にはしない）
+        let events = collect_worker_events("idle", Some(login), None);
+        assert!(
+            !events.iter().any(|e| e.kind == WorkerEventKind::Question),
+            "窓を本文の質問として通知しない: {events:?}"
+        );
+        let dialog = events
+            .iter()
+            .find_map(|e| match &e.kind {
+                WorkerEventKind::ChoiceDialog {
+                    dialog_kind,
+                    recommended_action,
+                } => Some((dialog_kind.clone(), recommended_action.clone())),
+                _ => None,
+            })
+            .expect("choice_dialog イベントが出る");
+        assert_eq!(
+            dialog,
+            ("command_window".to_string(), "needs_human".to_string())
+        );
     }
 
     #[test]
