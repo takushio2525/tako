@@ -126,6 +126,27 @@ pub(crate) fn test_config_dir_override() -> &'static std::sync::OnceLock<PathBuf
 #[cfg(test)]
 pub(crate) static TEST_PROJECT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// テストのプロセス共有の `accounts.yaml`（[`test_config_dir`] の中）へ書くのは
+/// `tako_core::run_alone!` の子だけ（#3071）。子は自分の pid の隔離先を使うので親の読み手へ漏れない。
+///
+/// accounts.yaml はロックを取らずに読む口が多い（`tako mod` の skills の対象 =
+/// `claude_mod_install::target_inputs`・worker の MCP の絞り込み・master の起動コマンド）。実物: #2413 の
+/// 継ぎ目のテストが載せた一時アカウントを #2663 のテストの同期の腕だけが読み、2 つの腕の応答が食い違った。
+/// ロックでは止まらない（`TEST_PROJECT_LOCK` と orchestrator のテストの別のロックが同じファイルを
+/// 別々に守り、#761 の handoff のテストの後始末が `master_account_*` の accounts.yaml を消していた）
+#[cfg(test)]
+pub(crate) fn assert_shared_accounts_write_alone(path: &Path) {
+    if accounts_yaml_path().as_deref() != Some(path) || tako_core::test_child::in_alone_child() {
+        return;
+    }
+    panic!(
+        "テストのプロセス共有の accounts.yaml（{}）へ書くのは `tako_core::run_alone!(<テスト名>)` を通した\
+         子の中だけ。親で書くと、ロックを取らずに accounts.yaml を読む並走のテスト（tako mod の skills の\
+         対象ほか）が一時のアカウントを読んで間欠的に落ちる（#3071）",
+        path.display()
+    );
+}
+
 /// テストの隔離先（プロセスごとに 1 つ）。[`config_dir`] が必ずここへ倒す
 #[cfg(test)]
 fn test_config_dir() -> PathBuf {
@@ -612,6 +633,8 @@ impl AccountsConfig {
 
     /// [`Self::save_to`] の型の口
     pub fn save_to_typed(&self, path: &Path) -> Result<(), ConfigError> {
+        #[cfg(test)]
+        assert_shared_accounts_write_alone(path);
         let content =
             serde_yaml::to_string(self).map_err(|e| ConfigError::Serialize(e.to_string()))?;
         Ok(crate::config_io::atomic_write_with_backup_typed(
@@ -8450,16 +8473,13 @@ worker_agents:
     }
 
     /// #547 のテスト用に accounts.yaml を隔離 config_dir へ用意する。
-    /// accounts.yaml を読むテストは他に無いが、共有ディレクトリなので直列化する
-    static MASTER_ACCOUNT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+    /// 置き場はプロセス共有なので、**呼ぶテストは頭で `run_alone!` を通す**（#3071。以前の専用の
+    /// ロックは、別のロックで同じファイルを書く dispatch のテストもロックを取らない読み手も止めなかった）
     fn with_test_accounts<F: FnOnce()>(yaml: &str, f: F) {
-        let _guard = MASTER_ACCOUNT_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // 置き場は `config_dir` がテストで必ず倒す隔離先（`test_config_dir` = 後始末つき）。
         // 同じ OnceLock を先に初期化すると後始末の無い dir が勝ち、絞って走らせた回に消え残る（#2566）
         let path = accounts_yaml_path().expect("隔離 config_dir");
+        assert_shared_accounts_write_alone(&path);
         let saved = std::fs::read_to_string(&path).ok();
         std::fs::write(&path, yaml).expect("accounts.yaml を書ける");
         f();
@@ -8473,6 +8493,28 @@ worker_agents:
         }
     }
 
+    /// #3071: 親のプロセスでテストの共有の accounts.yaml へ書くと、**書く前に**名指して落ちる
+    /// （`run_alone!` を通し忘れた書き手を、並走する読み手へ漏れる前に止める）。一時のパスへは書ける
+    #[test]
+    fn issue3071_共有のaccounts_yamlへ子の外から書くと書く前に名指す() {
+        assert!(!tako_core::test_child::in_alone_child(), "親で走らせる");
+        let shared = accounts_yaml_path().expect("隔離 config_dir");
+        let before = std::fs::read(&shared).ok();
+        let empty = || AccountsConfig {
+            accounts: Default::default(),
+        };
+        let err =
+            std::panic::catch_unwind(|| empty().save()).expect_err("子の外の書き込みは落ちる");
+        let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(msg.contains("#3071") && msg.contains("run_alone!"), "{msg}");
+        assert_eq!(std::fs::read(&shared).ok(), before, "書く前に止める");
+        // 共有の置き場でなければ親でも書ける（`save_to` で一時のパスへ書く単体テストは今のまま）
+        let scratch = tako_core::test_residue::ScratchDir::new("issue3071-accounts");
+        let own = scratch.path().join("accounts.yaml");
+        empty().save_to(&own).expect("一時のパスへは書ける");
+        assert!(own.is_file());
+    }
+
     const TEST_ACCOUNTS_YAML: &str = "accounts:\n  \
         univ:\n    config_dir: /tmp/tako-test-claude-univ\n  \
         personal:\n    inherit: true\n";
@@ -8480,6 +8522,9 @@ worker_agents:
     /// #547: master_account（パス指定）が master 起動コマンドへ反映される
     #[test]
     fn master_account_exports_config_dir() {
+        if tako_core::run_alone!(master_account_exports_config_dir) {
+            return;
+        }
         with_test_accounts(TEST_ACCOUNTS_YAML, || {
             let p = Profile {
                 master_account: Some("univ".into()),
@@ -8498,6 +8543,9 @@ worker_agents:
     /// #547 + #512: inherit の master_account は unset になる
     #[test]
     fn master_account_inherit_unsets_config_dir() {
+        if tako_core::run_alone!(master_account_inherit_unsets_config_dir) {
+            return;
+        }
         with_test_accounts(TEST_ACCOUNTS_YAML, || {
             let p = Profile {
                 master_account: Some("personal".into()),
@@ -8516,6 +8564,9 @@ worker_agents:
     /// #547: プロファイル env の CLAUDE_CONFIG_DIR より master_account が優先される
     #[test]
     fn master_account_overrides_profile_env() {
+        if tako_core::run_alone!(master_account_overrides_profile_env) {
+            return;
+        }
         with_test_accounts(TEST_ACCOUNTS_YAML, || {
             let mut p = Profile {
                 master_account: Some("univ".into()),
@@ -8541,6 +8592,9 @@ worker_agents:
     /// #547: 未登録の master_account は起動前に Err（無言で既定アカウントへ落ちない）
     #[test]
     fn master_account_unknown_is_error() {
+        if tako_core::run_alone!(master_account_unknown_is_error) {
+            return;
+        }
         with_test_accounts(TEST_ACCOUNTS_YAML, || {
             let p = Profile {
                 master_account: Some("nosuch".into()),
@@ -8555,6 +8609,9 @@ worker_agents:
     /// #547: master_account 無しは従来どおり（env 注入ゼロ）
     #[test]
     fn master_without_account_is_backward_compatible() {
+        if tako_core::run_alone!(master_without_account_is_backward_compatible) {
+            return;
+        }
         with_test_accounts(TEST_ACCOUNTS_YAML, || {
             let p = Profile::default();
             let cmd =
