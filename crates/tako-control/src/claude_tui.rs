@@ -57,7 +57,13 @@ pub enum DialogKind {
     /// 確定キーの案内（`Enter to stay in auto mode · shift+Tab to leave … · Esc to cancel`）の
     /// キーで答える。`ChoiceDialog::answer_keys` が選択肢ごとのキーを持つ
     AutoModeUnchecked,
-    /// それ以外の選択（`/model` のモデル選択・`/mcp` の一覧・AskUserQuestion 等）
+    /// 人（または master・外部のフロントエンド）が打ったスラッシュコマンドが開いた
+    /// Claude Code のローカルの窓（#3086。`/login`・`/model`・`/config`・`/export`・`/memory` ほか）。
+    /// **AI の問いではない**: 答えるとログインが始まる・既定のモデルが替わる・設定が切り替わる。
+    /// 見分けは画面の構造（[`command_window`]）で、それ以外は従来どおり `Select`
+    CommandWindow,
+    /// それ以外の選択（`/model` のモデル選択・`/mcp` の一覧・AskUserQuestion 等）。
+    /// 打った行のエコーが画面に見えない窓（版の古い claude・背の高い窓）もここに落ちる
     Select,
 }
 
@@ -71,6 +77,7 @@ impl DialogKind {
             Self::UsageLimit => "usage_limit",
             Self::PlanConfirm => "plan_confirm",
             Self::AutoModeUnchecked => "auto_mode_unchecked",
+            Self::CommandWindow => "command_window",
             Self::Select => "select",
         }
     }
@@ -84,6 +91,7 @@ impl DialogKind {
             Self::UsageLimit,
             Self::PlanConfirm,
             Self::AutoModeUnchecked,
+            Self::CommandWindow,
             Self::Select,
         ]
         .into_iter()
@@ -97,6 +105,9 @@ impl DialogKind {
             Self::Trust | Self::Bypass => "auto_accept",
             // 解除まで待つ選択肢を選ぶ（他の選択肢は課金・モデル変更を伴う）
             Self::UsageLimit => "respond_wait",
+            // 人が開いた窓は人に任せる（#3086。語彙は watch のエラーの `needs_human` と同じ）。
+            // master が自分で開いた窓なら respond で番号 / ラベルを明示すれば選べる
+            Self::CommandWindow => "needs_human",
             _ => "respond",
         }
     }
@@ -111,6 +122,7 @@ impl DialogKind {
     pub fn note(self) -> Option<crate::ReplyNote> {
         match self {
             Self::AutoModeUnchecked => Some(crate::ReplyNote::DialogAutoModeUnchecked),
+            Self::CommandWindow => Some(crate::ReplyNote::DialogCommandWindow),
             _ => None,
         }
     }
@@ -142,6 +154,9 @@ pub struct ChoiceDialog {
     /// 見えている並びの外に隠れた選択肢（#3088。claude がスクロールさせて描く並び）。
     /// 隠れた選択肢は `options` に入らないので respond では選べない
     pub hidden: tako_core::dialog::HiddenOptions,
+    /// 窓を開いたスラッシュコマンド（#3086。`/login` など・引数は除く）。
+    /// `kind` が [`DialogKind::CommandWindow`] のときだけ Some
+    pub slash_command: Option<String>,
 }
 
 impl ChoiceDialog {
@@ -177,6 +192,9 @@ impl ChoiceDialog {
             "note": self.kind.note().map(String::from),
             // #3088: スクロールする並びの外に隠れた選択肢（null = 隠れていない）
             "hidden_options": hidden_options_json(self.hidden),
+            // #3086: 窓を開いたスラッシュコマンド（kind = command_window のときだけ。他は null）。
+            // respond の応答の `command`（#319 の後方互換 = title）とは別の欄
+            "slash_command": self.slash_command,
         })
     }
 
@@ -205,7 +223,18 @@ pub fn detect_choice_dialog(lines: &[String]) -> Option<ChoiceDialog> {
     }
     let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
     let list = tako_core::dialog::detect_choice_list(&refs)?;
-    let kind = classify_dialog(lines, &list);
+    let mut kind = classify_dialog(lines, &list);
+    // #3086: 文言で種別の決まらなかった選択（`Select`）のうち、スラッシュコマンドが開いた窓を分ける。
+    // 承認・plan 確認・上限・信頼・auto mode の確認は窓の形でも種別を変えない（先に決まっている）
+    let mut slash_command = None;
+    if kind == DialogKind::Select && !issue3086_legacy() {
+        if let Some(window) =
+            command_window(lines).filter(|w| list.cursor_row.is_none_or(|row| row > w.top_row))
+        {
+            kind = DialogKind::CommandWindow;
+            slash_command = Some(window.command);
+        }
+    }
     Some(ChoiceDialog {
         kind,
         title: list.header.join(" ").trim().to_string(),
@@ -215,7 +244,142 @@ pub fn detect_choice_dialog(lines: &[String]) -> Option<ChoiceDialog> {
         cursor_visible: list.cursor_row.is_some(),
         answer_keys: None,
         hidden: list.hidden,
+        slash_command,
     })
+}
+
+// --- スラッシュコマンドが開いた窓（#3086） ---
+
+/// [`issue3086_legacy`] の env（`1` = 修正前と同じく、窓を `select`・`respond` として返し、
+/// 窓の間の `keys: ["Escape"]` も断る）。検証プロセスの内側でだけ読む
+pub const ISSUE3086_LEGACY_ENV: &str = "TAKO_3086_LEGACY";
+
+/// #3086 の判定を使わず修正前へ戻すか（**門はここ 1 か所**）。検証プロセスでなければ常に偽
+/// （本番の GUI・daemon・CLI では env を読まない）。値は覚えない（テストが `run_alone!` の子で
+/// 切り替えられるよう、呼ぶたびに読む）
+pub fn issue3086_legacy() -> bool {
+    issue3086_legacy_in(tako_core::paths::is_verification_process())
+}
+
+/// [`issue3086_legacy`] の本体（門の答えを受ける。本番 = 偽で env を読まないことをテストが直に確かめる）
+fn issue3086_legacy_in(verification: bool) -> bool {
+    if !verification {
+        return false;
+    }
+    matches!(
+        std::env::var(ISSUE3086_LEGACY_ENV)
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// スラッシュコマンドが開いた Claude Code のローカルの窓（#3086）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandWindow {
+    /// 窓を開いたコマンド（打った行のエコーの先頭の語。`/login`。引数は除く）
+    pub command: String,
+    /// 窓の上端の罫線の行（`lines` の添字）
+    pub top_row: usize,
+}
+
+/// 画面にスラッシュコマンドが開いたローカルの窓が出ているかを、画面の構造だけで見る（#3086）。
+///
+/// **窓の検知はこの 1 実装**（選択肢として読める窓の種別 = [`detect_choice_dialog`] と、
+/// 選択肢として読めない窓の間の送信 = #3087 の両方がここを通す）。Claude Code 2.1.323 の写し
+/// （`/login`・`/model`・`/config`・`/export`・`/memory`・`/hooks`・`/permissions`・`/resume`・
+/// `/effort`・`/add-dir`・`/ide`・`/usage`）で成り立つ形:
+///
+/// ```text
+/// ❯ /login                         ← 0 桁目の打った行のエコー（罫線に挟まれた入力欄ではない）
+///                                  ← 空行
+/// ───────────────────────────────  ← 0 桁目の全幅の罫線（窓の上端）
+///   Login
+///   ❯ 1. Claude account with subscription · …
+///   Esc to cancel                  ← 窓の下に入力欄が無い
+/// ```
+///
+/// 画面で**最も下の** 0 桁目の `❯` の行を見るので、窓が閉じて入力欄（`❯`）が戻った画面・
+/// 入力欄に `/login` と打っただけの画面（罫線に挟まれている）・補完の一覧は窓にならない。
+/// AI の問い（AskUserQuestion）の形（見出しの `☐` / `☒`・`Type something.`・`Chat about this`）と、
+/// 文言で種別の決まるダイアログ（承認・plan の確認・上限・信頼・Bypass・auto mode の確認 =
+/// [`classify_dialog`] が `Select` 以外を返すもの）も窓にしない（スキルのコマンドの直後に AI が問うた・
+/// 承認を求めた画面を窓と読まない）。
+///
+/// 見えないもの: 背の高い窓でエコーが画面の上へ流れた形（`/theme`・`/status`・`/plugin`）と、
+/// 窓の上にエコーを描かない古い claude（2.1.220 / 2.1.258 の `/model`・`/mcp`）は None。
+/// codex（`›`）・agy（`>`）の窓は写しが無いので見ない
+pub fn command_window(lines: &[String]) -> Option<CommandWindow> {
+    let end = lines.iter().rposition(|l| !l.trim().is_empty())? + 1;
+    // 画面で最も下の 0 桁目の `❯`（入力欄か、会話に残った発話のエコー）
+    let echo_row = lines[..end].iter().rposition(|l| l.starts_with('❯'))?;
+    let command = slash_command_of(lines[echo_row].strip_prefix('❯')?)?;
+    // 罫線に挟まれていれば入力欄（`/login` と打っただけで送っていない）
+    if framed_prompt_at(lines, echo_row) {
+        return None;
+    }
+    // エコーの続き（長い引数の折り返し = 字下げした行）→ 空行 → 0 桁目の全幅の罫線
+    let mut row = echo_row + 1;
+    while row < end && lines[row].starts_with("  ") && !lines[row].contains('⎿') {
+        row += 1;
+    }
+    let blank_start = row;
+    while row < end && lines[row].trim().is_empty() {
+        row += 1;
+    }
+    if row == blank_start || row >= end || !is_window_top_rule(&lines[row]) {
+        return None;
+    }
+    let top_row = row;
+    let body = &lines[top_row + 1..end];
+    if body.iter().all(|l| l.trim().is_empty()) || looks_like_ask_user_question(body) {
+        return None;
+    }
+    // AI のターンとアプリの確認（承認・plan の確認・上限・信頼・Bypass・auto mode の確認）は、
+    // スキルのコマンドの直後に出てエコーの下に描かれても窓ではない。種別は [`classify_dialog`] の 1 実装
+    if auto_mode_unchecked_dialog(lines).is_some() {
+        return None;
+    }
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    if tako_core::dialog::detect_choice_list(&refs)
+        .is_some_and(|list| classify_dialog(lines, &list) != DialogKind::Select)
+    {
+        return None;
+    }
+    Some(CommandWindow { command, top_row })
+}
+
+/// エコーの中身（`❯` の後ろ）がスラッシュコマンドならその名前（`/login`）
+fn slash_command_of(content: &str) -> Option<String> {
+    let token = content.split_whitespace().next()?;
+    let name = token.strip_prefix('/')?;
+    let valid = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'));
+    valid.then(|| token.to_string())
+}
+
+/// 窓の上端の罫線か（0 桁目から始まる横線だけの行。字下げした罫線 = plan の確認の枠などは採らない）
+fn is_window_top_rule(line: &str) -> bool {
+    let t = line.trim_end();
+    t.len() == t.trim_start().len()
+        && t.chars().count() >= 10
+        && t.chars().all(|c| matches!(c, '─' | '━' | '═' | '▔'))
+}
+
+/// AskUserQuestion の形か（見出しのタブの `☐` / `☒`・自由入力の選択肢・「Chat about this」）
+fn looks_like_ask_user_question(body: &[String]) -> bool {
+    let header = body.iter().find(|l| !l.trim().is_empty());
+    header.is_some_and(|l| l.contains('☐') || l.contains('☒'))
+        || body.iter().any(|l| {
+            let t = l.trim();
+            t.ends_with("Type something.") || t.ends_with("Chat about this")
+        })
 }
 
 /// `choice_dialog.hidden_options` の形（#3088）。隠れていなければ null、隠れていれば
@@ -366,6 +530,7 @@ fn auto_mode_unchecked_dialog(lines: &[String]) -> Option<ChoiceDialog> {
         cursor_visible,
         answer_keys: Some(choices.into_iter().map(|(_, key)| key).collect()),
         hidden: tako_core::dialog::HiddenOptions::default(),
+        slash_command: None,
     })
 }
 

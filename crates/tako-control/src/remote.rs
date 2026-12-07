@@ -11094,6 +11094,43 @@ esac
         );
     }
 
+    /// #3086: スマホの承認カード（`permission_dialog` / `activity: permission`）は、人の打った
+    /// スラッシュコマンドの窓（Claude Code 2.1.323 の `/login`・`/model`・`/config` の写し）を
+    /// AI の問いとして出さない。対照の承認の画面は今までどおり承認カードになる
+    #[test]
+    fn issue3086_スラッシュコマンドの窓は承認カードにしない() {
+        let windows = [
+            include_str!("../tests/fixtures/issue3086-login-120.txt"),
+            include_str!("../../tako-core/tests/fixtures/issue3088-model-120.txt"),
+            include_str!("../../tako-core/tests/fixtures/issue3088-config-120.txt"),
+        ];
+        for screen in windows {
+            let lines: Vec<String> = screen.lines().map(str::to_string).collect();
+            // 前提: 窓は選択肢ダイアログとしては読める（kind = command_window）
+            assert_eq!(
+                crate::claude_tui::detect_choice_dialog(&lines).map(|d| d.kind),
+                Some(crate::claude_tui::DialogKind::CommandWindow)
+            );
+            let mut result = json!({ "panes": [
+                { "id": 648, "agent_type": "claude", "tmux_target": "tako-a:0.0" },
+                { "id": 700, "agent_type": "claude", "tmux_target": "tako-b:0.0" },
+            ]});
+            attach_card_summaries(&mut result, |target| match target {
+                "tako-a:0.0" => Some(lines.clone()),
+                _ => Some(dialog_screen()),
+            });
+            let panes = result["panes"].as_array().unwrap();
+            assert!(
+                panes[0]["permission_dialog"].is_null(),
+                "窓が承認カードになった: {}",
+                panes[0]
+            );
+            assert_ne!(panes[0]["activity"], "permission", "{}", panes[0]);
+            assert!(panes[1]["permission_dialog"].is_object(), "対照の承認");
+            assert_eq!(panes[1]["activity"], "permission");
+        }
+    }
+
     #[test]
     fn attach_card_summariesはキャプチャ失敗時にフィールドを省く() {
         let mut result = json!({ "panes": [

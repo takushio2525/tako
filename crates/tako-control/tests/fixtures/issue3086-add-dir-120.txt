@@ -1,0 +1,20 @@
+❯ /memory
+  ⎿  Cancelled memory editing
+
+❯ /export
+  ⎿  Export cancelled
+
+❯ /add-dir
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Add directory to workspace
+
+  Claude Code will be able to read files in this directory and make edits when auto-accept edits is on.
+
+  Enter the path to the directory:
+
+  ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+  │ Directory path…                                                                                                 │
+  ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+  Tab to complete · Enter to add · Esc to cancel

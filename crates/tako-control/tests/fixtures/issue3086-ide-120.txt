@@ -1,0 +1,19 @@
+     - default (current)
+     - Proactive: Claude executes immediately, minimizes interruptions, and prefers action over planning
+     - Concise: Claude responds tersely, leading with results and skipping preamble and narration
+     - Explanatory: Claude explains its implementation choices and codebase patterns
+     - Learning: Claude pauses and asks you to write small pieces of code for hands-on practice
+
+     Usage: /output-style <style>
+
+⏺ Unknown command: /privacy-settings
+
+❯ /ide
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Select IDE
+  Connect to an IDE for integrated development features.
+
+  No available IDEs detected. Make sure your IDE has the Claude Code extension or plugin installed and is running.
+
+  Enter to confirm · Esc to cancel

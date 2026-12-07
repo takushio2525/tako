@@ -660,6 +660,9 @@ pub enum ReplyNote {
     /// 選択肢ダイアログの案内（#2841。`choice_dialog.note` と watch の `note: ` の後ろ）: claude の auto mode の
     /// 安全確認がこのセッションで使えないときの確認の原因と答え方
     DialogAutoModeUnchecked,
+    /// 選択肢ダイアログの案内（#3086。同上）: スラッシュコマンドが開いた Claude Code のローカルの窓
+    /// （AI の問いではない）。人に任せるか、閉じるなら Escape、自分で開いたなら番号 / ラベルを明示して respond
+    DialogCommandWindow,
     // ---- CLI の人向けの表示: tako queue（状況・cancel / start / priority / limits）----
     // 調停役（GUI）が組む文（待つ理由・見込み・札を配らない理由）は応答の値のまま変えず、日本語は
     // その文をそのまま、英語は同じ応答の構造の欄（`reason` / `code` / `eta` / `start_s`）から組む
@@ -2826,6 +2829,21 @@ impl ReplyNote {
                  run without the check; it changes the permission mode, so ask the user). \"cancel\" \
                  (Esc) = stop this turn (it stays in auto mode, and the next action that needs the \
                  check shows this dialog again). To keep the worker going, pick stay in auto mode"
+                    .into()
+            }
+            (Self::DialogCommandWindow, Ja) => {
+                "スラッシュコマンド（slash_command）が開いた Claude Code のローカルの窓で、AI の問いではない\
+                 （人か送り手が打ったコマンド）。選ぶとログイン・既定のモデル・設定などが替わるので、自分で\
+                 開いたのでなければ選ばず人に任せる。閉じるなら keys: [\"Escape\"]（CLI は \
+                 tako send --pane <N> --key Escape）。自分で開いて選ぶなら respond で番号かラベルを明示する"
+                    .into()
+            }
+            (Self::DialogCommandWindow, En) => {
+                "a local Claude Code window opened by a slash command (slash_command), not a question \
+                 from the AI (someone typed the command). Choosing changes the login, the default model, \
+                 settings and so on, so unless you opened it yourself, leave it to the human. To close it, \
+                 send keys: [\"Escape\"] (CLI: tako send --pane <N> --key Escape). If you opened it to \
+                 choose, answer with respond and an explicit number or label"
                     .into()
             }
             (Self::QueueOfflineNote, Ja) => "順番待ちは無効（tako が起動していない）".into(),

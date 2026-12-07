@@ -1,0 +1,19 @@
+
+❯ /resume
+  ⎿  Resume cancelled
+
+❯ /theme
+  ⎿  Theme picker dismissed
+
+❯ /effort
+  ⎿  Cancelled
+
+❯ /mcp
+  ⎿  No MCP servers configured. Run claude doctor if this is unexpected — it lists MCP config files that failed
+     validation. Otherwise, run claude mcp --help or visit https://code.claude.com/docs/en/mcp to learn more.
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)                                                     Not logged in · Run /login
+                                                                                                   ◐ medium · /effort

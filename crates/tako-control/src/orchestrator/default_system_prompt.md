@@ -183,6 +183,7 @@ hold without fetching, because these are the ones that get violated:
   `WORKER_ERROR` it did NOT finish — do not inspect its result.
 - A dialog owns the input box (`tako_send_input` is refused while one is open).
   Answer with `tako_orchestrator_respond`, first with no `choice` to read the options.
+  Except `command_window`: a slash-command window a human opened — not yours to answer.
 - **Never close → respawn** on ERROR / STALLED / PERMISSION / DIALOG — the context
   is intact and resuming is cheaper. Approve safe commands yourself and **escalate
   anything destructive to the user**.
