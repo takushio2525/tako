@@ -516,7 +516,8 @@ pub fn rate_limits_for_backend(backend_session: &str) -> Option<RateLimits> {
 pub fn last_assistant_texts(thread_id: &str, limit: usize) -> Result<Vec<String>, String> {
     let path = find_rollout(thread_id)
         .ok_or_else(|| format!("codex の会話ログが見つからない: {thread_id}"))?;
-    let text = std::fs::read_to_string(&path)
+    // 会話ログの読みは 1 実装（UTF-8 でないバイトがあっても読める。#3050）
+    let text = crate::transcript_lines::read_to_string(&path)
         .map_err(|e| format!("codex の会話ログを読めない {}: {e}", path.display()))?;
     let lines: Vec<&str> = text.lines().collect();
     Ok(parse_assistant_texts(&lines, limit.max(1)))
@@ -1045,5 +1046,49 @@ mod codex_home_tests {
             crate::test_home::set_codex_home(value.as_deref());
             assert_eq!(codex_home(), Some(dir), "{label}");
         }
+    }
+
+    /// #3050: rollout に UTF-8 でない行があっても report の本文を読む（修正前の `read_to_string` は
+    /// ファイル全体を読めず `Err` を返していた。A/B `TAKO_3050_LEGACY=1` で同じ `Err` へ戻る）
+    #[test]
+    fn issue3050_utf8でない行があるrolloutもreportの本文を読む() {
+        if tako_core::run_alone!(issue3050_utf8でない行があるrolloutもreportの本文を読む)
+        {
+            return;
+        }
+        let scratch = tako_core::test_residue::ScratchDir::new("codex-3050");
+        let day = scratch
+            .path()
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("07");
+        std::fs::create_dir_all(&day).unwrap();
+        let tid = "30500000-0000-4000-8000-00000000c0de";
+        let message = |text: &str| {
+            serde_json::json!({"type": "response_item", "payload": {"type": "message",
+                "role": "assistant", "content": [{"type": "output_text", "text": text}]}})
+            .to_string()
+        };
+        let mut bytes = format!("{}\n", message("架空の前の応答")).into_bytes();
+        bytes.extend_from_slice(
+            b"{\"type\":\"response_item\",\"payload\":{\"text\":\"\xe3\x81\n\xff\n",
+        );
+        bytes.extend_from_slice(format!("{}\n", message("架空の後の応答")).as_bytes());
+        std::fs::write(
+            day.join(format!("rollout-2026-12-07T00-00-00-{tid}.jsonl")),
+            bytes,
+        )
+        .unwrap();
+        crate::test_home::set_codex_home(Some(scratch.path().as_os_str()));
+        let fixed = last_assistant_texts(tid, 5);
+        std::env::set_var(crate::transcript_lines::LEGACY_ENV, "1");
+        let legacy = last_assistant_texts(tid, 5);
+        std::env::remove_var(crate::transcript_lines::LEGACY_ENV);
+        assert_eq!(
+            fixed.unwrap(),
+            vec!["架空の前の応答".to_string(), "架空の後の応答".to_string()]
+        );
+        assert!(legacy.unwrap_err().contains("codex の会話ログを読めない"));
     }
 }

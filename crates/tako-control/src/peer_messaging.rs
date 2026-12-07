@@ -568,17 +568,20 @@ impl TranscriptCursor {
         let Some(path) = self.path.as_ref() else {
             return Verification::Unconfirmed;
         };
-        let Ok(raw) = std::fs::read_to_string(path) else {
+        // 会話ログの読みは 1 実装（UTF-8 でないバイトがあっても読める。#3050。修正前の
+        // `read_to_string` は 1 バイトでも UTF-8 でなければ読めず、送達をずっと確かめられなかった）
+        let Ok(raw) = crate::transcript_lines::read_bytes(path) else {
             return Verification::Unconfirmed;
         };
         // 控えた位置が無効なら全文を対象にする。無効 = compact 等でファイルが縮んだ（範囲外）か、
         // 書き直されて控えた位置が多バイト文字の途中に当たった（#1757。追記だけなら位置は
-        // 前回の行末 = 文字境界に来る）。`&raw[len..]` は後者で panic するので `get` で両方を拾う
+        // 前回の行末 = 文字境界に来る）。文字の途中 = 位置のバイトが UTF-8 の続きのバイト（`10xxxxxx`）。
+        // バイトで切ってから文字列へ直す（直してから切ると位置がずれる。#3050）
         let appended = usize::try_from(self.len)
             .ok()
-            .and_then(|at| raw.get(at..))
-            .unwrap_or(raw.as_str());
-        verify_in_lines(appended.lines())
+            .filter(|&at| at <= raw.len() && raw.get(at).is_none_or(|b| b & 0xC0 != 0x80))
+            .map_or(raw.as_slice(), |at| &raw[at..]);
+        verify_in_lines(crate::transcript_lines::lossy_text(appended).lines())
     }
 }
 
@@ -917,6 +920,68 @@ mod tests {
         };
         assert_eq!(four.poll(), Verification::Delivered);
         remove_temp_dir(&dir);
+    }
+
+    /// #3050: 会話ログに UTF-8 でない行があっても送達を確かめられる。修正前は `read_to_string` が
+    /// ファイル全体を読めず、ずっと `Unconfirmed` だった。控えた位置より前の UTF-8 でないバイトが
+    /// 位置をずらさない（バイトで切ってから文字列へ直す）ことも確かめる
+    fn cursor_3050(path: &Path) -> (TranscriptCursor, String) {
+        let human = json!({"type": "user", "origin": {"kind": "human"}}).to_string();
+        let peer = json!({"type": "user", "origin": {"kind": "peer"}}).to_string();
+        // 送信前: 壊れた行（多バイト文字の途中で切れた・壊れたバイトだけ）を含む会話
+        let mut before = format!("{human}\n").into_bytes();
+        before.extend_from_slice(
+            b"{\"type\":\"user\",\"message\":{\"content\":\"\xe3\x81\"}}\n\xff\xff\xff\n",
+        );
+        std::fs::write(path, &before).expect("書ける");
+        let cursor = TranscriptCursor {
+            path: Some(path.to_path_buf()),
+            len: before.len() as u64,
+            session_id: String::new(),
+        };
+        (cursor, peer)
+    }
+
+    #[test]
+    fn utf8でない行がある会話でも送達を確かめる_3050() {
+        let scratch = tako_core::test_residue::ScratchDir::new("peer-3050");
+        let path = scratch.path().join("session.jsonl");
+        let (mut cursor, peer) = cursor_3050(&path);
+        assert_eq!(
+            cursor.poll(),
+            Verification::Unconfirmed,
+            "送信前の行は証拠にしない"
+        );
+        let mut grown = std::fs::read(&path).unwrap();
+        grown.extend_from_slice(format!("{peer}\n").as_bytes());
+        std::fs::write(&path, &grown).expect("書ける");
+        assert_eq!(cursor.poll(), Verification::Delivered);
+        // 追記ぶんにも壊れた行が混ざる形
+        let (mut cursor, peer) = cursor_3050(&path);
+        let mut grown = std::fs::read(&path).unwrap();
+        grown.extend_from_slice(b"\xe3\x81\n");
+        grown.extend_from_slice(format!("{peer}\n").as_bytes());
+        std::fs::write(&path, &grown).expect("書ける");
+        assert_eq!(cursor.poll(), Verification::Delivered);
+    }
+
+    #[test]
+    fn legacy_3050は会話ログを読めず送達を確かめられない() {
+        if tako_core::run_alone!(legacy_3050は会話ログを読めず送達を確かめられない)
+        {
+            return;
+        }
+        let scratch = tako_core::test_residue::ScratchDir::new("peer-3050");
+        let path = scratch.path().join("session.jsonl");
+        let (mut cursor, peer) = cursor_3050(&path);
+        let mut grown = std::fs::read(&path).unwrap();
+        grown.extend_from_slice(format!("{peer}\n").as_bytes());
+        std::fs::write(&path, &grown).expect("書ける");
+        std::env::set_var(crate::transcript_lines::LEGACY_ENV, "1");
+        let legacy = cursor.poll();
+        std::env::remove_var(crate::transcript_lines::LEGACY_ENV);
+        assert_eq!(legacy, Verification::Unconfirmed);
+        assert_eq!(cursor.poll(), Verification::Delivered);
     }
 
     /// テスト用の一時ディレクトリ。`remove_temp_dir` で必ず捨てる
