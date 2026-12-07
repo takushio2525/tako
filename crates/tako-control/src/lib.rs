@@ -93,6 +93,8 @@ pub mod queue_history;
 pub mod queue_wrapper;
 pub mod reach;
 pub mod remote;
+/// remote daemon の待ち受けの見張りと張り直し（accept の誤りで降りない。#3060）
+pub mod remote_accept;
 pub mod remote_auth;
 pub mod remote_autostart;
 /// remote daemon が器に求める能力の門（画面の読み取り = `detached_capture`。#2771）

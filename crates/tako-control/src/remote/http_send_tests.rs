@@ -106,7 +106,12 @@ impl TestDaemon {
         )
         .expect("待ち受けを開ける");
         let port = ep.port().expect("ループバックのポート");
-        let server = Arc::new(server);
+        // 本番と同じ待ち受けの監督（#3060）に預ける
+        let server = Arc::new(crate::remote_accept::AcceptSupervisor::new(
+            server,
+            &ep,
+            crate::remote_accept::AcceptConfig::for_arm(false),
+        ));
         let shutdown = Arc::new(AtomicBool::new(false));
         let stalls = Arc::new(Mutex::new(Vec::new()));
         let worker = {

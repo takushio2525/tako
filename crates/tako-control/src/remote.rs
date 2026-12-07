@@ -365,10 +365,68 @@ pub fn set_desired() {
 }
 
 /// 「起動していた」を消す（#1485。`daemon_stop` の成功時だけが呼ぶ）。
-/// 直近の結果も一緒に消す（停止済みの環境に古い自動復帰の記録を残さない）
+/// 直近の結果も一緒に消す（停止済みの環境に古い自動復帰の記録・降りた理由の記録を残さない）
 pub fn clear_desired() {
     let _ = std::fs::remove_file(desired_path());
     let _ = std::fs::remove_file(autostart_path());
+    let _ = std::fs::remove_file(exit_path());
+}
+
+/// daemon が自分で降りた理由の記録（#3060）。daemon が待ち受けを諦めて降りるときに書き、
+/// GUI の 2 秒の確認（起こし直すか）と `tako remote status` の `last_exit` が読む。
+/// daemon が死んでも消えない（[`cleanup_state_files`] の対象外）。`tako remote stop` が消す（[`clear_desired`]）
+pub fn exit_path() -> std::path::PathBuf {
+    state_dir().join("tako-remote.exit")
+}
+
+/// 降りた理由の記録を読む（無い・読めない = None）
+pub fn read_daemon_exit() -> Option<crate::remote_autostart::DaemonExit> {
+    let raw = std::fs::read_to_string(exit_path()).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// 降りた理由の記録を書く（0600。他の state ファイルと揃える）
+fn write_daemon_exit(exit: &crate::remote_autostart::DaemonExit) {
+    if let Ok(json) = serde_json::to_string(exit) {
+        let _ = ensure_state_dir();
+        let _ = write_secret_file(&exit_path(), &json);
+    }
+}
+
+/// HTTP 受信ループが返った理由を audit.log へ 1 行残し、待ち受けを諦めたときは理由の記録も書く（#3060）。
+/// 修正前の形（A/B の旧アーム）は理由を残さなかったので何も書かない
+fn record_serve_exit(exit: &ServeExit) {
+    match exit {
+        ServeExit::Shutdown => audit_serve("daemon_serve_exit", json!({ "reason": "shutdown" })),
+        ServeExit::AcceptFailed(gave_up) if gave_up.legacy() => {}
+        ServeExit::AcceptFailed(gave_up) => {
+            let mut fields = gave_up.fields();
+            fields["reason"] = json!(crate::remote_autostart::EXIT_REASON_ACCEPT_FAILED);
+            audit_serve("daemon_serve_exit", fields);
+            write_daemon_exit(&crate::remote_autostart::DaemonExit::accept_failed(
+                std::process::id(),
+                gave_up,
+            ));
+        }
+    }
+}
+
+/// fd の soft 上限を GUI と同じ規則で引き上げ、結果を audit.log へ 1 行残す（#3060）。
+/// 修正前の形（A/B の旧アーム）は引き上げない（受け継いだ値のまま = 修正前と同じ）
+fn audit_fd_limit() {
+    if crate::remote_accept::issue3060_legacy() {
+        return;
+    }
+    let report = tako_core::platform::fd_limit::raise_at_startup();
+    audit_serve(
+        "daemon_fd_limit",
+        json!({
+            "outcome": report.outcome.as_str(),
+            "soft_at_launch": report.soft_at_launch,
+            "soft": report.soft,
+            "target": report.target,
+        }),
+    );
 }
 
 /// 自動復帰の直近の結果を読む（無い・壊れている = 記録なし）
@@ -2429,8 +2487,17 @@ fn http_worker_count() -> usize {
     }
 }
 
-/// HTTP 受信ループ（#1403）。`workers` 本のスレッドが**同じ [`tiny_http::Server`] から
-/// recv する**ので、遅い 1 本が他のリクエストを塞がない。
+/// HTTP 受信ループが返った理由（#3060）
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ServeExit {
+    /// `shutdown` が立った（SIGTERM / SIGINT = `tako remote stop`・入れ替え）
+    Shutdown,
+    /// 待ち受けを諦めた（張り直しても accept の誤りが続いた等。理由つき）
+    AcceptFailed(crate::remote_accept::GaveUp),
+}
+
+/// HTTP 受信ループ（#1403）。`workers` 本のスレッドが**同じ待ち受けの監督
+/// （[`crate::remote_accept::AcceptSupervisor`]）から要求を受ける**ので、遅い 1 本が他のリクエストを塞がない。
 ///
 /// `tiny_http` の `Server` は `Sync` で、複数スレッドからの `recv` / `recv_timeout` を
 /// 想定している（crate の doc が `Arc<Server>` + 4 スレッドの形をそのまま載せている）。
@@ -2446,40 +2513,42 @@ fn http_worker_count() -> usize {
 ///   これは並列化に伴う後退ではなく改善。握り潰さずに `on_panic` へ渡す
 ///   （daemon は監査ログへ落とす。**stdout / stderr へは書かない** =
 ///   `.agent/plans/tako-remote-plan.md` §10）
-/// - **`recv` が壊れたら全員で降りる**。1 本だけ抜けて残りが回り続けると、
-///   「終了したのに終了しない」状態になる
+/// - **accept の誤り 1 回では降りない**（#3060）。tiny_http の受け入れのスレッドは誤りを 1 回受けると
+///   止まるので、監督が同じソケットで待ち受けを張り直す。降りるのは監督が諦めたとき（[`ServeExit::AcceptFailed`]）
+///   だけで、そのときは**全員で降りる**（1 本だけ抜けて残りが回り続けると「終了したのに終了しない」状態になる）
 ///
 /// daemon → app の IPC を同時に使わないことは、この関数ではなく
 /// [`with_app_ipc`] の 1 実装が担保する（そちらの不変条件を参照）
 fn serve_http_requests<D, P>(
-    server: &Arc<tiny_http::Server>,
+    server: &crate::remote_accept::AcceptSupervisor,
     shutdown: &AtomicBool,
     workers: usize,
     dispatch: D,
     on_panic: P,
-) where
+) -> ServeExit
+where
     D: Fn(tiny_http::Request) + Sync,
     P: Fn(usize, String) + Sync,
 {
+    use crate::remote_accept::Next;
     let workers = workers.clamp(1, MAX_HTTP_WORKERS);
-    // recv が壊れた（= server が閉じた）ことを全ワーカーへ伝える。
-    // 旧実装の `Err(_) => break` を「全員で降りる」へ広げたもの
+    // 監督が待ち受けを諦めたことを全ワーカーへ伝える
     let fatal = AtomicBool::new(false);
     let dispatch = &dispatch;
     let on_panic = &on_panic;
     let fatal = &fatal;
     // ワーカー 1 本ぶんの受信ループ（spawn できなかったときは呼び出し元スレッドで回す）
-    let worker = move |index: usize, server: Arc<tiny_http::Server>| {
+    let worker = move |index: usize| {
         while !shutdown.load(Ordering::Relaxed) && !fatal.load(Ordering::Relaxed) {
-            match server.recv_timeout(std::time::Duration::from_millis(200)) {
-                Ok(Some(request)) => {
+            match server.next(std::time::Duration::from_millis(200)) {
+                Next::Request(request) => {
                     let guarded = std::panic::AssertUnwindSafe(|| dispatch(request));
                     if let Err(payload) = std::panic::catch_unwind(guarded) {
                         on_panic(index, describe_panic(payload.as_ref()));
                     }
                 }
-                Ok(None) => {}
-                Err(_) => {
+                Next::Idle => {}
+                Next::Fatal => {
                     fatal.store(true, Ordering::Relaxed);
                     break;
                 }
@@ -2489,12 +2558,8 @@ fn serve_http_requests<D, P>(
     std::thread::scope(|scope| {
         let mut spawned = 0usize;
         for index in 0..workers {
-            let server = Arc::clone(server);
             let builder = std::thread::Builder::new().name(format!("remote-http-{index}"));
-            if builder
-                .spawn_scoped(scope, move || worker(index, server))
-                .is_err()
-            {
+            if builder.spawn_scoped(scope, move || worker(index)).is_err() {
                 // スレッドを立てられない = 資源が尽きている。立った本数で回す
                 break;
             }
@@ -2503,9 +2568,16 @@ fn serve_http_requests<D, P>(
         if spawned == 0 {
             // 1 本も立たなかったら**呼び出し元スレッドで**回す。
             // ここで諦めると daemon が「起動しているのに何も答えない」形で黙って死ぬ
-            worker(0, Arc::clone(server));
+            worker(0);
         }
     });
+    // 止めるように言われたのなら、その間に監督が諦めていても理由は「止めた」
+    if shutdown.load(Ordering::Relaxed) {
+        return ServeExit::Shutdown;
+    }
+    server
+        .gave_up()
+        .map_or(ServeExit::Shutdown, ServeExit::AcceptFailed)
 }
 
 /// `catch_unwind` が返すペイロードを 1 行の文字列にする（監査ログ用）
@@ -2805,6 +2877,10 @@ pub fn run_daemon() -> io::Result<()> {
     ensure_state_dir()?;
     // #2582: 起動の最初（CLI の main）に外した env を名前だけ残す（待ち受けの前 = 起動に失敗しても残る）
     audit_startup_env();
+    // #3060: fd の soft 上限を GUI と同じ規則で引き上げる（CLI の `tako remote start` から起きた daemon は
+    // 打ったシェルの値 = Finder 起動のペインなら 256 を受け継ぎ、百数十本の同時接続で accept が EMFILE になる）。
+    // 起こす子（tmux・tailscale ほか）へ戻す値も GUI と同じ（`fd_limit::raise_at_startup` の 1 実装）
+    audit_fd_limit();
     // #2771: 器への到達の門。daemon は tako-app と別プロセスなのでペインの画面を器から読む（操作は
     // app の IPC へ渡す）= 要るのは採取だけ。**待ち受けを開く前に**置く: 断った後に socket / port ファイルが
     // 残ると、次の start が「stale な待ち受け」を毎回言い、そのポートを別のプロセスが取っていれば起動ごと断る。
@@ -2839,7 +2915,15 @@ pub fn run_daemon() -> io::Result<()> {
         }
     }
     let (server, endpoint) = local_endpoint::bind(&spec)?;
-    // #1403: 受信は複数ワーカーで行うので共有できる形にする（`tiny_http::Server` は `Sync`）
+    // #3060: 待ち受けは監督に預ける（待ち受けのソケットの持ち手を引き当て、accept の誤りで止まった
+    // tiny_http の受け入れのスレッドを同じソケットで張り直す。失敗しない = ここに断りの出口を作らない）
+    let server = crate::remote_accept::AcceptSupervisor::new(
+        server,
+        &endpoint,
+        crate::remote_accept::AcceptConfig::current(),
+    )
+    .with_audit(audit_serve);
+    // #1403: 受信は複数ワーカーで行うので共有できる形にする
     let server = Arc::new(server);
     // #2781: ここから先のどの出口でも、自分が書いた起動の痕跡（port / PID / トークン / URL）を回収する。
     // 待ち受けより後に宣言する（drop は宣言の逆順 = 待ち受けを持ったまま port の中身を突き合わせる）。
@@ -3046,7 +3130,10 @@ pub fn run_daemon() -> io::Result<()> {
             if std::time::Instant::now() >= deadline {
                 break ServeReachability::Unknown("自己疎通チェックがタイムアウトした".into());
             }
-            if let Ok(Some(request)) = server.recv_timeout(std::time::Duration::from_millis(50)) {
+            // 本ループと同じ監督から受ける（ここで受けた accept の誤りも張り直す。#3060）
+            if let crate::remote_accept::Next::Request(request) =
+                server.next(std::time::Duration::from_millis(50))
+            {
                 dispatch_one(request);
             }
         };
@@ -3133,7 +3220,7 @@ pub fn run_daemon() -> io::Result<()> {
     // health / 一覧 / WS のアップグレードを塞がないようにするのが目的。
     // 全ワーカーの合流までここで待つので、下の後始末はリクエストを捌く側が
     // 畳まれてから走る
-    serve_http_requests(
+    let exit = serve_http_requests(
         &server,
         &shutdown,
         http_worker_count(),
@@ -3147,6 +3234,11 @@ pub fn run_daemon() -> io::Result<()> {
             );
         },
     );
+    // #3060: 降りた理由を残す。待ち受けを諦めたときは理由の記録（`tako-remote.exit`）も書き、
+    // GUI の 2 秒の確認が「起動していた」の記録と合わせて起こし直す（`remote_autostart::recover_decision`）。
+    // 修正前の形（A/B の旧アーム）は理由を残さなかったので書かない。fd 表が満杯で諦めたときも書けるよう、
+    // 監督の予備の fd を手放して書く
+    server.with_spare_fd(|| record_serve_exit(&exit));
 
     // クリーンアップ: 自分が公開に使った serve 設定のみ解除する（張った相手へ話す = #1049）
     // （test_mode ではガードが serve を持っていないので触らない = 本番設定を壊さない）。
@@ -3540,7 +3632,26 @@ fn with_autostart_fields(mut status: Value) -> Value {
             status[k.clone()] = v.clone();
         }
     }
+    // #3060: daemon が自分で降りた直近の理由（待ち受けを諦めた。起こし直したかは `last_autostart`）
+    if let Some(exit) = read_daemon_exit() {
+        status["last_exit"] = serde_json::to_value(&exit).unwrap_or(Value::Null);
+    }
     status
+}
+
+/// GUI の 2 秒の確認が daemon を起こし直すかを決める材料（#3060。daemon が居ないときだけ読む）
+#[derive(Debug, Clone)]
+pub struct RecoverFacts {
+    pub desired: bool,
+    pub exit: Option<crate::remote_autostart::DaemonExit>,
+}
+
+/// [`RecoverFacts`] を集める（ファイルを 2 つ読むだけ。tailscale は起こさない = 2 秒ごとに引いてよい）
+pub fn recover_facts() -> RecoverFacts {
+    RecoverFacts {
+        desired: read_desired().is_some(),
+        exit: read_daemon_exit(),
+    }
 }
 
 /// 2 つのバイト列を定数時間で比較する（長さと内容の両方を一定時間で判定）。
@@ -13894,6 +14005,18 @@ esac
         }
     }
 
+    /// 127.0.0.1 のエフェメラルポートで待ち受け、本番と同じ待ち受けの監督（#3060）に預ける
+    fn supervised_loopback_1403() -> (Arc<crate::remote_accept::AcceptSupervisor>, u16) {
+        let server = tiny_http::Server::http("127.0.0.1:0").expect("bind");
+        let port = server.server_addr().to_ip().expect("ip").port();
+        let server = crate::remote_accept::AcceptSupervisor::new(
+            server,
+            &local_endpoint::Endpoint::Loopback(port),
+            crate::remote_accept::AcceptConfig::for_arm(false),
+        );
+        (Arc::new(server), port)
+    }
+
     /// 1 本の HTTP GET を投げて応答本文を読む（Connection: close）
     fn get_1403(port: u16, path: &str) -> String {
         use std::io::Write as _;
@@ -13919,8 +14042,7 @@ esac
     fn slow_then_fast_order(workers: usize) -> (usize, usize) {
         use std::sync::atomic::AtomicUsize;
 
-        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("bind"));
-        let port = server.server_addr().to_ip().expect("ip").port();
+        let (server, port) = supervised_loopback_1403();
         let shutdown = AtomicBool::new(false);
 
         // 事象が起きた順に 1, 2, ... を振る（負荷に依らない量）
@@ -14004,8 +14126,7 @@ esac
     /// これは並列化に伴う後退ではなく改善。握り潰さず `on_panic` へ渡る
     #[test]
     fn ワーカーのpanicで受信が止まらない() {
-        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("bind"));
-        let port = server.server_addr().to_ip().expect("ip").port();
+        let (server, port) = supervised_loopback_1403();
         let shutdown = AtomicBool::new(false);
         let panics: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -14057,7 +14178,7 @@ esac
     fn shutdownで全ワーカーが合流してから返る() {
         use std::sync::atomic::AtomicUsize;
 
-        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("bind"));
+        let (server, _port) = supervised_loopback_1403();
         let shutdown = Arc::new(AtomicBool::new(false));
         // ワーカーの在籍数（Drop まで数える）
         let alive = Arc::new(AtomicUsize::new(0));
@@ -14296,3 +14417,8 @@ mod http_send_tests;
 /// #3055 のスマホの添付の受け取りのテスト（上書きしない・`.gitignore`・既存の守り）
 #[cfg(test)]
 mod upload_tests;
+
+/// #3060 の accept の誤りで daemon が降りないことのテスト（実の待ち受け + fd 表の注入）。
+/// fd の soft 上限と `/dev/null` で fd 表を埋める注入が unix の形なので、モジュールごと unix だけで組む
+#[cfg(all(test, unix))]
+mod accept_tests;

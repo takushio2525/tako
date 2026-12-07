@@ -4821,6 +4821,24 @@ A/B は `TAKO_1038_LEGACY=1`（UDS 固定 + 自己疎通チェック無し = #10
 書き手は失敗の後の drop で塊を書き直すので、止めが無いと期限をもう 2 回待ち、壊れた本文が届きうる）。Windows は待ち受けから受け継いだ期限で
 もとから戻る（引き当てない = 畳む口は無い）。UDS は 4 つ組が無く引き当てられない（既知の制約）。全体は FR-6.31。
 
+**待ち受けの持ち手と張り直し（#3060）**: tiny_http の受け入れのスレッドは accept(2) の誤りを 1 回受けると
+止まり、待ち受けを閉じる（panic で居なくなったときも巻き戻しで閉じる）。受け入れた接続を tiny_http へ渡す口は無い
+（`ClientConnection` は非公開）ので、daemon は待ち受けのソケットの**複製（持ち手）**を持ち、受け入れのスレッドが
+居なくなったら持ち手から同じソケットの新しい Server を立てる（監督は `remote_accept::AcceptSupervisor`）。
+同じ境界に足した口:
+
+| 口 | unix | Windows |
+|---|---|---|
+| `adopt_listener(endpoint)` | 開いている fd から、自分側の名前が待ち受けの名前（ポート・パス）で**相手を持たない**（`getpeername` が ENOTCONN）ソケットを引き当てて `F_DUPFD_CLOEXEC` で複製する。macOS は `getsockopt(SO_ACCEPTCONN)` を読めない（ENOPROTOOPT = 実測）ので相手の有無で見分ける | **None**（ハンドルを列挙する口が無い = `adopt_upgraded_socket` と同じ理由） |
+| `ListenerKeeper::spawn_server` | 持ち手をもう 1 本複製して `tiny_http::Server::from_listener` へ渡す（ポートもパスも変わらない = port ファイル・tailscale serve の向き先はそのまま） | — |
+| `listener_alive(watch)` | tiny_http が持つ待ち受けの fd が同じ名前の待ち受けのままか（閉じれば EBADF で false） | **None**（見られない） |
+| `rebind_same(endpoint)` | 持ち手が無いときの張り直し（ループバックだけ・同じポート。UDS は `Unsupported` = 張り直さずに降りる） | 同じ（Windows はこれが張り直しの経路） |
+| `release_retired(server, endpoint)` | 張り直す前の Server を手放す。ループバックは drop、**UDS は drop しない**（tiny_http の Server は drop でソケットのパスを消す） | 同じ |
+| `os_error_name(e)` | errno の短い名前（`EMFILE` 等） | Winsock の名前（`WSAEMFILE` 等） |
+
+XNU の accept は EMFILE のとき、待ち行列から取り出した接続を戻さずに捨てる（相手は切られる）ので、救えるのは
+張り直した後に来る接続。Windows は誤りを積まずに居なくなる形（panic）を見張れない（既知の制約）。全体は FR-6.32。
+
 ### remote の秘密のファイルの置き場（境界 B32。#1632 / #2581）
 
 管理トークン・QR（トークン入り URL）・pid / url / port・devices.json などは `<data_dir>/remote/`

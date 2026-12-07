@@ -138,19 +138,9 @@ pub fn bind_with_send_stall(
 ) -> io::Result<(tiny_http::Server, Endpoint)> {
     match spec {
         EndpointSpec::Loopback => {
-            let start_err = |e: &dyn std::fmt::Display| {
-                io::Error::other(format!("remote API サーバーを起動できない: {e}"))
-            };
-            // ポート 0 = OS にエフェメラルポートを選ばせる。バインドは 127.0.0.1 限定。
-            // tiny_http::Server::http と同じ bind をここで行い、期限を当ててから渡す
-            let listener = std::net::TcpListener::bind(SocketAddr::from((LOOPBACK, 0)))
-                .map_err(|e| start_err(&e))?;
-            if let Some(stall) = send_stall {
-                imp::prepare_listener_send_stall(&listener, stall)
-                    .map_err(|e| start_err(&format!("送信の期限を当てられない: {e}")))?;
-            }
-            let server =
-                tiny_http::Server::from_listener(listener, None).map_err(|e| start_err(&e))?;
+            // ポート 0 = OS にエフェメラルポートを選ばせる。バインドは 127.0.0.1 限定
+            let server = bind_loopback(0, send_stall)
+                .map_err(|e| io::Error::other(format!("remote API サーバーを起動できない: {e}")))?;
             let port = server
                 .server_addr()
                 .to_ip()
@@ -162,6 +152,104 @@ pub fn bind_with_send_stall(
             let server = imp::bind_unix(path)?;
             Ok((server, Endpoint::Unix(path.clone())))
         }
+    }
+}
+
+/// 127.0.0.1 の `port`（0 = エフェメラル）で待ち受ける。tiny_http::Server::http と同じ bind をここで行い、
+/// 期限を当ててから渡す（[`bind`] と [`rebind_same`] の 1 実装）。bind の誤りは OS の番号のまま返す
+/// （張り直しの記録が `EADDRINUSE` 等の名前で残せるように。起動の文言は呼び手 [`bind`] が付ける）
+fn bind_loopback(port: u16, send_stall: Option<Duration>) -> io::Result<tiny_http::Server> {
+    let listener = std::net::TcpListener::bind(SocketAddr::from((LOOPBACK, port)))?;
+    if let Some(stall) = send_stall {
+        imp::prepare_listener_send_stall(&listener, stall)
+            .map_err(|e| io::Error::new(e.kind(), format!("送信の期限を当てられない: {e}")))?;
+    }
+    tiny_http::Server::from_listener(listener, None).map_err(|e| io::Error::other(e.to_string()))
+}
+
+// --- 待ち受けの持ち手と張り直し（#3060）------------------------------------------
+// tiny_http の受け入れのスレッドは accept(2) の誤りを 1 回受けると止まり、待ち受けのソケットを閉じる
+// （`tiny_http-0.12.0/src/lib.rs` の accept のループ）。panic で居なくなったときも、巻き戻しで同じソケットを閉じる。
+// tiny_http は受け入れた接続を外から渡す口を持たないので、daemon は**待ち受けのソケットの複製（持ち手）**を
+// 持っておき、受け入れのスレッドが居なくなったら持ち手から同じソケットの新しい Server を立て直す
+// （`remote_accept`）。持ち手が開いている間ソケットは閉じないので、ポートもパスも変わらず
+// （port ファイル・tailscale serve の向き先はそのまま）、その間に来た接続は待ち行列で待つ
+
+/// 待ち受けのソケットの複製（#3060）。これが開いている間、待ち受けは閉じない
+pub struct ListenerKeeper {
+    inner: imp::Keeper,
+}
+
+/// tiny_http の Server が持つ待ち受けの fd の見張り（#3060）。
+/// 受け入れのスレッドが居なくなると、その fd は閉じる（誤りで抜けても panic で巻き戻っても）
+pub struct ListenerWatch {
+    inner: imp::Watch,
+}
+
+/// tiny_http の Server が持っている待ち受けのソケットを引き当て、持ち手（複製）と見張りを返す（#3060）。
+///
+/// - unix: 開いている fd を列挙し、待ち受けのソケット（`SO_ACCEPTCONN`）で自分側の名前が `endpoint` と同じものを
+///   `F_DUPFD_CLOEXEC` で複製する（[`adopt_upgraded_socket`] と同じ引き当て方。待ち受けの名前を持つ待ち受けの
+///   ソケットは 1 つしかない）
+/// - Windows: **引き当てない（None）**。ハンドルを列挙する口が無い（[`adopt_upgraded_socket`] と同じ理由）。
+///   呼び手は誤りを受けたら同じポートへ張り直す（[`rebind_same`]）
+pub fn adopt_listener(endpoint: &Endpoint) -> Option<(ListenerKeeper, ListenerWatch)> {
+    imp::adopt_listener(endpoint).map(|(keeper, watch)| {
+        (
+            ListenerKeeper { inner: keeper },
+            ListenerWatch { inner: watch },
+        )
+    })
+}
+
+impl ListenerKeeper {
+    /// 持ち手をもう 1 本複製し、同じソケットで新しい tiny_http の Server を立てる（受け入れのスレッドも新しくなる）。
+    /// 複製の fd が要るので、fd 表が満杯なら EMFILE で失敗する（呼び手は間を置いてやり直す）
+    pub fn spawn_server(&self) -> io::Result<(tiny_http::Server, ListenerWatch)> {
+        let (listener, watch) = imp::clone_for_server(&self.inner)?;
+        let server = tiny_http::Server::from_listener(listener, None)
+            .map_err(|e| io::Error::other(format!("待ち受けを立て直せない: {e}")))?;
+        Ok((server, ListenerWatch { inner: watch }))
+    }
+}
+
+/// 見張っている待ち受けがまだ開いているか（`Some(false)` = 受け入れのスレッドが居なくなった）。
+/// この OS では見られないなら None（Windows）
+pub fn listener_alive(watch: &ListenerWatch) -> Option<bool> {
+    imp::listener_alive(&watch.inner)
+}
+
+/// 持ち手が無いときに、同じ場所へ待ち受けを張り直す（#3060）。ループバックだけ（同じポート）。
+/// UDS は `Unsupported`（tiny_http の Server を捨てるとパスごと消えるので、張り直さずに降りる）
+pub fn rebind_same(endpoint: &Endpoint) -> io::Result<tiny_http::Server> {
+    match endpoint {
+        Endpoint::Loopback(port) => {
+            bind_loopback(*port, crate::remote_ws_feed::listener_send_stall())
+        }
+        Endpoint::Unix(_) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "UDS の待ち受けは持ち手なしには張り直せない",
+        )),
+    }
+}
+
+/// 待ち受けを立て直した後、捨てる前の tiny_http の Server を手放す（#3060）。
+/// UDS の Server は drop でソケットのパスを消す（`tiny_http` の `impl Drop for Server`）ので、同じソケットで
+/// 待ち受けている新しい Server まで繋がらなくなる。UDS は drop せずに手放す（待ち行列 1 つぶんのメモリが残る。
+/// 共有の参照を 1 つ漏らすので、ほかの持ち主が手放しても drop されない）
+pub fn release_retired(server: std::sync::Arc<tiny_http::Server>, endpoint: &Endpoint) {
+    match endpoint {
+        Endpoint::Loopback(_) => drop(server),
+        Endpoint::Unix(_) => std::mem::forget(server),
+    }
+}
+
+/// OS の誤りの短い名前（`EMFILE` / `ECONNABORTED` / `WSAEMFILE` 等。audit.log 用）。
+/// 知らない番号は `os_error_<番号>`、OS の番号が無い誤りは `ErrorKind` の名前
+pub fn os_error_name(e: &io::Error) -> String {
+    match e.raw_os_error() {
+        Some(n) => imp::errno_name(n).map_or_else(|| format!("os_error_{n}"), str::to_string),
+        None => format!("{:?}", e.kind()),
     }
 }
 
@@ -537,6 +625,190 @@ mod imp {
         None
     }
 
+    /// 待ち受けの持ち手（#3060。説明は呼び手 `ListenerKeeper`）
+    pub enum Keeper {
+        Tcp {
+            listener: std::net::TcpListener,
+            name: Vec<u8>,
+        },
+        Unix {
+            listener: std::os::unix::net::UnixListener,
+            name: Vec<u8>,
+        },
+    }
+
+    /// 見張る fd と、そのときの自分側の名前（`getsockname` の生のバイト列）
+    pub struct Watch {
+        fd: libc::c_int,
+        name: Vec<u8>,
+    }
+
+    /// 待ち受けのソケットを引き当てて複製する（#3060。説明は呼び手 `adopt_listener`）
+    pub fn adopt_listener(endpoint: &Endpoint) -> Option<(Keeper, Watch)> {
+        for fd in open_fds() {
+            if !is_listening(fd) || !names_endpoint(fd, endpoint) {
+                continue;
+            }
+            let Some(name) = raw_sock_name(fd) else {
+                continue;
+            };
+            // SAFETY: fcntl(F_DUPFD_CLOEXEC) は新しい fd を返すだけで元の fd に触れない
+            let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+            if dup < 0 {
+                return None;
+            }
+            // 突き合わせてから複製するまでに fd 番号が閉じて開き直されうる（adopt_upgraded_socket と同じ）。
+            // 複製で確かめ直し、違えば閉じて次の fd を見る
+            if !is_listening(dup) || raw_sock_name(dup).as_deref() != Some(name.as_slice()) {
+                // SAFETY: dup は今作った自分の fd
+                unsafe { libc::close(dup) };
+                continue;
+            }
+            // SAFETY: dup は今作った自分の fd（所有を待ち受けの型へ渡す）
+            let keeper = match endpoint {
+                Endpoint::Loopback(_) => Keeper::Tcp {
+                    listener: unsafe { std::net::TcpListener::from_raw_fd(dup) },
+                    name: name.clone(),
+                },
+                Endpoint::Unix(_) => Keeper::Unix {
+                    listener: unsafe { std::os::unix::net::UnixListener::from_raw_fd(dup) },
+                    name: name.clone(),
+                },
+            };
+            return Some((keeper, Watch { fd, name }));
+        }
+        None
+    }
+
+    /// 持ち手をもう 1 本複製して tiny_http へ渡す形にする（見張りは渡す fd を指す）
+    pub fn clone_for_server(keeper: &Keeper) -> io::Result<(tiny_http::Listener, Watch)> {
+        use std::os::unix::io::AsRawFd;
+        match keeper {
+            Keeper::Tcp { listener, name } => {
+                let dup = listener.try_clone()?;
+                let fd = dup.as_raw_fd();
+                Ok((
+                    dup.into(),
+                    Watch {
+                        fd,
+                        name: name.clone(),
+                    },
+                ))
+            }
+            Keeper::Unix { listener, name } => {
+                let dup = listener.try_clone()?;
+                let fd = dup.as_raw_fd();
+                Ok((
+                    dup.into(),
+                    Watch {
+                        fd,
+                        name: name.clone(),
+                    },
+                ))
+            }
+        }
+    }
+
+    /// 見張っている fd がまだ同じ待ち受けか（閉じていれば EBADF で false。
+    /// 番号が別のものに使い回されていても、待ち受けでない・名前が違うので false）
+    pub fn listener_alive(watch: &Watch) -> Option<bool> {
+        Some(
+            raw_sock_name(watch.fd).as_deref() == Some(watch.name.as_slice())
+                && is_listening(watch.fd),
+        )
+    }
+
+    /// 待ち受けのソケットか（fd が閉じている・ソケットでないなら false）。
+    ///
+    /// macOS は `getsockopt(SO_ACCEPTCONN)` を読めない（ENOPROTOOPT = 実測）ので、**自分側の名前を持ち、
+    /// 相手を持たない**（`getpeername` が ENOTCONN）ことで見分ける。受け入れた接続・繋いだ接続は相手を持ち、
+    /// ファイル・パイプは `getsockname` が ENOTSOCK で落ちる。待ち受けの名前（ポート・パス）を持つ
+    /// 繋いでいないソケットは、待ち受けが開いている間は他に作れない（bind が EADDRINUSE）
+    fn is_listening(fd: libc::c_int) -> bool {
+        if raw_sock_name(fd).is_none() {
+            return false;
+        }
+        // SAFETY: sockaddr_storage は全ゼロが有効な値。長さを渡して書いてもらうだけ
+        let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        // SAFETY: ss と len は呼び出しの間生きている。fd が閉じていれば EBADF が返るだけ
+        let rc = unsafe {
+            libc::getpeername(
+                fd,
+                (&mut ss as *mut libc::sockaddr_storage).cast(),
+                &mut len,
+            )
+        };
+        rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOTCONN)
+    }
+
+    /// 自分側の名前が `endpoint` か（ループバックはポート・UDS はパス）
+    fn names_endpoint(fd: libc::c_int, endpoint: &Endpoint) -> bool {
+        match endpoint {
+            Endpoint::Loopback(port) => {
+                sock_addr(fd, libc::getsockname) == Some(SocketAddr::from((LOOPBACK, *port)))
+            }
+            Endpoint::Unix(path) => {
+                // 借りて名前を読むだけ（ManuallyDrop で閉じない）。UDS でなければ local_addr が誤りを返す
+                // SAFETY: fd は開いている（is_listening が確かめた）。所有は移さない
+                let borrowed = std::mem::ManuallyDrop::new(unsafe {
+                    std::os::unix::net::UnixListener::from_raw_fd(fd)
+                });
+                borrowed
+                    .local_addr()
+                    .ok()
+                    .and_then(|a| a.as_pathname().map(Path::to_path_buf))
+                    .is_some_and(|p| p == *path)
+            }
+        }
+    }
+
+    /// `getsockname` の生のバイト列（同じソケットかを見分ける。ソケットでなければ None）
+    fn raw_sock_name(fd: libc::c_int) -> Option<Vec<u8>> {
+        // SAFETY: sockaddr_storage は全ゼロが有効な値。長さを渡して書いてもらうだけ
+        let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        // SAFETY: ss と len は呼び出しの間生きている。fd が閉じていれば EBADF が返るだけ
+        if unsafe {
+            libc::getsockname(
+                fd,
+                (&mut ss as *mut libc::sockaddr_storage).cast(),
+                &mut len,
+            )
+        } != 0
+        {
+            return None;
+        }
+        let len = (len as usize).min(std::mem::size_of::<libc::sockaddr_storage>());
+        // SAFETY: ss は len バイトまで書かれている（上で上限へ丸めた）
+        let bytes = unsafe {
+            std::slice::from_raw_parts((&ss as *const libc::sockaddr_storage).cast::<u8>(), len)
+        };
+        Some(bytes.to_vec())
+    }
+
+    /// errno の名前（#3060。accept(2) と待ち受けの立て直しが返しうるもの）
+    pub fn errno_name(n: i32) -> Option<&'static str> {
+        Some(match n {
+            libc::EMFILE => "EMFILE",
+            libc::ENFILE => "ENFILE",
+            libc::ENOMEM => "ENOMEM",
+            libc::ENOBUFS => "ENOBUFS",
+            libc::ECONNABORTED => "ECONNABORTED",
+            libc::EAGAIN => "EAGAIN",
+            libc::EINTR => "EINTR",
+            libc::EINVAL => "EINVAL",
+            libc::EBADF => "EBADF",
+            libc::ENOTSOCK => "ENOTSOCK",
+            libc::EOPNOTSUPP => "EOPNOTSUPP",
+            libc::EPERM => "EPERM",
+            libc::EPROTO => "EPROTO",
+            libc::EADDRINUSE => "EADDRINUSE",
+            libc::EACCES => "EACCES",
+            _ => return None,
+        })
+    }
+
     /// 開いている fd の一覧（`/dev/fd` = macOS / Linux。読めなければ 0..1024 を総当たりする）
     fn open_fds() -> Vec<libc::c_int> {
         match std::fs::read_dir("/dev/fd") {
@@ -641,6 +913,45 @@ mod imp {
     /// Windows は引き当てない（理由は呼び手 `adopt_upgraded_socket` の説明）
     pub fn adopt_upgraded_socket(_local: SocketAddr, _peer: SocketAddr) -> Option<TcpStream> {
         None
+    }
+
+    /// Windows は待ち受けの持ち手を作らない（#3060。呼び手は `rebind_same` で同じポートへ張り直す）
+    pub enum Keeper {}
+
+    /// Windows は見張らない（#3060。受け入れのスレッドが誤りを積まずに居なくなる形は拾えない = 既知の制約）
+    pub enum Watch {}
+
+    pub fn adopt_listener(_endpoint: &Endpoint) -> Option<(Keeper, Watch)> {
+        None
+    }
+
+    pub fn clone_for_server(keeper: &Keeper) -> io::Result<(tiny_http::Listener, Watch)> {
+        match *keeper {}
+    }
+
+    pub fn listener_alive(watch: &Watch) -> Option<bool> {
+        match *watch {}
+    }
+
+    /// Winsock の誤りの名前（#3060。accept と待ち受けの立て直しが返しうるもの）
+    pub fn errno_name(n: i32) -> Option<&'static str> {
+        Some(match n {
+            10004 => "WSAEINTR",
+            10009 => "WSAEBADF",
+            10013 => "WSAEACCES",
+            10022 => "WSAEINVAL",
+            10024 => "WSAEMFILE",
+            10035 => "WSAEWOULDBLOCK",
+            10038 => "WSAENOTSOCK",
+            10045 => "WSAEOPNOTSUPP",
+            10048 => "WSAEADDRINUSE",
+            10050 => "WSAENETDOWN",
+            10053 => "WSAECONNABORTED",
+            10054 => "WSAECONNRESET",
+            10055 => "WSAENOBUFS",
+            10093 => "WSANOTINITIALISED",
+            _ => return None,
+        })
     }
 
     pub fn request_raw_unix(
@@ -763,6 +1074,138 @@ mod tests {
         let (server, ep) = bind(&EndpointSpec::Loopback).expect("bind できる");
         assert!(probe_alive(&ep));
         drop(server);
+    }
+
+    // --- 待ち受けの持ち手と張り直し（#3060）---
+
+    /// tiny_http が持つ待ち受けを引き当てて持ち手を作り、見張りは tiny_http の受け入れのスレッドが居なくなる
+    /// （Server を捨てる）と false になる。持ち手が開いている間は同じポートで新しい Server を立てて答える
+    #[cfg(unix)]
+    #[test]
+    fn issue3060_待ち受けを引き当てて同じポートで立て直せる() {
+        use std::io::{Read, Write};
+        let (server, ep) = bind(&EndpointSpec::Loopback).expect("bind できる");
+        let (keeper, watch) = adopt_listener(&ep).expect("待ち受けを引き当てる");
+        assert_eq!(listener_alive(&watch), Some(true));
+        // tiny_http の Server を捨てる = 受け入れのスレッドが抜けて待ち受けの fd を閉じる
+        drop(server);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while listener_alive(&watch) != Some(false) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(listener_alive(&watch), Some(false), "閉じたのを見つけない");
+        // 持ち手が開いているのでポートは生きている（待ち行列に入る）
+        assert!(probe_alive(&ep));
+        let (again, watch2) = keeper.spawn_server().expect("同じソケットで立て直す");
+        assert_eq!(listener_alive(&watch2), Some(true));
+        let port = ep.port().expect("ポート");
+        let client = std::thread::spawn(move || {
+            let mut s = TcpStream::connect((LOOPBACK, port)).expect("繋がる");
+            s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                .expect("送れる");
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            out
+        });
+        let request = again
+            .recv_timeout(Duration::from_secs(20))
+            .expect("受ける")
+            .expect("要求が来る");
+        request
+            .respond(tiny_http::Response::from_string("again"))
+            .expect("答える");
+        assert!(client.join().expect("相手").ends_with("again"));
+    }
+
+    /// UDS の待ち受けも引き当てる（自分側の名前 = パスで突き合わせる）
+    #[cfg(unix)]
+    #[test]
+    fn issue3060_udsの待ち受けも引き当てる() {
+        let dir = tako_core::test_residue::ScratchDir::new("le3060");
+        let sock = dir.path().join("s");
+        let (server, ep) = bind(&EndpointSpec::Unix(sock.clone())).expect("UDS で待ち受ける");
+        let (_keeper, watch) = adopt_listener(&ep).expect("UDS の待ち受けを引き当てる");
+        assert_eq!(listener_alive(&watch), Some(true));
+        // 別のパスは引き当てない
+        assert!(adopt_listener(&Endpoint::Unix(dir.path().join("other"))).is_none());
+        drop(server);
+    }
+
+    /// 張り直す前の UDS の Server を手放してもパスは消えない（tiny_http の Server は drop でパスを消す）。
+    /// ループバックは drop する（受け入れのスレッドを止める）
+    #[cfg(unix)]
+    #[test]
+    fn issue3060_張り直す前のudsのserverを手放してもパスは残る() {
+        let dir = tako_core::test_residue::ScratchDir::new("le3060r");
+        let sock = dir.path().join("s");
+        let (server, ep) = bind(&EndpointSpec::Unix(sock.clone())).expect("UDS で待ち受ける");
+        release_retired(std::sync::Arc::new(server), &ep);
+        assert!(sock.exists(), "手放したらパスが消えた");
+        // 比較: drop するとパスは消える（tiny_http の振る舞い。これが変わったら手放し方を見直す）
+        let sock2 = dir.path().join("t");
+        let (server2, _) = bind(&EndpointSpec::Unix(sock2.clone())).expect("UDS で待ち受ける");
+        drop(server2);
+        assert!(
+            !sock2.exists(),
+            "tiny_http の Server の drop がパスを消さなくなった"
+        );
+    }
+
+    /// 持ち手が無いときの張り直し（Windows の経路）: 空いた同じポートへ張り直す。UDS は張り直さない
+    #[test]
+    fn issue3060_持ち手なしは空いた同じポートへ張り直す() {
+        let (server, ep) = bind(&EndpointSpec::Loopback).expect("bind できる");
+        // 受け入れのスレッドが抜けて待ち受けを閉じるのは drop の後（非同期）。空くまでやり直す（本番も間を置いてやり直す）
+        drop(server);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let again = loop {
+            match rebind_same(&ep) {
+                Ok(s) => break s,
+                Err(e) if std::time::Instant::now() < deadline => {
+                    assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{e}");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("同じポートへ張り直せない: {e}"),
+            }
+        };
+        let port = again.server_addr().to_ip().expect("ip").port();
+        assert_eq!(Some(port), ep.port());
+        let Err(err) = rebind_same(&Endpoint::Unix(PathBuf::from("/nonexistent/s"))) else {
+            panic!("UDS を張り直した");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    }
+
+    /// 張り直しの記録は OS の誤りを短い名前で残す（知らない番号・番号の無い誤りも 1 語）
+    #[test]
+    fn issue3060_誤りの名前は短い識別子() {
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                os_error_name(&io::Error::from_raw_os_error(libc::EMFILE)),
+                "EMFILE"
+            );
+            assert_eq!(
+                os_error_name(&io::Error::from_raw_os_error(libc::ECONNABORTED)),
+                "ECONNABORTED"
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                os_error_name(&io::Error::from_raw_os_error(10024)),
+                "WSAEMFILE"
+            );
+            assert_eq!(
+                os_error_name(&io::Error::from_raw_os_error(10053)),
+                "WSAECONNABORTED"
+            );
+        }
+        assert_eq!(
+            os_error_name(&io::Error::from_raw_os_error(99_999)),
+            "os_error_99999"
+        );
+        assert_eq!(os_error_name(&io::Error::other("x")), "Other");
     }
 
     // --- 接続元プロセスの検証（#841）---
