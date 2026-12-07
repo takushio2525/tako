@@ -3,7 +3,7 @@
 // ヘッダ: agent アイコン・タイトル・メタ情報・chat/term トグル
 // chat: transcript API からの会話表示 + コンポーザー
 // term: 既存リーダービュー資産（WS ストリーム + ANSI レンダ + quick keys）
-import { useState, useEffect, useRef, useCallback } from 'preact/hooks';
+import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'preact/hooks';
 import { createClient } from '../api';
 import { parseAnsiLine, defaultSgrState, colorToCss } from '../ansi';
 import { AgentIcon, agentColor } from '../components/agent-icon';
@@ -23,6 +23,7 @@ const QUICK_KEYS = [
   { label: '|',      literal: '|' },
 ];
 
+// 履歴の行の上限。端末のモデルは常にこれで切る。DOM は最下段を追っている間だけ切る（#3075）
 const MAX_HISTORY_DOM = 6000;
 const AT_BOTTOM_PX = 60;
 const FONT_MIN = 9;
@@ -104,6 +105,17 @@ function buildLine(line, state, cursorX = -1) {
   return { el, state: endState };
 }
 
+// 履歴の行の列を `state`（先頭の行の行頭の SGR）から組む。行末の SGR を返す（次の行の始まり）
+function buildHistory(lines, state) {
+  const frag = document.createDocumentFragment();
+  for (const line of lines) {
+    const built = buildLine(line, state);
+    state = built.state;
+    frag.appendChild(built.el);
+  }
+  return { frag, state };
+}
+
 function buildScreen(screenLines, cursor) {
   const frag = document.createDocumentFragment();
   let state = defaultSgrState();
@@ -114,6 +126,45 @@ function buildScreen(screenLines, cursor) {
     frag.appendChild(el);
   });
   return frag;
+}
+
+// --- 端末の状態のモデル（#3075） ---
+//
+// ターミナルの DOM は term を見ている間しか無い（chat の間は外れる）が、WS の init / update は
+// 表示に関係なく届く。だから init / update は**いつもこのモデルへ当て**、DOM はモデルの写しにする:
+// term を描いたらモデルから作り直し、描いている間はモデルへ当てたのと同じ差分を DOM へも当てる。
+// 修正前は DOM の無い間の update を捨て、保留 init も 1 回目の term で使い切っていたので、
+// chat → term → chat → term の 2 回目の term が空になった。履歴はモデルの側で
+// MAX_HISTORY_DOM 行に切る（chat の間に上限なく積んで、初めての term で全行を DOM へ積まない）。
+
+function emptyTermModel() {
+  return {
+    history: [],                // 履歴の生の行（ANSI 込み・最大 MAX_HISTORY_DOM 行）
+    headSgr: defaultSgrState(), // history[0] の行頭の SGR（前を切った行の色を持ち越す）
+    tailSgr: defaultSgrState(), // history の末尾の行末の SGR（次に足す行の始まり）
+    screen: [],
+    cursor: null,
+  };
+}
+
+// DOM を作らずに SGR の状態だけを行の列のぶん進める
+function advanceSgr(lines, from, to, state) {
+  for (let i = from; i < to; i++) state = parseAnsiLine(lines[i], state).state;
+  return state;
+}
+
+// 履歴の末尾へ行を足し、上限を超えたぶんを前から切る。`tailSgr` は足した行の行末の SGR
+// （描いている間は DOM を組んだ側が求めたもの・描いていない間は advanceSgr で求めたもの）
+function pushModelHistory(model, lines, tailSgr) {
+  const all = model.history.length ? model.history.concat(lines) : lines.slice();
+  const over = all.length - MAX_HISTORY_DOM;
+  if (over > 0) {
+    model.headSgr = advanceSgr(all, 0, over, model.headSgr);
+    model.history = all.slice(over);
+  } else {
+    model.history = all;
+  }
+  model.tailSgr = tailSgr;
 }
 
 export function TerminalPage({ paneId, me, onMeRefresh }) {
@@ -144,10 +195,10 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
   const reconnectTimerRef = useRef(null);
   const paneListTimerRef = useRef(null);
   const atBottomRef = useRef(true);
-  const sgrStateRef = useRef(defaultSgrState());
-  // term ビュー未マウント中に届いた WS init の保留（#426/#428: chat 表示中に init が
-  // 届くと DOM が無く捨てられ、update に loading 解除が無いため永久スピナーになる）
-  const pendingInitRef = useRef(null);
+  // 端末の状態（#3075）。init / update は表示に関係なくここへ当て、term の DOM はここから作る
+  // （#426 / #428 の保留 init もこれに含まれる: chat の間に届いた init もモデルへ入る）
+  const modelRef = useRef(null);
+  if (!modelRef.current) modelRef.current = emptyTermModel();
 
   if (!clientRef.current) clientRef.current = createClient();
 
@@ -171,19 +222,8 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
     }
   }, [info, hasChatSupport, view]);
 
-  const appendHistory = (lines) => {
-    const hist = historyRef.current;
-    if (!hist || !lines.length) return;
-    const frag = document.createDocumentFragment();
-    let state = sgrStateRef.current;
-    for (const line of lines) {
-      const { el, state: st } = buildLine(line, state);
-      state = st;
-      frag.appendChild(el);
-    }
-    sgrStateRef.current = state;
-    hist.appendChild(frag);
-  };
+  // term の DOM が在るか（chat の間・terminal-less のペインでは無い）
+  const termMounted = () => !!(readerRef.current && historyRef.current && screenRef.current);
 
   const replaceScreen = (screenLines, cursor) => {
     const scr = screenRef.current;
@@ -192,19 +232,60 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
     scr.appendChild(buildScreen(screenLines, cursor));
   };
 
-  // init メッセージを DOM に反映する。term ビュー未マウントなら false（保留させる）
-  const applyInit = (data) => {
-    const reader = readerRef.current;
-    if (!reader || !historyRef.current || !screenRef.current) return false;
-    historyRef.current.textContent = '';
-    sgrStateRef.current = defaultSgrState();
-    appendHistory(data.history || []);
-    replaceScreen(data.screen || [], data.cursor);
-    setLoading(false);
+  // モデルから term の DOM を作り直し、最下段を見せる（term を描いた直後と init で呼ぶ）
+  const renderModel = () => {
+    if (!termMounted()) return;
+    const model = modelRef.current;
+    const hist = historyRef.current;
+    hist.textContent = '';
+    if (model.history.length) hist.appendChild(buildHistory(model.history, model.headSgr).frag);
+    replaceScreen(model.screen, model.cursor);
     setHasNew(false);
     atBottomRef.current = true;
-    reader.scrollTop = reader.scrollHeight;
-    return true;
+    readerRef.current.scrollTop = readerRef.current.scrollHeight;
+  };
+
+  const applyInit = (data) => {
+    const model = emptyTermModel();
+    const lines = data.history || [];
+    model.screen = data.screen || [];
+    model.cursor = data.cursor;
+    pushModelHistory(model, lines, advanceSgr(lines, 0, lines.length, defaultSgrState()));
+    modelRef.current = model;
+    setLoading(false);
+    renderModel();
+  };
+
+  const applyUpdate = (data) => {
+    const model = modelRef.current;
+    const mounted = termMounted();
+    const pushed = data.pushed || [];
+    let frag = null;
+    if (pushed.length) {
+      // 描いている間は DOM を組む側で行末の SGR が求まる（同じ行を 2 度読まない）
+      let tail;
+      if (mounted) ({ frag, state: tail } = buildHistory(pushed, model.tailSgr));
+      else tail = advanceSgr(pushed, 0, pushed.length, model.tailSgr);
+      pushModelHistory(model, pushed, tail);
+    }
+    model.screen = data.screen || [];
+    model.cursor = data.cursor;
+    if (!mounted) return;
+
+    const reader = readerRef.current;
+    const follow = atBottomRef.current;
+    if (frag) {
+      const hist = historyRef.current;
+      hist.appendChild(frag);
+      // 遡って読んでいる間は DOM の行を切らない（読んでいる位置がずれる）。モデルは常に切る
+      if (follow) {
+        let over = hist.childElementCount - MAX_HISTORY_DOM;
+        while (over-- > 0) hist.firstElementChild?.remove();
+      }
+    }
+    replaceScreen(model.screen, model.cursor);
+    if (follow) reader.scrollTop = reader.scrollHeight;
+    else if (frag) setHasNew(true);
   };
 
   const connectWs = useCallback(() => {
@@ -221,34 +302,9 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
     ws.onmessage = (ev) => {
       let data;
       try { data = JSON.parse(ev.data); } catch { return; }
-      if (data.type === 'init') {
-        if (applyInit(data)) pendingInitRef.current = null;
-        else pendingInitRef.current = data;
-      } else if (data.type === 'update') {
-        // 保留 init がある間の update は保留側にマージする（term マウント時に最新を適用）
-        const pending = pendingInitRef.current;
-        if (pending) {
-          pending.history = (pending.history || []).concat(data.pushed || []);
-          pending.screen = data.screen || [];
-          pending.cursor = data.cursor;
-          return;
-        }
-        const reader = readerRef.current;
-        if (!reader || !historyRef.current || !screenRef.current) return;
-        const follow = atBottomRef.current;
-        const pushed = data.pushed || [];
-        if (pushed.length) {
-          appendHistory(pushed);
-          if (follow) {
-            const hist = historyRef.current;
-            let over = hist.childElementCount - MAX_HISTORY_DOM;
-            while (over-- > 0) hist.firstElementChild?.remove();
-          }
-        }
-        replaceScreen(data.screen || [], data.cursor);
-        if (follow) reader.scrollTop = reader.scrollHeight;
-        else if (pushed.length) setHasNew(true);
-      }
+      // 表示（chat / term）に関係なくモデルへ当てる。term を描いていれば DOM へも当てる（#3075）
+      if (data.type === 'init') applyInit(data);
+      else if (data.type === 'update') applyUpdate(data);
     };
     ws.onclose = () => {
       setConnected(false);
@@ -269,12 +325,12 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
     }
   }, [info?.id, info?.tmux_target, connectWs]);
 
-  // term ビューがマウントされたら保留中の init を適用する（#426/#428）
-  useEffect(() => {
-    if (view !== 'term') return;
-    const pending = pendingInitRef.current;
-    if (pending && applyInit(pending)) pendingInitRef.current = null;
-  }, [view]);
+  // term の DOM を描いたら、モデルから作り直す（1 回目は #426 / #428 の保留 init、2 回目以降は
+  // chat の間に届いた update も含む = #3075）。描画の直後・ペイントの前に当てて空の一瞬を出さない
+  const termShown = view === 'term' && hasTerminal;
+  useLayoutEffect(() => {
+    if (termShown) renderModel();
+  }, [termShown]);
 
   const refreshPanes = useCallback(async () => {
     if (!clientRef.current) return;
@@ -292,8 +348,7 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
     setConnected(false);
     setHasNew(false);
     atBottomRef.current = true;
-    sgrStateRef.current = defaultSgrState();
-    pendingInitRef.current = null;
+    modelRef.current = emptyTermModel();
     userPinnedViewRef.current = false;
     if (historyRef.current) historyRef.current.textContent = '';
     if (screenRef.current) screenRef.current.textContent = '';
