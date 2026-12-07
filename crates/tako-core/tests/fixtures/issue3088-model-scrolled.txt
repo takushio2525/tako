@@ -1,0 +1,15 @@
+❯ /model
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Select model
+  Switch between Claude models. Your pick becomes the default for new sessions. For other/previous model names,
+  specify with --model.
+
+  ↑ 4. Sonnet                   Sonnet 5.5 · Efficient for everyday tasks · $3/$15 per Mtok
+  ❯ 5. Haiku                    Haiku 5.5 · Fastest for quick answers · $1/$5 per Mtok
+  ↓ 6. Opus 4.6                 Opus 4.6 · Previous generation · $4/$20 per Mtok
+     … +1 model
+
+  ◐ Medium effort (default) ←/→ to adjust
+
+  Enter to set as default · s to use this session only · Esc to cancel

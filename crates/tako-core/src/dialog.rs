@@ -59,6 +59,18 @@
 //!    ────────────────────────────────
 //!    ```
 //!
+//! # スクロールする並び（#3088。claude 2.1.323 の写し）
+//!
+//! 長い並びは数行の窓で描かれ、窓の外の続きは**選択カーソルの列の矢印**と並びの端の
+//! **「残り N 件」の行**で示される。矢印の行は端の選択肢として並びに入れ（[`strip_indent`]）、
+//! 残りの行は選択肢にせず隠れた数として返す（[`ChoiceList::hidden`]）
+//! ```text
+//!   ❯ 1. Default (recommended) ✔  Use the default model …
+//!     2. Opus                     Opus 5.5 · …
+//!   ↓ 3. Fable                    Fable 5.2 · …     ← 窓の最後の行（印の後ろが選択肢）
+//!      … +2 models                                  ← 窓の下に 2 件
+//! ```
+//!
 //! # 番号キーの実測（#748。claude v2.1.220）
 //!
 //! - 番号つきダイアログは**番号キーだけで確定する**（Enter 不要。permission /
@@ -101,6 +113,41 @@ pub struct ChoiceList {
     /// **None = カーソルが 1 つも描かれていない**（#1143。ダイアログがペインより
     /// 高くてカーソル行が画面外へ出た形。番号キーでは確定できる）
     pub cursor_row: Option<usize>,
+    /// 見えている並びの外に隠れた選択肢（#3088。スクロールする並びの端の印から読む）
+    pub hidden: HiddenOptions,
+}
+
+/// 並びの片側に隠れた選択肢の数（#3088）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HiddenCount {
+    /// 隠れていない（端の印も「残り N 件」の行も無い）
+    #[default]
+    None,
+    /// 隠れている数が画面から読める（`… +2 models` / `↓ 33 more` / 番号つきの並びの先頭の `↑ 4.`）
+    Known(u32),
+    /// 隠れているが数は画面から読めない（端の行の矢印だけ）
+    Unknown,
+}
+
+/// 見えている並びの外に隠れた選択肢（#3088）。
+///
+/// claude はペインより長い並びを数行の窓でスクロールさせて描き、窓の外に続きがあることを
+/// **選択カーソルの列の矢印**（`↓ 3. Fable` / `↑ 4. …`）か、並びの端の
+/// **「残り N 件」の行**（`… +2 models` / `↓ 33 more`）で示す。隠れた選択肢は画面に無いので
+/// ラベルでは選べない（respond は見えている選択肢だけを受ける）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HiddenOptions {
+    /// 見えている並びより上
+    pub above: HiddenCount,
+    /// 見えている並びより下
+    pub below: HiddenCount,
+}
+
+impl HiddenOptions {
+    /// どちらかの側に隠れた選択肢があるか
+    pub fn any(&self) -> bool {
+        self.above != HiddenCount::None || self.below != HiddenCount::None
+    }
 }
 
 impl ChoiceList {
@@ -432,9 +479,12 @@ fn detect_choice_list_in(lines: &[&str], undecided: &[bool]) -> Option<ChoiceLis
     if framed_as_input_box(lines, cursor_row, indent, scan_from, bottom) {
         return None; // 上下を罫線で挟まれている = 入力ボックス（複数行入力）
     }
+    // 並びの端の「残り N 件」の行（#3088。`↓ 33 more`）は兄弟と同じ桁に描かれるが
+    // 選択肢ではない。そこで並びが終わる（件数は `hidden_options` が読む）
+    let sibling = |line: &str| more_row(line).is_none() && aligned_sibling(line, indent);
     let mut rows = vec![cursor_row];
     for i in (scan_from..cursor_row).rev() {
-        if aligned_sibling(lines[i], indent) {
+        if sibling(lines[i]) {
             rows.push(i);
         } else {
             break;
@@ -442,7 +492,7 @@ fn detect_choice_list_in(lines: &[&str], undecided: &[bool]) -> Option<ChoiceLis
     }
     rows.reverse();
     for (i, line) in lines.iter().enumerate().take(bottom).skip(cursor_row + 1) {
-        if aligned_sibling(line, indent) {
+        if sibling(line) {
             rows.push(i);
         } else {
             break;
@@ -452,16 +502,28 @@ fn detect_choice_list_in(lines: &[&str], undecided: &[bool]) -> Option<ChoiceLis
     // 入力行の直下にモデル / cwd のステータス行が同じ桁で 1 行だけ並ぶため、
     // 「兄弟 1 つ」を無条件に許すとそれを選択肢と誤検知する（実採取 fixture で固定）。
     // **確定キーの案内が並びの直後にある**ときだけ兄弟 2 行を認める（#1223。
-    // claude 2.x の信頼ダイアログは選択肢 2 つ・番号なしで案内が空行で切れる）
-    let corroborated = rows.len() == 2 && confirm_hint_below(lines, rows[1], bottom);
+    // claude 2.x の信頼ダイアログは選択肢 2 つ・番号なしで案内が空行で切れる）。
+    // #3088: 並びの直下の「残り N 件」の行（スクロールする並びにしか描かれない）も裏づけに
+    // なる。修正前はその行を 3 つ目の兄弟に数えていたので、2 行 + 残りの行の並びを落とさない
+    let more_below = lines
+        .get(rows[rows.len() - 1] + 1)
+        .is_some_and(|next| more_row(next).is_some());
+    let corroborated =
+        rows.len() == 2 && (more_below || confirm_hint_below(lines, rows[1], bottom));
     if rows.len() < 3 && !corroborated {
         return None;
     }
-    let options: Vec<ChoiceOption> = rows
+    let option_rows: Vec<usize> = rows
         .iter()
-        .filter(|&&i| !is_key_hint(lines[i]))
+        .copied()
+        .filter(|&i| !is_key_hint(lines[i]))
+        .collect();
+    let options: Vec<ChoiceOption> = option_rows
+        .iter()
         .map(|&i| {
+            // #3088: 選択カーソルの列のスクロールの印（`↓ X`）はラベルではない
             let label = cursor_content(lines[i])
+                .or_else(|| gutter_sibling(lines[i], indent).map(|(_, inner)| inner))
                 .unwrap_or_else(|| strip_indent(lines[i]))
                 .trim()
                 .to_string();
@@ -483,6 +545,9 @@ fn detect_choice_list_in(lines: &[&str], undecided: &[bool]) -> Option<ChoiceLis
         numbered: false,
         header: header_block(lines, &rows),
         cursor_row: Some(cursor_row),
+        hidden: hidden_options(lines, &option_rows, |l| {
+            gutter_sibling(l, indent).map(|(mark, _)| mark)
+        }),
     })
 }
 
@@ -575,6 +640,8 @@ enum GapLine {
     KeyHint,
     /// 罫線（箱の境界。実採取の AskUserQuestion は選択肢のあいだにも引かれる）
     Rule,
+    /// スクロールする並びの端の「残り N 件」の行（#3088。`… +2 models` / `↓ 33 more`）
+    More,
     /// ダイアログの一部でない行（会話ログの本文・生成中インジケータ）
     Foreign,
 }
@@ -590,6 +657,11 @@ enum GapLine {
 fn gap_line_kind(line: &str, floor: usize) -> GapLine {
     if line.trim().is_empty() {
         return GapLine::Blank;
+    }
+    // #3088: 「残り N 件」の行は選択肢の折り返しより深く描かれる（`… +2 models` は 5 桁 =
+    // 番号の右）ので、続きの判定より先に見る（続きと読むとラベルへ結合されて `…` が混ざる）
+    if more_row(line).is_some() {
+        return GapLine::More;
     }
     let is_element = !legacy_side_panel()
         && (cursor_content(line).is_some() || numbered_choice(strip_indent(line)).is_some());
@@ -637,6 +709,7 @@ fn numbered_list(
         numbered: true,
         header: header_block(lines, numbered),
         cursor_row: Some(cursor_row),
+        hidden: hidden_options(lines, numbered, numbered_mark),
     }
 }
 
@@ -719,7 +792,7 @@ fn dialog_reaches_input_box(lines: &[&str], last_row: usize, input_row: usize) -
             // ダイアログの一部でない行が挟まっている（= 会話ログの残骸）
             GapLine::Foreign => return false,
             GapLine::KeyHint => hint = true,
-            GapLine::Blank | GapLine::Continuation | GapLine::Rule => {}
+            GapLine::Blank | GapLine::Continuation | GapLine::Rule | GapLine::More => {}
         }
     }
     hint
@@ -991,6 +1064,7 @@ fn description_column(lines: &[&str], rows: &[usize]) -> Option<usize> {
             || cursor_content(next).is_some()
             || is_key_hint(next)
             || is_rule_line(next.trim_start())
+            || more_row(next).is_some()
             || numbered_choice(strip_indent(next)).is_some()
         {
             continue;
@@ -1062,10 +1136,12 @@ fn detect_cursorless_numbered(
     }
     let numbered_at = |i: usize| numbered_choice(strip_indent(lines[i])).map(|(n, _)| n);
     let indent_of = |i: usize| lines[i].chars().take_while(|c| *c == ' ').count();
+    // 番号の桁（#3088: スクロールの印 `↓ 3.` の行は印の後ろ = 兄弟の番号と同じ桁）
+    let number_col = |i: usize| marker_start_column(lines[i]).unwrap_or_else(|| indent_of(i));
 
     // 下から連なりを拾う（同じ桁・番号が 1 ずつ減る）
     let last = (0..bottom).rev().find(|&i| numbered_at(i).is_some())?;
-    let indent = indent_of(last);
+    let indent = number_col(last);
     let mut rows = vec![last];
     let mut want = numbered_at(last)?;
     let mut prev = last;
@@ -1073,7 +1149,7 @@ fn detect_cursorless_numbered(
         let Some(n) = numbered_at(i) else {
             continue;
         };
-        if indent_of(i) != indent || n + 1 != want {
+        if number_col(i) != indent || n + 1 != want {
             break;
         }
         // 経路 1 / 4 と同じ限定（#1293）。あいだに会話ログの本文が挟まる並びは
@@ -1107,11 +1183,13 @@ fn detect_cursorless_numbered(
 
     // 連なりのあとが「説明列の折り返しだけ」で画面が尽きていること
     let content_col = content_start_column(lines[last]).unwrap_or(indent);
+    // #3088: 並びの端の「残り N 件」の行（`… +2 models`）も一覧の途中で尽きた画面の一部
     let tail_is_continuation = ((last + 1)..bottom).all(|i| {
         let line = lines[i];
         line.trim().is_empty()
             || is_key_hint(line)
             || is_rule_line(line.trim_start())
+            || more_row(line).is_some()
             || indent_of(i) > content_col
     });
     if !tail_is_continuation {
@@ -1125,6 +1203,7 @@ fn detect_cursorless_numbered(
         numbered: true,
         header: header_block(lines, &rows),
         cursor_row: None,
+        hidden: hidden_options(lines, &rows, numbered_mark),
     })
 }
 
@@ -1179,6 +1258,11 @@ struct OpenLine {
 fn starts_new_dialog_block(line: &str, prev: &str, open: &OpenLine, usable: usize) -> bool {
     let stripped = line.trim_start();
     if stripped.is_empty() {
+        return true;
+    }
+    // #3088: 「残り N 件」の行は選択肢の続きではない（結合するとラベルに `… +2 models` が入り、
+    // `…` で切り詰めの申告まで立つ）
+    if more_row(line).is_some() {
         return true;
     }
     // **構造で「別の要素」と分かるものが先**（幅の見積もりより確実。#1447 で
@@ -1725,6 +1809,7 @@ fn wrap_block(lines: &[&str], r: usize) -> Vec<usize> {
                 && cursor_content(line).is_none()
                 && !is_key_hint(line)
                 && !is_rule_line(stripped)
+                && more_row(line).is_none()
                 && numbered_choice(strip_indent(line)).is_none()
                 && line.chars().take_while(|c| *c == ' ').count() >= floor
         })
@@ -1802,12 +1887,18 @@ fn marker_start_column(line: &str) -> Option<usize> {
     // 罫線と操作キーの案内は**続きを受け付けない**（本文ではないので折り返されない）。
     // 受け付けると、箱の境界である罫線が直後の見出しを吸って `header_block` の
     // 「罫線でそれまでを捨てる」が効かなくなる（実採取 fixture で踏んだ）
-    if is_rule_line(stripped) || is_key_hint(line) {
+    // #3088: 「残り N 件」の行も本文ではない（続きを受け付けない）
+    if is_rule_line(stripped) || is_key_hint(line) || more_row(line).is_some() {
         return None;
     }
     Some(match cursor_content(line) {
         Some(inner) => line[..subslice_offset(line, inner)].chars().count(),
-        None => line.chars().take_while(|c| *c == ' ').count(),
+        // #3088: 選択カーソルの列にスクロールの印がある番号つきの行（`↓ 3.`）は印の後ろ =
+        // 兄弟の番号と同じ桁。印の手前の空白だけを数えると、続きの下限が 2 桁浅くなる
+        None => match numbered_mark_split(line) {
+            Some((_, inner)) => line[..subslice_offset(line, inner)].chars().count(),
+            None => line.chars().take_while(|c| *c == ' ').count(),
+        },
     })
 }
 
@@ -1881,13 +1972,191 @@ pub fn cursor_content(line: &str) -> Option<&str> {
         .map(str::trim)
 }
 
-/// 行頭の空白（と縦罫線 1 つ）を落とす
+/// 行頭の空白（と縦罫線 1 つ）を落とす。番号つき選択肢の前のスクロールの印
+/// （`↓ 3.` / `↑ 4.`。選択カーソルと同じ列に描かれる）も落とす（#3088）。
+/// **番号つきの判定はすべてここを通る**ので、印の付いた端の行も並びに入る
 fn strip_indent(line: &str) -> &str {
+    match numbered_mark_split(line) {
+        Some((_, inner)) => inner,
+        None => strip_frame(line),
+    }
+}
+
+/// 行頭の空白と縦罫線 1 つを落とす（スクロールの印は残す）
+fn strip_frame(line: &str) -> &str {
     let t = line.trim_start();
     t.strip_prefix('│')
         .or_else(|| t.strip_prefix('┃'))
         .unwrap_or(t)
         .trim_start()
+}
+
+// --- スクロールする並びの端の印（#3088） ---
+
+/// 選択カーソルの列に描かれるスクロールの印の向き（#3088）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollMark {
+    /// `↑`（窓より上に続きがある。窓の先頭の行に付く）
+    Up,
+    /// `↓`（窓より下に続きがある。窓の最後の行に付く）
+    Down,
+}
+
+/// `t`（行頭の空白と縦罫線を落とした行）がスクロールの印で始まるなら、印と印の後ろの中身
+/// （`t` の部分スライス）。
+///
+/// claude 2.1.323 の選択肢の行は先頭の 2 桁を「フォーカス中は `❯`・窓の下に続きがあれば `↓`・
+/// 上に続きがあれば `↑`・それ以外は空白」で描き分ける（本体の実装で確認。番号の有無に依らない
+/// 同じ部品）。実採取は `/model` の `↓ 3. Fable …`。「残り N 件」の行（[`more_row`]）は印ではない
+fn scroll_mark(t: &str) -> Option<(ScrollMark, &str)> {
+    if legacy_3088() {
+        return None;
+    }
+    let (mark, rest) = match t.chars().next()? {
+        '↑' => (ScrollMark::Up, &t['↑'.len_utf8()..]),
+        '↓' => (ScrollMark::Down, &t['↓'.len_utf8()..]),
+        _ => return None,
+    };
+    let inner = rest.strip_prefix(' ')?.trim_start();
+    if inner.is_empty() || more_row(t).is_some() {
+        return None;
+    }
+    Some((mark, inner))
+}
+
+/// 行がスクロールの印つきの**番号つき選択肢**（`↓ 3. Fable`）なら、印と印の後ろの中身（#3088）
+fn numbered_mark_split(line: &str) -> Option<(ScrollMark, &str)> {
+    scroll_mark(strip_frame(line)).filter(|(_, inner)| numbered_choice(inner).is_some())
+}
+
+/// 番号つきの並びの行の印（[`hidden_options`] に渡す形）
+fn numbered_mark(line: &str) -> Option<ScrollMark> {
+    numbered_mark_split(line).map(|(mark, _)| mark)
+}
+
+/// 番号なしの並びで、選択カーソルの列（中身の桁 `indent` の 2 桁手前）にスクロールの印が
+/// 描かれた兄弟の行なら、印と中身（#3088）。
+///
+/// 印は選択カーソル `❯ ` と同じ 2 桁を占めるので、中身は兄弟と同じ `indent` から始まる。
+/// **ラベルの列にある矢印は剥がさない**（そこにある `↓` はラベルの一部か「残り N 件」の行）。
+/// 矢印のキーの案内（`↑ to tabs`）も兄弟ではない
+fn gutter_sibling(line: &str, indent: usize) -> Option<(ScrollMark, &str)> {
+    let t = strip_frame(line);
+    let (mark, inner) = scroll_mark(t)?;
+    if inner.split_whitespace().next() == Some("to") {
+        return None;
+    }
+    let col = |s: &str| line[..subslice_offset(line, s)].chars().count();
+    (col(t) + 2 == indent && col(inner) == indent).then_some((mark, inner))
+}
+
+/// 「残り N 件」の行の先頭の印（`↓ 33 more` / `↑ 3 more above` / `… +2 models`）
+const MORE_ROW_LEADS: &[char] = &['↓', '↑', '…'];
+
+/// 「残り N 件」の行の名詞の語の数の上限（実採取 `more` / `models`・本体の `more above`）
+const MORE_ROW_WORDS: usize = 3;
+
+/// スクロールする並びの端の「残り N 件」の行なら、隠れた数（#3088）。
+///
+/// 実採取（claude 2.1.323）: `/model` の `… +2 models`（並びの直下・番号の右）と `/config` の
+/// `↓ 33 more`（並びの直下・兄弟と同じ桁）。本体には上端の `↑ N more above` もある。
+/// 形は「先頭の `↓` / `↑` / `…` + 空白 + 件数（`+` 付きも可）+ 英小文字の語 1〜3 個」で、
+/// 件数の無い `↑ more above` は数の読めない残りの行。語に記号や大文字が混ざる行
+/// （`… +12 lines (ctrl+o to expand)` = ツールの出力の省略）は当たらない
+fn more_row(line: &str) -> Option<HiddenCount> {
+    if legacy_3088() {
+        return None;
+    }
+    let rest = line.trim().strip_prefix(MORE_ROW_LEADS)?;
+    if !rest.starts_with(' ') {
+        return None;
+    }
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let (first, tail) = words.split_first()?;
+    let digits = first.strip_prefix('+').unwrap_or(first);
+    let (count, noun) = if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        (
+            HiddenCount::Known(digits.parse().ok().filter(|n| *n > 0)?),
+            tail,
+        )
+    } else {
+        // 件数の無い形は `more …` だけ（`↓ Download` のような語を残りの行と読まない）
+        if *first != "more" {
+            return None;
+        }
+        (HiddenCount::Unknown, &words[..])
+    };
+    let noun_ok = (1..=MORE_ROW_WORDS).contains(&noun.len())
+        && noun
+            .iter()
+            .all(|w| w.bytes().all(|b| b.is_ascii_lowercase()));
+    noun_ok.then_some(count)
+}
+
+/// 並び `rows`（選択肢の行・昇順）の外に隠れた選択肢（#3088）。`mark` は行の印を読む関数
+/// （番号つき = [`numbered_mark`]・番号なし = [`gutter_sibling`]）。
+///
+/// - 上: 並びの直上の「残り N 件」の行の数。無ければ先頭の行の `↑`（番号つきなら先頭の番号 − 1 が
+///   隠れた数 = 番号は 1 から振られる。番号なしは数が読めない）
+/// - 下: 最後の選択肢（とその説明の折り返し）の直下の「残り N 件」の行の数。無ければ最後の行の
+///   `↓`（数は読めない）
+///
+/// 「残り N 件」の行は並びの最も浅い行の桁より浅くないものだけを採る（0 桁の会話ログを拾わない）
+fn hidden_options(
+    lines: &[&str],
+    rows: &[usize],
+    mark: impl Fn(&str) -> Option<ScrollMark>,
+) -> HiddenOptions {
+    let (Some(&first), Some(&last)) = (rows.first(), rows.last()) else {
+        return HiddenOptions::default();
+    };
+    if legacy_3088() {
+        return HiddenOptions::default();
+    }
+    let leading = |line: &str| line.chars().take_while(|c| *c == ' ').count();
+    let floor = rows.iter().map(|&i| leading(lines[i])).min().unwrap_or(0);
+    let more_at = |i: usize| {
+        lines
+            .get(i)
+            .filter(|l| leading(l) >= floor)
+            .and_then(|l| more_row(l))
+    };
+    let above = match first.checked_sub(1).and_then(more_at) {
+        Some(count) => count,
+        None => match mark(lines[first]) {
+            Some(ScrollMark::Up) => match numbered_value(lines[first]) {
+                Some(n) if n > 1 => HiddenCount::Known(n - 1),
+                _ => HiddenCount::Unknown,
+            },
+            _ => HiddenCount::None,
+        },
+    };
+    // 最後の選択肢の説明が折り返していれば、その続きの下（狭いペインの 2 列レイアウト）
+    let after = wrap_block(lines, last).last().copied().unwrap_or(last) + 1;
+    let below = match more_at(after) {
+        Some(count) => count,
+        None => match mark(lines[last]) {
+            Some(ScrollMark::Down) => HiddenCount::Unknown,
+            _ => HiddenCount::None,
+        },
+    };
+    HiddenOptions { above, below }
+}
+
+/// #3088 の A/B の env（`1` = 修正前の形 = 行頭のスクロールの印も「残り N 件」の行も読まない）
+pub const ISSUE3088_LEGACY_ENV: &str = "TAKO_3088_LEGACY";
+
+/// #3088 の A/B が立っているか（**門はここ 1 か所**。検証プロセスの外では env を読まず常に
+/// false = 本番の GUI では効かない）
+fn legacy_3088() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        crate::paths::is_verification_process()
+            && matches!(
+                std::env::var(ISSUE3088_LEGACY_ENV).ok().as_deref(),
+                Some("1" | "true" | "on")
+            )
+    })
 }
 
 /// 番号つき選択肢なら `(番号, ラベル)` を返す。
@@ -1921,7 +2190,8 @@ fn content_column(line: &str) -> Option<usize> {
     Some(line[..subslice_offset(line, inner)].chars().count())
 }
 
-/// 選択カーソルのない兄弟行か（中身の開始桁がカーソル行と一致する非空行）
+/// 選択カーソルのない兄弟行か（中身の開始桁がカーソル行と一致する非空行）。
+/// 選択カーソルの列にスクロールの印が描かれた端の行（#3088。[`gutter_sibling`]）も兄弟
 fn aligned_sibling(line: &str, indent: usize) -> bool {
     if line.trim().is_empty() || cursor_content(line).is_some() {
         return false;
@@ -1929,7 +2199,7 @@ fn aligned_sibling(line: &str, indent: usize) -> bool {
     let stripped = line.trim_start();
     let leading = line.len() - stripped.len();
     // 切り出し安全: leading は trim_start が残した後ろ側の始まり = 文字境界
-    line[..leading].chars().count() == indent
+    line[..leading].chars().count() == indent || gutter_sibling(line, indent).is_some()
 }
 
 /// 操作キーの案内行か（選択肢一覧から除くため。ラベル付けにのみ使う文言判定で、
@@ -2159,7 +2429,8 @@ fn header_block(lines: &[&str], option_rows: &[usize]) -> Vec<String> {
     let start = body_start_row(lines, first_option_row);
     for line in lines.iter().take(first_option_row).skip(start) {
         let t = line.trim();
-        if t.is_empty() || is_key_hint(line) {
+        // #3088: 並びの上端の「残り N 件」の行（`↑ 3 more above`）は本文ではない
+        if t.is_empty() || is_key_hint(line) || more_row(line).is_some() {
             continue;
         }
         if !legacy_numbered_block()
@@ -4076,5 +4347,271 @@ Antigravity CLI requires permission to read, edit, and execute files here.
                 "{key} -> {name} が key_name_bytes の語彙に無い"
             );
         }
+    }
+
+    // --- スクロールする並びの端の印（#3088）。実採取の写しは tests/issue3088_scroll_markers.rs ---
+
+    /// `(番号, ラベル, ハイライト)` の並び
+    fn picks(list: &ChoiceList) -> Vec<(Option<u32>, &str, bool)> {
+        list.options
+            .iter()
+            .map(|o| (o.number, o.label.as_str(), o.highlighted))
+            .collect()
+    }
+
+    #[test]
+    fn issue3088_残りの行の形() {
+        let known = |n| Some(HiddenCount::Known(n));
+        for (line, want) in [
+            ("    ↓ 33 more", known(33)),
+            ("     … +2 models", known(2)),
+            ("     … +1 model", known(1)),
+            ("  ↑ 3 more above", known(3)),
+            ("  ↑ more above", Some(HiddenCount::Unknown)),
+            // ツールの出力の省略（記号の混ざる語）・ラベル・0 件・大文字・語が多すぎる行は当たらない
+            ("     … +12 lines (ctrl+o to expand)", None),
+            ("  ↓ Download", None),
+            ("  ↓ 0 more", None),
+            ("  ↓ 3 MORE", None),
+            ("     … +2 models in total today", None),
+            ("…+2 models", None),
+            ("  ↑/↓ to navigate", None),
+            ("  ↓ 3. Fable", None),
+        ] {
+            assert_eq!(more_row(line), want, "{line:?}");
+        }
+    }
+
+    /// 番号なしの並びでも、選択カーソルの列の矢印（claude の同じ部品が描く）は端の行の印
+    #[test]
+    fn issue3088_番号なしの並びの選択カーソルの列の印を兄弟に読む() {
+        let screen = "  Pick a theme
+
+  ↑ Solarized
+  ❯ Dark mode
+    Light mode
+  ↓ Monokai
+
+  Enter to select · Esc to cancel";
+        let list = detect_choice_list(&rows(screen)).expect("番号なしの並び");
+        assert!(!list.numbered);
+        assert_eq!(
+            picks(&list),
+            [
+                (None, "Solarized", false),
+                (None, "Dark mode", true),
+                (None, "Light mode", false),
+                (None, "Monokai", false),
+            ]
+        );
+        // 番号なしの並びは矢印だけでは数が読めない
+        assert_eq!(
+            list.hidden,
+            HiddenOptions {
+                above: HiddenCount::Unknown,
+                below: HiddenCount::Unknown,
+            }
+        );
+    }
+
+    /// ラベルの中の矢印・ラベルの列の矢印・矢印のキーの案内は剥がさない / 兄弟にしない
+    #[test]
+    fn issue3088_ラベルの中や列の違う矢印は剥がさない() {
+        let in_label = "  Choose
+
+  ❯ 1. Scroll ↓ down
+    2. Keep ↑ up
+    3. Stop
+
+  Esc to cancel";
+        let list = detect_choice_list(&rows(in_label)).expect("番号つき");
+        assert_eq!(
+            picks(&list),
+            [
+                (Some(1), "Scroll ↓ down", true),
+                (Some(2), "Keep ↑ up", false),
+                (Some(3), "Stop", false),
+            ]
+        );
+        assert!(!list.hidden.any());
+
+        // 矢印がラベルの列（選択カーソルの列ではない）にある = ラベルの一部
+        let label_column = "  ❯ Upload
+    ↓ Download
+    Cancel
+
+  Enter to select · Esc to cancel";
+        let list = detect_choice_list(&rows(label_column)).expect("番号なし");
+        assert_eq!(
+            picks(&list),
+            [
+                (None, "Upload", true),
+                (None, "↓ Download", false),
+                (None, "Cancel", false),
+            ]
+        );
+        assert!(!list.hidden.any());
+
+        // 選択カーソルの列から始まる矢印のキーの案内（`↑ to tabs`）は兄弟ではない
+        let hint = "  ❯ Alpha
+    Beta
+    Gamma
+  ↑ to tabs · Esc to close";
+        let list = detect_choice_list(&rows(hint)).expect("番号なし");
+        assert_eq!(
+            picks(&list),
+            [
+                (None, "Alpha", true),
+                (None, "Beta", false),
+                (None, "Gamma", false),
+            ]
+        );
+        assert!(!list.hidden.any());
+    }
+
+    /// 狭いペインの 2 列レイアウト: 説明が折り返した窓の最後の行の下に「残り N 件」の行
+    #[test]
+    fn issue3088_狭いペインで説明が折り返した窓の端の印と残りの行() {
+        let screen = "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+   Select model
+
+   ❯ 1. Default     Opus 5.5 with 1M
+                    context
+     2. Opus        Opus 5.5 · Best
+                    for everyday
+   ↓ 3. Fable       Fable 5.2 · Most
+                    capable
+      … +2 models
+
+   Enter to select · Esc to cancel";
+        let list = detect_choice_list(&rows(screen)).expect("番号つき");
+        assert_eq!(
+            picks(&list),
+            [
+                (Some(1), "Default", true),
+                (Some(2), "Opus", false),
+                (Some(3), "Fable", false),
+            ]
+        );
+        assert!(list.options.iter().all(|o| !o.label_truncated));
+        assert_eq!(
+            list.hidden,
+            HiddenOptions {
+                above: HiddenCount::None,
+                below: HiddenCount::Known(2),
+            }
+        );
+    }
+
+    /// 窓の端の矢印だけで「残り N 件」の行が無い形・カーソルが窓の下端にある形
+    #[test]
+    fn issue3088_残りの行が無い窓と下端のカーソル() {
+        let unknown_below = "  Select model
+
+  ↑ 4. Sonnet
+  ❯ 5. Haiku
+  ↓ 6. Opus 4.6
+
+  Enter to set as default · Esc to cancel";
+        let list = detect_choice_list(&rows(unknown_below)).expect("番号つき");
+        assert_eq!(
+            list.options.iter().map(|o| o.number).collect::<Vec<_>>(),
+            [Some(4), Some(5), Some(6)]
+        );
+        assert_eq!(
+            list.hidden,
+            HiddenOptions {
+                above: HiddenCount::Known(3),
+                below: HiddenCount::Unknown,
+            }
+        );
+
+        // 末尾まで下ろした窓（フォーカス中の行には矢印が付かない）
+        let at_end = "  Select model
+
+  ↑ 3. Fable
+    4. Sonnet
+  ❯ 5. Haiku
+
+  Enter to set as default · Esc to cancel";
+        let list = detect_choice_list(&rows(at_end)).expect("番号つき");
+        assert_eq!(
+            picks(&list),
+            [
+                (Some(3), "Fable", false),
+                (Some(4), "Sonnet", false),
+                (Some(5), "Haiku", true),
+            ]
+        );
+        assert_eq!(
+            list.hidden,
+            HiddenOptions {
+                above: HiddenCount::Known(2),
+                below: HiddenCount::None,
+            }
+        );
+    }
+
+    /// 番号なしの 2 行 + 「残り N 件」の行（修正前は残りの行を 3 つ目の兄弟に数えて検知していた）を
+    /// 落とさない。並びの上端の残りの行は本文（title）に入れない
+    #[test]
+    fn issue3088_番号なしの短い並びと上端の残りの行() {
+        let two = "  Theme
+
+  ❯ Dark mode
+    Light mode
+    ↓ 5 more
+
+  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+   preview
+  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌";
+        let list = detect_choice_list(&rows(two)).expect("2 行 + 残りの行");
+        assert_eq!(
+            picks(&list),
+            [(None, "Dark mode", true), (None, "Light mode", false)]
+        );
+        assert_eq!(list.hidden.below, HiddenCount::Known(5));
+
+        let scrolled = "  Settings  Status   Config
+
+    ↑ 3 more above
+    Theme                    Dark mode
+  ❯ Language                 English
+    Editor mode              normal
+    ↓ 30 more
+
+  Type to filter · Esc to clear";
+        let list = detect_choice_list(&rows(scrolled)).expect("番号なし");
+        assert_eq!(list.options.len(), 3);
+        assert!(list.options.iter().all(|o| !o.label.contains("more")));
+        assert_eq!(
+            list.hidden,
+            HiddenOptions {
+                above: HiddenCount::Known(3),
+                below: HiddenCount::Known(30),
+            }
+        );
+        assert!(
+            list.header.iter().all(|h| !h.contains("more")),
+            "{:?}",
+            list.header
+        );
+    }
+
+    /// 経路 3（選択カーソルが画面に無い）でも、印の付いた行の番号の桁は兄弟と同じ
+    #[test]
+    fn issue3088_カーソルの無い並びの端の印() {
+        let screen = "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+   Select model
+     1. Default  Opus 5.5
+     2. Opus     Opus 5.5
+   ↓ 3. Fable    Fable 5.2";
+        let list = detect_choice_list(&rows(screen)).expect("カーソルなしの番号つき");
+        assert_eq!(list.cursor_row, None);
+        assert_eq!(
+            list.options.iter().map(|o| o.number).collect::<Vec<_>>(),
+            [Some(1), Some(2), Some(3)]
+        );
+        assert_eq!(list.hidden.below, HiddenCount::Unknown);
     }
 }

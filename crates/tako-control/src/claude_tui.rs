@@ -139,6 +139,9 @@ pub struct ChoiceDialog {
     /// `tako_core::backend::key_name_bytes` の語彙で、案内の綴りを落とせない選択肢は None）。
     /// **None = 番号キーか矢印 + Enter で答える従来の形**。Some のとき respond はそのキーを 1 つ送る
     pub answer_keys: Option<Vec<Option<String>>>,
+    /// 見えている並びの外に隠れた選択肢（#3088。claude がスクロールさせて描く並び）。
+    /// 隠れた選択肢は `options` に入らないので respond では選べない
+    pub hidden: tako_core::dialog::HiddenOptions,
 }
 
 impl ChoiceDialog {
@@ -172,6 +175,8 @@ impl ChoiceDialog {
             }).collect::<Vec<_>>(),
             // #2841: 種別ごとの案内（原因と答え方。null = 案内の無い種別）。表示言語は組んだその場
             "note": self.kind.note().map(String::from),
+            // #3088: スクロールする並びの外に隠れた選択肢（null = 隠れていない）
+            "hidden_options": hidden_options_json(self.hidden),
         })
     }
 
@@ -209,7 +214,24 @@ pub fn detect_choice_dialog(lines: &[String]) -> Option<ChoiceDialog> {
         numbered: list.numbered,
         cursor_visible: list.cursor_row.is_some(),
         answer_keys: None,
+        hidden: list.hidden,
     })
+}
+
+/// `choice_dialog.hidden_options` の形（#3088）。隠れていなければ null、隠れていれば
+/// `{"above": A, "below": B}`。各側は 0 = 隠れていない・正の数 = 隠れた数・null = 隠れているが
+/// 数は画面から読めない（窓の端の矢印だけ）
+pub fn hidden_options_json(hidden: tako_core::dialog::HiddenOptions) -> serde_json::Value {
+    use tako_core::dialog::HiddenCount;
+    if !hidden.any() {
+        return serde_json::Value::Null;
+    }
+    let side = |count: HiddenCount| match count {
+        HiddenCount::None => json!(0),
+        HiddenCount::Known(n) => json!(n),
+        HiddenCount::Unknown => serde_json::Value::Null,
+    };
+    json!({ "above": side(hidden.above), "below": side(hidden.below) })
 }
 
 /// auto mode の確認の見出しの行（#2841。claude 2.1.319 / 2.1.322 の実採取。trim して**完全一致**）。
@@ -343,6 +365,7 @@ fn auto_mode_unchecked_dialog(lines: &[String]) -> Option<ChoiceDialog> {
         numbered: false,
         cursor_visible,
         answer_keys: Some(choices.into_iter().map(|(_, key)| key).collect()),
+        hidden: tako_core::dialog::HiddenOptions::default(),
     })
 }
 
