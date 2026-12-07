@@ -5615,6 +5615,24 @@ fsync も mode の引き継ぎも無い）。
   持つ関数の素の書き込み（`rename(` / `fs::write(` / `File::create(` / `OpenOptions`。#3061 で `rename(` から広げた）・
   固定の tmp 名 `tako-tmp` を file:line で名指す。外すなら番犬の `ALLOWED` へ理由つきで書く
 
+### tako 自身のデータファイルは共通の書き手で書き、読んで変えて書くなら錠の内側で（#3046）
+
+settings.json / layout.json / recent.json / remote/shortcuts.json は GUI のスレッド・CLI・remote daemon・
+`tako migrate` が別々に書く。書き手に `std::fs::write(<固定の tmp>)` → `rename` や本体への直書きを置かず、
+`config_io::write_data_file` を通す（固有の tmp 名・`sync_all`。A/B の旧アームの形もここだけが持つ）。
+
+- **settings.json を読んで欄を変えて書くなら `settings::mutate(|s| …)`**（断る・書かずに済ませるなら
+  `settings::try_mutate` で `Err` を返す）。`let mut s = settings::load(); s.x = y; settings::save(&s)` と書かない
+  （間に入った別の保存を黙って消す）。`settings::save` は読まずに丸ごと置き換える口（設定画面の直接編集）だけに使う
+- recent.json / remote/shortcuts.json の書く口は `data_files::mutate_recent` / `try_mutate_remote_shortcuts`
+  （core の型に書き手を置かない。検証の置き場へ丸ごと書くのは `save_recent_to` / `save_remote_shortcuts_to`）
+- 閉包の中で同じファイルの `mutate` を呼ばない（錠を取り直して上限まで待つ）。閉包は欄の代入と検証だけにし、
+  外部プロセス・対話の入力待ちを入れない（`tako setup` の対話は入力を受けてから `mutate` で欄だけ当てる）
+- 閉包の中で `?` を使うときは戻り型を書く（`|s| -> Result<_, DispatchError> { … }`。`try_mutate` の `E` が決まらない）
+- 番犬 `crates/tako-control/tests/issue3046_data_file_writer_watchdog.rs` が、書き手の素の書き込み・固定の tmp 名・
+  錠を取る前の読み・全 crate の本番コードの「`settings::load()` の後に同じ関数の中で `settings::save(`」
+  （recent / shortcuts の同じ形も）を file:line で名指す。A/B `TAKO_3046_LEGACY=1`
+
 ### テストが本番の設定を触らないこと
 
 ユニットテストから設定ファイルの書き込み経路を呼ぶときは、隔離が

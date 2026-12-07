@@ -1863,7 +1863,21 @@ lid-guard.json が使う）:
   並べた spawn が重なると事前信頼の行や claude 本体の書き込みを消し、途中で失敗すると空か途中までの設定を残しえた。
   **symlink は辿った先を置き換える**（#3061。dotfiles で張った `settings.json` ほかを実体で置き換えない。
   修正前の直書きも symlink を辿っていた）。旧 settings.json の掃除の失敗は `SetupMcpResult::legacy_clean_error` で
-  返す（修正前は捨てて「除去しました」と言っていた）。A/B `TAKO_3061_LEGACY=1`（修正前の直書き。検証プロセスでだけ読む）
+  返す（修正前は捨てて「除去しました」と言っていた）。A/B `TAKO_3061_LEGACY=1`（修正前の直書き。検証プロセスでだけ読む）。
+  下の #3046 の `write_data_file` / `lock_data_file` は使わない: `<path>.lock` を利用者の設定 dir に作ると本体の錠と
+  衝突しうる（#3045 の方針）ので、利用者のファイルはプロセス内の錠 + 置き換える直前の読み直しで守る
+- **tako 自身のデータファイル**（#3046）: settings.json / layout.json / recent.json / remote/shortcuts.json は
+  `config_io::write_data_file`（`atomic_write` と同じ本体 = 書き込みごとに固有の tmp 名 + `sync_all` + rename）で書き、
+  読んで変えて書く口は `config_io::lock_data_file`（`<path>.lock` の flock・上限 `DATA_FILE_LOCK_WAIT` = 2 秒）を
+  取ってから読む。settings.json は `settings::mutate` / `try_mutate`（閉包が `Err` なら書かない）、丸ごとの
+  置き換え（設定画面の直接編集）は錠の内側の `settings::save`。recent / shortcuts の書く口は core ではなく
+  tako-control の `data_files`（`mutate_recent` / `try_mutate_remote_shortcuts`。core は `config_io` を呼べない）。
+  layout.json は GUI の書き手が `layout_writer` の 1 本なので錠は取らず、固有の tmp 名と `sync_all` で
+  `tako recover --apply` との重なりと電源断に耐える。錠は UI スレッドからも取るので上限つきで、超えたら
+  persist.log へ 1 行残して錠なしで書く（修正前と同じ書き方 = それより悪くしない）。修正前は固定の
+  `<名前>.json.tmp` か本体への直書き・fsync なし・錠なしで、GUI・CLI・remote daemon の約 60 か所の
+  `load()` → 1 欄を変える → `save()` が重なると片方の変更が黙って消えた。A/B `TAKO_3046_LEGACY=1`・
+  窓の注入 `TAKO_3046_WINDOW_MS`（どちらも検証プロセスでだけ読む）・番犬 `issue3046_data_file_writer_watchdog`
 
 **プロセス間で共有する記録には所有者（pid + 起動時刻）も要る**（#1373）。
 原子書き込みは「壊れた内容を読ませない」までしか守らないので、

@@ -935,9 +935,9 @@ impl TakoApp {
                     this.limit_service_menu_open = false;
                     this.limit_service_menu_anchor = None;
                     if !cfg!(test) && std::env::var_os("TAKO_SELF_TEST").is_none() {
-                        let mut settings = tako_control::settings::load();
-                        settings.limit_service = svc.as_str().into();
-                        let _ = tako_control::settings::save(&settings);
+                        let _ = tako_control::settings::mutate(|s| {
+                            s.limit_service = svc.as_str().into();
+                        });
                     }
                     cx.notify();
                 }))

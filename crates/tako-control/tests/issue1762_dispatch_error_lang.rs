@@ -6983,17 +6983,56 @@ fn 置き場の口はデータディレクトリの断りを印で包む() {
     report_all(failures);
 }
 
-/// `settings::save(` の結果を同じ文の中で `e.to_string()`（= `io::Error` の日本語の表示）のまま
-/// 断りへ載せている行（1 始まり）。文の終わり（`;` で閉じる行）まで、最大 5 行を見る
+/// settings.json の書き出しの口（#3046 で読み変え書きは `mutate` / `try_mutate` へ寄せた）
+const SETTINGS_WRITE_CALLS: &[&str] = &[
+    "settings::save(",
+    "settings::mutate(",
+    "settings::try_mutate(",
+];
+
+/// 書き出しの口の結果を同じ文の中で `e.to_string()`（= `io::Error` の日本語の表示）のまま
+/// 断りへ載せている行（1 始まり）。呼び出しの括弧が閉じた所から文の終わり（`;` で閉じる行）までを見る
+/// （`mutate` の閉包の本文の `;` では止まらない。#3046）。最大 80 行
 fn settings_save_raw_wraps(src: &str) -> Vec<usize> {
     let lines: Vec<&str> = src.lines().collect();
     let mut out = Vec::new();
     for (i, l) in lines.iter().enumerate() {
-        if !l.contains("settings::save(") || l.trim_start().starts_with("//") {
+        if l.trim_start().starts_with("//") {
             continue;
         }
-        for (j, next) in lines.iter().enumerate().skip(i).take(5) {
-            if next.contains("e.to_string()") && !next.trim_start().starts_with("//") {
+        // 呼び出しの開き括弧の位置
+        let Some(open) = SETTINGS_WRITE_CALLS
+            .iter()
+            .filter_map(|call| l.find(call).map(|at| at + call.len() - 1))
+            .min()
+        else {
+            continue;
+        };
+        let mut depth = 0i32;
+        let mut closed = false;
+        for (j, next) in lines.iter().enumerate().skip(i).take(80) {
+            let text = if j == i { &next[open..] } else { next };
+            let mut tail = if closed { Some(text) } else { None };
+            if !closed {
+                for (k, c) in text.char_indices() {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                closed = true;
+                                tail = Some(&text[k..]);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let Some(tail) = tail else {
+                continue;
+            };
+            if tail.contains("e.to_string()") && !next.trim_start().starts_with("//") {
                 out.push(j + 1);
             }
             if next.trim_end().ends_with(';') {
@@ -7028,6 +7067,10 @@ fn settings_の書き出しの断りを素の文で包まない() {
 #[test]
 fn settings_の書き出しの走査は文の終わりで止まる() {
     let src = "fn a() {\n    let _ = crate::settings::save(&s);\n    x.map_err(|e| e.to_string());\n    crate::settings::save(&s)\n        .map_err(|e| DispatchError::Operation(e.to_string()))?;\n    // crate::settings::save(&s).map_err(|e| e.to_string())\n}\n";
+    assert_eq!(settings_save_raw_wraps(src), vec![5]);
+    // #3046: 閉包の本文に `;` がある `mutate` / `try_mutate` も、括弧が閉じた後の包みを名指す
+    // （閉包の中の `e.to_string()` = 別の断りは名指さない）
+    let src = "fn b() {\n    crate::settings::mutate(|s| {\n        s.x = f().map_err(|e| e.to_string());\n    })\n    .map_err(|e| DispatchError::Operation(e.to_string()))?;\n    crate::settings::try_mutate(|s| s.y = 2)\n        .map_err(|e| Reason::settings_save_failed(&e).operation())??;\n}\n";
     assert_eq!(settings_save_raw_wraps(src), vec![5]);
 }
 

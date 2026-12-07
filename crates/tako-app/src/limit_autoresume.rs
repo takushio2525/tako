@@ -380,9 +380,7 @@ impl TakoApp {
     pub(crate) fn set_limit_resume_all(&mut self, enabled: bool) {
         self.limit_resume_all = enabled;
         if std::env::var_os("TAKO_SELF_TEST").is_none() {
-            let mut settings = tako_control::settings::load();
-            settings.limit_resume_all = enabled;
-            if let Err(e) = tako_control::settings::save(&settings) {
+            if let Err(e) = tako_control::settings::mutate(|s| s.limit_resume_all = enabled) {
                 // 次の起動で既定が戻ってしまうので黙らない（GUI の stderr は誰も読めない = #1399）
                 self.notify_ui_op_failed(
                     crate::sidebar::NoticeArea::StatusBar,

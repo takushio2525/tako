@@ -1700,23 +1700,35 @@ fn backup_if_lossy(path: &Path, next: &LayoutFile, min_interval: Duration) {
     }
 }
 
-/// 世代バックアップを回さずに `path` へ書く（tmp + rename）。`tako recover --apply` が
+/// 世代バックアップを回さずに `path` へ書く（固有の tmp + `sync_all` + rename。#3046）。`tako recover --apply` が
 /// 合流した layout を書く口（#1858）。復旧は「世代を layout.json へ戻す」操作なので、
 /// [`save`] の喪失前バックアップを回すと戻した先の世代を自分で押し出してしまう
 pub fn write_file(path: &Path, layout: &LayoutFile) -> io::Result<()> {
     save_to(path, layout)
 }
 
+/// layout.json を丸ごと書き出す（[`save`] と [`write_file`] の本体）。書き方は共通の書き手
+/// [`crate::config_io::write_data_file`] の 1 実装（#3046）: 書き込みごとに固有の tmp 名へ書いて `sync_all` し、
+/// rename で置き換える。#3046 より前は固定の `layout.json.tmp` へ書いて fsync せずに rename していたので、
+/// 電源断の直後に 0 バイトの layout.json が残りえた（タブとペインが復元されない）。`tako recover --apply` と
+/// GUI の書き手（`layout_writer`）が重なっても tmp を共有しない。錠は取らない（GUI の中の書き手は
+/// `layout_writer` の 1 本で、読んで変えて書く形ではない = 最後に書いた完全な版が残れば足りる）
 fn save_to(path: &Path, layout: &LayoutFile) -> io::Result<()> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "親ディレクトリが無い"))?;
-    std::fs::create_dir_all(dir)?;
+    if path.parent().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "親ディレクトリが無い",
+        ));
+    }
     let json = serde_json::to_string_pretty(layout)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path)
+    crate::config_io::write_data_file(
+        path,
+        &json,
+        crate::config_io::LegacyShape::FixedTmp,
+        &crate::config_io::DataFileWrite::from_env(),
+    )
+    .map_err(crate::config_io::WriteError::into_os_io_error)
 }
 
 /// レイアウトファイルを消す（永続化 OFF への切替時などに使える。不在は無害）

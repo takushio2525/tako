@@ -20,6 +20,12 @@
 //!
 //! **ファイルの中身は載せない**（AGENTS.md の絶対ルール）。載るのはパスと serde の理由
 //! （行・列と期待した型）と退避先だけ。
+//!
+//! **書く口もここに置く**（#3046）。core は `config_io`（tako-control）を呼べないので、以前は core の
+//! `RecentList::save` / `ShortcutsFile::save_to` が本体へ直に `std::fs::write` していた（fsync も錠もなく、
+//! GUI と remote daemon の書き込みが重なると片方の変更が黙って消えた）。いまは読んで変えて書く口
+//! （[`mutate_recent`] / [`try_mutate_remote_shortcuts`]）が錠の内側で読み、共通の書き手
+//! `config_io::write_data_file` で書く。番犬 `crates/tako-control/tests/issue3046_data_file_writer_watchdog.rs`
 
 use std::path::Path;
 
@@ -28,6 +34,7 @@ use tako_core::migration::SchemaId;
 use tako_core::recent::RecentList;
 use tako_core::remote_shortcuts::ShortcutsFile;
 
+use crate::config_io::{DataFileWrite, LegacyShape};
 use crate::settings::UnreadableSeen;
 
 /// 記録の発生源（移行の記録の `runtime` / `setup` / `cli` と並ぶ）
@@ -71,13 +78,54 @@ pub fn follow_recent_move_at(
     path: &Path,
     moved: impl FnMut(&Path) -> Option<std::path::PathBuf>,
 ) -> usize {
+    let w = DataFileWrite::from_env();
+    let changed = try_mutate_recent_at_with(path, &w, |list| match list.retarget(moved) {
+        0 => Err(0),
+        count => Ok(count),
+    });
+    match changed {
+        Ok(Ok(count)) | Ok(Err(count)) => count,
+        // 書けなかった（付け替えは数えた件数のまま返す = 修正前も書き出しの失敗を黙っていた）
+        Err((count, _)) => count,
+    }
+}
+
+/// 最近使った場所を錠の内側で読み・変え・書く（#3046）。閉包の値によらず書き戻す。
+/// 読みは [`load_recent`] と同じ（壊れていれば退避して空から・persist.log へ 1 行）。
+/// 置き場が決まらなければ何も書かずに閉包の値だけ返す（修正前の `RecentList::save` と同じく黙る）
+pub fn mutate_recent<R>(f: impl FnOnce(&mut RecentList) -> R) -> std::io::Result<R> {
+    let Some(path) = tako_core::recent::recent_path() else {
+        return Ok(f(&mut RecentList::default()));
+    };
+    let w = DataFileWrite::from_env();
+    match try_mutate_recent_at_with(&path, &w, |list| Ok::<R, std::convert::Infallible>(f(list))) {
+        Ok(r) => Ok(r.unwrap_or_else(|never| match never {})),
+        Err((_, e)) => Err(e),
+    }
+}
+
+/// 最近使った場所の read-modify-write の本体（置き場と書き方を受ける = テストは A/B の腕と窓の注入を渡す）。
+/// 閉包が `Err` を返したら書かない。書き出しの断りは閉包の値と一緒に返す（付け替えの件数を失わない）
+pub fn try_mutate_recent_at_with<R, E>(
+    path: &Path,
+    w: &DataFileWrite<'_>,
+    f: impl FnOnce(&mut RecentList) -> Result<R, E>,
+) -> Result<Result<R, E>, (R, std::io::Error)> {
+    let _lock = crate::config_io::lock_data_file(path, w);
     let (mut list, issue) = RecentList::load_from_checked(path);
     report(SchemaId::Recent, path, issue.as_ref(), &RECENT_SEEN);
-    let count = list.retarget(moved);
-    if count > 0 {
-        list.save_to(path);
+    match f(&mut list) {
+        Ok(r) => match write_json(path, &list, w) {
+            Ok(()) => Ok(Ok(r)),
+            Err(e) => Err((r, e)),
+        },
+        Err(e) => Ok(Err(e)),
     }
-    count
+}
+
+/// 最近使った場所を丸ごと書き出す（検証の置き場へ書く口。錠は取らない）
+pub fn save_recent_to(path: &Path, list: &RecentList) -> std::io::Result<()> {
+    write_json(path, list, &DataFileWrite::from_env())
 }
 
 /// リモート閲覧のショートカット（`<data_dir>/remote/shortcuts.json`）を読む。
@@ -86,14 +134,87 @@ pub fn load_remote_shortcuts() -> ShortcutsFile {
     let Some(path) = tako_core::remote_shortcuts::shortcuts_path() else {
         return ShortcutsFile::default();
     };
-    let (file, issue) = ShortcutsFile::load_from_checked(&path);
+    load_remote_shortcuts_at(&path)
+}
+
+/// [`load_remote_shortcuts`] の置き場を受ける本体
+fn load_remote_shortcuts_at(path: &Path) -> ShortcutsFile {
+    let (file, issue) = ShortcutsFile::load_from_checked(path);
     report(
         SchemaId::RemoteShortcuts,
-        &path,
+        path,
         issue.as_ref(),
         &SHORTCUTS_SEEN,
     );
     file
+}
+
+/// リモート閲覧のショートカットを錠の内側で読み・変え・書く（#3046）。閉包が `Err` を返したら書かない。
+///
+/// GUI（MCP / CLI の dispatch）と remote daemon（PWA の `/api/files/shortcuts`）の 2 プロセスが書くので、
+/// プロセス間の錠（[`crate::config_io::lock_data_file`]）の内側で読む。#3046 より前は錠なしで本体へ直に
+/// 書いていた（片方の追加・削除が黙って消え、書きかけの中身が見える窓があった）。
+/// 外側の `Err` は書き出しの断り（文は OS のエラー文）、内側は閉包の値
+pub fn try_mutate_remote_shortcuts<R, E>(
+    f: impl FnOnce(&mut ShortcutsFile) -> Result<R, E>,
+) -> std::io::Result<Result<R, E>> {
+    let Some(path) = tako_core::remote_shortcuts::shortcuts_path() else {
+        // 修正前と同じ順: 既定値に当てて断りがあればそれを、無ければ置き場の断り
+        return match f(&mut ShortcutsFile::default()) {
+            Err(e) => Ok(Err(e)),
+            Ok(_) => Err(std::io::Error::other("data dir を解決できない")),
+        };
+    };
+    try_mutate_remote_shortcuts_at_with(&path, &DataFileWrite::from_env(), f)
+}
+
+/// [`try_mutate_remote_shortcuts`] の置き場と書き方を受ける本体（テストが A/B の腕と窓の注入を渡す口）
+pub fn try_mutate_remote_shortcuts_at_with<R, E>(
+    path: &Path,
+    w: &DataFileWrite<'_>,
+    f: impl FnOnce(&mut ShortcutsFile) -> Result<R, E>,
+) -> std::io::Result<Result<R, E>> {
+    let _lock = crate::config_io::lock_data_file(path, w);
+    let mut file = load_remote_shortcuts_at(path);
+    let result = f(&mut file);
+    if result.is_ok() {
+        write_remote_shortcuts(path, &file, w)?;
+    }
+    Ok(result)
+}
+
+/// ショートカットを丸ごと書き出す（検証の置き場へ書く口。錠は取らない）。
+/// 親ディレクトリとファイルは本人だけにする（`remote/` と同じ基準。unix は 0700 / 0600、Windows は
+/// 継承を切った本人 + SYSTEM の DACL = 境界 `platform::private_file`・#2581）
+pub fn save_remote_shortcuts_to(path: &Path, file: &ShortcutsFile) -> std::io::Result<()> {
+    write_remote_shortcuts(path, file, &DataFileWrite::from_env())
+}
+
+/// ショートカットの書き出しの本体（置き場を本人だけにしてから共通の書き手で書き、本体も本人だけにする）
+fn write_remote_shortcuts(
+    path: &Path,
+    file: &ShortcutsFile,
+    w: &DataFileWrite<'_>,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        let _ = tako_core::platform::private_file::restrict_dir(parent);
+    }
+    write_json(path, file, w)?;
+    let _ = tako_core::platform::private_file::restrict(path);
+    Ok(())
+}
+
+/// recent.json / remote/shortcuts.json を共通の書き手（[`crate::config_io::write_data_file`]）で丸ごと書く。
+/// #3046 より前は本体へ直に `std::fs::write`（切り詰めてから書く・fsync なし）だった = A/B の旧アームの形
+fn write_json<T: serde::Serialize>(
+    path: &Path,
+    value: &T,
+    w: &DataFileWrite<'_>,
+) -> std::io::Result<()> {
+    let json = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
+    crate::config_io::write_data_file(path, &json, LegacyShape::Direct, w)
+        .map_err(crate::config_io::WriteError::into_os_io_error)
 }
 
 /// 落とした理由を persist.log へ。書いた 1 行を返す（テストが配線ごと確かめる口）。
@@ -361,7 +482,7 @@ mod tests {
         list.push(RecentEntry::Repository {
             path: ws.join("proj").to_string_lossy().into_owned(),
         });
-        list.save_to(&path);
+        save_recent_to(&path, &list).expect("書ける");
         let (from, to) = (ws.join("proj"), ws.join("dst").join("proj"));
         let moved = |p: &Path| tako_core::file_move::remap(p, &from, &to);
 
@@ -384,5 +505,126 @@ mod tests {
         assert_eq!(follow_recent_move_at(&path, |_| Some(to.clone())), 0);
         assert_eq!(std::fs::read_to_string(&path).expect("読める"), "[こわれた");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------- #3046 共通の書き手と錠
+
+    use crate::config_io::agent_config_testing::{assert_sandboxed, Rendezvous};
+    use std::time::Duration;
+    use tako_core::recent::RecentEntry;
+    use tako_core::test_residue::ScratchDir;
+
+    /// 指定パスへ書いて読み戻せる（親の dir も作る）。tako-core の `RecentList::save_to` から移した（#3046）
+    #[test]
+    fn 最近使った場所を指定パスへ書いて読み戻せる() {
+        let dir = ScratchDir::new("issue3046-recent-roundtrip");
+        let path = dir.join("nested").join("recent.json");
+        assert_sandboxed(&path);
+        let mut list = RecentList::default();
+        list.push(RecentEntry::Directory {
+            path: "/w/a".into(),
+        });
+        save_recent_to(&path, &list).expect("書ける");
+        assert_eq!(RecentList::load_from(&path).entries, list.entries);
+    }
+
+    /// 2 本の読み変え書き（それぞれ 1 件ずつ足す）を窓で出会わせ、残った一覧の件数を返す
+    fn concurrent_recent_pushes(path: &Path, legacy: bool) -> usize {
+        let meet = Rendezvous::new(Duration::from_millis(1000));
+        let hook = || meet.meet();
+        std::thread::scope(|scope| {
+            for host in ["a.example", "b.example"] {
+                let hook = &hook;
+                scope.spawn(move || {
+                    let w = DataFileWrite {
+                        legacy,
+                        delay: None,
+                        hook: Some(hook),
+                    };
+                    try_mutate_recent_at_with(path, &w, |list| {
+                        list.push(RecentEntry::Ssh { host: host.into() });
+                        Ok::<(), ()>(())
+                    })
+                    .expect("書ける")
+                    .expect("断らない");
+                });
+            }
+        });
+        RecentList::load_from(path).entries.len()
+    }
+
+    /// recent.json の lost update: 2 本が重ねて 1 件ずつ足しても 2 件残る。
+    /// 腕は env（`TAKO_3046_LEGACY=1` で修正前 = 後から書いた 1 本が先の 1 件を消してここが落ちる）
+    #[test]
+    fn issue3046_最近使った場所へ重ねて足しても両方残る() {
+        let dir = ScratchDir::new("issue3046-recent");
+        let path = dir.join("recent.json");
+        assert_sandboxed(&path);
+        let legacy = DataFileWrite::from_env().legacy;
+        assert_eq!(concurrent_recent_pushes(&path, legacy), 2);
+    }
+
+    /// 番犬自身の検査: 修正前の腕（本体へ直に書く・錠なし）は同じ重ね方で 1 件を消す
+    #[test]
+    fn issue3046_修正前の腕は最近使った場所の片方を消す() {
+        let dir = ScratchDir::new("issue3046-recent-legacy");
+        let path = dir.join("recent.json");
+        assert_sandboxed(&path);
+        assert_eq!(concurrent_recent_pushes(&path, true), 1);
+    }
+
+    /// 2 本の読み変え書き（それぞれ別のフォルダを足す）を窓で出会わせ、残った登録分の件数を返す
+    fn concurrent_shortcut_adds(dir: &Path, legacy: bool) -> usize {
+        let path = dir.join("remote").join("shortcuts.json");
+        let folders = [dir.join("a"), dir.join("b")];
+        for f in &folders {
+            std::fs::create_dir_all(f).unwrap();
+        }
+        let meet = Rendezvous::new(Duration::from_millis(1000));
+        let hook = || meet.meet();
+        std::thread::scope(|scope| {
+            for folder in &folders {
+                let (hook, path) = (&hook, &path);
+                scope.spawn(move || {
+                    let w = DataFileWrite {
+                        legacy,
+                        delay: None,
+                        hook: Some(hook),
+                    };
+                    try_mutate_remote_shortcuts_at_with(path, &w, |file| {
+                        file.add(folder, None, 1).map(|_| ())
+                    })
+                    .expect("書ける")
+                    .expect("足せる");
+                });
+            }
+        });
+        ShortcutsFile::load_from(&path).user_shortcuts().len()
+    }
+
+    /// remote/shortcuts.json の lost update（GUI の MCP / CLI と remote daemon の PWA が同時に足す形）:
+    /// 2 本が重ねて足しても 2 件残る。腕は env（`TAKO_3046_LEGACY=1` で修正前 = 1 件が消えてここが落ちる）
+    #[test]
+    fn issue3046_ショートカットへ重ねて足しても両方残る() {
+        let dir = ScratchDir::new("issue3046-shortcuts");
+        assert_sandboxed(&dir.join("remote"));
+        let legacy = DataFileWrite::from_env().legacy;
+        assert_eq!(concurrent_shortcut_adds(&dir, legacy), 2);
+        // 置き場とファイルは本人だけ（共通の書き手へ寄せた後も境界 `private_file` を通る。unix）
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&dir.join("remote").join("shortcuts.json")), 0o600);
+            assert_eq!(mode(&dir.join("remote")), 0o700);
+        }
+    }
+
+    /// 番犬自身の検査: 修正前の腕は同じ重ね方で 1 件を消す
+    #[test]
+    fn issue3046_修正前の腕はショートカットの片方を消す() {
+        let dir = ScratchDir::new("issue3046-shortcuts-legacy");
+        assert_sandboxed(&dir.join("remote"));
+        assert_eq!(concurrent_shortcut_adds(&dir, true), 1);
     }
 }

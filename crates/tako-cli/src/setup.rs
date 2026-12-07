@@ -1909,29 +1909,30 @@ fn run_sleep_guard_check(interactive: bool, answered: Option<SleepGuardValues>) 
         eprintln!("      現在の設定を維持します");
         return;
     }
-    let mut new_settings = settings;
-    match choice {
+    use tako_control::sleep_guard::{PowerCondition, SleepGuardMode};
+    // キー入力を待つ前に読んだ値へ重ねて書くと、待つ間の GUI の保存を消す。選んだ欄だけを
+    // 錠の内側で読み直した設定へ当てる（#3046）。L0 は電源の条件を変えない（修正前と同じ）
+    let (mode, power): (SleepGuardMode, Option<PowerCondition>) = match choice {
         "0" => {
-            new_settings.sleep_guard_mode = tako_control::sleep_guard::SleepGuardMode::Off;
             eprintln!("      [OK] L0: スリープ防止を無効にしました（OS 任せ）");
+            (SleepGuardMode::Off, None)
         }
         "1" => {
-            new_settings.sleep_guard_mode =
-                tako_control::sleep_guard::SleepGuardMode::WhileAgentsRunning;
-            new_settings.sleep_guard_power = tako_control::sleep_guard::PowerCondition::AcOnly;
             eprintln!("      [OK] L1: AC 接続時のみ、エージェント稼働中にスリープを防止します");
+            (
+                SleepGuardMode::WhileAgentsRunning,
+                Some(PowerCondition::AcOnly),
+            )
         }
         "2" => {
-            new_settings.sleep_guard_mode =
-                tako_control::sleep_guard::SleepGuardMode::WhileAgentsRunning;
-            new_settings.sleep_guard_power = tako_control::sleep_guard::PowerCondition::Always;
             eprintln!("      [OK] L2: バッテリー時もエージェント稼働中にスリープを防止します");
             eprintln!("      [警告] 電池消耗が速くなります。AC 接続での利用を推奨します");
+            (
+                SleepGuardMode::WhileAgentsRunning,
+                Some(PowerCondition::Always),
+            )
         }
         "3" => {
-            new_settings.sleep_guard_mode =
-                tako_control::sleep_guard::SleepGuardMode::WhileAgentsRunning;
-            new_settings.sleep_guard_power = tako_control::sleep_guard::PowerCondition::AcOnly;
             eprintln!("      [OK] L3: L1 の設定を適用しました（AC 接続時のみ防止）");
             eprintln!();
             eprintln!("      蓋閉じでの継続稼働:");
@@ -1941,13 +1942,23 @@ fn run_sleep_guard_check(interactive: bool, answered: Option<SleepGuardValues>) 
             eprintln!("        エージェント稼働中だけ自動で蓋閉じ継続を有効にします。");
             eprintln!("        解除: tako sleep-guard remove-lid-sleep");
             eprintln!("      ─────────────────────────────────────────────");
+            (
+                SleepGuardMode::WhileAgentsRunning,
+                Some(PowerCondition::AcOnly),
+            )
         }
         other => {
             eprintln!("      不明な選択: {other}。現在の設定を維持します");
             return;
         }
-    }
-    if let Err(e) = tako_control::settings::save(&new_settings) {
+    };
+    let saved = tako_control::settings::mutate(|s| {
+        s.sleep_guard_mode = mode;
+        if let Some(power) = power {
+            s.sleep_guard_power = power;
+        }
+    });
+    if let Err(e) = saved {
         eprintln!("      [警告] 設定の保存に失敗: {e}");
     }
 }
@@ -3381,11 +3392,11 @@ fn apply_sleep_guard_answers(answered: Option<SleepGuardValues>) -> Result<(), S
     let Some((mode, power)) = answered else {
         return Ok(());
     };
-    let mut settings = tako_control::settings::load();
-    settings.sleep_guard_mode = mode;
-    settings.sleep_guard_power = power;
-    tako_control::settings::save(&settings)
-        .map_err(|e| format!("スリープ防止設定の保存に失敗: {e}"))?;
+    tako_control::settings::mutate(|s| {
+        s.sleep_guard_mode = mode;
+        s.sleep_guard_power = power;
+    })
+    .map_err(|e| format!("スリープ防止設定の保存に失敗: {e}"))?;
     Ok(())
 }
 
