@@ -2506,7 +2506,8 @@ mod tests {
                 command: None,
                 cwd: None,
                 focus: None,
-                base_pane: None,
+                // #3084: 相対の cwd の基準も呼び出し元
+                base_pane: Some(3),
             }]
         );
         let result = &response.unwrap()["result"];

@@ -1238,11 +1238,12 @@ fn scan_3028_profiles(p: &str) -> Vec<String> {
 fn issue3028_注入_準備の門を外すと名指す() {
     let d = inject(
         &dispatch_code(),
-        "            if !orchestrator_config_offload_legacy() =>\n        {\n            Some(Ok(OffloadJob::OrchestratorConfig(",
-        "            =>\n        {\n            Some(Ok(OffloadJob::OrchestratorConfig(",
+        // #3084: 準備の腕は projects add の相対の cwd を解いてから写す（`orchestrator_config_in_base`）
+        "            if !orchestrator_config_offload_legacy() =>\n        {\n",
+        "            =>\n        {\n",
         "準備の門を外す",
     );
-    let line = line_of(&d, "Some(Ok(OffloadJob::OrchestratorConfig(");
+    let line = line_of(&d, ".map(|config| OffloadJob::OrchestratorConfig(Box::new(config))),");
     assert_named(
         &scan_3028_dispatch(&d),
         &format!("{DISPATCH}:{line}"),
@@ -1256,7 +1257,7 @@ fn issue3028_注入_準備の腕を外すと名指す() {
     let (start, _) = span(&base, "pub fn prepare_offload(").unwrap();
     let d = inject(
         &base,
-        "            Some(Ok(OffloadJob::OrchestratorConfig(Box::new(config.clone()))))",
+        "            Some(\n                orchestrator_config_in_base(host, config)\n                    .map(|config| OffloadJob::OrchestratorConfig(Box::new(config))),\n            )",
         "            None",
         "準備の腕を外す（同期の腕へ戻す）",
     );
@@ -1304,8 +1305,8 @@ fn issue3028_注入_backgroundの腕を別の本体にすると名指す() {
 fn issue3028_注入_同期の腕を修正前の直呼びへ戻すと名指す() {
     let d = inject(
         &dispatch_code(),
-        "        request @ (Request::OrchestratorProjects { .. }\n        | Request::OrchestratorProfiles { .. }\n        | Request::OrchestratorAccounts { .. }) => orchestrator_config_reply(request),",
-        "        Request::OrchestratorAccounts { action, .. } => dispatch_orchestrator_accounts(&action, None, None, None, None, None, None),\n\n        request @ (Request::OrchestratorProjects { .. }\n        | Request::OrchestratorProfiles { .. }) => orchestrator_config_reply(request),",
+        "        request @ (Request::OrchestratorProjects { .. }\n        | Request::OrchestratorProfiles { .. }\n        | Request::OrchestratorAccounts { .. }) => {\n            orchestrator_config_reply(orchestrator_config_in_base(host, &request)?)\n        }",
+        "        Request::OrchestratorAccounts { action, .. } => dispatch_orchestrator_accounts(&action, None, None, None, None, None, None),\n\n        request @ (Request::OrchestratorProjects { .. }\n        | Request::OrchestratorProfiles { .. }) => {\n            orchestrator_config_reply(orchestrator_config_in_base(host, &request)?)\n        }",
         "同期の腕を修正前の直呼びへ戻す",
     );
     let line = line_of(
