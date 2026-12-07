@@ -169,7 +169,6 @@ fn get_ok(port: u16) -> bool {
 }
 
 /// fd 表を埋める注入（unix。`run_alone!` の子の中だけで使う）
-#[cfg(unix)]
 mod fill {
     use std::fs::File;
 
@@ -304,7 +303,6 @@ mod fill {
 ///
 /// EMFILE を起こした接続そのものは救えない: macOS（XNU）の accept は fd を取れなかった接続を待ち行列へ戻さずに
 /// 捨てる（`rdar://problem/8554930` の注記がある箇所）。救うのは張り直した後に来る接続
-#[cfg(unix)]
 #[test]
 fn issue3060_acceptがemfileを返しても降りず上限を戻すと答える() {
     if tako_core::run_alone!(issue3060_acceptがemfileを返しても降りず上限を戻すと答える)
@@ -374,7 +372,6 @@ fn issue3060_acceptがemfileを返しても降りず上限を戻すと答える(
 }
 
 /// A/B: 修正前の形は accept の誤り 1 回で `serve_http_requests` が返る（= daemon が降りる）。理由も残さない
-#[cfg(unix)]
 #[test]
 fn issue3060_ab_の旧アームはemfile1回で降りる() {
     if tako_core::run_alone!(issue3060_ab_の旧アームはemfile1回で降りる) {
@@ -406,7 +403,6 @@ fn issue3060_ab_の旧アームはemfile1回で降りる() {
 
 /// 受け入れのスレッドが誤りを積まずに居なくなる形（accept の後の tiny_http の `try_clone` が EMFILE で panic）。
 /// 見張りが待ち受けの fd の閉じたのを見つけて張り直し、上限を戻すと答える
-#[cfg(unix)]
 #[test]
 fn issue3060_受け入れのスレッドがpanicで居なくなっても張り直して答える() {
     if tako_core::run_alone!(issue3060_受け入れのスレッドがpanicで居なくなっても張り直して答える)
@@ -438,7 +434,6 @@ fn issue3060_受け入れのスレッドがpanicで居なくなっても張り�
 }
 
 /// EMFILE が続いて張り直しても直らないまま諦めるまでの時間を過ぎたら、理由つきで降りる（GUI が起こし直す）
-#[cfg(unix)]
 #[test]
 fn issue3060_誤りが続けば理由つきで降りる() {
     if tako_core::run_alone!(issue3060_誤りが続けば理由つきで降りる) {
@@ -481,7 +476,6 @@ fn issue3060_誤りが続けば理由つきで降りる() {
 }
 
 /// 張り直しを待っている最中に止められたら、理由は「止めた」で返る（誤りの最中でも待たされない）
-#[cfg(unix)]
 #[test]
 fn issue3060_誤りの最中に止めると止めたで返る() {
     if tako_core::run_alone!(issue3060_誤りの最中に止めると止めたで返る) {

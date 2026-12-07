@@ -14418,6 +14418,7 @@ mod http_send_tests;
 #[cfg(test)]
 mod upload_tests;
 
-/// #3060 の accept の誤りで daemon が降りないことのテスト（実の待ち受け + fd 表の注入）
-#[cfg(test)]
+/// #3060 の accept の誤りで daemon が降りないことのテスト（実の待ち受け + fd 表の注入）。
+/// fd の soft 上限と `/dev/null` で fd 表を埋める注入が unix の形なので、モジュールごと unix だけで組む
+#[cfg(all(test, unix))]
 mod accept_tests;
