@@ -545,6 +545,34 @@ pub fn log_recover_start(exit: &DaemonExit) {
     ));
 }
 
+/// 検証の注入（#3083）: 起こし終えてから記録（`last_autostart`）を書くまでの間を延ばす（ミリ秒）。
+///
+/// `last_autostart` は試行が終わった**後に**書く記録なので、`spawn_daemon` が返って起動中の印
+/// （#2608 の `starting`）が消えてから記録が書かれるまでの短い間、status は「running・新しい PID・
+/// `last_autostart` は前の回のまま」を返す。読み手（実経路の D）がこの間を読んでも落ちないことを、
+/// 間を延ばして確かめるための口。検証プロセスの門の内側でだけ読む（本番の GUI では効かない）
+pub const RECORD_DELAY_ENV: &str = "TAKO_3083_RECORD_DELAY_MS";
+
+/// [`RECORD_DELAY_ENV`] の上限（書き間違えた大きな値で自動復帰の記録を止め続けない）
+const RECORD_DELAY_CAP_MS: u64 = 30_000;
+
+/// 注入された記録の遅れ（検証プロセスで [`RECORD_DELAY_ENV`] に正の整数があるときだけ）
+pub fn injected_record_delay() -> Option<std::time::Duration> {
+    record_delay_from(
+        tako_core::paths::is_verification_process(),
+        std::env::var(RECORD_DELAY_ENV).ok().as_deref(),
+    )
+}
+
+/// [`injected_record_delay`] の判断（純関数）。門の外・空・0・数でない値は注入しない
+fn record_delay_from(verification: bool, raw: Option<&str>) -> Option<std::time::Duration> {
+    if !verification {
+        return None;
+    }
+    let ms: u64 = raw?.trim().parse().ok()?;
+    (ms > 0).then(|| std::time::Duration::from_millis(ms.min(RECORD_DELAY_CAP_MS)))
+}
+
 /// `tako remote status` / MCP `tako_remote_status` に載せる形へ変換する（純関数）。
 ///
 /// **`running` と同じ応答に必ず載せる**（daemon が止まっていても載る）のが要点:
@@ -1021,5 +1049,25 @@ mod tests {
         let renewed = serde_json::json!({ "renewed": { "previous_pid": 7 } });
         let last = LastAutostart::recovered_from(1, 1, &renewed, &exit);
         assert_eq!(last.reason.as_deref(), Some(REASON_REPLACED_GENERATION));
+    }
+
+    #[test]
+    fn issue3083_記録の遅れの注入は検証プロセスの門の内側だけ() {
+        use std::time::Duration;
+        // 本番（門の外）は値があっても注入しない
+        assert_eq!(record_delay_from(false, Some("3000")), None);
+        // 門の内側: 正の整数だけ。空・0・数でない値は注入しない
+        assert_eq!(
+            record_delay_from(true, Some(" 3000 ")),
+            Some(Duration::from_millis(3000))
+        );
+        for raw in [None, Some(""), Some("0"), Some("-5"), Some("3s")] {
+            assert_eq!(record_delay_from(true, raw), None, "{raw:?}");
+        }
+        // 書き間違えた大きな値は上限で止める
+        assert_eq!(
+            record_delay_from(true, Some("999999999")),
+            Some(Duration::from_millis(RECORD_DELAY_CAP_MS))
+        );
     }
 }
