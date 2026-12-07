@@ -28,6 +28,12 @@
 //! （`claude_mod_install::write_guard` と同じ番人）。Windows の Path（利用者全体のレジストリ）は
 //! 読みもせず、触らなかったことを [`KeepReason::VerificationRegistry`] で知らせる（#2959。門は setup の
 //! PATH の段と同じ `user_path::skip_for_verification`）。
+//!
+//! MCP 登録の除去と指示ファイルの同期ブロックの除去は、登録・事前信頼と同じ共通の書き手
+//! `config_io::update_agent_config`（入口 `update_mcp_config_with`）を通す（#3065）。claude / codex / agy の
+//! 本体も読み書きする利用者のファイルなので、書き込みごとに固有の tmp 名・`sync_all`・元の permissions の
+//! 引き継ぎ・パスごとの錠・置き換える直前の読み直しで書く。外す手順は読み直した今の中身へ当て直すので、
+//! 最初に読んでから書くまでに本体が書いた設定を消さない。symlink は辿った先を書く（dotfiles の symlink を保つ）
 
 use std::path::{Path, PathBuf};
 
@@ -39,7 +45,37 @@ use tako_core::shell_profile::{self, ShellKind};
 
 use crate::agent_mcp::{self, Unregister};
 use crate::claude_mod_install::{self as mod_install, Source, Target};
+use crate::config_io::{AgentConfigError, AgentConfigWrite};
 use crate::SetupRefusal;
+
+/// #3065 の A/B。`TAKO_3065_LEGACY=1` で、MCP 登録の除去と指示ファイルの同期ブロックの除去を修正前の直書き
+/// （読む → 外す → `std::fs::write` でその場を切り詰めて書く。錠・tmp・fsync・読み直しなし）へ戻す。
+/// **検証プロセスでだけ読む**（`tako_core::paths::is_verification_process`。本番は env があっても修正後のまま）
+pub const UNDO_WRITE_LEGACY_ENV: &str = "TAKO_3065_LEGACY";
+
+/// [`UNDO_WRITE_LEGACY_ENV`] を読む（検証プロセスでだけ。本番は常に `false`）
+fn undo_write_legacy() -> bool {
+    tako_core::paths::is_verification_process()
+        && std::env::var_os(UNDO_WRITE_LEGACY_ENV).is_some_and(|v| !v.is_empty())
+}
+
+/// 利用者の設定ファイル・指示ファイルの書き方（#3065。A/B と注入）。本番は [`UndoWrite::from_env`]
+#[derive(Default)]
+struct UndoWrite<'a> {
+    /// 共通の書き手の書き方（`TAKO_3045_LEGACY` / `TAKO_3045_WINDOW_MS` と、テストが窓へ差し込む別の書き手）
+    w: AgentConfigWrite<'a>,
+    /// 修正前の直書き（[`UNDO_WRITE_LEGACY_ENV`]）
+    legacy: bool,
+}
+
+impl UndoWrite<'static> {
+    fn from_env() -> Self {
+        Self {
+            w: AgentConfigWrite::from_env(),
+            legacy: undo_write_legacy(),
+        }
+    }
+}
 
 /// 片付けの 1 項目の種類（応答の `kind`）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,6 +355,11 @@ pub struct Report {
 
 /// 片付けを実行する（`dry_run` なら判断だけ）。1 つ失敗しても残りは進める
 pub fn run(t: &Targets, dry_run: bool) -> Report {
+    run_with(t, dry_run, &UndoWrite::from_env())
+}
+
+/// [`run`] の書き方を引数で受ける版（テストが A/B の腕と注入を渡す口）
+fn run_with(t: &Targets, dry_run: bool, uw: &UndoWrite<'_>) -> Report {
     let mut items: Vec<Item> = Vec::new();
     // 1. MCP 登録
     let mcp_files = (t.claude_json.iter().chain(&t.claude_settings))
@@ -326,7 +367,7 @@ pub fn run(t: &Targets, dry_run: bool) -> Report {
         .chain(t.codex_config.iter().map(|p| ("codex", p, FileForm::Toml)))
         .chain(t.agy_config.iter().map(|p| ("agy", p, FileForm::Json)));
     for (agent, path, form) in mcp_files {
-        items.push(unregister_file(t, Some(agent), path, form, dry_run));
+        items.push(unregister_file(t, Some(agent), path, form, dry_run, uw));
     }
     // 2. 指示ファイルの同期ブロック
     for (agent, path) in &t.instructions {
@@ -334,7 +375,7 @@ pub fn run(t: &Targets, dry_run: bool) -> Report {
             kind: Kind::Instructions,
             agent: Some(agent),
             path: display(path),
-            outcome: undo_synced_block(t, path, dry_run),
+            outcome: undo_synced_block(t, path, dry_run, uw),
         });
     }
     // 3. tako mod の skills
@@ -431,18 +472,56 @@ fn read_text(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
-/// 中身を書き換える（その場で書く = symlink を辿り、ファイルの権限を保つ。利用者の dotfiles の
-/// symlink を実体のファイルで置き換えない）
-fn rewrite(t: &Targets, path: &Path, body: &str, dry_run: bool) -> Outcome {
+/// 読み直した今の中身へ外す手順を当て直したとき、書かずに止まる理由（#3065）
+enum Stop {
+    /// 結末が決まった（tako の登録でなくなった・壊れた・終わりの印が消えた = 残す）
+    Settled(Outcome),
+    /// 外すとファイルが空になる（同期ブロックだけになった = tako が作ったものとして消す）
+    RemoveFile,
+}
+
+/// 利用者の設定ファイル・指示ファイルから tako の部分を外して書き換える（#3065）。
+///
+/// 書き込みは共通の書き手 `config_io::update_agent_config`（入口 `update_mcp_config_with`）の 1 実装 =
+/// 書き込みごとに固有の tmp 名・`sync_all`・元の permissions の引き継ぎ・パスごとの錠・置き換える直前の
+/// 読み直し・symlink は辿った先を書く（利用者の dotfiles の symlink を実体のファイルで置き換えない）。
+/// `edit` は読み直した今の中身を受けて外した後の中身を返す（`Ok(None)` = もう外れている）。読み直しで組み直す
+/// たびに呼ぶので副作用を持たせない。#3065 より前は `std::fs::write` でその場を切り詰めて直に書き、
+/// 動いている claude が切り詰め途中の `.claude.json` を読みえた・読んでから書くまでに本体が書いた設定を
+/// 消した・書く途中で失敗すると切り詰めたファイルを残した
+fn rewrite(
+    t: &Targets,
+    path: &Path,
+    dry_run: bool,
+    uw: &UndoWrite<'_>,
+    mut edit: impl FnMut(&str) -> Result<Option<String>, Stop>,
+) -> Outcome {
     if let Some(reason) = guard(t, path) {
         return Outcome::Kept(reason);
     }
     if dry_run {
         return Outcome::WouldRemove;
     }
-    match std::fs::write(path, body) {
-        Ok(()) => Outcome::Removed,
-        Err(e) => Outcome::Failed(e.to_string()),
+    let written =
+        crate::config_io::update_mcp_config_with(path, &uw.w, uw.legacy, |text| match text {
+            // 読み直したら無い = 他の書き手が消した（作らない）
+            None => Ok(None),
+            Some(text) => edit(text),
+        });
+    match written {
+        Ok(true) => Outcome::Removed,
+        // 読み直したらもう外れていた（他の書き手が外した）
+        Ok(false) => Outcome::Absent,
+        Err(AgentConfigError::Edit(Stop::Settled(outcome))) => outcome,
+        Err(AgentConfigError::Edit(Stop::RemoveFile)) => remove_file(t, path, false),
+        Err(AgentConfigError::Read(error)) => Outcome::Kept(KeepReason::Unreadable { error }),
+        Err(AgentConfigError::TmpWrite { error, .. } | AgentConfigError::Rename(error)) => {
+            Outcome::Failed(error)
+        }
+        // 書き換えるたびに他の書き手が書いていた = 何も書いていない（相手の書き込みを消さない）
+        Err(AgentConfigError::Contended { attempts }) => {
+            Outcome::Failed(UndoText::Contended { attempts }.text_in(tako_core::i18n::lang()))
+        }
     }
 }
 
@@ -452,6 +531,24 @@ enum FileForm {
     Toml,
 }
 
+/// 設定ファイルの中身から tako の MCP 登録を外す手順（最初の読みと読み直しの両方が通る 1 実装）
+fn unregister_plan(form: FileForm, text: &str) -> Unregister {
+    match form {
+        FileForm::Json => agent_mcp::unregister_json(text),
+        FileForm::Toml => agent_mcp::unregister_toml(text),
+    }
+}
+
+/// 外さない登録の結末（`Removed` / `Absent` は呼び手が扱う）
+fn unregister_kept(plan: Unregister) -> Outcome {
+    match plan {
+        Unregister::Absent | Unregister::Removed(_) => Outcome::Absent,
+        Unregister::NotTako { command } => Outcome::Kept(KeepReason::NotTakoCommand { command }),
+        Unregister::Broken { line, column } => Outcome::Kept(KeepReason::Broken { line, column }),
+        Unregister::UnsupportedShape => Outcome::Kept(KeepReason::UnsupportedShape),
+    }
+}
+
 /// 設定ファイルから tako の MCP 登録を外す
 fn unregister_file(
     t: &Targets,
@@ -459,27 +556,23 @@ fn unregister_file(
     path: &Path,
     form: FileForm,
     dry_run: bool,
+    uw: &UndoWrite<'_>,
 ) -> Item {
     let outcome = match read_text(path) {
         Ok(None) => Outcome::Absent,
         Err(error) => Outcome::Kept(KeepReason::Unreadable { error }),
-        Ok(Some(text)) => {
-            let plan = match form {
-                FileForm::Json => agent_mcp::unregister_json(&text),
-                FileForm::Toml => agent_mcp::unregister_toml(&text),
-            };
-            match plan {
-                Unregister::Absent => Outcome::Absent,
-                Unregister::Removed(body) => rewrite(t, path, &body, dry_run),
-                Unregister::NotTako { command } => {
-                    Outcome::Kept(KeepReason::NotTakoCommand { command })
+        Ok(Some(text)) => match unregister_plan(form, &text) {
+            Unregister::Absent => Outcome::Absent,
+            // 外す登録がある = 共通の書き手で書く。外す手順は読み直した今の中身へ当て直す
+            Unregister::Removed(_) => rewrite(t, path, dry_run, uw, |now| {
+                match unregister_plan(form, now) {
+                    Unregister::Removed(body) => Ok(Some(body)),
+                    Unregister::Absent => Ok(None),
+                    kept => Err(Stop::Settled(unregister_kept(kept))),
                 }
-                Unregister::Broken { line, column } => {
-                    Outcome::Kept(KeepReason::Broken { line, column })
-                }
-                Unregister::UnsupportedShape => Outcome::Kept(KeepReason::UnsupportedShape),
-            }
-        }
+            }),
+            kept => unregister_kept(kept),
+        },
     };
     Item {
         kind: Kind::Mcp,
@@ -490,7 +583,7 @@ fn unregister_file(
 }
 
 /// 指示ファイルから同期ブロックを外す（ブロックだけのファイル = tako が作ったものは消す）
-fn undo_synced_block(t: &Targets, path: &Path, dry_run: bool) -> Outcome {
+fn undo_synced_block(t: &Targets, path: &Path, dry_run: bool, uw: &UndoWrite<'_>) -> Outcome {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Outcome::Absent,
@@ -513,7 +606,23 @@ fn undo_synced_block(t: &Targets, path: &Path, dry_run: bool) -> Outcome {
         Ok(None) => Outcome::Absent,
         Err(crate::agents_sync::UnterminatedBlock) => Outcome::Kept(KeepReason::UnterminatedBlock),
         Ok(Some(rest)) if rest.is_empty() => remove_file(t, path, dry_run),
-        Ok(Some(rest)) => rewrite(t, path, &rest, dry_run),
+        // 外す手順は読み直した今の中身へ当て直す（最初に読んだ後に利用者・本体が足した本文を消さない）
+        Ok(Some(_)) => {
+            rewrite(
+                t,
+                path,
+                dry_run,
+                uw,
+                |now| match crate::agents_sync::remove_synced_block(now) {
+                    Ok(None) => Ok(None),
+                    Ok(Some(rest)) if rest.is_empty() => Err(Stop::RemoveFile),
+                    Ok(Some(rest)) => Ok(Some(rest)),
+                    Err(crate::agents_sync::UnterminatedBlock) => {
+                        Err(Stop::Settled(Outcome::Kept(KeepReason::UnterminatedBlock)))
+                    }
+                },
+            )
+        }
     }
 }
 
@@ -831,6 +940,10 @@ pub enum UndoText {
     FailedCount {
         count: usize,
     },
+    /// 書き換えようとするたびに他の書き手が書いていたので、書かずに諦めた（#3065。共通の書き手の `Contended`）
+    Contended {
+        attempts: u32,
+    },
     KeptData {
         path: String,
     },
@@ -962,6 +1075,16 @@ impl UndoText {
             (Self::FailedCount { count }, En) => format!(
                 "could not remove {count} item(s) (the [failed] lines above). Fix them and run tako setup undo again"
             ),
+            (Self::Contended { attempts }, Ja) => format!(
+                "書き換えようとするたびに他のプログラム（claude など）が書き換えていたので、{attempts} 回で諦めました\
+                 （その書き込みを消さないため、何も書いていません）。動いている claude などが落ち着いてから \
+                 tako setup undo をやり直してください"
+            ),
+            (Self::Contended { attempts }, En) => format!(
+                "another program (such as claude) kept rewriting the file each time tako tried to update it, so tako \
+                 gave up after {attempts} attempts (nothing was written, so its changes are kept). \
+                 Wait until the running claude settles, then run tako setup undo again"
+            ),
             (Self::KeptData { path }, Ja) => {
                 format!("データ（設定・レイアウト・ログ・会話のカタログ）は残しています: {path}")
             }
@@ -995,5 +1118,481 @@ fn next_en() -> &'static str {
         "To remove tako itself: brew uninstall --cask tako (if you installed it with Homebrew)"
     } else {
         "Remove tako itself the same way you installed it"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents_sync::{BEGIN_MARKER, END_MARKER};
+    use crate::config_io::agent_config_testing::{
+        assert_no_tmp, assert_sandboxed, race_in_window, OtherWriter,
+    };
+    use tako_core::test_residue::ScratchDir;
+
+    /// tako の実行ファイル（`agent_mcp::is_tako_command` が tako と見る名前）
+    const TAKO_CMD: &str = "/Applications/tako.app/Contents/MacOS/tako";
+
+    /// 書き手の種類（どのファイルを外すか）
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        /// claude の `.claude.json`（JSON の MCP 登録）
+        ClaudeJson,
+        /// codex の `config.toml`（TOML の MCP 登録）
+        CodexToml,
+        /// claude の `CLAUDE.md`（同期ブロック）
+        Instructions,
+    }
+
+    impl Case {
+        const ALL: [Case; 3] = [Case::ClaudeJson, Case::CodexToml, Case::Instructions];
+
+        fn file_name(self) -> &'static str {
+            match self {
+                Case::ClaudeJson => ".claude.json",
+                Case::CodexToml => "config.toml",
+                Case::Instructions => "CLAUDE.md",
+            }
+        }
+
+        /// tako の部分を含む元の中身（`pad` は利用者の部分を大きくする詰め物の数。1 行に並べる）
+        fn before(self, pad: usize) -> String {
+            let filler: String = (0..pad)
+                .map(|i| format!("p{i:04}-{}", "x".repeat(40)))
+                .collect::<Vec<_>>()
+                .join(",");
+            match self {
+                Case::ClaudeJson => format!(
+                    "{{\n  \"numStartups\": 3,\n  \"filler\": \"{filler}\",\n  \"mcpServers\": {{\n    \"mine\": {{\n      \"command\": \"npx\",\n      \"args\": [\"my-server\"]\n    }},\n    \"tako\": {{\n      \"type\": \"stdio\",\n      \"command\": \"{TAKO_CMD}\",\n      \"args\": [\"mcp\", \"serve\"]\n    }}\n  }}\n}}\n"
+                ),
+                Case::CodexToml => format!(
+                    "model = \"gpt-5\"\nfiller = \"{filler}\"\n\n[mcp_servers.mine]\ncommand = \"npx\"\n\n[mcp_servers.tako]\ncommand = \"{TAKO_CMD}\"\nargs = [\"mcp\", \"serve\"]\n"
+                ),
+                Case::Instructions => format!(
+                    "{BEGIN_MARKER}\n共通ルール\n{END_MARKER}\n\n# 自分のルール\n\n- 日本語で答える\n- {filler}\n"
+                ),
+            }
+        }
+
+        /// tako の部分が外れているか
+        fn tako_removed(self, now: &str) -> bool {
+            match self {
+                Case::ClaudeJson => {
+                    let v: serde_json::Value = serde_json::from_str(now).unwrap();
+                    v["mcpServers"].get("tako").is_none() && v["mcpServers"]["mine"].is_object()
+                }
+                Case::CodexToml => {
+                    !now.contains("[mcp_servers.tako]") && now.contains("[mcp_servers.mine]")
+                }
+                Case::Instructions => !now.contains(BEGIN_MARKER) && now.contains("# 自分のルール"),
+            }
+        }
+
+        /// 別の書き手（claude / codex 本体・利用者）が窓で足すもの
+        fn other_add(self, text: Option<&str>) -> Option<String> {
+            let text = text?;
+            match self {
+                Case::ClaudeJson => {
+                    let mut v: serde_json::Value = serde_json::from_str(text).ok()?;
+                    if v.get("claudeWrote").is_some() {
+                        return None;
+                    }
+                    v["claudeWrote"] = json!(true);
+                    Some(serde_json::to_string_pretty(&v).unwrap())
+                }
+                Case::CodexToml => {
+                    (!text.contains(ISSUE3065_TRUST)).then(|| format!("{text}\n{ISSUE3065_TRUST}"))
+                }
+                Case::Instructions => (!text.contains(ISSUE3065_USER_LINE))
+                    .then(|| format!("{text}{ISSUE3065_USER_LINE}")),
+            }
+        }
+
+        /// 別の書き手が足したものが残っているか
+        fn other_kept(self, now: &str) -> bool {
+            match self {
+                Case::ClaudeJson => serde_json::from_str::<serde_json::Value>(now)
+                    .is_ok_and(|v| v["claudeWrote"] == json!(true)),
+                Case::CodexToml => now.contains(ISSUE3065_TRUST),
+                Case::Instructions => now.contains(ISSUE3065_USER_LINE),
+            }
+        }
+
+        /// このファイルだけを見る砂場の置き場（検証プロセス = 一時 dir の外へ書かない）
+        fn targets(self, path: &Path) -> Targets {
+            assert_sandboxed(path);
+            let mut t = Targets {
+                verification: true,
+                ..Targets::default()
+            };
+            match self {
+                Case::ClaudeJson => t.claude_json = vec![path.to_path_buf()],
+                Case::CodexToml => t.codex_config = Some(path.to_path_buf()),
+                Case::Instructions => t.instructions = vec![("claude", path.to_path_buf())],
+            }
+            t
+        }
+    }
+
+    /// codex 本体・事前信頼が足す行
+    const ISSUE3065_TRUST: &str = "[projects.\"/w/issue3065\"]\ntrust_level = \"trusted\"\n";
+    /// 利用者・claude 本体が指示ファイルへ足す行
+    const ISSUE3065_USER_LINE: &str = "- 後から足した行\n";
+
+    /// 外した 1 項目の結末（MCP 登録・指示ファイル）
+    fn only_outcome(report: &Report) -> Outcome {
+        let items: Vec<&Item> = report
+            .items
+            .iter()
+            .filter(|i| matches!(i.kind, Kind::Mcp | Kind::Instructions))
+            .collect();
+        assert_eq!(items.len(), 1, "{:#?}", report.items);
+        items[0].outcome.clone()
+    }
+
+    /// `case` のファイルを外す途中の窓（読んだ後・書く前）で `other` が `other_edit` を当てたときの結末と最後の中身
+    fn race(
+        case: Case,
+        legacy: bool,
+        other: OtherWriter,
+        other_edit: impl Fn(Option<&str>) -> Option<String> + Sync,
+    ) -> (Outcome, String) {
+        let dir = ScratchDir::new("issue3065-race");
+        let path = dir.join(case.file_name());
+        std::fs::write(&path, case.before(1)).unwrap();
+        let t = case.targets(&path);
+        let report = race_in_window(&path, other, other_edit, |hook| {
+            let uw = UndoWrite {
+                w: AgentConfigWrite {
+                    hook: Some(hook),
+                    ..Default::default()
+                },
+                legacy,
+            };
+            run_with(&t, false, &uw)
+        });
+        assert_no_tmp(&dir);
+        (
+            only_outcome(&report),
+            std::fs::read_to_string(&path).unwrap(),
+        )
+    }
+
+    /// 受け入れ条件 1: 外す書き込みの窓（読んだ後・書く前）で別の書き手（同じプロセスの共通の書き手 = 錠・
+    /// 別のプロセス = 読み直し）が足した鍵・行を消さない。`.claude.json`（JSON）・codex の `config.toml`（TOML）・
+    /// 指示ファイル（同期ブロック）の 3 つで見る。
+    /// 腕は env（`TAKO_3065_LEGACY=1` で修正前の直書き = ここが落ちる）
+    #[test]
+    fn issue3065_外す間に足された鍵を消さない() {
+        let legacy = undo_write_legacy();
+        for case in Case::ALL {
+            for other in [OtherWriter::Thread, OtherWriter::Process] {
+                let (outcome, now) = race(case, legacy, other, |text| case.other_add(text));
+                assert_eq!(outcome, Outcome::Removed, "{case:?} {other:?}:\n{now}");
+                assert!(
+                    case.tako_removed(&now),
+                    "{case:?} {other:?}: tako が残った:\n{now}"
+                );
+                assert!(
+                    case.other_kept(&now),
+                    "{case:?} {other:?}: 読んだ後に足されたものが消えた（lost update）:\n{now}"
+                );
+            }
+        }
+    }
+
+    /// 番犬自身の検査: 修正前の直書き（`TAKO_3065_LEGACY` の旧アーム）は同じ注入で足された鍵・行を消す
+    /// （= 上の検査の窓が本物）
+    #[test]
+    fn issue3065_修正前の直書きは足された鍵を消す() {
+        for case in Case::ALL {
+            for other in [OtherWriter::Thread, OtherWriter::Process] {
+                let (outcome, now) = race(case, true, other, |text| case.other_add(text));
+                assert_eq!(outcome, Outcome::Removed, "{case:?} {other:?}");
+                assert!(
+                    case.tako_removed(&now) && !case.other_kept(&now),
+                    "{case:?} {other:?}: 修正前の腕なのに足されたものが残った（注入の窓が効いていない）:\n{now}"
+                );
+            }
+        }
+    }
+
+    /// 窓で別の書き手が tako の登録を先に外していたら、書かずに「もともと無い」（読み直した中身へ当て直す）。
+    /// 別の書き手の書いた中身がバイト単位でそのまま残る
+    #[test]
+    fn issue3065_読み直したら外れていたら書かない() {
+        for case in Case::ALL {
+            let removed_by_other = |text: Option<&str>| -> Option<String> {
+                let text = text?;
+                match case {
+                    Case::Instructions => crate::agents_sync::remove_synced_block(text)
+                        .ok()
+                        .flatten()
+                        .map(|rest| format!("{rest}{ISSUE3065_USER_LINE}")),
+                    Case::ClaudeJson | Case::CodexToml => match unregister_plan(
+                        if matches!(case, Case::CodexToml) {
+                            FileForm::Toml
+                        } else {
+                            FileForm::Json
+                        },
+                        text,
+                    ) {
+                        Unregister::Removed(body) => case.other_add(Some(&body)),
+                        _ => None,
+                    },
+                }
+            };
+            let dir = ScratchDir::new("issue3065-already-removed");
+            let path = dir.join(case.file_name());
+            std::fs::write(&path, case.before(1)).unwrap();
+            let expected = removed_by_other(Some(&case.before(1))).unwrap();
+            let (outcome, now) = {
+                let t = case.targets(&path);
+                let report =
+                    race_in_window(&path, OtherWriter::Process, removed_by_other, |hook| {
+                        let uw = UndoWrite {
+                            w: AgentConfigWrite {
+                                hook: Some(hook),
+                                ..Default::default()
+                            },
+                            legacy: false,
+                        };
+                        run_with(&t, false, &uw)
+                    });
+                (
+                    only_outcome(&report),
+                    std::fs::read_to_string(&path).unwrap(),
+                )
+            };
+            assert_eq!(outcome, Outcome::Absent, "{case:?}");
+            assert_eq!(now, expected, "{case:?}: 別の書き手の中身を書き換えた");
+            assert_no_tmp(&dir);
+        }
+    }
+
+    /// 書き換えようとするたびに別の書き手が書いていたら、書かずに諦めて「失敗」（相手の書き込みを消さない。
+    /// CLI は終了コード 1 で、やり直しを案内する）
+    #[test]
+    fn issue3065_書き換えられ続けたら書かずに失敗を返す() {
+        for case in Case::ALL {
+            let dir = ScratchDir::new("issue3065-contended");
+            let path = dir.join(case.file_name());
+            std::fs::write(&path, case.before(1)).unwrap();
+            let t = case.targets(&path);
+            let n = std::sync::atomic::AtomicU32::new(0);
+            let last = std::sync::Mutex::new(String::new());
+            let other = || {
+                // 毎回、tako の部分を残したまま別の何かを書く（claude 本体の書き込み）
+                let i = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = match case {
+                    Case::ClaudeJson => case.before(1).replace(
+                        "\"numStartups\": 3",
+                        &format!("\"numStartups\": {}", 100 + i),
+                    ),
+                    Case::CodexToml => format!("{}# {i}\n", case.before(1)),
+                    Case::Instructions => format!("{}- {i}\n", case.before(1)),
+                };
+                std::fs::write(&path, &body).unwrap();
+                *last.lock().unwrap() = body;
+            };
+            let uw = UndoWrite {
+                w: AgentConfigWrite {
+                    hook: Some(&other),
+                    ..Default::default()
+                },
+                legacy: false,
+            };
+            let outcome = only_outcome(&run_with(&t, false, &uw));
+            let Outcome::Failed(text) = &outcome else {
+                panic!("{case:?}: 失敗を返していない: {outcome:?}");
+            };
+            let expected = UndoText::Contended {
+                attempts: crate::config_io::AGENT_CONFIG_ATTEMPTS,
+            }
+            .text_in(tako_core::i18n::lang());
+            assert_eq!(text, &expected, "{case:?}");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                *last.lock().unwrap(),
+                "{case:?}: 諦めたのに書いた"
+            );
+            assert_no_tmp(&dir);
+        }
+    }
+
+    /// エッジケース: 無いファイルは作らない・tako の部分が無いファイルと dry-run は書かない（mtime も変えない）
+    #[test]
+    fn issue3065_書かなくてよいときはファイルに触らない() {
+        let past =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        for case in Case::ALL {
+            let dir = ScratchDir::new("issue3065-untouched");
+            let uw = UndoWrite::default();
+            // 無いファイル
+            let missing = dir.join(case.file_name());
+            let report = run_with(&case.targets(&missing), false, &uw);
+            assert_eq!(only_outcome(&report), Outcome::Absent, "{case:?}");
+            assert!(!missing.exists(), "{case:?}: 無いファイルを作った");
+
+            // tako の部分が無いファイル / dry-run
+            let without = match case {
+                Case::ClaudeJson => "{\n  \"mcpServers\": {\n    \"mine\": {\n      \"command\": \"npx\"\n    }\n  }\n}\n".to_string(),
+                Case::CodexToml => "[mcp_servers.mine]\ncommand = \"npx\"\n".to_string(),
+                Case::Instructions => "# 自分のルール\n".to_string(),
+            };
+            for (body, dry_run, want) in [
+                (without, false, Outcome::Absent),
+                (case.before(1), true, Outcome::WouldRemove),
+            ] {
+                std::fs::write(&missing, &body).unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&missing)
+                    .unwrap()
+                    .set_modified(past)
+                    .unwrap();
+                let report = run_with(&case.targets(&missing), dry_run, &uw);
+                assert_eq!(only_outcome(&report), want, "{case:?} dry_run={dry_run}");
+                assert_eq!(std::fs::read_to_string(&missing).unwrap(), body);
+                assert_eq!(
+                    std::fs::metadata(&missing).unwrap().modified().unwrap(),
+                    past,
+                    "{case:?} dry_run={dry_run}: 書かなくてよいのに置き換えた"
+                );
+            }
+            assert_no_tmp(&dir);
+        }
+    }
+
+    /// 受け入れ条件 3（unix）: dotfiles で張った symlink の設定ファイル・指示ファイルは、symlink のまま
+    /// 辿った先が書き換わる（修正前の `fs::write` も symlink を辿っていた = 共通の書き手へ寄せても退行させない）。
+    /// 元の permissions（0600）も引き継ぐ
+    #[cfg(unix)]
+    #[test]
+    fn issue3065_symlinkは辿った先を書きsymlinkとmodeを残す() {
+        use std::os::unix::fs::PermissionsExt;
+        for case in Case::ALL {
+            let dir = ScratchDir::new("issue3065-symlink");
+            let dotfiles = dir.join("dotfiles");
+            let home = dir.join("home");
+            std::fs::create_dir_all(&dotfiles).unwrap();
+            std::fs::create_dir_all(&home).unwrap();
+            let real = dotfiles.join(case.file_name());
+            std::fs::write(&real, case.before(1)).unwrap();
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let link = home.join(case.file_name());
+            std::os::unix::fs::symlink(format!("../dotfiles/{}", case.file_name()), &link).unwrap();
+            let report = run_with(&case.targets(&link), false, &UndoWrite::default());
+            assert_eq!(only_outcome(&report), Outcome::Removed, "{case:?}");
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "{case:?}: dotfiles の symlink が実体のファイルで置き換わった"
+            );
+            let now = std::fs::read_to_string(&real).unwrap();
+            assert!(case.tako_removed(&now), "{case:?}:\n{now}");
+            assert_eq!(
+                std::fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{case:?}: 元の permissions を引き継いでいない"
+            );
+            assert_no_tmp(&dotfiles);
+            assert_no_tmp(&home);
+        }
+    }
+
+    /// 受け入れ条件 2（unix）: 書き込みの途中で失敗しても（ディスクの空き不足と同じ形 = 本物の `EFBIG`）、
+    /// 修正後は元のファイルがバイト一致で残る。修正前（直書き）は切り詰めた途中までのファイルが残る。
+    ///
+    /// 失敗は `RLIMIT_FSIZE`（このプロセスが書けるファイルの大きさの上限）で起こす = 製品コードに注入の口を
+    /// 足さない。上限と `SIGXFSZ` の無視はプロセス全体に効くので、その 1 本だけが走る子の中で行う。
+    /// 腕は env（`TAKO_3065_LEGACY=1` で修正前の直書き = 修正後の検査が落ちる）
+    #[cfg(unix)]
+    #[test]
+    fn issue3065_書く途中の失敗で元のファイルを切り詰めない() {
+        if tako_core::run_alone!(issue3065_書く途中の失敗で元のファイルを切り詰めない)
+        {
+            return;
+        }
+        /// 書けるファイルの大きさの上限（外した後の中身もこれより大きい = 書く途中で必ず失敗する）
+        const LIMIT: u64 = 256;
+        // 上限を掛ける前に、両方の腕のぶんの元のファイルを置く
+        let prepare = |tag: &str| {
+            let dir = ScratchDir::new(tag);
+            let files: Vec<(Case, PathBuf, Vec<u8>)> = Case::ALL
+                .iter()
+                .map(|&case| {
+                    let path = dir.join(case.file_name());
+                    assert_sandboxed(&path);
+                    let body = case.before(20);
+                    assert!(body.len() as u64 > LIMIT * 4, "{case:?}: 元が小さすぎる");
+                    std::fs::write(&path, &body).unwrap();
+                    (case, path, body.into_bytes())
+                })
+                .collect();
+            (dir, files)
+        };
+        let (legacy_dir, legacy_files) = prepare("issue3065-fail-legacy");
+        let (fixed_dir, fixed_files) = prepare("issue3065-fail-fixed");
+
+        // SAFETY: その 1 本だけが走る子プロセスの中で、シグナルの扱いと資源の上限を変える
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let mut lim = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut lim), 0);
+            lim.rlim_cur = LIMIT as libc::rlim_t;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &lim), 0);
+        }
+        // 上限が効いていること（効かないなら偽の緑にしない）
+        let probe = std::fs::write(fixed_dir.join("probe"), vec![b'x'; (LIMIT * 2) as usize]);
+        assert_eq!(
+            probe.as_ref().map_err(|e| e.raw_os_error()),
+            Err(Some(libc::EFBIG)),
+            "RLIMIT_FSIZE が効いていない: {probe:?}"
+        );
+        let _ = std::fs::remove_file(fixed_dir.join("probe"));
+
+        let run_arm = |files: &[(Case, PathBuf, Vec<u8>)], legacy: bool| {
+            for (case, path, _) in files {
+                let uw = UndoWrite {
+                    legacy,
+                    ..Default::default()
+                };
+                let outcome = only_outcome(&run_with(&case.targets(path), false, &uw));
+                assert!(
+                    matches!(outcome, Outcome::Failed(_)),
+                    "{case:?} legacy={legacy}: 失敗を返していない: {outcome:?}"
+                );
+            }
+        };
+
+        // 番犬自身の検査: 修正前の直書きは元のファイルを切り詰め、途中までの中身を残す（= 注入が本物）
+        run_arm(&legacy_files, true);
+        for (case, path, before) in &legacy_files {
+            let now = std::fs::read(path).unwrap();
+            assert!(
+                now.len() as u64 <= LIMIT && now.len() < before.len(),
+                "{case:?}: 修正前の腕なのに切り詰められていない（{} バイト / 元 {} バイト）",
+                now.len(),
+                before.len()
+            );
+        }
+
+        // 修正後: 元のファイルが 1 バイトも変わらない・一時ファイルを残さない
+        run_arm(&fixed_files, undo_write_legacy());
+        for (case, path, before) in &fixed_files {
+            assert_eq!(
+                &std::fs::read(path).unwrap(),
+                before,
+                "{case:?}: 書く途中の失敗で元のファイルが変わった"
+            );
+        }
+        assert_no_tmp(&fixed_dir);
+        drop(legacy_dir);
     }
 }

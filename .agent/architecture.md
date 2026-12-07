@@ -1859,12 +1859,21 @@ lid-guard.json が使う）:
   | `agent_mcp::apply_env_allowlist_at` | codex の `config.toml`（`[mcp_servers.tako]` の `env_vars`） | `codex mcp add` の後（#3061） |
   | `dispatch::setup_mcp_direct_with` | claude の `.claude.json` / `<cwd>/.mcp.json` | claude CLI が引けないときの登録（#3061） |
   | `dispatch::clean_legacy_settings_json_at` | claude の旧 `~/.claude/settings.json` | `setup_mcp` のたび（旧版の `mcpServers.tako` があるときだけ書く。#3061） |
+  | `setup_undo::rewrite` | claude の `.claude.json`・旧 `settings.json`・codex の `config.toml`・agy の `mcp_config.json`・指示ファイル（`CLAUDE.md` / `AGENTS.md` / `GEMINI.md`） | `tako setup undo`（MCP `tako_setup` の undo・Windows のアンインストーラー）が tako の登録・同期ブロックを外すとき（#3065） |
 
   修正前の 3 か所は `std::fs::write` でその場を切り詰めて直に書き（錠・tmp・fsync・読み直しなし）、setup-mcp と
   並べた spawn が重なると事前信頼の行や claude 本体の書き込みを消し、途中で失敗すると空か途中までの設定を残しえた。
   **symlink は辿った先を置き換える**（#3061。dotfiles で張った `settings.json` ほかを実体で置き換えない。
   修正前の直書きも symlink を辿っていた）。旧 settings.json の掃除の失敗は `SetupMcpResult::legacy_clean_error` で
   返す（修正前は捨てて「除去しました」と言っていた）。A/B `TAKO_3061_LEGACY=1`（修正前の直書き。検証プロセスでだけ読む）。
+  **外す側**（#3065。`setup_undo::rewrite`）も同じ入口を通り、外す手順（`unregister_json` / `unregister_toml` /
+  `remove_synced_block`）は読み直した今の中身へ当て直す（最初の読みは「外すものがあるか」と dry-run の判断だけ）。
+  修正前は `std::fs::write` でその場を切り詰めて直に書き、claude が動いている間の undo で lost update・切り詰め途中の
+  読み・途中の失敗で切り詰めたファイルを残しえた。A/B `TAKO_3065_LEGACY=1`。番犬の縛り 2b は、設定の印を持つ
+  関数から**引数にパスを取る関数へ**呼び出しを辿り（`tests/common/call_graph.rs`）、辿った先の素の書き込みを
+  名指す（`rewrite` のように書き先をパスで受け取る汎用の書き手は、本文に印を持たないので縛り 2 を抜けていた）。
+  シェルの rc / `$PROFILE` を書く `shell_profile::write_bytes` / `shell_integration::strip_legacy_block_typed` は
+  並んで読み書きする常駐の書き手が居ないので理由つきで対象外（番犬の `ALLOWED`）。
   下の #3046 の `write_data_file` / `lock_data_file` は使わない: `<path>.lock` を利用者の設定 dir に作ると本体の錠と
   衝突しうる（#3045 の方針）ので、利用者のファイルはプロセス内の錠 + 置き換える直前の読み直しで守る
 - **tako 自身のデータファイル**（#3046）: settings.json / layout.json / recent.json / remote/shortcuts.json は
