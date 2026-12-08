@@ -802,10 +802,11 @@ const TARGETS: &[Target] = &[
         gate: "sync_arm_offload_legacy()",
         prepare_arm: "Request::ConfigShare { .. } if !sync_arm_offload_legacy() =>",
         job: "OffloadJob::ConfigShare(",
-        prepare_whole: "share @ Request::ConfigShare { .. } if !sync_arm_offload_legacy() => {\n            Some(Ok(OffloadJob::ConfigShare(Box::new(share.clone()))))\n        }\n",
+        // #3084: 準備の腕は相対の path / target を解いてから写す（`config_share_in_base`）
+        prepare_whole: "share @ Request::ConfigShare { .. } if !sync_arm_offload_legacy() => {\n            // #3084: 相対の path / target は呼び出し元のペインの cwd で解いてから写す（host を読むのはここ）\n            Some(\n                config_share_in_base(host, share)\n                    .map(|share| OffloadJob::ConfigShare(Box::new(share))),\n            )\n        }\n",
         run_arm: "OffloadJob::ConfigShare(request) => config_share_reply(&request)",
         sync_head: "request @ Request::ConfigShare { .. } => ",
-        sync_call: "config_share_reply(&request)",
+        sync_call: "config_share_reply(&config_share_in_base(host, &request)?)",
         reply: "config_share_reply",
     },
     Target {

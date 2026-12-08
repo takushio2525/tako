@@ -281,6 +281,11 @@ impl ShortcutsFile {
         home: Option<&Path>,
         lookup: &FolderLookup<'_>,
     ) -> Result<Shortcut, ShortcutError> {
+        // #3084: パスで指すなら add と同じく絶対パスだけ（相対は呼び手のプロセスの cwd で正規化され、
+        // CLI = 呼び手の cwd・MCP = GUI のプロセスの cwd と、同じ引数で別のフォルダのショートカットを消しえた）
+        if !is_id(key) && !Path::new(key).is_absolute() && !crate::paths::issue3084_legacy() {
+            return Err(ShortcutError::NotAbsolute);
+        }
         let key_id = resolve_key(key);
         if let Some(at) = self.shortcuts.iter().position(|s| s.id == key_id) {
             return Ok(self.shortcuts.remove(at));
@@ -315,12 +320,17 @@ impl ShortcutsFile {
     }
 }
 
+/// id の形（12 桁の 16 進）か
+fn is_id(key: &str) -> bool {
+    key.len() == 12 && key.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 /// `key` が id の形ならそのまま、そうでなければパスとして id へ変換する。
 ///
 /// id は 12 桁の 16 進なので、**そう見える文字列だけ**を id 扱いにする
 /// （`/tmp` のようなパスを id と読み違えない）
 fn resolve_key(key: &str) -> String {
-    if key.len() == 12 && key.chars().all(|c| c.is_ascii_hexdigit()) {
+    if is_id(key) {
         return key.to_string();
     }
     // パスで指された場合は、実体があれば正規化してから引く（symlink 経由でも当たる）。
@@ -554,9 +564,32 @@ mod tests {
             .expect("パスで消せる");
         assert!(file.shortcuts.is_empty());
         assert_eq!(
-            file.remove("いない", None),
+            file.remove(&dir.join("いない").to_string_lossy(), None),
             Err(ShortcutError::UnknownShortcut)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3084: パスで指すなら add と同じく絶対パスだけ。相対は呼び手のプロセスの cwd で正規化され、
+    /// CLI（呼び手の cwd）と MCP（GUI のプロセスの cwd）で別のフォルダのショートカットを消しえた。
+    /// id の形（12 桁の 16 進）は相対の文字列でも id として引く
+    #[test]
+    fn issue3084_相対パスでは消さず理由を返す() {
+        let dir = tmp_dir("remove-relative");
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).expect("作れる");
+        let mut file = ShortcutsFile::default();
+        let added = file.add(&sub, None, 1).expect("足せる");
+        for key in ["sub", "./sub", "../sub", "いない", "~/sub"] {
+            assert_eq!(
+                file.remove(key, None),
+                Err(ShortcutError::NotAbsolute),
+                "{key}"
+            );
+        }
+        assert_eq!(file.shortcuts.len(), 1, "断ったのに消した");
+        file.remove(&added.id, None).expect("id は相対の形でも引く");
+        assert!(file.shortcuts.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

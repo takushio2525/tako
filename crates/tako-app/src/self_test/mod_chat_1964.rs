@@ -203,6 +203,7 @@ async fn keys(window: WindowHandle<TakoApp>, cx: &mut AsyncApp, pane: PaneId, te
             await_prompt: false,
             paste_guard: None,
             attachments: Vec::new(),
+            base_pane: None,
         },
     );
     sleep(cx, 600).await;

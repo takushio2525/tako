@@ -224,11 +224,12 @@ FR-2.2.2 追補 3（Issue #2743・2026-11-05）: **生のキーと添付**。外
   CSI u（`ESC [ 13 ; 2 u` 等）、CSI u を運べない器（psmux）のペインは `ESC CR`（区別は畳まれる）。
   判定はペイン単位（`TmuxHost::pane_extended_keys`。設計は `.agent/architecture.md` の
   「修飾付きキー」）。カタログの説明文は詰めて ±0 B
-- `attachments`（`Send` の欄）: 絶対パスのファイルを対象ペインの作業ディレクトリの
+- `attachments`（`Send` の欄）: ファイルを対象ペインの作業ディレクトリの
   `.tako-remote-uploads/`（スマホの添付 `/api/upload` と同じ置き場。正本は `tako_core::uploads`）
   へ写し、写した先の絶対パスを本文の後ろへ空白区切りで足して送る（空白を含むパスは `"…"`）。
   応答の `attachments[]` に `source` / `path` / `bytes`。1 件 20 MB まで・ファイルだけ
-  （フォルダ・FIFO は開かずに断る）・相対パスは断る（CLI は呼び手の cwd で絶対にしてから渡す）。
+  （フォルダ・FIFO は開かずに断る）。相対パスは呼び出し元の cwd で解く（CLI は呼び手の cwd で絶対にしてから渡し、
+  MCP は `base_pane` = 呼び出し元のペインの cwd。送り先のペインの cwd ではない。#3084。修正前は MCP だけ相対を断った）。
   写した先は本人だけが読める形（境界 `platform::private_file`）で、**同じ名前は上書きせず
   `名前-2.拡張子` へずらす**（先に送った添付をエージェントが読む前に差し替えない）。置き場に
   `.gitignore`（`*`）が無ければ置く（#3055 の前は初めて作ったときだけ）。写す前に全件を確かめ、途中で失敗した・送らずに
@@ -462,6 +463,30 @@ A/B は `TAKO_3076_LEGACY=1`（検証プロセスの門の内側だけ）。番�
 （写しのパス系の欄 = `path` / `paths` / `dest` / `cwd` / `attachments` は解く小道具 `pane_path_arg` / `pane_paths_arg` +
 基準のペインか、表 `DECLARED` に扱いの宣言があること・dispatch に `current_dir()` と小道具の外の `.is_relative()` が
 無いこと）。CLI も素通しする残りの欄（`tako_split_pane` の `cwd` ほか）は #3084 で棚卸しする
+
+FR-2.2.7 実装メモ 4（Issue #3084・2026-12-08）: **CLI も MCP も相対パスを素通ししていた欄も、呼び出し元の cwd で解く**。
+GUI のプロセスの cwd とペインの cwd を別の一時 dir にした実測で、`tako split --cwd` / `tako_split_pane` の `cwd` と
+`tako links --cwd` / `tako_links` の `cwd` は CLI も MCP も GUI のプロセスの cwd で解かれ、`tako orchestrator projects add
+--cwd` / `tako_orchestrator_projects` と `tako task gate set --cwd` / `tako_task_gate` の `cwd` は CLI も MCP も相対のまま
+保存されていた（使うときに GUI や check を走らせたプロセスの cwd で解かれる）。`tako_config_share` の `path` / `target`・
+`tako_context_budget` の `cwd` は CLI（手元で処理 = 呼び手の cwd）は正しく、MCP だけ GUI のプロセスの cwd で解かれ、
+`tako_send_input` の `attachments` は CLI が絶対にして送るのに MCP は相対を断っていた（安全側の 1:1 のずれ）。
+いまは CLI が呼び手の cwd で絶対にしてから送り（`~/` 始まりはそのまま = 読む側が展開する形・デバイス間共有の形を
+変えない）、MCP は基準のペインを要求へ載せて dispatch の 1 実装 `path_in_base_pane` が `path_in_request_pane` で解く。
+基準は**呼び出し元**（`pane` が分割元・送り先・読むペインを指す split / send_input / links と、`pane` を持たない
+projects / config_share / task_gate は新しい欄 `base_pane` で運ぶ。`serde(default)` で旧クライアントの JSON はそのまま通る。
+`tako_context_budget` は既存の `pane` = 省略時に測るペイン）。基準が無ければ `RelativePathNoBase` で日英の理由つきで断る。
+projects.yaml と設定共有の共通の関数（`dispatch_orchestrator_projects` / `config_share::expand_path`）は、絶対パスか
+`~/` 以外を受けたら断る（`CwdNotAbsolute` / `ShareRefusal::RelativePath`。`config_share` は GUI のプロセスの
+`current_dir()` で解いていた）。保存する値の形（絶対パスか `~/` 始まり）は変えないので #916 の移行は要らない。
+前から相対のまま保存されていた値は書き換えない（どこを基準に書いたつもりだったかを復元できない。読むときの振る舞いも
+変えない）。`tako remote shortcuts remove` / `tako_remote_shortcuts` の `remove` は、id でない相対パスを add と同じ
+`ShortcutError::NotAbsolute` で断る（修正前は CLI は呼び手の cwd・MCP は GUI のプロセスの cwd で正規化して引き、
+別のフォルダのショートカットを消しえた）。`tako orchestrator profiles set --cwd` の相対は #1056 から CLI も MCP も
+断っている（変えていない）。A/B は `TAKO_3084_LEGACY=1`（検証プロセスの門 `tako_core::paths::issue3084_legacy()` の
+内側だけ。GUI・CLI・共通の関数が同じ門を読む）。番犬は #3076 の
+`crates/tako-control/tests/issue3076_mcp_relative_path_watchdog.rs`（表 `DECLARED` から直した 7 欄を外し、
+設定共有の `current_dir()` も名指す）。実経路は `scripts/test-relative-path-3084.sh`
 
 安全制約（Phase 2 で確定）: CLI / MCP からの `close` は「最後のタブの最後のペイン」を拒否する。
 アプリ終了に等しい操作は UI（cmd+W / cmd+Q）のみに許す（FR-2.5.9 の安全性方針の具体化）。

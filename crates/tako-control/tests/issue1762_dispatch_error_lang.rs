@@ -17412,9 +17412,10 @@ fn share_refusal_index(r: &ShareRefusal) -> usize {
         ShareRefusal::ManifestWrite(_) => 30,
         ShareRefusal::ReadmeWrite(_) => 31,
         ShareRefusal::GitignoreWrite(_) => 32,
+        ShareRefusal::RelativePath(_) => 33,
     }
 }
-const SHARE_REFUSAL_VARIANTS: usize = 33;
+const SHARE_REFUSAL_VARIANTS: usize = 34;
 
 const SHARE_EACCES: &str = "Permission denied (os error 13)";
 const SHARE_REPO: &str = "/tmp/t2365/tako-config-sync";
@@ -17665,6 +17666,11 @@ fn share_refusal_table() -> Vec<(ShareRefusal, String)> {
         (
             ShareRefusal::GitignoreWrite(SHARE_EACCES.into()),
             format!("gitignore の書き込みに失敗: {SHARE_EACCES}"),
+        ),
+        // #3084 で足した断り（#2365 より後なので、日本語は足したときの文）
+        (
+            ShareRefusal::RelativePath("share".into()),
+            "相対パス share は使えません。絶対パスか `~/` から始まる形で指定してください".into(),
         ),
     ]
 }

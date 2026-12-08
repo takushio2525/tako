@@ -60,8 +60,10 @@ pub(super) fn build_request(
                 direction: direction_arg(args)?,
                 ratio: f32_arg(args, "ratio")?,
                 command: str_vec_arg(args, "command")?.filter(|c| !c.is_empty()),
-                cwd: str_arg(args, "cwd")?,
+                cwd: pane_path_arg(args, "cwd")?,
                 focus: bool_arg(args, "focus")?,
+                // #3084: 相対の cwd の基準は呼び出し元（`pane` は分割元 = CLI は呼び手の cwd で絶対にする）
+                base_pane: caller,
             }
         }
         // #2743: `keys` を渡すと文字の代わりに生のキーを名前で送る（ツールは増やさない。
@@ -107,7 +109,7 @@ pub(super) fn build_request(
         }
         "tako_send_input" => {
             // #2743: 添付だけなら text は省ける（本文は写した先のパスだけになる）
-            let attachments = str_vec_arg(args, "attachments")?.unwrap_or_default();
+            let attachments = pane_paths_arg(args, "attachments")?.unwrap_or_default();
             let text = match str_arg(args, "text")? {
                 Some(text) => text,
                 None if !attachments.is_empty() => String::new(),
@@ -122,6 +124,8 @@ pub(super) fn build_request(
                 // #2050: MCP は AI の送信 = 止めずに送って応答で警告するだけ（人の中継の印は付けない）
                 paste_guard: None,
                 attachments,
+                // #3084: 相対の添付の基準は呼び出し元（`pane` は送り先 = CLI は呼び手の cwd で絶対にする）
+                base_pane: caller,
             }
         }
         "tako_read_pane" => Request::Read {
@@ -133,7 +137,9 @@ pub(super) fn build_request(
             pane: u64_arg(args, "pane")?,
             text: str_arg(args, "text")?,
             cols: u64_arg(args, "cols")?.map(|n| n as usize),
-            cwd: str_arg(args, "cwd")?,
+            cwd: pane_path_arg(args, "cwd")?,
+            // #3084: 相対の cwd の基準は呼び出し元（`pane` は読むペイン）
+            base_pane: caller,
         },
         "tako_tmux_list" => Request::TmuxList {
             socket: str_arg(args, "socket")?,
@@ -824,10 +830,12 @@ pub(super) fn build_request(
         "tako_orchestrator_projects" => Request::OrchestratorProjects {
             action: str_arg(args, "action")?.unwrap_or_else(|| "list".into()),
             key: str_arg(args, "key")?,
-            cwd: str_arg(args, "cwd")?,
+            cwd: pane_path_arg(args, "cwd")?,
             description: str_arg(args, "description")?,
             // #2412: 1 つの名前は文字列でも受ける（配列の外し忘れで断らない）
             servers: command_array_arg(args, "servers")?,
+            // #3084: add の相対の cwd の基準は呼び出し元（絶対にしてから projects.yaml へ保存する）
+            base_pane: caller,
         },
         // #1453: 走っている master を専用プロファイルへその場で寄せる
         "tako_orchestrator_adopt" => Request::OrchestratorAdopt {
@@ -1229,11 +1237,13 @@ pub(super) fn build_request(
         }
         "tako_config_share" => Request::ConfigShare {
             action: str_arg(args, "action")?.map(|s| s.to_string()),
-            target: str_arg(args, "target")?.map(|s| s.to_string()),
-            path: str_arg(args, "path")?.map(|s| s.to_string()),
+            target: pane_path_arg(args, "target")?,
+            path: pane_path_arg(args, "path")?,
             remote: str_arg(args, "remote")?.map(|s| s.to_string()),
             message: str_arg(args, "message")?.map(|s| s.to_string()),
             no_push: bool_arg(args, "no_push")?.unwrap_or(false),
+            // #3084: 相対の path / target（ローカルのとき）の基準は呼び出し元
+            base_pane: caller,
         },
         "tako_mod" => {
             let action = str_arg(args, "action")?;
@@ -1291,10 +1301,11 @@ pub(super) fn build_request(
         },
         "tako_context_budget" => Request::ContextBudget {
             action: str_arg(args, "action")?.map(|s| s.to_string()),
-            cwd: str_arg(args, "cwd")?.map(|s| s.to_string()),
+            // #3084: 相対は `pane`（省略時に測るペイン = 呼び出し元）の cwd 基準
+            cwd: pane_path_arg(args, "cwd")?,
             profile: str_arg(args, "profile")?.map(|s| s.to_string()),
             dry_run: bool_arg(args, "dry_run")?.unwrap_or(false),
-            pane: u64_arg(args, "pane")?.or(caller),
+            pane: path_base(args, caller)?,
         },
         "tako_lang" => Request::Lang {
             action: str_arg(args, "action")?.map(|s| s.to_string()),
@@ -1623,8 +1634,10 @@ pub(super) fn build_request(
                 task_id: str_arg(args, "task_id")?,
                 criteria_json: Some(criteria_json),
                 results_json: None,
-                cwd: str_arg(args, "cwd")?,
+                cwd: pane_path_arg(args, "cwd")?,
                 sync_checkpoint: None,
+                // #3084: 相対の cwd の基準は呼び出し元（絶対にしてから保存する）
+                base_pane: caller,
             }
         }
         // tako_task_gate_check は call_tool で特殊処理（dispatch を経由しない）
@@ -1635,6 +1648,7 @@ pub(super) fn build_request(
             results_json: None,
             cwd: None,
             sync_checkpoint: None,
+            base_pane: None,
         },
         "tako_run_interactive" => {
             let tab = u64_arg(args, "tab")?;

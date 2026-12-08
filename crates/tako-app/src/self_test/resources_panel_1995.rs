@@ -468,6 +468,7 @@ pub(super) async fn resources_panel_1995_visual(
                     command: None,
                     cwd: None,
                     focus: Some(false),
+                    base_pane: None,
                 },
                 PaneOrigin::Cli,
             );
