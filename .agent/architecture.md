@@ -832,7 +832,8 @@ tako mod / MCP tako_mod ──▶ ModHub を読んで行に組む（報告が無
   既に無かったら印を外し、再試行も失敗なら理由を書き足して残す。次の起動は orphan 自動復帰が印の器を
   「復帰」タブへ戻さず、回収（`OrphanCleanupPlan::run` → `cleanup_orphans_with` の `closed`）が印の器に
   だけ猶予を当てずに kill し、`close_kill::reconcile` が印を片付ける（使用中へ戻った器 = protected・
-  attach 中・取り込み表示のグループの仲間がいる、は kill せず印を外す）。`tako tmux list` の
+  attach 中・取り込み表示のグループの仲間がいる、は kill せず印を外す）。起動時の回収が別の tako-app で
+  見送られても、同じソケットを共有する相手が居なければ印の器だけは回収する（`closed_only`）。`tako tmux list` の
   `left_after_close` が印の器を示す。A/B は `TAKO_3109_LEGACY=1`（検証プロセスの中だけ）。要件は FR-2.16.18
 - **attach クライアントの死とセッションの死を分ける**（#1857。2026-09-30）: PTY の子は
   tmux の **attach クライアント**なので、`SessionNotice::Exited` はセッションの死とは限らない
