@@ -1425,6 +1425,10 @@ fn log_startup_cleanup(report: &tako_core::tmux_cleanup::CleanupReport) {
     if let Some(line) = report.log_line(tako_core::tmux_cleanup::CleanupScope::Startup) {
         persist_diag(&line);
     }
+    // #3109: 「閉じたのに残っている器」の印の片付け
+    for line in &report.closed_notes {
+        persist_diag(line);
+    }
 }
 
 /// settings.json からテーマを解決し、読めない色の警告を persist.log へ残す（#1756 / #1763）。
@@ -12495,19 +12499,24 @@ impl TakoApp {
     /// persist.log に必ず記録する。従来の痕跡はペインログのクローズマーカーだけで、
     /// これは `pane_logs` 設定で OFF にできるため、OFF の環境では「再起動が消したのか
     /// 明示 close が消したのか」を事後に切り分ける材料が一切残らなかった
+    ///
+    /// #3109: persist.log の行は「要求」（kill の前）と「結果」（kill の後）の 2 行に分けた。kill の失敗
+    /// （器のサーバーが上限まで応答しない・tmux を起こせない）は理由つきで残し、1 回だけ置いて再試行し、
+    /// それでも残る器には「閉じたのに残っている器」の印を残す（次の起動の回収が猶予の外で拾う）。
+    /// 1 実装は `tako_control::close_kill`
     fn drop_backend_session(&mut self, pane_id: PaneId, origin: CloseOrigin, caller: Option<&str>) {
         self.drop_backend_reattach(pane_id);
         // #2018: 預かったクローズフラッシュは kill のスレッドへ持ち込み、kill の直前に
         // 最後の増分を取り込んでから書く（器が消えた後では履歴を読めない）
         let pending_log = self.pane_log_close_pending.remove(&pane_id);
         if let Some(name) = self.backend_sessions.remove(&pane_id) {
+            let marker = origin.marker_with_caller(caller);
             // #2657: persist.log への追記（ファイル I/O。注入なしで 1 回 62ms を観測）は kill のスレッドの
             // 先頭で書く（kill より前に書く順は保つ）。A/B の旧経路はここ（UI スレッド）で書く
             let kill_line = (!self.secondary).then(|| {
                 format!(
-                    "セッション kill: pane={} session={name}（発生源 {}）",
+                    "セッション kill を要求: pane={} session={name}（発生源 {marker}）",
                     pane_id.as_u64(),
-                    origin.marker_with_caller(caller)
                 )
             });
             let kill_line = match kill_line {
@@ -12517,16 +12526,34 @@ impl TakoApp {
                 }
                 other => other,
             };
+            // #3109: 結末の記録と印はセカンダリでは残さない（プライマリの persist.log・置き場を触らない）
+            let record = !self.secondary;
             let socket = tako_core::tmux_backend::socket_name();
             let logs = self.pane_logs.clone();
             std::thread::spawn(move || {
                 if let Some(line) = kill_line {
                     persist_diag(&line);
                 }
+                let mut log = |line: &str| {
+                    if record {
+                        persist_diag(line);
+                    }
+                };
+                let closing = tako_control::close_kill::CloseKill::begin(
+                    &socket,
+                    &name,
+                    pane_id.as_u64(),
+                    &marker,
+                    record,
+                    &mut log,
+                );
                 if let Some(close) = pending_log {
                     finish_backend_pane_log_close(&logs, &socket, pane_id, close);
                 }
-                tako_core::tmux_backend::kill_session(&socket, &name);
+                closing.settle(
+                    &mut || tako_core::tmux_backend::kill_session(&socket, &name),
+                    &mut log,
+                );
                 release_backend_session(&name);
             });
         } else if let Some(close) = pending_log {
@@ -13341,7 +13368,22 @@ impl TakoApp {
         let protected: std::collections::HashSet<String> =
             self.backend_sessions.values().cloned().collect();
         let socket = tako_core::tmux_backend::socket_name();
-        let orphans = tako_core::tmux_backend::find_orphans(&socket, &protected);
+        let mut orphans = tako_core::tmux_backend::find_orphans(&socket, &protected);
+        // #3109: 明示 close で kill に失敗して残った器（印あり）は「復帰」タブへ戻さない
+        // （利用者が閉じたペインを蘇らせない）。kill は直後の起動時の回収が猶予の外で行う
+        if let Some(store) = tako_control::close_kill::PendingKills::in_data_dir() {
+            let closed = store.names_for(&socket);
+            let (left, keep): (Vec<String>, Vec<String>) =
+                orphans.into_iter().partition(|name| closed.contains(name));
+            if !left.is_empty() {
+                persist_diag(&format!(
+                    "orphan 自動復帰: 閉じたのに残っている器 {} 件は復帰させない（起動時の回収が kill する。見送られたら tako tmux kill <名前>）: {}",
+                    left.len(),
+                    left.join(", ")
+                ));
+            }
+            orphans = keep;
+        }
         if orphans.is_empty() {
             return Vec::new();
         }
@@ -13486,8 +13528,20 @@ impl TakoApp {
         // **対象ソケットを共有する相手**が生きているとき（= 相手の detached セッションを
         // 巻き込みうるとき）と、相手のソケットを特定できないときだけ。理由は呼び出し側へ返す
         let peers = tako_core::tmux_cleanup::live_peers();
+        // #3109: 自分の backend のサーバーなら「閉じたのに残っている器」の印も渡す（読むのは run = background）
+        let closed_kills = (target == backend_socket)
+            .then(tako_control::close_kill::PendingKills::in_data_dir)
+            .flatten();
+        let mut closed_only = None;
         if let Some(skip) = tako_core::tmux_cleanup::blocker(scope, &target, &peers) {
-            return Err(CleanupReport::skipped(target, skip));
+            // #3109: 起動時の見送り（別の tako-app が居る）でも、このサーバーを共有する相手が居なければ
+            // 印の器だけは回収する（隔離 GUI が動いているだけで閉じた器が残り続けない）
+            if closed_kills.is_none()
+                || !tako_core::tmux_cleanup::closed_only_when_blocked(scope, &target, &peers)
+            {
+                return Err(CleanupReport::skipped(target, skip));
+            }
+            closed_only = Some(skip);
         }
         let mut protected: std::collections::HashSet<String> = std::collections::HashSet::new();
         if target == backend_socket {
@@ -13521,6 +13575,8 @@ impl TakoApp {
             target,
             protected,
             min_idle_secs,
+            closed_kills,
+            closed_only,
         })
     }
 
