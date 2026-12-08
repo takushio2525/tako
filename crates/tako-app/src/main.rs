@@ -13494,35 +13494,42 @@ impl TakoApp {
     ) -> tako_core::tmux_cleanup::CleanupReport {
         match self.orphan_cleanup_plan(socket, scope, min_idle_secs) {
             Ok(plan) => plan.run(),
-            Err(skipped) => skipped,
+            Err(skipped) => *skipped,
         }
     }
 
     /// orphan の回収の計画（守るセッションの収集 = メモリと sysctl だけ。#1989）。
     /// 本体（器への問い合わせと kill）は [`tako_control::OrphanCleanupPlan::run`]。
     /// IPC 経由はそれを background で走らせる（`tmux_cleanup_job`）。`Err` = 判定の前に見送った
+    /// （#3109 で報告に失敗と印の片付けが載って大きくなったので箱に入れて返す）
     fn orphan_cleanup_plan(
         &self,
         socket: Option<&str>,
         scope: tako_core::tmux_cleanup::CleanupScope,
         min_idle_secs: Option<u64>,
-    ) -> Result<tako_control::OrphanCleanupPlan, tako_core::tmux_cleanup::CleanupReport> {
+    ) -> Result<tako_control::OrphanCleanupPlan, Box<tako_core::tmux_cleanup::CleanupReport>> {
         use tako_core::tmux_cleanup::{CleanupReport, CleanupSkip};
         let backend_socket = tako_core::tmux_backend::socket_name();
         let target = socket.unwrap_or(&backend_socket).to_string();
         // セカンダリモードは backend_sessions（= protected）が空でプライマリの
         // セッションを全部 orphan と誤認するため、判定自体を行わない（Issue #113）
         if self.secondary {
-            return Err(CleanupReport::skipped(target, CleanupSkip::Secondary));
+            return Err(Box::new(CleanupReport::skipped(
+                target,
+                CleanupSkip::Secondary,
+            )));
         }
         if !self.tmux_persist {
-            return Err(CleanupReport::skipped(target, CleanupSkip::PersistDisabled));
+            return Err(Box::new(CleanupReport::skipped(
+                target,
+                CleanupSkip::PersistDisabled,
+            )));
         }
         if !tako_core::backend::capabilities().survives_app_exit {
-            return Err(CleanupReport::skipped(
+            return Err(Box::new(CleanupReport::skipped(
                 target,
                 CleanupSkip::BackendNotPersistent,
-            ));
+            )));
         }
         // #1187: 「別の tako-app が動いている」だけで止めない。止めるのは
         // **対象ソケットを共有する相手**が生きているとき（= 相手の detached セッションを
@@ -13539,7 +13546,7 @@ impl TakoApp {
             if closed_kills.is_none()
                 || !tako_core::tmux_cleanup::closed_only_when_blocked(scope, &target, &peers)
             {
-                return Err(CleanupReport::skipped(target, skip));
+                return Err(Box::new(CleanupReport::skipped(target, skip)));
             }
             closed_only = Some(skip);
         }
@@ -27720,7 +27727,8 @@ impl TmuxHost for TakoApp {
             tako_core::tmux_cleanup::CleanupScope::Explicit
         };
         Some(tako_control::TmuxCleanupJob::Orphans(
-            self.orphan_cleanup_plan(if legacy { None } else { socket }, scope, None),
+            self.orphan_cleanup_plan(if legacy { None } else { socket }, scope, None)
+                .map_err(|skipped| *skipped),
         ))
     }
 
