@@ -1,41 +1,45 @@
-//! **#3100 の番犬**: tako mod の skills の置く先（`claude_mod_install::target_inputs`）が、テストのビルドで
-//! 走らせた人の `CLAUDE_CONFIG_DIR`（本物の設定 dir）を対象に足す形へ戻らないようにする。
+//! **#3100 の番犬**: tako mod の skills の置く先（`claude_mod_install::target_inputs`）が、検証プロセス
+//! （`cargo test`・隔離 GUI / CLI）で走らせた人の `CLAUDE_CONFIG_DIR`（一時 dir の外 = 本物の設定 dir）を
+//! 対象に足す形へ戻らないようにする。
 //!
 //! ## 何が起きていたのか
 //!
 //! `target_inputs` は `process_env: std::env::var(CLAUDE_CONFIG_DIR_ENV).ok()` をそのまま `collect_targets` へ渡し、
 //! `Source::Env` の対象として足していた。worker / master のペインのシェルは本物の設定 dir を
 //! `CLAUDE_CONFIG_DIR` に持つので、そこから回した `cargo test` の `tako mod`（status）・install / uninstall・
-//! setup の段・setup undo・#916 の移行の走査が、その設定 dir の `skills/tako` を覗いていた（書き込みは
-//! `write_guard` が止めるが、対象の数や中身が走らせた人の env で変わる = #2391 の型）。既定の設定 dir は
-//! 検証プロセスで一時の置き場へ倒してあったのに、env の経路だけ本物を向いていた。
+//! setup の段・`setup undo`・#916 の移行の走査が、その設定 dir の `skills/tako` を覗いていた（書き込みは
+//! `write_guard` が止めるが、対象の数や中身が走らせた人の env で変わる = #2391 の型）。既定の設定 dir と
+//! MCP の書き先（#2906）は検証プロセスで一時 dir の中へ限ってあったのに、この経路だけ本物を向いていた。
 //!
-//! #3100 で env の読みを 1 関数 `process_env_for_targets` へ寄せた: 本番はそのまま・テストのビルドは足さない・
-//! ほかの検証プロセス（隔離 GUI / CLI）は一時 dir の中だけ（検証スクリプトが一時の設定 dir を渡す経路は残す）。
+//! #3100 で env の読みを 1 関数 `process_env_for_targets` へ寄せた: 本番はそのまま・検証プロセスは
+//! 一時 dir の中だけ（MCP の書き先と同じ番人 `write_guard`。検証スクリプトやテストが一時の設定 dir を渡す
+//! 経路は残す）。
 //!
 //! ## ここで止めるもの
 //!
 //! 1. [`対象の組み立てはenvの読みを1関数へ通す`] — `target_inputs` の `process_env:` が
 //!    `process_env_for_targets(` を通り、製品のコードで `TargetInputs {` を組むのは `target_inputs` だけ
-//! 2. [`倒し方の本体はテストで足さず検証で一時dirに限る`] — `process_env_for_targets` の本体に
-//!    `ProcessKind::Test => None`・本番の素通し・検証の `write_guard(` がある
-//! 3. [`種類の判定と門は検証プロセスの内側`] — `ProcessKind::current` は `is_verification_process()` を
-//!    `is_test_process()` より先に見る。A/B の門は本番か確かめてから env を読み、綴りは製品のコードで 1 か所
-//! 4. [`テストのビルドは走らせた人のclaude_config_dirを対象に足さない`] — 実物: 一時 dir を `CLAUDE_CONFIG_DIR`
-//!    に入れた子で `target_inputs` を引き、env の対象が出ない（A/B の腕では出る）
-//! 5. [`修正前の形を名指しできる`] — 注入（修正前の素の env の読み・各腕の戻し・門の順・綴りの重複・
-//!    別の所で `TargetInputs` を組む）を 1〜3 が file:line で名指す
+//! 2. [`倒し方の本体は検証プロセスで一時dirに限る`] — `process_env_for_targets` の本体が `write_guard(` を
+//!    受け取った `verification` で呼ぶ
+//! 3. [`検証プロセスの判定と門`] — `target_inputs` が `is_verification_process()` を材料にする。A/B の門は
+//!    検証プロセスか確かめてから env を読み、綴りは製品のコードで 1 か所
+//! 4. [`走らせた人の一時dirの外のclaude_config_dirを対象に足さない`] — 実物: 子で `CLAUDE_CONFIG_DIR` を
+//!    一時 dir の外の在る dir にすると env の対象が出ず（A/B の腕では出る）、一時 dir なら出る。どちらも
+//!    MCP の書き先（`agent_mcp::claude_user_config_json`）と同じ dir を見る
+//! 5. [`修正前の形を名指しできる`] — 注入（修正前の素の env の読み・番人を外す・番人へ偽を渡す・判定を外す・
+//!    門の順・綴りの重複・別の所で `TargetInputs` を組む）を 1〜3 が file:line で名指す
 //!
 //! ## 相方
 //!
-//! 倒し方の 4 通り（本番 / テスト / 検証 / A/B）と status の両方の腕は
-//! `crates/tako-control/src/claude_mod_install.rs` の単体テスト（`issue3100_` で始まるもの）。
+//! 本番の素通し・検証プロセスの倒し方・A/B と、status の両方の腕は
+//! `crates/tako-control/src/claude_mod_install.rs` の単体テスト（`issue3100_` で始まるもの）。全部の口が同じ
+//! 砂場の `CLAUDE_CONFIG_DIR` に従うことは #2906 の番犬（`issue2906_claude_config_dir_mcp_watchdog.rs`）。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use tako_control::claude_mod_install::{
-    collect_targets, target_inputs, ProcessKind, Source, ISSUE3100_LEGACY_ENV,
+    collect_targets, target_inputs, Source, ISSUE3100_LEGACY_ENV,
 };
 
 #[path = "common/production_range.rs"]
@@ -127,6 +131,13 @@ fn find_in(code: &str, open: usize, end: usize, needle: &str) -> Option<usize> {
     code[open..end].find(needle).map(|i| open + i)
 }
 
+/// `at` を含む行（コードの眺め）
+fn line_at(code: &str, at: usize) -> &str {
+    let start = code[..at].rfind('\n').map_or(0, |i| i + 1);
+    let end = code[at..].find('\n').map_or(code.len(), |i| at + i);
+    &code[start..end]
+}
+
 /// 1. 対象の組み立て
 fn assembly_problems(texts: &BTreeMap<String, String>) -> Vec<String> {
     let mut out = Vec::new();
@@ -146,7 +157,7 @@ fn assembly_problems(texts: &BTreeMap<String, String>) -> Vec<String> {
                 if !value.starts_with("process_env_for_targets(") {
                     out.push(format!(
                         "{CONTROL}:{} `process_env:` が `process_env_for_targets(` を通らない（走らせた人の \
-                         CLAUDE_CONFIG_DIR をテストのビルドでも置く先に足す = #3100 の修正前の形）",
+                         CLAUDE_CONFIG_DIR を検証プロセスでも一時 dir の外まで置く先に足す = #3100 の修正前の形）",
                         line_of(text, field)
                     ));
                 }
@@ -187,41 +198,22 @@ fn fold_problems(texts: &BTreeMap<String, String>) -> Vec<String> {
         Ok(span) => span,
         Err(problem) => return vec![problem],
     };
-    let mut out = Vec::new();
-    let body = &code[open..end];
-    let squeezed: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
-    if !squeezed.contains("ProcessKind::Test => None,") {
-        out.push(format!(
-            "{CONTROL}:{} テストのビルドが `CLAUDE_CONFIG_DIR` を置く先に足す（`ProcessKind::Test => None` が無い。\
-             走らせた人の env で status の対象が変わる = #3100）",
+    match find_in(&code, open, end, "write_guard(") {
+        None => vec![format!(
+            "{CONTROL}:{} 検証プロセスが一時 dir の外の `CLAUDE_CONFIG_DIR` を置く先に足す（番人 `write_guard(` を\
+             通さない。MCP の書き先 #2906 と規則がずれる。#3100）",
             line_of(text, at)
-        ));
+        )],
+        Some(call) if !line_at(&code, call).contains("verification") => vec![format!(
+            "{CONTROL}:{} 番人 `write_guard(` へ検証プロセスの判定（`verification`）を渡していない（決め打ちの \
+             true / false は本番か検証のどちらかを壊す。#3100）",
+            line_of(text, call)
+        )],
+        Some(_) => Vec::new(),
     }
-    if !squeezed.contains("ProcessKind::Product => raw,") {
-        out.push(format!(
-            "{CONTROL}:{} 本番の `CLAUDE_CONFIG_DIR` を素通ししない（本番の挙動は変えない = #3100）",
-            line_of(text, at)
-        ));
-    }
-    match find_in(&code, open, end, "ProcessKind::Verification =>") {
-        None => out.push(format!(
-            "{CONTROL}:{} 検証プロセスの腕（`ProcessKind::Verification =>`）が無い（#3100）",
-            line_of(text, at)
-        )),
-        Some(arm) => {
-            if find_in(&code, arm, end, "write_guard(").is_none() {
-                out.push(format!(
-                    "{CONTROL}:{} 検証プロセスが一時 dir の外の `CLAUDE_CONFIG_DIR` を置く先に足す（番人 \
-                     `write_guard(` を通さない。#3100）",
-                    line_of(text, arm)
-                ));
-            }
-        }
-    }
-    out
 }
 
-/// 3. 種類の判定と A/B の門
+/// 3. 検証プロセスの判定と A/B の門
 fn gate_problems(texts: &BTreeMap<String, String>) -> Vec<String> {
     let mut out = Vec::new();
     let mut spelled = Vec::new();
@@ -242,15 +234,13 @@ fn gate_problems(texts: &BTreeMap<String, String>) -> Vec<String> {
         return out;
     };
     let code = production_range::code_view::code_view(text);
-    match body_of(text, &code, "pub fn current() -> Self") {
+    match body_of(text, &code, "pub fn target_inputs(") {
         Err(problem) => out.push(problem),
         Ok((at, open, end)) => {
-            let gate = find_in(&code, open, end, "is_verification_process()");
-            let test = find_in(&code, open, end, "is_test_process()");
-            if !matches!((gate, test), (Some(g), Some(t)) if g < t) {
+            if find_in(&code, open, end, "is_verification_process()").is_none() {
                 out.push(format!(
-                    "{CONTROL}:{} プロセスの種類を検証プロセスの門（`is_verification_process()`）より先に分けている\
-                     （本番の挙動を変えるのは門の内側だけ。#3100）",
+                    "{CONTROL}:{} `target_inputs` が検証プロセスの判定（`is_verification_process()`）を材料にしない\
+                     （本番と検証で倒し方を分けられない。#3100）",
                     line_of(text, at)
                 ));
             }
@@ -259,11 +249,11 @@ fn gate_problems(texts: &BTreeMap<String, String>) -> Vec<String> {
     match body_of(text, &code, "pub fn issue3100_legacy(") {
         Err(problem) => out.push(problem),
         Ok((at, open, end)) => {
-            let guard = find_in(&code, open, end, "ProcessKind::Product");
+            let guard = find_in(&code, open, end, "verification");
             let read = find_in(&code, open, end, "env::var(");
             if !matches!((guard, read), (Some(g), Some(r)) if g < r) {
                 out.push(format!(
-                    "{CONTROL}:{} A/B の門が本番かを確かめる前に env を読む（本番で A/B が効く。#3100）",
+                    "{CONTROL}:{} A/B の門が検証プロセスかを確かめる前に env を読む（本番で A/B が効く。#3100）",
                     line_of(text, at)
                 ));
             }
@@ -286,55 +276,86 @@ fn 対象の組み立てはenvの読みを1関数へ通す() {
 }
 
 #[test]
-fn 倒し方の本体はテストで足さず検証で一時dirに限る() {
+fn 倒し方の本体は検証プロセスで一時dirに限る() {
     let problems = fold_problems(&production(&[]));
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
 #[test]
-fn 種類の判定と門は検証プロセスの内側() {
+fn 検証プロセスの判定と門() {
     let problems = gate_problems(&production(&[]));
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
-/// 子で一時 dir を `CLAUDE_CONFIG_DIR` に入れ、`target_inputs` の env の対象を見る（A/B の腕も）
+/// env の対象の dir
+fn env_targets() -> Vec<PathBuf> {
+    collect_targets(&target_inputs(&[]))
+        .into_iter()
+        .filter(|t| t.sources.contains(&Source::Env))
+        .map(|t| t.dir)
+        .collect()
+}
+
+/// 子で `CLAUDE_CONFIG_DIR` を一時 dir の外の在る dir（本物の設定 dir の代わり。このクレートのソースの置き場 =
+/// 読むだけ）と一時 dir に向け、`target_inputs` の env の対象と MCP の書き先を見る（A/B の腕も）
 #[test]
-fn テストのビルドは走らせた人のclaude_config_dirを対象に足さない() {
-    if tako_core::run_alone!(テストのビルドは走らせた人のclaude_config_dirを対象に足さない)
+fn 走らせた人の一時dirの外のclaude_config_dirを対象に足さない() {
+    if tako_core::run_alone!(走らせた人の一時dirの外のclaude_config_dirを対象に足さない)
     {
         return;
     }
     // 子の中だけ（他のテストは居ない）。差し替え（TAKO_1959_CONFIG_DIRS）があると env をもともと見ないので外す
     std::env::remove_var(tako_core::claude_mod_install::CONFIG_DIRS_ENV);
     std::env::remove_var(ISSUE3100_LEGACY_ENV);
-    let cfg = tako_core::test_residue::ScratchDir::new("issue3100-runner-cfg");
-    std::env::set_var("CLAUDE_CONFIG_DIR", cfg.as_os_str());
-    assert_eq!(ProcessKind::current(), ProcessKind::Test);
-    let env_targets = || -> Vec<PathBuf> {
-        collect_targets(&target_inputs(&[]))
-            .into_iter()
-            .filter(|t| t.sources.contains(&Source::Env))
-            .map(|t| t.dir)
-            .collect()
+    assert!(tako_core::paths::is_verification_process());
+    let mcp_dir = || {
+        tako_control::agent_mcp::claude_user_config_json()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
     };
 
-    let inputs = target_inputs(&[]);
+    // 一時 dir の外: 置く先にも MCP の書き先にも入らない
+    let outside = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    std::env::set_var("CLAUDE_CONFIG_DIR", &outside);
     assert_eq!(
-        inputs.process_env, None,
-        "テストのビルドが走らせた人の CLAUDE_CONFIG_DIR を材料に入れた"
+        target_inputs(&[]).process_env,
+        None,
+        "検証プロセスが一時 dir の外の CLAUDE_CONFIG_DIR を材料に入れた"
     );
     let fixed = env_targets();
-    println!("issue3100 修正後: env の対象 = {fixed:?}");
+    println!("issue3100 修正後（一時 dir の外）: env の対象 = {fixed:?}");
     assert!(fixed.is_empty(), "env の対象が出た: {fixed:?}");
+    assert_ne!(
+        mcp_dir(),
+        Some(outside.clone()),
+        "MCP の書き先が一時 dir の外の CLAUDE_CONFIG_DIR を向いた（#2906 の規則）"
+    );
 
     // A/B の腕（修正前と同じ道）では env の対象として出る = この子の検査が空振りしていない
     std::env::set_var(ISSUE3100_LEGACY_ENV, "1");
     let legacy = env_targets();
-    println!("issue3100 修正前（TAKO_3100_LEGACY=1）: env の対象 = {legacy:?}");
+    println!("issue3100 修正前（TAKO_3100_LEGACY=1・一時 dir の外）: env の対象 = {legacy:?}");
     assert_eq!(
         legacy,
-        vec![cfg.components().collect::<PathBuf>()],
-        "A/B の腕で env の対象に一時 dir が出ない"
+        vec![outside.components().collect::<PathBuf>()],
+        "A/B の腕で env の対象に一時 dir の外の dir が出ない"
+    );
+    std::env::remove_var(ISSUE3100_LEGACY_ENV);
+
+    // 一時 dir: 置く先にも MCP の書き先にも入る（検証スクリプト・#2906 の砂場の経路を残す）
+    let cfg = tako_core::test_residue::ScratchDir::new("issue3100-runner-cfg");
+    std::env::set_var("CLAUDE_CONFIG_DIR", cfg.as_os_str());
+    let kept = env_targets();
+    println!("issue3100 修正後（一時 dir）: env の対象 = {kept:?}");
+    let expected = cfg.components().collect::<PathBuf>();
+    assert_eq!(
+        kept,
+        vec![expected.clone()],
+        "一時 dir の CLAUDE_CONFIG_DIR が対象から消えた"
+    );
+    assert_eq!(
+        mcp_dir().map(|p| p.components().collect::<PathBuf>()),
+        Some(expected),
+        "mod の置く先と MCP の書き先が別の dir を見る（#2906 の規則とずれた）"
     );
 }
 
@@ -368,7 +389,7 @@ fn 修正前の形を名指しできる() {
     // (a) 修正前: `process_env:` が走らせた人の env を素で読む
     let injected = inject(
         &src,
-        "        process_env: process_env_for_targets(\n            std::env::var(crate::orchestrator::CLAUDE_CONFIG_DIR_ENV).ok(),\n            kind,\n            issue3100_legacy(kind),\n        ),",
+        "        process_env: process_env_for_targets(\n            std::env::var(crate::orchestrator::CLAUDE_CONFIG_DIR_ENV).ok(),\n            verification,\n            issue3100_legacy(verification),\n        ),",
         "        process_env: std::env::var(crate::orchestrator::CLAUDE_CONFIG_DIR_ENV).ok(),",
     );
     assert_names(
@@ -377,59 +398,51 @@ fn 修正前の形を名指しできる() {
         "process_env_for_targets(",
     );
 
-    // (b) テストのビルドで素通しへ戻す
+    // (b) 番人を外す
     let injected = inject(
         &src,
-        "        ProcessKind::Test => None,",
-        "        ProcessKind::Test => raw,",
+        "    raw.filter(|dir| core::write_guard(Path::new(dir), verification).is_ok())",
+        "    raw",
+    );
+    assert_names(&injected, "pub fn process_env_for_targets(", "write_guard(");
+
+    // (c) 番人へ決め打ちの偽を渡す（検証プロセスでも一時 dir の外を通す）
+    let injected = inject(
+        &src,
+        "core::write_guard(Path::new(dir), verification)",
+        "core::write_guard(Path::new(dir), false)",
     );
     assert_names(
         &injected,
-        "pub fn process_env_for_targets(",
-        "ProcessKind::Test => None",
+        "core::write_guard(Path::new(dir), false)",
+        "verification",
     );
 
-    // (c) 検証プロセスの番人を外す
+    // (d) 検証プロセスの判定を外す
     let injected = inject(
         &src,
-        "            raw.filter(|dir| core::write_guard(Path::new(dir), true).is_ok())",
-        "            raw",
+        "    let verification = tako_core::paths::is_verification_process();\n    TargetInputs {",
+        "    let verification = false;\n    TargetInputs {",
     );
     assert_names(
         &injected,
-        "        ProcessKind::Verification => {",
-        "write_guard(",
+        "pub fn target_inputs(",
+        "is_verification_process()",
     );
 
-    // (d) 本番の素通しを外す（本番の挙動を変える）
+    // (e) A/B の門が検証プロセスかを確かめる前に env を読む
     let injected = inject(
         &src,
-        "        ProcessKind::Product => raw,",
-        "        ProcessKind::Product => None,",
+        "    verification\n        && matches!(\n            std::env::var(ISSUE3100_LEGACY_ENV).ok().as_deref(),\n            Some(\"1\" | \"true\" | \"on\")\n        )",
+        "    matches!(\n            std::env::var(ISSUE3100_LEGACY_ENV).ok().as_deref(),\n            Some(\"1\" | \"true\" | \"on\")\n        ) && verification",
     );
-    assert_names(&injected, "pub fn process_env_for_targets(", "本番");
+    assert_names(&injected, "pub fn issue3100_legacy(", "確かめる前");
 
-    // (e) 種類を門の外で分ける（テストのビルドの判定を検証プロセスの門より先に見る）
+    // (f) 綴りを 2 か所に書く
     let injected = inject(
         &src,
-        "        if !tako_core::paths::is_verification_process() {\n            ProcessKind::Product\n        } else if tako_core::paths::is_test_process() {\n            ProcessKind::Test\n        } else {",
-        "        if tako_core::paths::is_test_process() {\n            ProcessKind::Test\n        } else if !tako_core::paths::is_verification_process() {\n            ProcessKind::Product\n        } else {",
-    );
-    assert_names(&injected, "pub fn current() -> Self", "門");
-
-    // (f) A/B の門が本番かを確かめる前に env を読む
-    let injected = inject(
-        &src,
-        "    kind != ProcessKind::Product\n        && matches!(\n            std::env::var(ISSUE3100_LEGACY_ENV).ok().as_deref(),\n            Some(\"1\" | \"true\" | \"on\")\n        )",
-        "    matches!(\n            std::env::var(ISSUE3100_LEGACY_ENV).ok().as_deref(),\n            Some(\"1\" | \"true\" | \"on\")\n        ) && kind != ProcessKind::Product",
-    );
-    assert_names(&injected, "pub fn issue3100_legacy(", "本番かを確かめる前");
-
-    // (g) 綴りを 2 か所に書く
-    let injected = inject(
-        &src,
-        "pub fn issue3100_legacy(kind: ProcessKind) -> bool {",
-        "const AGAIN: &str = \"TAKO_3100_LEGACY\";\npub fn issue3100_legacy(kind: ProcessKind) -> bool {",
+        "pub fn issue3100_legacy(verification: bool) -> bool {",
+        "const AGAIN: &str = \"TAKO_3100_LEGACY\";\npub fn issue3100_legacy(verification: bool) -> bool {",
     );
     let problems = all_problems(&production(&[(CONTROL, &injected)]));
     assert!(
@@ -437,7 +450,7 @@ fn 修正前の形を名指しできる() {
         "綴りの重複が名指しされない: {problems:#?}"
     );
 
-    // (h) 別の所で env を素で読んで `TargetInputs` を組む
+    // (g) 別の所で env を素で読んで `TargetInputs` を組む
     let injected = inject(
         &src,
         "/// tako 側の事情（設定・A/B・claude の版・検証プロセスか）",

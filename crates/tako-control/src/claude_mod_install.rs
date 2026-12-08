@@ -15,8 +15,8 @@
 //! このプロセスの `CLAUDE_CONFIG_DIR` + mod の報告で見えた dir。**検証プロセスでは既定を一時の
 //! 置き場へ倒し**（外部エージェントの設定ホームと同じ = `agent_config_home`）、どの出どころの
 //! dir でも一時 dir の外へは書かない（`tako_core::claude_mod_install::write_guard`）。
-//! `CLAUDE_CONFIG_DIR` は**テストのビルドでは足さず**、ほかの検証プロセスでは一時 dir の中だけ足す
-//! （走らせた人の本物の設定 dir を対象にしない = [`process_env_for_targets`]。#3100）。
+//! `CLAUDE_CONFIG_DIR` も**検証プロセスでは一時 dir の中だけ**足す（走らせた人の本物の設定 dir を対象にしない =
+//! [`process_env_for_targets`]。MCP の書き先 #2906 と同じ規則。#3100）。
 
 use std::path::{Path, PathBuf};
 
@@ -152,33 +152,9 @@ pub fn default_config_dir() -> Option<PathBuf> {
 /// そのまま置く先に足す）。門は [`issue3100_legacy`] の 1 か所で、検証プロセスの外では読まない
 pub const ISSUE3100_LEGACY_ENV: &str = "TAKO_3100_LEGACY";
 
-/// このプロセスの種類（`CLAUDE_CONFIG_DIR` を置く先に足すかの材料。#3100）
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProcessKind {
-    /// 本番（検証プロセスでない tako）
-    Product,
-    /// テストのビルド（`cargo test` のバイナリ = `tako_core::paths::is_test_process`）
-    Test,
-    /// テスト以外の検証プロセス（`TAKO_ISOLATED` の GUI / CLI・セルフテスト・visual-test）
-    Verification,
-}
-
-impl ProcessKind {
-    /// 判定は検証プロセスの門（`is_verification_process`）の内側だけで分ける = 本番は常に [`ProcessKind::Product`]
-    pub fn current() -> Self {
-        if !tako_core::paths::is_verification_process() {
-            ProcessKind::Product
-        } else if tako_core::paths::is_test_process() {
-            ProcessKind::Test
-        } else {
-            ProcessKind::Verification
-        }
-    }
-}
-
-/// #3100 の A/B が立っているか（**門はここ 1 か所**。本番では env を読まず常に false）
-pub fn issue3100_legacy(kind: ProcessKind) -> bool {
-    kind != ProcessKind::Product
+/// #3100 の A/B が立っているか（**門はここ 1 か所**。`verification` が偽 = 本番では env を読まず常に false）
+pub fn issue3100_legacy(verification: bool) -> bool {
+    verification
         && matches!(
             std::env::var(ISSUE3100_LEGACY_ENV).ok().as_deref(),
             Some("1" | "true" | "on")
@@ -188,30 +164,25 @@ pub fn issue3100_legacy(kind: ProcessKind) -> bool {
 /// このプロセスの `CLAUDE_CONFIG_DIR`（`raw`）のうち、置く先に足すもの（#3100）
 ///
 /// - 本番: そのまま（利用者が launchctl やシェルで渡した設定 dir へも置く = 今までどおり）
-/// - テストのビルド: 足さない。worker / master のペインは本物の設定 dir を `CLAUDE_CONFIG_DIR` に持つので、
-///   そこから回した `cargo test` の status がその `skills/tako` を覗き、対象の数や中身が走らせた人の env で
-///   変わっていた（#2391 の型）。env の出どころを確かめるテストは [`collect_targets`] へ
-///   `TargetInputs::process_env` を渡す
-/// - ほかの検証プロセス: 一時 dir の中だけ（検証スクリプトが隔離 GUI / CLI へ一時の設定 dir を渡す経路は残す）。
-///   判定は既定の設定 dir（[`default_config_dir`]）・MCP の書き先（`agent_mcp::claude_user_config_json_with`
-///   = #2906）と同じ番人 `write_guard`
+/// - 検証プロセス（`cargo test`・`TAKO_ISOLATED` の GUI / CLI・セルフテスト）: **一時 dir の中だけ**。
+///   worker / master のペインは本物の設定 dir を `CLAUDE_CONFIG_DIR` に持つので、そこから回した `cargo test` の
+///   status・setup の段・`setup undo`・移行の走査がその `skills/tako` を覗き、対象の数や中身が走らせた人の
+///   env で変わっていた（#2391 の型。書き込みは `write_guard` が止めていた）。検証スクリプトやテストが
+///   一時の設定 dir を渡す経路は残す
 ///
-/// `legacy`（A/B の [`ISSUE3100_LEGACY_ENV`]）なら修正前 = どの種類でもそのまま
+/// 判定は MCP の書き先（`agent_mcp::claude_user_config_json_with` = #2906）・既定の設定 dir
+/// （[`default_config_dir`]）と同じ番人 `write_guard` = 書き先・登録の判定・片付け・mod の置く先の
+/// 全部の口が同じ規則（#2906 の番犬が 1 つの砂場で突き合わせる）。
+/// `legacy`（A/B の [`ISSUE3100_LEGACY_ENV`]）なら修正前 = そのまま
 pub fn process_env_for_targets(
     raw: Option<String>,
-    kind: ProcessKind,
+    verification: bool,
     legacy: bool,
 ) -> Option<String> {
     if legacy {
         return raw;
     }
-    match kind {
-        ProcessKind::Product => raw,
-        ProcessKind::Test => None,
-        ProcessKind::Verification => {
-            raw.filter(|dir| core::write_guard(Path::new(dir), true).is_ok())
-        }
-    }
+    raw.filter(|dir| core::write_guard(Path::new(dir), verification).is_ok())
 }
 
 /// このプロセスから見た材料（accounts.yaml・既定・env・差し替え）
@@ -225,15 +196,15 @@ pub fn target_inputs(reported: &[String]) -> TargetInputs {
                 .collect()
         })
         .unwrap_or_default();
-    let kind = ProcessKind::current();
+    let verification = tako_core::paths::is_verification_process();
     TargetInputs {
         override_dirs: core::override_dirs(),
         default_dir: default_config_dir(),
         accounts,
         process_env: process_env_for_targets(
             std::env::var(crate::orchestrator::CLAUDE_CONFIG_DIR_ENV).ok(),
-            kind,
-            issue3100_legacy(kind),
+            verification,
+            issue3100_legacy(verification),
         ),
         reported: reported.to_vec(),
     }
@@ -782,13 +753,19 @@ mod tests {
         }
     }
 
+    /// #3100: 一時 dir の外に**在る**が設定 dir ではない dir（このクレートのソースの置き場。読むだけで書かない）。
+    /// 走らせた人の本物の設定 dir の代わりに使う
+    fn outside_existing_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    }
+
     /// #3100: 本番（検証プロセスでない tako）は `CLAUDE_CONFIG_DIR` をそのまま置く先に足す（今までどおり）
     #[test]
     fn issue3100_本番はclaude_config_dirをそのまま置く先に足す() {
         let scratch = scratch("3100-product");
         let inside = scratch.to_string_lossy().into_owned();
         for raw in [outside_dir(), inside.as_str(), "rel/.claude"] {
-            let env = process_env_for_targets(Some(raw.into()), ProcessKind::Product, false);
+            let env = process_env_for_targets(Some(raw.into()), false, false);
             assert_eq!(env.as_deref(), Some(raw), "本番で {raw} を落とした");
             let targets = collect_targets(&TargetInputs {
                 default_dir: Some(PathBuf::from("/h/.claude")),
@@ -804,37 +781,21 @@ mod tests {
                 "本番の置く先に env の {raw} が無い: {targets:?}"
             );
         }
-        assert_eq!(
-            process_env_for_targets(None, ProcessKind::Product, false),
-            None
+        assert_eq!(process_env_for_targets(None, false, false), None);
+    }
+
+    /// #3100: 検証プロセス（cargo test・隔離 GUI / CLI）は一時 dir の中だけ足す（MCP の書き先 #2906 と同じ規則。
+    /// 検証スクリプトやテストが渡す一時の設定 dir は残す）
+    #[test]
+    fn issue3100_検証プロセスは一時dirの中のclaude_config_dirだけ足す() {
+        assert!(
+            tako_core::paths::is_verification_process(),
+            "cargo test は検証プロセス"
         );
-    }
-
-    /// #3100: テストのビルドは走らせた人の `CLAUDE_CONFIG_DIR` を一時 dir でも足さない
-    #[test]
-    fn issue3100_テストのビルドはclaude_config_dirを足さない() {
-        let scratch = scratch("3100-test");
-        for raw in [
-            outside_dir().to_string(),
-            scratch.to_string_lossy().into_owned(),
-        ] {
-            assert_eq!(
-                process_env_for_targets(Some(raw.clone()), ProcessKind::Test, false),
-                None,
-                "テストのビルドが {raw} を置く先に足した"
-            );
-        }
-        // cargo test のバイナリはこの種類（本番の門の内側）
-        assert_eq!(ProcessKind::current(), ProcessKind::Test);
-    }
-
-    /// #3100: ほかの検証プロセス（隔離 GUI / CLI）は一時 dir の中だけ足す（検証スクリプトが渡す一時の設定 dir は残す）
-    #[test]
-    fn issue3100_ほかの検証プロセスは一時dirの中のclaude_config_dirだけ足す() {
         let scratch = scratch("3100-verification");
         let inside = scratch.join("cfg").to_string_lossy().into_owned();
         assert_eq!(
-            process_env_for_targets(Some(inside.clone()), ProcessKind::Verification, false),
+            process_env_for_targets(Some(inside.clone()), true, false),
             Some(inside)
         );
         let escapes = scratch
@@ -843,27 +804,28 @@ mod tests {
             .join(".claude")
             .to_string_lossy()
             .into_owned();
-        for raw in [outside_dir().to_string(), escapes, String::new()] {
+        for raw in [
+            outside_dir().to_string(),
+            outside_existing_dir().to_string_lossy().into_owned(),
+            escapes,
+            String::new(),
+        ] {
             assert_eq!(
-                process_env_for_targets(Some(raw.clone()), ProcessKind::Verification, false),
+                process_env_for_targets(Some(raw.clone()), true, false),
                 None,
                 "検証プロセスが一時 dir の外の {raw:?} を置く先に足した"
             );
         }
     }
 
-    /// #3100: A/B（`TAKO_3100_LEGACY=1`）は修正前と同じく、どの種類でも env をそのまま足す
+    /// #3100: A/B（`TAKO_3100_LEGACY=1`）は修正前と同じく env をそのまま足す
     #[test]
     fn issue3100_abは修正前と同じくそのまま足す() {
-        for kind in [
-            ProcessKind::Product,
-            ProcessKind::Test,
-            ProcessKind::Verification,
-        ] {
+        for verification in [false, true] {
             assert_eq!(
-                process_env_for_targets(Some(outside_dir().into()), kind, true).as_deref(),
+                process_env_for_targets(Some(outside_dir().into()), verification, true).as_deref(),
                 Some(outside_dir()),
-                "{kind:?} の A/B が修正前と違う"
+                "verification={verification} の A/B が修正前と違う"
             );
         }
     }
@@ -875,6 +837,8 @@ mod tests {
         sources: Value,
         mark: Value,
         state: Value,
+        /// 検査（`core::inspect`）が中に見つけた衝突の種類 = 中を読んだ証拠
+        conflicts: Vec<Value>,
     }
 
     fn issue3100_status_targets() -> Vec<Issue3100Row> {
@@ -888,41 +852,87 @@ mod tests {
                 sources: t["sources"].clone(),
                 mark: t["mark_version"].clone(),
                 state: t["state"].clone(),
+                conflicts: t["conflicts"]
+                    .as_array()
+                    .map(|cs| cs.iter().map(|c| c["code"].clone()).collect())
+                    .unwrap_or_default(),
             })
             .collect()
     }
 
-    /// #3100: 走らせた人の `CLAUDE_CONFIG_DIR` は、このプロセス（テストのビルド）の status の skills の対象に出ない。
-    /// env を書き換えずに読むだけ = `CLAUDE_CONFIG_DIR=<一時 dir>` を付けて回しても外して回しても同じ結果
+    fn issue3100_has_env(row: &Issue3100Row) -> bool {
+        row.sources
+            .as_array()
+            .is_some_and(|s| s.iter().any(|v| v == "env"))
+    }
+
+    /// #3100: 走らせた人の `CLAUDE_CONFIG_DIR` が一時 dir の外（worker / master のペインの本物の設定 dir）なら、
+    /// このプロセス（cargo test）の status の skills の対象に出ない。env を書き換えずに読むだけ
     #[test]
-    fn issue3100_走らせた人のclaude_config_dirはstatusの対象に出ない() {
+    fn issue3100_走らせた人の一時dirの外のclaude_config_dirはstatusの対象に出ない() {
         let runner = std::env::var(crate::orchestrator::CLAUDE_CONFIG_DIR_ENV).ok();
+        let inputs = target_inputs(&[]);
         let targets = issue3100_status_targets();
         println!("issue3100 走らせた人の CLAUDE_CONFIG_DIR = {runner:?}");
+        println!("issue3100 置く先の材料の env = {:?}", inputs.process_env);
         println!("issue3100 status の skills.targets = {targets:?}");
         if core::override_dirs().is_some() {
             return; // 差し替え（TAKO_1959_CONFIG_DIRS）の下では env をもともと見ない
         }
-        assert!(
-            targets.iter().all(|row| !row
-                .sources
-                .as_array()
-                .is_some_and(|s| s.iter().any(|v| v == "env"))),
-            "テストのビルドの status に env の設定 dir が出た: {targets:?}"
-        );
+        match &inputs.process_env {
+            None => assert!(
+                !targets.iter().any(issue3100_has_env),
+                "材料に env が無いのに status に env の設定 dir が出た: {targets:?}"
+            ),
+            Some(env) => {
+                assert_eq!(runner.as_ref(), Some(env));
+                assert!(
+                    core::write_guard(Path::new(env), true).is_ok(),
+                    "cargo test が一時 dir の外の {env} を置く先に足した"
+                );
+            }
+        }
     }
 
-    /// #3100: 一時 dir に印（tako の写しの `.tako-managed`）を置いて `CLAUDE_CONFIG_DIR` へ入れると、修正前の腕
-    /// （A/B）は status がその dir を env の対象として読み（印の版が出る）、修正後は対象に入らない
+    /// #3100: `CLAUDE_CONFIG_DIR` を一時 dir の外の在る dir（本物の設定 dir の代わり）にすると、修正前の腕（A/B）は
+    /// status がその dir を env の対象として中まで見て、修正後は対象に入らない。一時 dir に印（tako の写しの
+    /// `.tako-managed`）を置いた設定 dir は修正後も対象に入り、印の版が出る（検証スクリプト・#2906 の砂場の経路）
     #[test]
-    fn issue3100_一時dirのclaude_config_dirは修正前だけstatusの対象に入る() {
-        if tako_core::run_alone!(issue3100_一時dirのclaude_config_dirは修正前だけstatusの対象に入る)
-        {
+    fn issue3100_一時dirの外のclaude_config_dirは修正前だけstatusの対象に入る() {
+        if tako_core::run_alone!(
+            issue3100_一時dirの外のclaude_config_dirは修正前だけstatusの対象に入る
+        ) {
             return;
         }
         // 子の中だけ（他のテストは居ない）。差し替えがあると env を見ないので外す
         std::env::remove_var(core::CONFIG_DIRS_ENV);
         std::env::remove_var(ISSUE3100_LEGACY_ENV);
+
+        // (1) 一時 dir の外（読むだけ）
+        let outside = outside_existing_dir();
+        std::env::set_var(crate::orchestrator::CLAUDE_CONFIG_DIR_ENV, &outside);
+        let ours = short(&normalized(&outside));
+        let fixed = issue3100_status_targets();
+        println!("issue3100 修正後の腕（一時 dir の外）: skills.targets = {fixed:?}");
+        assert!(
+            fixed.iter().all(|row| row.dir != ours),
+            "修正後の status の対象に一時 dir の外の CLAUDE_CONFIG_DIR が入った: {fixed:?}"
+        );
+        std::env::set_var(ISSUE3100_LEGACY_ENV, "1");
+        let legacy = issue3100_status_targets();
+        println!("issue3100 修正前の腕（TAKO_3100_LEGACY=1・一時 dir の外）: skills.targets = {legacy:?}");
+        let row = legacy
+            .iter()
+            .find(|row| row.dir == ours)
+            .unwrap_or_else(|| panic!("修正前の腕の対象に一時 dir の外の dir が無い: {legacy:?}"));
+        assert_eq!(row.sources, json!(["env"]), "{row:?}");
+        // 番人が書かせない（refused）が、検査（`core::inspect`）は番人より先に中を読んでいた = 修正前の経路。
+        // このクレートの置き場に skills/tako は無いので衝突は出ない
+        assert_eq!(row.state, json!("refused"), "{row:?}");
+        assert!(row.conflicts.is_empty(), "{row:?}");
+        std::env::remove_var(ISSUE3100_LEGACY_ENV);
+
+        // (2) 一時 dir の中に印を置いた設定 dir は修正後も対象（中の印まで読む）
         let cfg = scratch("3100-status");
         let marker = Expected::for_version("3100.0.0-marker");
         let placed = sync_targets(
@@ -935,28 +945,14 @@ mod tests {
             false,
         );
         assert_eq!(placed[0].outcome, Ok(Outcome::Written), "印を置けない");
-        assert!(core::copy_dir(&cfg).join(core::MARK_FILE).is_file());
         std::env::set_var(crate::orchestrator::CLAUDE_CONFIG_DIR_ENV, cfg.as_os_str());
         let ours = short(&normalized(&cfg));
-
-        let fixed = issue3100_status_targets();
-        println!("issue3100 修正後の腕: skills.targets = {fixed:?}");
-        assert!(
-            fixed.iter().all(|row| row.dir != ours),
-            "修正後の status の対象に CLAUDE_CONFIG_DIR の一時 dir が入った: {fixed:?}"
-        );
-        assert!(
-            fixed.iter().all(|row| row.mark != "3100.0.0-marker"),
-            "修正後の status が一時 dir の印を読んだ: {fixed:?}"
-        );
-
-        std::env::set_var(ISSUE3100_LEGACY_ENV, "1");
-        let legacy = issue3100_status_targets();
-        println!("issue3100 修正前の腕（TAKO_3100_LEGACY=1）: skills.targets = {legacy:?}");
-        let row = legacy
+        let kept = issue3100_status_targets();
+        println!("issue3100 修正後の腕（一時 dir の中）: skills.targets = {kept:?}");
+        let row = kept
             .iter()
             .find(|row| row.dir == ours)
-            .unwrap_or_else(|| panic!("修正前の腕の対象に一時 dir が無い: {legacy:?}"));
+            .unwrap_or_else(|| panic!("一時 dir の中の設定 dir が対象から消えた: {kept:?}"));
         assert_eq!(row.sources, json!(["env"]), "{row:?}");
         assert_eq!(
             row.mark,
