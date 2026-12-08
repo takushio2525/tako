@@ -37,7 +37,13 @@ are listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 {{#if crate.source}}
 - [{{crate.name}} {{crate.version}}]({{crate.repository}})
 {{else}}
+{{!-- source の無い crate は tako 本体（workspace の member）と、vendor/ の写し（[patch.crates-io]。#3101）の
+      2 種類。repository で分ける（本体は workspace.package.repository を引き継ぐ） --}}
+{{#if (eq crate.repository "https://github.com/takushio2525/tako")}}
 - [{{crate.name}}]({{crate.repository}})（tako 本体 / tako itself）
+{{else}}
+- [{{crate.name}} {{crate.version}}]({{crate.repository}})（リポジトリ内の写し / vendored copy）
+{{/if}}
 {{/if}}
 {{else}}
 - {{crate.name}} {{crate.version}}（`{{{crate.source}}}`）

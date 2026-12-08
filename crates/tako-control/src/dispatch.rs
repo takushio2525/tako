@@ -707,6 +707,12 @@ pub enum Reason {
         options: String,
         pane: Option<u64>,
     },
+    /// 選択肢として読めないスラッシュコマンドの窓（#3087。`/hooks`・`/permissions`・`/resume` ほか =
+    /// `choice_dialog` が null のもの）の表示中に送信を断った。`command` は窓を開いたコマンド
+    CommandWindowHidesInput {
+        command: String,
+        pane: Option<u64>,
+    },
     // ---- #2365 の続き: orchestrator（adopt・profiles・accounts・role の解決・report・spawn・引き継ぎ）の断り ----
     /// `ペイン <pane> は master ではない（role=<role>）。adopt は master のペインにだけ効く`
     NotMasterPane {
@@ -2395,6 +2401,27 @@ impl Reason {
                      `tako orchestrator respond {pane_arg} --choice <number|label>`"
                 )
             }
+            (Self::CommandWindowHidesInput { command, pane }, Ja) => {
+                let pane_arg = pane.map_or_else(|| "--pane <N>".to_string(), |p| format!("--pane {p}"));
+                format!(
+                    "スラッシュコマンド {command} の窓（command_window）が開いているため送信を中止した。\
+                     AI の問いではなく打ったコマンドの窓で、入力欄は窓に隠れている\
+                     （テキストは窓の検索欄・パスの欄などへ入り、Enter は窓の選択や確定になる）。\
+                     Esc で閉じてから送る: `tako send {pane_arg} --key Escape` の後に送り直す\
+                     （人が開いた窓なら、閉じてよいか先に確かめる）"
+                )
+            }
+            (Self::CommandWindowHidesInput { command, pane }, En) => {
+                let pane_arg = pane.map_or_else(|| "--pane <N>".to_string(), |p| format!("--pane {p}"));
+                format!(
+                    "sending was cancelled because the window of the slash command {command} \
+                     (command_window) is open. It is not a question from the AI but the window of a \
+                     typed command, and it hides the input box (text would go into the window's search \
+                     or path field, and Enter would choose or confirm in the window). Close it with Esc \
+                     before sending: `tako send {pane_arg} --key Escape`, then send again (if a person \
+                     opened the window, check first that it may be closed)"
+                )
+            }
             (Self::NotMasterPane { pane, role }, Ja) => format!(
                 "ペイン {pane} は master ではない（role={}）。adopt は master のペインにだけ効く",
                 role.as_deref().unwrap_or("なし")
@@ -3552,6 +3579,15 @@ impl Reason {
     /// 中身（データディレクトリを解決できない の印）も枠と同じ表示言語で引けるよう型で持つ（#2365）
     pub fn settings_save_failed(e: &std::io::Error) -> Self {
         Self::SaveSettingsFailed(crate::config_io::IoCause::of(e))
+    }
+
+    /// config.yaml を書けなかった断り（#3108。枠は settings.json と同じ [`Self::SaveSettingsFailed`]）。
+    /// 中身（壊れた config.yaml・錠・書き出しの理由）は組んだその場の表示言語の文で載せる
+    /// （断りは `.operation()` でその場で文にするので、枠と同じ言語になる = [`Self::choice_labels`] と同じ考え方）
+    pub fn config_save_failed(e: &crate::setup::SetupConfigError) -> Self {
+        Self::SaveSettingsFailed(crate::config_io::IoCause::Other(
+            e.text_in(tako_core::i18n::lang()),
+        ))
     }
 
     /// 選択肢の一覧（`<番号>. <ラベル>` を ` / ` で並べたもの）。切り詰められたラベルには表示言語の
@@ -12748,8 +12784,18 @@ fn dispatch_inner(
 
         Request::ConfirmClose { enabled } => {
             if let Some(val) = enabled {
-                host.set_confirm_close(val);
-                let _ = crate::setup::mutate_config(|c| c.confirm_close = val);
+                if issue3108_legacy() {
+                    host.set_confirm_close(val);
+                    // tako:save-discard-ok #3108 の A/B の旧アーム（修正前の形をそのまま残す）
+                    let _ = crate::setup::mutate_config(|c| c.confirm_close = val);
+                } else {
+                    // #3108: config.yaml へ書けてから GUI のメモリを変える（断ったときにメモリだけ
+                    // 変わった状態 = 再起動で戻る設定を「切り替えた」と答えない）。壊れた config.yaml は
+                    // 上書きせずに断る（`mutate_config_typed` の約束）・錠と書き出しの失敗も断る
+                    crate::setup::mutate_config_typed(|c| c.confirm_close = val)
+                        .map_err(|e| Reason::config_save_failed(&e).operation())?;
+                    host.set_confirm_close(val);
+                }
             }
             Ok(json!({ "enabled": host.confirm_close_enabled() }))
         }
@@ -12871,23 +12917,17 @@ fn dispatch_inner(
                     return Err(Reason::PositivePx("sidebar_width").invalid());
                 }
             }
+            // #3108: 残す値（左サイドバーの幅・隠しファイル）を先に当てて書き、書けなければ何も変えずに
+            // 断る（画面にだけ当たって再起動で戻る変更を成功と言わない = FR-3.19 / FR-3.23）。
+            // 右パネル・ファイルツリーの表示は settings.json に残さない値なので、その後で当てる
+            if issue3108_legacy() {
+                apply_panel_persisted_legacy(host, sidebar_width, show_hidden);
+            } else {
+                apply_panel_persisted(host, sidebar_width, show_hidden)?;
+            }
             host.set_panel(visible, width, view);
             if let Some(filetree) = filetree {
                 host.set_filetree(filetree);
-            }
-            if let Some(sw) = sidebar_width {
-                // 上限・下限のクランプは host 側（`tako_core::sidebar` の 1 実装 =
-                // GUI のドラッグ経路と同じ規則。#789）
-                host.set_sidebar_width(sw);
-                // #789: 永続化するのは要求値ではなく**実際に適用された幅**
-                // （旧実装は要求値を書いていたので、クランプ後の画面の幅と
-                // settings.json の値が食い違っていた）
-                let width = host.sidebar_width() as u32;
-                let _ = crate::settings::mutate(|s| s.sidebar_width = width);
-            }
-            if let Some(sh) = show_hidden {
-                host.set_filetree_show_hidden(sh);
-                let _ = crate::settings::mutate(|s| s.show_hidden_files = sh);
             }
             let (visible, width, view) = host.panel_state();
             Ok(json!({
@@ -15676,6 +15716,7 @@ fn dispatch_inner(
             host.sync_filetree();
 
             // Recent に記録（錠の内側で読み・足し・書く。書けなくても開くのは止めない = 修正前と同じ。#3046）
+            // tako:save-discard-ok 記録は開く操作の副次の仕事（書けなくてもフォルダは開けている。#3046 / #3108）
             let _ = crate::data_files::mutate_recent(|recent| {
                 recent.push(tako_core::recent::RecentEntry::Directory {
                     path: dir.to_string_lossy().to_string(),
@@ -15737,6 +15778,7 @@ fn dispatch_inner(
 
             // Recent への記録は 3 経路で共通（どの開き方でも「最近つないだ相手」）
             let record_recent = |host_name: &str| {
+                // tako:save-discard-ok 記録は接続の副次の仕事（書けなくても接続は止めない。#3046 / #3108）
                 let _ = crate::data_files::mutate_recent(|recent| {
                     recent.push(tako_core::recent::RecentEntry::Ssh {
                         host: host_name.to_string(),
@@ -15944,7 +15986,15 @@ fn dispatch_inner(
                 Ok(json!({ "entries": entries }))
             }
             "clear" => {
-                let _ = crate::data_files::mutate_recent(|recent| recent.clear());
+                if issue3108_legacy() {
+                    // tako:save-discard-ok #3108 の A/B の旧アーム（修正前の形をそのまま残す）
+                    let _ = crate::data_files::mutate_recent(|recent| recent.clear());
+                } else {
+                    // #3108: 消せなかった（recent.json へ書けない）なら断る。履歴（パス・SSH のホスト名）が
+                    // 残ったまま「消した」と答えない = 利用者がプライバシーのために押す操作なので嘘の成功が一番困る
+                    crate::data_files::mutate_recent(|recent| recent.clear())
+                        .map_err(|e| Reason::settings_save_failed(&e).operation())?;
+                }
                 Ok(json!({ "cleared": true }))
             }
             other => Err(Reason::UnknownValue {
@@ -25292,11 +25342,60 @@ fn dialog_blocks_input(
     keys: &[String],
 ) -> Option<DispatchError> {
     let (pane_id, lines) = send_target_screen(host, pane, tmux_session)?;
-    let dialog = crate::claude_tui::detect_choice_dialog(&lines)?;
+    let Some(dialog) = crate::claude_tui::detect_choice_dialog(&lines) else {
+        // #3087: 選択肢として読めない窓（/hooks・/permissions・/resume ほか）も同じく断る
+        return hidden_window_refusal(&lines, keys, pane_id).map(Reason::operation);
+    };
     if keys_close_command_window(&dialog, keys) {
         return None;
     }
     dialog_send_refusal(&dialog, pane_id).map(Reason::operation)
+}
+
+/// `await_prompt: true` の送信の入口（#3087）: スラッシュコマンドの窓（選択肢として読める窓も
+/// 読めない窓も）の表示中は断る。窓は人が打ったコマンドが開いたもので、送達フローで黙って
+/// 待つと（総合 120 秒）master から窓が見えない。選択肢ダイアログ（AI の問い・承認・起動直後の
+/// テーマ / ログインの選択 = #530）は今までどおり断らず、送達フローが消えるまで待つ。
+/// ESC を含む送信は窓を閉じる操作として通す（[`dialog_blocks_send`] と同じ）
+fn command_window_blocks_await(
+    host: &dyn ControlHost,
+    pane: Option<u64>,
+    tmux_session: Option<&str>,
+    text: &str,
+) -> Option<DispatchError> {
+    if text.contains('\u{1b}') || tako_core::screen::issue3087_legacy() {
+        return None;
+    }
+    let (pane_id, lines) = send_target_screen(host, pane, tmux_session)?;
+    match crate::claude_tui::detect_choice_dialog(&lines) {
+        Some(dialog) if dialog.kind == crate::claude_tui::DialogKind::CommandWindow => {
+            dialog_send_refusal(&dialog, pane_id).map(Reason::operation)
+        }
+        Some(_) => None,
+        None => hidden_window_refusal(&lines, &[], pane_id).map(Reason::operation),
+    }
+}
+
+/// 選択肢として読めないスラッシュコマンドの窓の表示中の断り（#3087。純関数。`None` = 送ってよい）。
+///
+/// 窓の検知は #3086 の 1 実装 [`crate::claude_tui::command_window`]。窓を閉じるだけの
+/// `keys: ["Escape"]` は通す（[`keys_close_command_window`] と同じ規則）
+fn hidden_window_refusal(
+    lines: &[String],
+    keys: &[String],
+    pane_id: Option<u64>,
+) -> Option<Reason> {
+    if tako_core::screen::issue3087_legacy() {
+        return None;
+    }
+    let window = crate::claude_tui::command_window(lines)?;
+    if !keys.is_empty() && keys.iter().all(|k| k == "Escape") {
+        return None;
+    }
+    Some(Reason::CommandWindowHidesInput {
+        command: window.command,
+        pane: pane_id,
+    })
 }
 
 /// スラッシュコマンドの窓を閉じるだけのキーか（#3086。純関数）: 窓（kind = command_window）で、
@@ -27752,6 +27851,87 @@ fn resolve_pane_or_active(
     }
 }
 
+// --- 保存の失敗を成功と言わない（#3108） ------------------------------------------
+
+/// #3108 の A/B の env（`1` = 修正前の形 = `tako_confirm_close`・`tako_panel` の `sidebar_width` /
+/// `show_hidden`・`tako_recent` の `clear` が config.yaml / settings.json / recent.json の保存の失敗を捨て、
+/// 成功を返す）
+pub const ISSUE3108_LEGACY_ENV: &str = "TAKO_3108_LEGACY";
+
+/// #3108 の A/B が立っているか（**門はここ 1 か所**。検証プロセスの外では常に false = 本番では効かない）。
+/// 要求のたびに読む（テストが `run_alone!` の子で切り替えられるよう、値を覚えない）
+fn issue3108_legacy() -> bool {
+    tako_core::paths::is_verification_process()
+        && matches!(
+            std::env::var(ISSUE3108_LEGACY_ENV).ok().as_deref(),
+            Some("1" | "true" | "on")
+        )
+}
+
+/// `tako panel` の `sidebar_width` / `show_hidden`（settings.json に残す値）を画面へ当てて書く（#3108）。
+///
+/// 2 つの値は 1 回の `settings::mutate` でまとめて書き（片方だけ残る途中の状態を作らない）、
+/// **書けなければ断って画面も前のまま**にする:
+///
+/// - 幅は当てた後の実効幅を書く（#789 = 画面と settings.json を食い違わせない）。クランプは host の
+///   1 実装（`tako_core::sidebar`）なので、当ててから読み、書けなければ前の実効幅へ当て直す
+///   （窓を狭めて前の幅が縮めて描かれていたときは、当て直した幅は縮めた値になる = 窓を広げ直しても
+///   元の幅へは育たない。settings.json は書けていないので再起動で元の幅へ戻る）
+/// - 隠しファイルは書けてから当てる
+///
+/// どちらも無ければ何も書かない
+fn apply_panel_persisted(
+    host: &mut dyn ControlHost,
+    sidebar_width: Option<f32>,
+    show_hidden: Option<bool>,
+) -> Result<(), DispatchError> {
+    if sidebar_width.is_none() && show_hidden.is_none() {
+        return Ok(());
+    }
+    let before = host.sidebar_width();
+    let applied = sidebar_width.map(|sw| {
+        host.set_sidebar_width(sw);
+        host.sidebar_width() as u32
+    });
+    let saved = crate::settings::mutate(|s| {
+        if let Some(width) = applied {
+            s.sidebar_width = width;
+        }
+        if let Some(sh) = show_hidden {
+            s.show_hidden_files = sh;
+        }
+    });
+    if let Err(e) = saved {
+        if applied.is_some() {
+            host.set_sidebar_width(before);
+        }
+        return Err(Reason::settings_save_failed(&e).operation());
+    }
+    if let Some(sh) = show_hidden {
+        host.set_filetree_show_hidden(sh);
+    }
+    Ok(())
+}
+
+/// [`apply_panel_persisted`] の修正前の形（#3108 の A/B の旧アーム）。画面へ当て、保存の失敗は捨てる
+fn apply_panel_persisted_legacy(
+    host: &mut dyn ControlHost,
+    sidebar_width: Option<f32>,
+    show_hidden: Option<bool>,
+) {
+    if let Some(sw) = sidebar_width {
+        host.set_sidebar_width(sw);
+        let width = host.sidebar_width() as u32;
+        // tako:save-discard-ok #3108 の A/B の旧アーム（修正前の形をそのまま残す）
+        let _ = crate::settings::mutate(|s| s.sidebar_width = width);
+    }
+    if let Some(sh) = show_hidden {
+        host.set_filetree_show_hidden(sh);
+        // tako:save-discard-ok #3108 の A/B の旧アーム（修正前の形をそのまま残す）
+        let _ = crate::settings::mutate(|s| s.show_hidden_files = sh);
+    }
+}
+
 // --- 相対パスの基準（#3076） ----------------------------------------------------
 
 /// #3076 の A/B の env（`1` = 修正前の形 = 相対パスを GUI のプロセスの cwd で解く）
@@ -29821,6 +30001,10 @@ fn send_to_pane(
     // await_prompt: claude TUI の起動（❯ 表示）を待ってから送達確認つきで送信する。
     // pane が解決できず tmux_session がある場合はバックグラウンドの tmux 経路で同等を行う
     if await_prompt {
+        // #3087: スラッシュコマンドの窓の表示中は積まずに断る（窓へ本文も Enter も入れない）
+        if let Some(err) = command_window_blocks_await(host, pane, tmux_session.as_deref(), &text) {
+            return Err(err);
+        }
         return match resolve_pane(host.workspace(), pane) {
             Ok((_, target)) => {
                 // #1259: 既に未決着のフローがあるなら、この送達はその後ろに並ぶ。
@@ -49817,6 +50001,155 @@ tako | pane 2 [ compact ]       [-]
         host.sessions[&window].write(b"Z".to_vec());
         assert_eq!(i2743_received(&out, 1), b"Z", "断った Escape が届いた");
         std::env::remove_var(crate::claude_tui::ISSUE3086_LEGACY_ENV);
+    }
+
+    /// 選択肢として読めないスラッシュコマンドの窓（#3087。Claude Code 2.1.323 の `/hooks` の写しを
+    /// 80 桁に収めた形。`choice_dialog` は null・窓のカーソル行 `  ❯ All events` だけが記号の行）
+    const HOOKS_WINDOW_3087: &str = "❯ /usage
+  ⎿  Settings dialog dismissed
+
+❯ /hooks
+
+────────────────────────────────────────────────────────────
+  Hooks
+  no hooks yet
+
+  This menu is read-only. To add or change a hook, edit settings.json.
+
+  ❯ All events
+
+  Enter to view · Esc to close";
+
+    fn i3087_send(pane: u64, text: &str, newline: bool, await_prompt: bool) -> Request {
+        Request::Send {
+            pane: Some(pane),
+            text: text.into(),
+            newline,
+            tmux_session: None,
+            await_prompt,
+            paste_guard: None,
+            attachments: Vec::new(),
+        }
+    }
+
+    /// #3087 の受け入れ条件 2: 選択肢として読めない窓の間の ESC を含まない送信（改行つき・改行なし・
+    /// Enter 単独・`await_prompt: true`）と、窓を操作する keys は断る。ESC の字（`text: "\x1b"`）と
+    /// `keys: ["Escape"]` は通る（窓を閉じるだけ）。断りは開いたコマンドと閉じ方を案内する
+    #[test]
+    fn issue3087_選択肢の無い窓の間の送信は断りescapeだけが通る() {
+        let tmp = tako_core::test_residue::ScratchDir::new("i3087-window");
+        let out = tmp.path().join("got");
+        let mut host = MockHost::new();
+        let pane = i2743_recorder(&mut host, HOOKS_WINDOW_3087, &out, 2, None);
+        let lines = host.sessions[&pane].visible_lines();
+        assert!(
+            crate::claude_tui::detect_choice_dialog(&lines).is_none(),
+            "前提: /hooks の窓は choice_dialog が null（#3086 の残り）"
+        );
+        for (what, req) in [
+            ("改行つき", i3087_send(pane, "hello", true, false)),
+            ("改行なし", i3087_send(pane, "hello", false, false)),
+            ("Enter 単独", i3087_send(pane, "", true, false)),
+            ("await_prompt", i3087_send(pane, "hello", true, true)),
+            ("keys Enter", i2743_keys(pane, &["Enter"])),
+            ("keys Down", i2743_keys(pane, &["Down", "Enter"])),
+            ("keys Escape の後に番号", i2743_keys(pane, &["Escape", "1"])),
+        ] {
+            let err = dispatch(&mut host, req, PaneOrigin::Mcp)
+                .expect_err("窓の間の送信は断る")
+                .to_string();
+            assert!(err.contains("/hooks"), "{what}: {err}");
+            assert!(err.contains("command_window"), "{what}: {err}");
+            assert!(
+                err.contains(&format!("--pane {pane} --key Escape")),
+                "{what}: Esc で閉じる案内が無い: {err}"
+            );
+            assert!(
+                !err.contains("respond"),
+                "{what}: 選べない窓に respond を勧めた: {err}"
+            );
+        }
+        assert!(
+            host.prompt_flows.is_empty(),
+            "await_prompt の送信を積んだ: {:?}",
+            host.prompt_flows
+        );
+        // ESC の字（改行なし）と keys Escape は通る
+        dispatch(
+            &mut host,
+            i3087_send(pane, "\x1b", false, false),
+            PaneOrigin::Mcp,
+        )
+        .expect("ESC の字は通る");
+        dispatch(&mut host, i2743_keys(pane, &["Escape"]), PaneOrigin::Mcp)
+            .expect("keys Escape は通る");
+        // 断った送信は 1 バイトも届かず、届いたのは ESC の 2 つだけ（PTY は順を保つ）
+        assert_eq!(i2743_received(&out, 2), b"\x1b\x1b");
+    }
+
+    /// `await_prompt: true` の入口（#3087）: 選択肢として読める窓（#3086 の kind command_window）も断る。
+    /// 窓でない選択肢ダイアログは今までどおり断らずに積む（送達フローが消えるまで待つ = #530）
+    #[test]
+    fn issue3087_await_promptは窓を断り窓でないダイアログは積む() {
+        let tmp = tako_core::test_residue::ScratchDir::new("i3087-await");
+        let mut host = MockHost::new();
+        let window = i2743_recorder(
+            &mut host,
+            LOGIN_WINDOW_3086,
+            &tmp.path().join("window"),
+            1,
+            None,
+        );
+        let err = dispatch(
+            &mut host,
+            i3087_send(window, "hello", true, true),
+            PaneOrigin::Mcp,
+        )
+        .expect_err("窓の間の await_prompt は断る")
+        .to_string();
+        assert!(
+            err.contains("/login") && err.contains("command_window"),
+            "{err}"
+        );
+        assert!(host.prompt_flows.is_empty(), "{:?}", host.prompt_flows);
+
+        let mut host = MockHost::new();
+        let limit = i2743_recorder(
+            &mut host,
+            LIMIT_DIALOG_748,
+            &tmp.path().join("limit"),
+            1,
+            None,
+        );
+        dispatch(
+            &mut host,
+            i3087_send(limit, "hello", true, true),
+            PaneOrigin::Mcp,
+        )
+        .expect("窓でないダイアログの await_prompt は積む（今までどおり）");
+        assert_eq!(host.prompt_flows.len(), 1);
+    }
+
+    /// 同一バイナリの A/B: `TAKO_3087_LEGACY=1` では選択肢の無い窓を見ず、字が窓へ届く（修正前の症状）
+    #[test]
+    fn issue3087_修正前の腕では窓へ字が届く() {
+        if tako_core::run_alone!(issue3087_修正前の腕では窓へ字が届く) {
+            return;
+        }
+        std::env::set_var(tako_core::screen::ISSUE3087_LEGACY_ENV, "1");
+        assert!(tako_core::screen::issue3087_legacy());
+        let tmp = tako_core::test_residue::ScratchDir::new("i3087-legacy");
+        let out = tmp.path().join("got");
+        let mut host = MockHost::new();
+        let pane = i2743_recorder(&mut host, HOOKS_WINDOW_3087, &out, 2, None);
+        dispatch(
+            &mut host,
+            i3087_send(pane, "hi", false, false),
+            PaneOrigin::Mcp,
+        )
+        .expect("修正前は窓の間の送信を断らない");
+        assert_eq!(i2743_received(&out, 2), b"hi", "字が窓へ届く（修正前）");
+        std::env::remove_var(tako_core::screen::ISSUE3087_LEGACY_ENV);
     }
 
     /// keys は名前の順にバイト列で届く。知らない名前・空の列は 1 バイトも送らずに断る

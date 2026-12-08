@@ -1,0 +1,20 @@
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Settings  Status   Config   Usage   Stats
+
+  Version:           2.1.323
+  Session name:      /rename to add a name
+  Session ID:        <session-id>
+  Session kind:      interactive
+  Peer address:      uds:/tmp/cc-socks/69031.sock
+  cwd:               <tmp>/proj
+  Auth token:        none
+
+  Model:             Default (claude-opus-5-5)
+  Setting sources:
+  Auto mode server:  Enabled
+
+  System diagnostics
+   ⚠ Running native installation but config install method is 'unknown'
+
+
+  Esc to cancel

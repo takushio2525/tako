@@ -221,6 +221,11 @@ Per kind:
   `tako_orchestrator_respond` and an explicit `choice`. To just close it, send
   `keys: ["Escape"]` (CLI: the `close:` line) — that is the one key
   `tako_send_input` lets through while the window is open.
+  Windows that are not a choice list (`/hooks`, `/permissions`, `/resume`, …)
+  read as `choice_dialog: null`, yet `tako_send_input` is refused all the same
+  (`await_prompt` too; the error names the command and `command_window`). A
+  send queued before such a window opened waits with the delivery reason
+  `command_window` and goes out once the window is closed.
 - `auto_mode_unchecked` (action: respond) — Claude Code's auto mode cannot run
   its server-side safety check in this session (e.g. requests go through a
   gateway via `ANTHROPIC_BASE_URL`; `title:` says why). It has no numbers and

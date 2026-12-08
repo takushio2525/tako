@@ -102,6 +102,12 @@ impl ResumeIds {
         self.inner.get(pane).and_then(|(_, id)| id)
     }
 
+    /// 直前のスキャンで claude が実際に見えたか（#3087。送達フローが「Claude Code のペイン」と
+    /// 分かっているときだけ、入力欄の読めない画面へ時間で貼らない材料。復元の種 = [`Self::get`] とは別）
+    pub fn seen_in_last_scan(&self, pane: PaneId) -> bool {
+        self.inner.seen_in_last_scan(pane).is_some()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
     }

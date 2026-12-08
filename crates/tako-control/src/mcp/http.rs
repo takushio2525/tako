@@ -572,12 +572,38 @@ mod tests {
             }
         }
 
+        /// fd 表を空けた後に要る本数の下限。いちばん多いテストで相手のソケット 121 本（テストのプロセス側）+
+        /// 立て直した待ち受けが受け入れる側 2 本ずつ（tiny_http の accept と `try_clone`）≈ 360 本に余裕を見る
+        const RAISED_SOFT_MIN: u64 = 1024;
+
+        /// 本番の GUI と同じ fd の上限で走らせる（#3104）。GUI は内蔵 MCP を起こす前に soft を引き上げる
+        /// （`fd_limit::raise_at_startup` = #2359）が、テストの子は走らせた環境の soft のまま（CI の macOS は
+        /// launchd の既定 256）。その soft のままだと、`fill` を戻した後に立て直した待ち受けが、テストの繋いだ
+        /// ままの相手（遅いランナーほど溜まる）を受け入れるだけで fd 表が再び溢れ、受け入れ直後の `try_clone` の
+        /// panic が `initialize` の接続ごと閉じていた（CI の macOS でだけ間欠的に「答えない」）。`fill` は呼んだ
+        /// 時点の soft を覚えるので、埋めるのは引き上げた値から下げ、戻すのも引き上げた値へ
+        fn raise_fd_limit_like_gui() {
+            assert!(
+                tako_core::test_child::in_alone_child(),
+                "fd の上限を変えるのは run_alone! の子の中だけ"
+            );
+            let report = tako_core::platform::fd_limit::raise_at_startup();
+            let soft = tako_core::platform::fd_limit::usage().map(|u| u.soft);
+            assert!(
+                soft.is_some_and(|s| s >= RAISED_SOFT_MIN),
+                "fd の soft を {RAISED_SOFT_MIN} 以上へ上げられない（hard が低い環境）。この soft のままでは \
+                 fd 表を空けた後も繋いだままの相手で溢れ、検査が間欠になる: soft={soft:?} {}",
+                report.log_line()
+            );
+        }
+
         impl Mcp {
             fn start(cfg: AcceptConfig) -> Self {
                 Self::start_reviving(cfg, quick_revive(false))
             }
 
             fn start_reviving(cfg: AcceptConfig, revive: RevivePolicy) -> Self {
+                raise_fd_limit_like_gui();
                 let scratch = tako_core::test_residue::ScratchDir::new("mcp-http-3067");
                 let log_file = scratch.path().join("persist.log");
                 let events: Events = Arc::new(Mutex::new(Vec::new()));
