@@ -50192,6 +50192,7 @@ tako | pane 2 [ compact ]       [-]
             await_prompt,
             paste_guard: None,
             attachments: Vec::new(),
+            base_pane: None,
         }
     }
 
