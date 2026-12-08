@@ -70,6 +70,8 @@ pub mod health_text;
 pub mod host;
 /// GUI 側の口（ControlHost の実装）が自分で組む断りの日英の対（#2365）
 pub mod host_refusal;
+/// `Transfer-Encoding` 付きの要求を入口で断る（remote daemon と GUI 内蔵の MCP HTTP。#3110）
+pub mod http_transfer_encoding;
 pub mod ipc;
 pub mod jobserver;
 pub mod launch_cmd;

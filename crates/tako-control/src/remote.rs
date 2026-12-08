@@ -3195,7 +3195,11 @@ pub fn run_daemon() -> io::Result<()> {
         // #3068: 要求の頭を受けた接続は捌き終えるまで見張りの外（捌き終えた時刻から次の要求の頭の期限を数える）
         let _busy = conn_watch.begin(request.remote_addr().copied());
         let path = request.url().split('?').next().unwrap_or("");
-        if path == "/ws" && is_ws_upgrade(&request) {
+        // #3110: Transfer-Encoding 付きの要求は `/ws` の腕へ回さず、`handle_request_v2` の先頭の断りへ寄せる
+        if path == "/ws"
+            && is_ws_upgrade(&request)
+            && !crate::http_transfer_encoding::refuses(&request)
+        {
             handle_ws_v2(
                 request,
                 &ctx,
@@ -5631,6 +5635,19 @@ fn refuse(request: tiny_http::Request, status: u16, refusal: crate::RemoteRefusa
     respond(request, status, Some(refusal.http_body().to_string()));
 }
 
+/// `Transfer-Encoding` 付きの要求の断り（#3110）。本文を読まずに 411 + `Connection: close` で返し、接続を畳む
+/// （`remote_http_send::respond_closing`）。audit.log へは経路だけを残す（クエリ・ヘッダ・接続元は載せない）
+fn refuse_transfer_encoding(request: tiny_http::Request, route: &str) {
+    audit_serve("http_transfer_encoding_refused", json!({ "route": route }));
+    let body = crate::RemoteRefusal::TransferEncodingNotAccepted
+        .http_body()
+        .to_string();
+    if let Err(e) = crate::remote_http_send::respond_closing(request, &cors_headers(), Some(&body))
+    {
+        eprintln!("remote 応答の送信に失敗: {e}");
+    }
+}
+
 /// M-4: 機密データを含む応答。Cache-Control: no-store, private を付与する
 fn respond_sensitive(request: tiny_http::Request, status: u16, body: Option<String>) {
     respond_inner(request, status, body, true);
@@ -6527,6 +6544,12 @@ fn handle_request_v2(
     let url_full = request.url().to_string();
     let path = url_full.split('?').next().unwrap_or("").to_string();
     let tmux_socket = &ctx.tmux_socket;
+
+    // #3110: Transfer-Encoding 付きの要求は本文を 1 バイトも読まずに断り、接続を畳む（何より先。
+    // chunked の読み残しが同じ接続の次の要求として読まれる型を塞ぐ。説明は `http_transfer_encoding`）
+    if crate::http_transfer_encoding::refuses(&request) {
+        return refuse_transfer_encoding(request, &path);
+    }
 
     // #287 P1: cross-origin 遮断。Origin ヘッダが存在し base_url と不一致なら即拒否
     // （evil origin の fetch / preflight を認証より手前で遮断する）
@@ -14809,6 +14832,12 @@ mod session_clock_tests;
 /// 同じ組み立ての daemon と本物の `handle_request_v2` で確かめる）
 #[cfg(test)]
 mod huge_body_tests;
+
+/// #3110 の `Transfer-Encoding` 付きの要求の断りのテスト（chunked の読み残しが次の要求として読まれないこと・
+/// 断った接続を畳むこと・Content-Length の要求が今までどおり通ることを、本番と同じ組み立ての daemon と本物の
+/// `handle_request_v2` で確かめる）
+#[cfg(test)]
+mod transfer_encoding_tests;
 
 /// #3060 の accept の誤りで daemon が降りないことのテスト（実の待ち受け + fd 表の注入）。
 /// fd の soft 上限と `/dev/null` で fd 表を埋める注入が unix の形なので、モジュールごと unix だけで組む
