@@ -2759,6 +2759,17 @@ FR-3.6 / FR-3.9 実装メモ（2026-06-14。git graph + diff ビューア）:
   `git_bin()` 解決（`TAKO_GIT_BIN` > PATH > 既知パス > ログインシェル）、
   `log_commits`（`--format` + SOH 区切り + `--all`）、`list_branches`（`-a --sort=-committerdate`）、
   `status`（`--porcelain=v2`）、`diff`（unstaged / staged / commit）。パーサは全て unit test 済み
+- **git の出力のパスは引用を外して読む（#3119）**: git は既定（`core.quotepath=true`）で日本語などの
+  非 ASCII・タブ・改行・`"`・`\` を含むパスを C 形式の引用つき（`"\346\227…"` / `"tab\tx.txt"`）で出す。
+  git の起動は `git_command` の 1 か所で `-c core.quotepath=off` を前置し（非 ASCII は素の UTF-8。人が読む
+  reset / pull の出力も読める）、それでも引用される形はパスを読む所（`parse_status` / `parse_diff` の
+  見出し / `parse_commit_files` / `parse_merge_tree_conflicts` / `parse_name_only`）がすべて
+  `git::unquote_path` の 1 実装で外す。`-z` へ寄せないのは、パッチの見出し（`diff --git "a/…" "b/…"`）が
+  `-z` でも引用されたままのため。porcelain v2 のリネームの行（`2`）は類似度の欄が 1 つ多い 10 欄で割る
+  （9 欄で割ると `R100 <新しい名前>` をパスにしていた）。新しい読み手を足すときは、パスを出す引数を
+  渡す関数がこの読み手を通ることを番犬 `crates/tako-control/tests/issue3119_git_quoted_path_watchdog.rs`
+  が検査する（`git.rs` の外で git を直に起こす所は、出力をパスとして読まない理由つきの台帳）。
+  A/B は `TAKO_3119_LEGACY=1`（検証プロセスの内側でだけ読む）
 - **dispatch `GitLog` / `GitDiff`**: pane の cwd → `repo_root` → データ取得 → JSON 応答。
   CLI `tako git log` / `tako git diff` + MCP `tako_git_log` / `tako_git_diff`（**計 25 ツール**）
 - **git パネル（`render_git_view`）**: 右サイドバーの git タブを置き換え。
