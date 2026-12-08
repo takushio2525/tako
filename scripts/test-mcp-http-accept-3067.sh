@@ -18,7 +18,12 @@
 #      initialize にも 200
 #      立て直しの試行から張り直しまで 5 秒以内（待ち行列が埋まっていても受けのスレッドが止まらない）
 #   D. A/B（TAKO_3079_LEGACY=1 = #3079 の修正前の形）: C と同じ注入で諦めると受けのループが抜けて誰も受けず、
-#      放しても initialize が答えない（GUI を再起動するまで答えない）。立て直しの行も無い
+#      放しても initialize が答えない（GUI を再起動するまで答えない）。立て直しの行も無い。
+#      #3098: 抜けると監督が drop される。張り直す前の Server の手放しは背景で行うので、諦めの行を見てから
+#      待ち受けが閉じるまで 5 秒以内（秒を出す）
+#   E. A/B（D に TAKO_3098_LEGACY=1 を重ねる = #3098 の修正前の形）: 監督の drop が張り直す前の Server を
+#      呼び手のスレッドで drop し、埋まった待ち行列への self-connect で止まる = 諦めの行を見てから 10 秒を超えて
+#      待ち受けが LISTEN のまま残る（誰も受けない。閉じるまでの秒、閉じなければ上限を出す）
 #
 # 使い方: bash scripts/test-mcp-http-accept-3067.sh   （重いビルドを含むので `tako queue` から起こす）
 # 終了コード: 0 = 全部通った / 1 = 落ちた / 4 = 前提が無い（未実測）
@@ -38,6 +43,12 @@ NOFILE="${TAKO_3067_NOFILE:-256}"
 HOLD_MAX="${TAKO_3067_HOLD_MAX:-400}"
 # 状態を待つ上限（秒。満たせば待たない）
 CAP_S="${TAKO_3067_CAP_S:-60}"
+# 諦めてから待ち受けが閉じるまでを待つ上限（秒。#3098 の修正前の形は connect の期限 =
+# macOS のループバックの実測で 1 本あたり約 8 秒 × 手放す本数止まる）
+CLOSE_CAP_S="${TAKO_3098_CLOSE_CAP_S:-90}"
+case "$CLOSE_CAP_S" in
+  '' | *[!0-9]*) echo "TAKO_3098_CLOSE_CAP_S は秒の整数で渡す（いま: ${CLOSE_CAP_S}）"; exit 2 ;;
+esac
 
 # `/tmp` 直下に取る（tmux の sun_path の上限に当たらない長さ。#1441）
 TMP="$(mktemp -d /tmp/t3067-XXXXXX)" || exit 1
@@ -269,6 +280,30 @@ expect_gave_up() {
 port_listening() {
   /usr/sbin/lsof -nP -a -p "$APP_PID" -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1
 }
+port_closed() { ! port_listening; }
+
+# 今の時刻（ミリ秒）
+now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time() * 1000'; }
+
+# 待ち受けが閉じるまでの秒（#3098。呼んだ時点 = 諦めの行を見た直後から測る）。$1 = 上限の秒。
+# CLOSE_SECS へ置く（上限まで閉じなければ空）。上限は時計で数える（lsof の 1 回の時間に引きずられない）
+CLOSE_SECS=""
+measure_close() {
+  local cap="$1" t0 now
+  t0="$(now_ms)"
+  CLOSE_SECS=""
+  while :; do
+    now="$(now_ms)"
+    if port_closed; then
+      CLOSE_SECS="$(perl -e 'printf "%.1f", ($ARGV[1] - $ARGV[0]) / 1000' "$t0" "$now")"
+      return 0
+    fi
+    if [ $((now - t0)) -ge $((cap * 1000)) ]; then return 1; fi
+    sleep 0.2
+  done
+}
+# $1 秒が $2 秒以下か（小数で比べる）
+secs_le() { perl -e 'exit(($ARGV[0] <= $ARGV[1]) ? 0 : 1)' "$1" "$2"; }
 
 # 諦めている間に来る initialize（背景で 1 本。待ち行列で待つか断られるか）。終わったら状態を読む
 PENDING_PID=""
@@ -382,10 +417,18 @@ if init_ok; then pass "D. 埋める前に initialize が 200"; else fail "D. 埋
 rm -f "${TMP:?}/held"
 start_hold
 expect_gave_up D false
+# 修正前の形は受けのループが抜け、監督の drop が待ち受けを閉じる（#3098: 張り直す前の Server は背景で手放すので
+# 待たない。呼び手のスレッドで drop する形は、埋まった待ち行列への self-connect で止まる間 LISTEN のまま = E）
+measure_close "$CLOSE_CAP_S" || true
+if [ -z "$CLOSE_SECS" ]; then
+  fail "D. 諦めの行を見てから ${CLOSE_CAP_S} 秒たっても待ち受けが閉じない（監督の drop が止まった）"
+elif secs_le "$CLOSE_SECS" 5; then
+  pass "D. 諦めの行を見てから待ち受けが閉じるまで ${CLOSE_SECS} 秒（監督の drop が止まらない）"
+else
+  fail "D. 諦めの行を見てから待ち受けが閉じるまで ${CLOSE_SECS} 秒（5 秒を超えた）"
+fi
 wait_for "$CAP_S" held_ready || true
 echo "   保持した接続: $(cat "$TMP/held" 2>/dev/null || echo '?') 本"
-# 修正前の形は受けのループが抜け、監督の drop が待ち受けを閉じる。張り直す前の Server の drop が待ち行列の
-# 埋まった自分の待ち受けへ繋いで待つ間は LISTEN のまま残る（誰も受けない）ので、閉じたかは判定に使わない
 start_pending
 stop_hold
 finish_pending
@@ -396,6 +439,26 @@ if init_refused; then pass "D. 修正前の形は接続を放しても initializ
 if has_line http_accept_revive; then fail "D. 修正前の形なのに立て直しを試した"; else pass "D. 修正前の形は立て直さない"; fi
 lines_complete D
 if gui_alive; then pass "D. GUI 自体は生きている"; else fail "D. GUI が落ちた"; fi
+show_lines
+stop_gui
+
+# --- E. A/B（#3098 の修正前の形）----------------------------------------------------------------
+echo "== E. A/B（D に TAKO_3098_LEGACY=1 を重ねる）: 監督の drop が呼び手のスレッドで手放す =="
+start_gui legacy3098 "TAKO_3060_GIVE_UP_MS=3000" "TAKO_3079_LEGACY=1" "TAKO_3098_LEGACY=1"
+if init_ok; then pass "E. 埋める前に initialize が 200"; else fail "E. 埋める前の initialize（$(init_code)）"; fi
+rm -f "${TMP:?}/held"
+start_hold
+expect_gave_up E false
+measure_close "$CLOSE_CAP_S" || true
+if [ -z "$CLOSE_SECS" ]; then
+  pass "E. 修正前の形は諦めの行を見てから ${CLOSE_CAP_S} 秒たっても待ち受けが閉じない（LISTEN のまま・誰も受けない）"
+elif ! secs_le "$CLOSE_SECS" 10; then
+  pass "E. 修正前の形は諦めの行を見てから待ち受けが閉じるまで ${CLOSE_SECS} 秒（その間 LISTEN のまま・誰も受けない）"
+else
+  fail "E. 修正前の形なのに ${CLOSE_SECS} 秒で閉じた（再現していない）"
+fi
+stop_hold
+if gui_alive; then pass "E. GUI 自体は生きている"; else fail "E. GUI が落ちた"; fi
 show_lines
 stop_gui
 

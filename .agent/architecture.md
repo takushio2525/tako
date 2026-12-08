@@ -4842,8 +4842,8 @@ A/B は `TAKO_1038_LEGACY=1`（UDS 固定 + 自己疎通チェック無し = #10
 | `ListenerKeeper::spawn_server` / `prepare_server` → `PreparedServer::start` | 持ち手をもう 1 本複製して `tiny_http::Server::from_listener` へ渡す（ポートもパスも変わらない = port ファイル・tailscale serve の向き先はそのまま）。監督は 2 段（複製 → 受け入れのスレッドを立てる）に分けて使い、間で張り直しの 1 行を書く（立てた直後の accept が、待ち行列の接続のために予備を手放して空いた fd を先に取るので。#3067） | — |
 | `listener_alive(watch)` | tiny_http が持つ待ち受けの fd が同じ名前の待ち受けのままか（閉じれば EBADF で false） | **None**（見られない） |
 | `rebind_same(endpoint, send_stall)` | 持ち手が無いときの張り直し（ループバックだけ・同じポート。UDS は `Unsupported` = 張り直さずに降りる）。送信の期限は最初の bind と同じ値を呼び手が渡す（監督の `with_rebind_send_stall`。remote daemon は #3047 の期限・MCP の HTTP は当てない） | 同じ（Windows はこれが張り直しの経路） |
-| `release_retired(server, endpoint)` | 張り直す前の Server を手放す。ループバックは drop、**UDS は drop しない**（tiny_http の Server は drop でソケットのパスを消す） | 同じ |
-| `release_retired_detached(servers, endpoint)` | 同じことを呼び手のスレッドで待たずに行う（#3079 の立て直し）。tiny_http の Server は drop で自分の待ち受けへ connect するので、共有のソケットの待ち行列が埋まっていると新しい受け入れのスレッドが捌くまで返らない（隔離 GUI で張り直しが 23 秒止まった）。ループバックは背景のスレッドで drop（立てられなければその場で） | 同じ |
+| `release_retired(server, endpoint)` | 張り直す前の Server を手放す。ループバックは呼び手のスレッドで drop、**UDS は drop しない**（tiny_http の Server は drop でソケットのパスを消す）。監督が呼ぶのは #3098 の A/B の旧アームだけ | 同じ |
+| `release_retired_detached(servers, endpoint)` | 同じことを呼び手のスレッドで待たずに行う（監督の手放しの 3 か所 = #3079 の立て直し・#3098 の TTL の手放しと監督の drop）。tiny_http の Server は drop で自分の待ち受けへ connect するので、共有のソケットの待ち行列が埋まっていて受け入れのスレッドが居ないと connect の期限まで返らない（macOS のループバックの実測で 1 本あたり約 8 秒 × 手放す本数。上限 32 本で約 4 分。隔離 GUI で張り直しが 23 秒 = 3 本ぶん止まった・TTL の手放しは状態の錠を持ったまま止まる）。ループバックは背景のスレッドで drop（立てられなければその場で）・0 個ならスレッドを立てない | 同じ |
 | `os_error_name(e)` | errno の短い名前（`EMFILE` 等） | Winsock の名前（`WSAEMFILE` 等） |
 
 XNU の accept は EMFILE のとき、待ち行列から取り出した接続を戻さずに捨てる（相手は切られる）ので、救えるのは
@@ -4858,6 +4858,19 @@ audit.log / MCP の HTTP = persist.log）・A/B（`AcceptConfig::current_for` = 
 諦めの印と誤りの連続を消し、張り直す前の Server を手放して `too_many_rearms` を数え直し、持ち手からの張り直しを
 予定する。呼ぶのは MCP の HTTP だけ。#3079）。fd 表を埋めるテストの注入は `test_fd_fill`（unix のテスト専用）を
 両方が使う。
+
+張り直す前の Server の手放しは監督の 3 か所（`revive`・TTL の `prune_locked`・監督の drop）とも背景で行う
+（`AcceptSupervisor::release_servers` → `release_retired_detached`。#3079 / #3098）。`prune_locked` の呼び手
+（`rearm` / `watch`）は状態の錠を持ったままなので、呼び手のスレッドで drop すると待ち行列が埋まっている間は錠を
+持ったまま止まり、ワーカー全員が錠で待って待ち行列を捌く張り直しも立たない。渡す前に古い並びを手放す（渡した
+複製が最後の持ち主になる順）。監督のフィールドは持ち手（`keeper`）を `state` より前に宣言してあり、監督の drop では
+持ち手が先に閉じてソケットごと閉じるので、その後の今の Server の self-connect は待たずに断られる。
+remote daemon（unix のループバック）は #3068 の受信の見張りのスレッドが監督の参照を持ち続けるので、諦めて
+`run_daemon` が返っても監督は drop されずにプロセスが終わる（監督の drop を通るのは #3068 の旧アーム・
+UDS・Windows・MCP の HTTP の立て直さない出口）。実測（2026-12-08・`scripts/test-remote-accept-error-3060.sh` の D・
+諦めるまで 12 秒）: 既定の daemon は修正前の手放しでも `daemon_serve_exit` の後 0.0 秒で消える。監督の drop を通る形
+（`TAKO_3068_LEGACY=1`）では修正前は張り直した 11 本ぶん 86.0 秒（1 本あたり約 8 秒）LISTEN のまま残り、修正後は
+0.0 秒。A/B `TAKO_3098_LEGACY=1`（`AcceptConfig::release_inline`）は検証プロセスの門の内側でだけ読む。
 
 **受け入れた接続の受信の期限（#3068）**: tiny_http は要求のヘッダを期限なしで読み、受け入れた接続を外から見せない。
 macOS は待ち受けの受信の期限も受け入れた接続が受け継がないので、unix は「要求の頭が期限のうちに届かない接続」を

@@ -314,7 +314,9 @@ pub fn rebind_same(
 /// 待ち受けを立て直した後、捨てる前の tiny_http の Server を手放す（#3060）。
 /// UDS の Server は drop でソケットのパスを消す（`tiny_http` の `impl Drop for Server`）ので、同じソケットで
 /// 待ち受けている新しい Server まで繋がらなくなる。UDS は drop せずに手放す（待ち行列 1 つぶんのメモリが残る。
-/// 共有の参照を 1 つ漏らすので、ほかの持ち主が手放しても drop されない）
+/// 共有の参照を 1 つ漏らすので、ほかの持ち主が手放しても drop されない）。
+/// ループバックは**呼び手のスレッドで drop する**ので、待ち行列が埋まっていると返らない（下の
+/// [`release_retired_detached`]）。監督（`remote_accept`）が呼ぶのは #3098 の A/B の旧アームだけ
 pub fn release_retired(server: std::sync::Arc<tiny_http::Server>, endpoint: &Endpoint) {
     match endpoint {
         Endpoint::Loopback(_) => drop(server),
@@ -329,7 +331,9 @@ pub fn release_retired(server: std::sync::Arc<tiny_http::Server>, endpoint: &End
 /// 埋まっていると（受け入れのスレッドが居ない間に相手が繋ぎ続けた）その connect は、新しい受け入れのスレッドが
 /// 待ち行列を捌くまで返らない。受けのスレッドで drop すると、その新しいスレッドを立てる張り直しそのものが
 /// 止まる（隔離 GUI の実測: 立て直しの試行から張り直しまで 23 秒）。ループバックは背景のスレッドで drop し、
-/// スレッドを立てられなければ（まれ）その場で drop する（待つ）。UDS は drop しない（[`release_retired`] と同じ）
+/// スレッドを立てられなければ（まれ）その場で drop する（待つ）。UDS は drop しない（[`release_retired`] と同じ）。
+/// 呼び手は監督の 3 か所: 立て直し（`revive`・#3079）・TTL の手放し（`prune_locked` = 状態の錠を持ったまま）・
+/// 監督の drop（#3098）。手放す Server が 0 個ならスレッドを立てない
 pub fn release_retired_detached(
     servers: Vec<std::sync::Arc<tiny_http::Server>>,
     endpoint: &Endpoint,

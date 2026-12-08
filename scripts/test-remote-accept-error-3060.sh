@@ -11,6 +11,14 @@
 #   C. A/B（`TAKO_3060_LEGACY=1`）: 修正前の形は止まる（EMFILE 1 回で降りる・または受け入れのスレッドが panic で
 #      居なくなり PID は生きたまま答えない = fd の空きの偶奇で分かれる）。どちらも理由を残さない
 #   D. 誤りが続いて諦めて降りた daemon（`TAKO_3060_GIVE_UP_MS`）を、隔離 GUI の 2 秒の確認が起こし直す。
+#      #3098: 降りた理由（audit.log の daemon_serve_exit）を見てから古い daemon のプロセスが消えるまでの秒を出す
+#      （5 秒以内。監督の drop が張り直す前の Server を呼び手のスレッドで drop すると、埋まった待ち行列への
+#      self-connect で止まり、後片付けの後も LISTEN のまま残りうる）。D の daemon へ足す env は
+#      TAKO_3098_D_DAEMON_ENV（空白区切りの VAR=VAL。修正前の対照 = `TAKO_3098_LEGACY=1`・監督の drop を通る形 =
+#      `TAKO_3068_LEGACY=1`（受信の見張りのスレッドが監督の参照を持たない）・諦めるまでの時間 =
+#      `TAKO_3060_GIVE_UP_MS=<ミリ秒>`（既定 1500 を上書き。長くすると諦める前に待ち行列が埋まる））。
+#      既定の daemon（unix のループバック）は #3068 の受信の見張りのスレッドが監督の参照を持ち続けるので、諦めて
+#      `run_daemon` が返っても監督は drop されずにプロセスが終わる（2026-12-08 の実測: 修正前の形でも 0.0 秒）
 #      起こし直した理由（`last_autostart.reason` = recovered-exit）は**書かれるまで待って**読む（#3083）:
 #      記録は起こし終えた後に GUI が書くので、新しい PID が見えた直後の 1 回の読みは前の回の記録を返しうる。
 #      隔離 GUI には記録の遅れ（`TAKO_3083_RECORD_DELAY_MS`・既定 2000）を注入し、読みが毎回この間を通る形にする
@@ -29,11 +37,28 @@ RECORD_DELAY_MS="${TAKO_3083_RECORD_DELAY_MS:-2000}"
 case "$RECORD_DELAY_MS" in
   *[!0-9]*) echo "TAKO_3083_RECORD_DELAY_MS はミリ秒の整数で渡す（いま: ${RECORD_DELAY_MS}）"; exit 2 ;;
 esac
+# D の daemon へ足す env（#3098。空・未設定 = 足さない）。A/B の env だけを受ける
+D_ENV=()
+for kv in ${TAKO_3098_D_DAEMON_ENV:-}; do
+  case "$kv" in
+    TAKO_3098_LEGACY=* | TAKO_3068_LEGACY=*) D_ENV+=("$kv") ;;
+    TAKO_3060_GIVE_UP_MS=*[!0-9]* | TAKO_3060_GIVE_UP_MS=)
+      echo "TAKO_3098_D_DAEMON_ENV の TAKO_3060_GIVE_UP_MS はミリ秒の整数で渡す（いま: ${kv}）"; exit 2 ;;
+    TAKO_3060_GIVE_UP_MS=*) D_ENV+=("$kv") ;;
+    *) echo "TAKO_3098_D_DAEMON_ENV が受けるのは TAKO_3098_LEGACY=… / TAKO_3068_LEGACY=… / TAKO_3060_GIVE_UP_MS=… だけ（いま: ${kv}）"; exit 2 ;;
+  esac
+done
+# 古い daemon が消えるまでを待つ上限（秒。#3098 の修正前の形は connect の期限 =
+# macOS のループバックの実測で 1 本あたり約 8 秒 × 手放す本数止まりうる）
+EXIT_CAP_S="${TAKO_3098_EXIT_CAP_S:-90}"
+case "$EXIT_CAP_S" in
+  '' | *[!0-9]*) echo "TAKO_3098_EXIT_CAP_S は秒の整数で渡す（いま: ${EXIT_CAP_S}）"; exit 2 ;;
+esac
 
 # 本番 tako のペインから回しても CLI / daemon が本番の GUI へ繋がないよう、本番が配る env を落とす（#1970）
 unset TAKO_SOCKET TAKO_TOKEN TAKO_PANE_ID TAKO_TAB_ID TAKO_MCP_URL TMUX TAKO_CLI CLAUDE_CONFIG_DIR
 unset TAKO_3060_LEGACY TAKO_3060_GIVE_UP_MS TAKO_2359_LEGACY TAKO_REMOTE_HTTP_WORKERS TAKO_ORCHESTRATOR_ROLE
-unset TAKO_3083_RECORD_DELAY_MS
+unset TAKO_3083_RECORD_DELAY_MS TAKO_3098_D_DAEMON_ENV TAKO_3098_EXIT_CAP_S TAKO_3098_LEGACY TAKO_3068_LEGACY
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PASS=0
@@ -183,6 +208,26 @@ wait_for() {
 }
 audit_has() { grep -q "\"$1\"" "$AUDIT" 2>/dev/null; }
 pid_gone() { local p="$1"; ! kill -0 "$p" 2>/dev/null; }
+# 今の時刻（ミリ秒）
+now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time() * 1000'; }
+# $1 秒が $2 秒以下か（小数で比べる）
+secs_le() { perl -e 'exit(($ARGV[0] <= $ARGV[1]) ? 0 : 1)' "$1" "$2"; }
+# pid（$1）が消えるまでの秒（#3098。呼んだ時点から測る）。$2 = 上限の秒。GONE_SECS へ置く（上限まで消えなければ空）
+GONE_SECS=""
+measure_gone() {
+  local p="$1" cap="$2" t0 now
+  t0="$(now_ms)"
+  GONE_SECS=""
+  while :; do
+    now="$(now_ms)"
+    if pid_gone "$p"; then
+      GONE_SECS="$(perl -e 'printf "%.1f", ($ARGV[1] - $ARGV[0]) / 1000' "$t0" "$now")"
+      return 0
+    fi
+    if [ $((now - t0)) -ge $((cap * 1000)) ]; then return 1; fi
+    sleep 0.1
+  done
+}
 pid_alive() { kill -0 "$1" 2>/dev/null; }
 health_ok() { [ "$(health)" = "200" ]; }
 running_with_new_pid() {
@@ -360,14 +405,30 @@ wait_for 20 pid_gone "$DPID" || fail "C. daemon が止まらない"
 # --- D. 諦めて降りた daemon を GUI の 2 秒の確認が起こし直す ---------------------------------
 echo
 echo "== D. 誤りが続いて諦めた daemon（TAKO_3060_GIVE_UP_MS=1500）を隔離 GUI が起こし直す =="
+if [ ${#D_ENV[@]} -gt 0 ]; then echo "    D の daemon へ足す env: ${D_ENV[*]+${D_ENV[*]}}"; fi
 : > "$AUDIT"
-start_daemon "$NOFILE" TAKO_2359_LEGACY=1 TAKO_3060_GIVE_UP_MS=1500
+start_daemon "$NOFILE" TAKO_2359_LEGACY=1 TAKO_3060_GIVE_UP_MS=1500 ${D_ENV[@]+"${D_ENV[@]}"}
 old_pid="$DPID"
 hold_connections 120 1
-if wait_for "$CAP_S" pid_gone "$old_pid"; then
+# #3098: 降りた理由（daemon_serve_exit）を見てから、古い daemon のプロセスが消えるまで
+GONE_SECS=""
+if wait_for "$CAP_S" audit_has daemon_serve_exit; then
+  measure_gone "$old_pid" "$EXIT_CAP_S" || true
+fi
+if pid_gone "$old_pid"; then
   pass "D. 誤りが続いた daemon は諦めて降りた（PID ${old_pid}）"
 else
-  fail "D. 諦めない"
+  fail "D. 諦めない（または降りた理由を書いた後もプロセスが残る）"
+  /usr/sbin/lsof -nP -a -p "$old_pid" -iTCP -sTCP:LISTEN 2>/dev/null | sed 's/^/    lsof: /'
+fi
+if ! audit_has daemon_serve_exit; then
+  fail "D. daemon_serve_exit が audit.log に出ない（古い daemon が消えるまでを測れない）"
+elif [ -z "$GONE_SECS" ]; then
+  fail "D. daemon_serve_exit を見てから ${EXIT_CAP_S} 秒たっても古い daemon（PID ${old_pid}）が残る"
+elif secs_le "$GONE_SECS" 5; then
+  pass "D. daemon_serve_exit を見てから古い daemon（PID ${old_pid}）が消えるまで ${GONE_SECS} 秒"
+else
+  fail "D. daemon_serve_exit を見てから古い daemon（PID ${old_pid}）が消えるまで ${GONE_SECS} 秒（5 秒を超えた）"
 fi
 stop_hold
 save_audit D

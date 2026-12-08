@@ -2,6 +2,8 @@
 //! `remote/accept_tests.rs`（`serve_http_requests` を通す）
 
 use super::*;
+#[cfg(unix)]
+use crate::test_fd_fill as fill;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
@@ -571,4 +573,468 @@ fn issue3079_too_many_rearmsで諦めても立て直せば同じポートで答�
     assert_eq!(rearm.len(), 1, "{rearm:?}");
     assert_eq!(rearm[0]["via"], "keeper");
     assert!(!worker.finish(), "立て直した後に諦めた");
+}
+
+// --- #3098: TTL の手放しと監督の drop は、待ち行列が埋まっていても呼び手を止めない ------------------------------
+// tiny_http の Server は drop で自分の待ち受けへ connect する。持ち手で同じソケットを共有しているので、受け入れの
+// スレッドが 1 本も居ないまま待ち行列が埋まっていると、その connect は SYN が捨てられて connect の期限
+// （macOS のループバックの実測で 1 本あたり約 8 秒 = ETIMEDOUT）まで返らず、手放す本数ぶん重なる。
+// 負荷は作らない: 受け入れのスレッドは fd 表を 0 本空きにして相手を 1 本ずつ
+// 繋ぎ EMFILE で止め（`test_fd_fill`）、待ち受けの backlog を 1 に縮めて相手 2 本で待ち行列を埋める。
+// fd の上限を下げるので、どれも `run_alone!` の子の中で走らせる
+
+/// 手放しが返るまでの上限（背景へ渡すだけなら数ミリ秒。呼び手のスレッドで drop する形は connect の期限まで返らない）
+#[cfg(unix)]
+const RETURN_BOUND: Duration = Duration::from_secs(3);
+
+/// 受け入れのスレッドを `watches` の本数だけ止める（どれも同じソケットで accept している）。fd 表を 0 本空きに
+/// して相手を 1 本ずつ繋ぎ、accept に EMFILE を返させる（XNU は取り出した接続を捨てる）。1 本止まるごとに、
+/// 止まったスレッドが閉じた fd を埋め直す（空きが 2 本あると accept と tiny_http の try_clone が通って止まらない）
+#[cfg(unix)]
+fn stop_accept_threads(port: u16, watches: &[&ListenerWatch]) {
+    let pre: Vec<fill::PreSocket> = watches.iter().map(|_| fill::PreSocket::new()).collect();
+    let mut filled = fill::fill();
+    let mut refill: Vec<std::fs::File> = Vec::new();
+    let dead = || {
+        watches
+            .iter()
+            .filter(|w| local_endpoint::listener_alive(w) == Some(false))
+            .count()
+    };
+    let mut held = Vec::new();
+    for (round, socket) in pre.into_iter().enumerate() {
+        held.push(socket.connect(port).expect("待ち行列へ繋がる"));
+        // fd 表が満杯の間はファイルを開けないので、見張り（fd を新しく使わない）で待つ
+        assert!(
+            wait_until(|| dead() > round, BUDGET),
+            "{} 本目の受け入れのスレッドが止まらない",
+            round + 1
+        );
+        while let Ok(f) = std::fs::File::open("/dev/null") {
+            refill.push(f);
+        }
+    }
+    drop(refill);
+    filled.restore();
+    drop(held);
+}
+
+/// 待ち受け（127.0.0.1:`port`）の backlog を縮める。持ち手と複製は同じソケットなので、どの fd から呼んでも効く
+/// （macOS は `qlen > 3 * qlimit / 2` で満杯 = backlog 1 なら相手 2 本で埋まる）
+#[cfg(unix)]
+fn shrink_backlog(port: u16, backlog: libc::c_int) {
+    let fds: Vec<libc::c_int> = std::fs::read_dir("/dev/fd")
+        .expect("/dev/fd")
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    let in_len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    for fd in fds {
+        // SAFETY: sockaddr_in は全ゼロが有効な値。長さを渡して書いてもらうだけ（閉じた fd は EBADF が返る）
+        let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        let mut len = in_len;
+        let named = unsafe {
+            libc::getsockname(fd, (&mut addr as *mut libc::sockaddr_in).cast(), &mut len)
+        } == 0;
+        if !named
+            || libc::c_int::from(addr.sin_family) != libc::AF_INET
+            || u16::from_be(addr.sin_port) != port
+        {
+            continue;
+        }
+        // 待ち受けは相手を持たない（受け入れた接続・繋いだ接続は持つ）
+        // SAFETY: 同上
+        let mut peer: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        let mut peer_len = in_len;
+        let connected = unsafe {
+            libc::getpeername(
+                fd,
+                (&mut peer as *mut libc::sockaddr_in).cast(),
+                &mut peer_len,
+            )
+        } == 0;
+        if connected {
+            continue;
+        }
+        // SAFETY: 自分のプロセスの待ち受けの fd へ backlog を渡し直すだけ
+        assert_eq!(
+            unsafe { libc::listen(fd, backlog) },
+            0,
+            "backlog を縮められない"
+        );
+        return;
+    }
+    panic!("ポート {port} の待ち受けの fd が見つからない");
+}
+
+/// 待ち行列を埋める（繋がらなくなるまで繋ぐ = 次の connect は SYN が捨てられて期限まで返らない）。繋いだ接続を返す
+#[cfg(unix)]
+fn fill_queue(port: u16) -> Vec<TcpStream> {
+    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+    let mut held = Vec::new();
+    loop {
+        match TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
+            Ok(s) => held.push(s),
+            Err(e) => {
+                assert_eq!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut,
+                    "待ち行列が埋まる前に断られた: {e}"
+                );
+                return held;
+            }
+        }
+        assert!(held.len() <= 8, "backlog 1 の待ち行列が埋まらない");
+    }
+}
+
+/// ポートが閉じているか（新しい接続が断られる）。待ち行列が埋まったまま開いていれば期限で TimedOut
+#[cfg(unix)]
+fn refused(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+    matches!(
+        TcpStream::connect_timeout(&addr, Duration::from_millis(300)),
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused
+    )
+}
+
+/// 受け入れのスレッドが 1 本も居ないまま待ち行列が埋まった監督（#3098 の条件 1〜3 が揃った形）
+#[cfg(unix)]
+struct Jammed {
+    sup: AcceptSupervisor,
+    port: u16,
+    /// 積んだ張り直す前の Server の弱い参照（背景の手放しが済んだかを、強い参照を作らずに見る）
+    weak: Vec<std::sync::Weak<tiny_http::Server>>,
+    /// 待ち行列を埋めた接続
+    queued: Vec<TcpStream>,
+}
+
+/// 監督を作り、同じソケットの張り直す前の Server を `extra` 本積み（受け入れのスレッドは止める）、今の Server の
+/// 受け入れのスレッドも止め、backlog を 1 に縮めて待ち行列を埋める。張り直しの予定は遠く（受け入れのスレッドが
+/// 居ない状態を保つ）。`release_inline` = #3098 の A/B の旧アーム（呼び手のスレッドで drop する）
+#[cfg(unix)]
+fn jammed(release_inline: bool, extra: usize) -> Jammed {
+    let (server, endpoint) = loopback();
+    let port = endpoint.port().expect("ループバックのポート");
+    let mut cfg = AcceptConfig::for_arm(false);
+    cfg.release_inline = release_inline;
+    cfg.backoff_first = Duration::from_secs(60);
+    cfg.backoff_max = Duration::from_secs(60);
+    let sup = AcceptSupervisor::new(server, &endpoint, cfg);
+    let keeper = sup.keeper.as_ref().expect("unix は持ち手を引き当てる");
+    let extra: Vec<(tiny_http::Server, ListenerWatch)> = (0..extra)
+        .map(|_| {
+            keeper
+                .prepare_server()
+                .expect("持ち手を複製する")
+                .start()
+                .expect("受け入れのスレッドを立てる")
+        })
+        .collect();
+    {
+        let st = sup.lock();
+        let mut watches: Vec<&ListenerWatch> =
+            vec![st.watch.as_ref().expect("今の Server の見張り")];
+        watches.extend(extra.iter().map(|(_, w)| w));
+        stop_accept_threads(port, &watches);
+    }
+    let since = Instant::now();
+    let retired: Vec<Arc<Retired>> = extra
+        .into_iter()
+        .map(|(server, watch)| {
+            Arc::new(Retired {
+                server: Arc::new(server),
+                since,
+                watch: Some(watch),
+            })
+        })
+        .collect();
+    let weak = retired.iter().map(|r| Arc::downgrade(&r.server)).collect();
+    sup.lock().retired = Arc::new(retired);
+    shrink_backlog(port, 1);
+    let queued = fill_queue(port);
+    assert!(!queued.is_empty(), "待ち行列へ 1 本も入らない");
+    Jammed {
+        sup,
+        port,
+        weak,
+        queued,
+    }
+}
+
+/// TTL を過ぎた時刻で `prune_locked` を呼び（状態の錠を持ったまま = 呼び手 `rearm` / `watch` と同じ）、上限の
+/// うちに返ればかかった時間を返す（返らなければ None。止まったスレッドは子のプロセスの終わりに消える）
+#[cfg(unix)]
+fn prune_after_ttl(sup: &Arc<AcceptSupervisor>) -> Option<Duration> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sup = Arc::clone(sup);
+    std::thread::spawn(move || {
+        let mut st = sup.lock();
+        // `Instant` は巻き戻さず先へ進める（#1627）
+        let later = Instant::now() + RETIRE_TTL + Duration::from_secs(1);
+        let started = Instant::now();
+        sup.prune_locked(&mut st, later);
+        let _ = tx.send(started.elapsed());
+    });
+    rx.recv_timeout(RETURN_BOUND).ok()
+}
+
+/// 監督を別のスレッドで drop し、上限のうちに返ればかかった時間を返す（返らなければ None）
+#[cfg(unix)]
+fn drop_in_thread(sup: AcceptSupervisor) -> Option<Duration> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        drop(sup);
+        let _ = tx.send(started.elapsed());
+    });
+    rx.recv_timeout(RETURN_BOUND).ok()
+}
+
+/// 受け入れ条件 1（#3098）: 受け入れのスレッドが居ないまま待ち行列が埋まっていても、TTL を過ぎた張り直す前の
+/// Server の手放し（`prune_locked`。`rearm` が状態の錠を持ったまま呼ぶ）は上限のうちに返る。上限（32 本）まで
+/// 積んでも同じ。返った後の張り直しで新しい受け入れのスレッドが立って待ち行列の接続に答え、背景の手放しも済む
+#[cfg(unix)]
+#[test]
+fn issue3098_ttlの手放しは待ち行列が埋まっていても錠を持ったまま止まらない() {
+    if tako_core::run_alone!(issue3098_ttlの手放しは待ち行列が埋まっていても錠を持ったまま止まらない)
+    {
+        return;
+    }
+    let Jammed {
+        sup,
+        port,
+        weak,
+        mut queued,
+    } = jammed(false, MAX_RETIRED);
+    let sup = Arc::new(sup);
+    let took = prune_after_ttl(&sup);
+    eprintln!(
+        "#3098: TTL の手放し（{} 本）が返るまで {took:?}",
+        weak.len()
+    );
+    assert!(
+        took.is_some(),
+        "TTL の手放しが {RETURN_BOUND:?} のうちに返らない（錠を持ったまま self-connect で止まった）"
+    );
+    assert!(sup.lock().retired.is_empty(), "TTL を過ぎたのに手放さない");
+    // 背景の手放しは埋まった待ち行列への connect で待っている（= 条件が本当に揃っている。呼び手は待たない）
+    std::thread::sleep(Duration::from_millis(500));
+    let held = weak.iter().filter(|w| w.strong_count() > 0).count();
+    assert!(
+        held > 0,
+        "背景の手放しが待たずに済んだ（待ち行列が埋まっていない = 条件が揃っていない）"
+    );
+    // 張り直す（錠は止まっていない）。新しい受け入れのスレッドが待ち行列を捌く
+    sup.lock().pending = Some(Pending {
+        cause: Cause::AcceptThreadGone,
+        due: Instant::now(),
+        delay: Duration::ZERO,
+    });
+    let _ = sup.next(Duration::from_millis(50));
+    assert_eq!(sup.generation(), 1, "手放しの後に張り直さない");
+    let worker = Worker::start(&sup);
+    for (i, s) in queued.iter_mut().enumerate() {
+        assert_eq!(
+            get_on(s).as_deref(),
+            Some("ok"),
+            "待ち行列の {i} 本目に答えない"
+        );
+    }
+    assert_eq!(get_fresh(port).as_deref(), Some("ok"));
+    assert!(
+        wait_until(|| weak.iter().all(|w| w.strong_count() == 0), BUDGET),
+        "背景の手放しが済まない（残り {} 本）",
+        weak.iter().filter(|w| w.strong_count() > 0).count()
+    );
+    assert!(!worker.finish(), "諦めた");
+}
+
+/// A/B（#3098 の旧アーム = 修正前の形）: 同じ条件で、TTL の手放しが呼び手のスレッドで drop して錠を持ったまま
+/// 止まる。その間はワーカーの `next` も錠で待つ（remote daemon のワーカー全員・MCP の HTTP の受けのスレッド）
+#[cfg(unix)]
+#[test]
+fn issue3098_ab_の旧アームはttlの手放しで錠を持ったまま止まる() {
+    if tako_core::run_alone!(issue3098_ab_の旧アームはttlの手放しで錠を持ったまま止まる)
+    {
+        return;
+    }
+    let Jammed { sup, queued, .. } = jammed(true, 1);
+    let sup = Arc::new(sup);
+    assert!(
+        prune_after_ttl(&sup).is_none(),
+        "修正前の形なのに {RETURN_BOUND:?} のうちに返った（条件が揃っていない）"
+    );
+    let next = {
+        let sup = Arc::clone(&sup);
+        std::thread::spawn(move || {
+            let _ = sup.next(Duration::from_millis(50));
+        })
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !next.is_finished(),
+        "錠を持ったまま止まっているのに next が返った"
+    );
+    // 止まったスレッドは子のプロセスの終わりに消える
+    drop(queued);
+}
+
+/// 受け入れ条件 1（#3098）: 監督の drop（remote daemon の終わり・MCP の HTTP の受けのループが抜けたとき）は、
+/// 待ち行列が埋まっていても上限のうちに返り、待ち受けも閉じる（持ち手が閉じ、受け入れのスレッドも居ない）。
+/// 背景の手放しも、ソケットが閉じて self-connect が断られて済む
+#[cfg(unix)]
+#[test]
+fn issue3098_監督のdropは待ち行列が埋まっていても止まらずポートを閉じる() {
+    if tako_core::run_alone!(issue3098_監督のdropは待ち行列が埋まっていても止まらずポートを閉じる)
+    {
+        return;
+    }
+    let Jammed {
+        sup,
+        port,
+        weak,
+        queued,
+    } = jammed(false, MAX_RETIRED - 1);
+    let took = drop_in_thread(sup);
+    eprintln!(
+        "#3098: 監督の drop（張り直す前 {} 本 + 今の 1 本）が返るまで {took:?}",
+        weak.len()
+    );
+    assert!(
+        took.is_some(),
+        "監督の drop が {RETURN_BOUND:?} のうちに返らない（self-connect で止まった）"
+    );
+    let closing = Instant::now();
+    assert!(
+        wait_until(|| refused(port), BUDGET),
+        "監督を drop しても待ち受けが閉じない"
+    );
+    eprintln!(
+        "#3098: drop の後、待ち受けが閉じるまで {:?}",
+        closing.elapsed()
+    );
+    assert!(
+        wait_until(|| weak.iter().all(|w| w.strong_count() == 0), BUDGET),
+        "背景の手放しが済まない（残り {} 本）",
+        weak.iter().filter(|w| w.strong_count() > 0).count()
+    );
+    drop(queued);
+}
+
+/// A/B（#3098 の旧アーム）: 同じ条件で、監督の drop が呼び手のスレッドで止まり、その間は待ち受けが開いたまま
+/// （誰も受けない。修正前の remote daemon は後片付けの後にここで止まり、LISTEN のまま残りうる）
+#[cfg(unix)]
+#[test]
+fn issue3098_ab_の旧アームは監督のdropで止まり待ち受けが残る() {
+    if tako_core::run_alone!(issue3098_ab_の旧アームは監督のdropで止まり待ち受けが残る)
+    {
+        return;
+    }
+    let Jammed {
+        sup, port, queued, ..
+    } = jammed(true, 1);
+    assert!(
+        drop_in_thread(sup).is_none(),
+        "修正前の形なのに {RETURN_BOUND:?} のうちに返った（条件が揃っていない）"
+    );
+    assert!(!refused(port), "止まっている間に待ち受けが閉じた");
+    drop(queued);
+}
+
+/// エッジ（#3098）: 張り直す前の Server が 0 個でも、今の Server の drop（自分の待ち受けへ connect する）は待ち行列が
+/// 埋まっていて止まらない。持ち手（`keeper`）を `state` より前に宣言してあり、先に閉じてソケットごと閉じるので
+/// 断られる（フィールドの宣言の順の守り）。手放しの形（A/B）によらない
+#[cfg(unix)]
+#[test]
+fn issue3098_張り直す前のserverが0個でも監督のdropは止まらない() {
+    if tako_core::run_alone!(issue3098_張り直す前のserverが0個でも監督のdropは止まらない)
+    {
+        return;
+    }
+    for inline in [false, true] {
+        let Jammed {
+            sup,
+            port,
+            weak,
+            queued,
+        } = jammed(inline, 0);
+        assert!(weak.is_empty());
+        let took = drop_in_thread(sup);
+        assert!(
+            took.is_some(),
+            "release_inline={inline}: 今の Server の drop で止まった"
+        );
+        assert!(
+            wait_until(|| refused(port), BUDGET),
+            "release_inline={inline}: 待ち受けが閉じない"
+        );
+        drop(queued);
+    }
+}
+
+/// エッジ（#3098）: 背景の手放しが埋まった待ち行列への connect で待っている間にプロセスが終わっても、終わりは
+/// それを待たない（remote daemon は降りた後すぐプロセスを終える）。子のプロセスの時間を親で測る。
+/// 測る軸は子の寿命そのもの（機構の観測値へ置き換えられない）なので、通る側（2 秒前後）と落ちる側（上限の
+/// 32 本 × connect の期限 = ループバックの実測で約 8 秒 × 32 = 約 4 分）を桁で離し、予算は 30 秒
+/// （`test_timing_watchdog` の許可リストに根拠つきで載せてある）
+#[cfg(unix)]
+#[test]
+fn issue3098_背景の手放しが待っている間でもプロセスは終われる() {
+    let started = Instant::now();
+    if tako_core::run_alone!(issue3098_背景の手放しが待っている間でもプロセスは終われる)
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "子のプロセスが背景の手放しを待った: {:?}",
+            started.elapsed()
+        );
+        return;
+    }
+    let Jammed {
+        sup, weak, queued, ..
+    } = jammed(false, MAX_RETIRED);
+    let sup = Arc::new(sup);
+    assert!(prune_after_ttl(&sup).is_some(), "TTL の手放しが返らない");
+    // 1 本目の drop が connect で待ち、残りはまだ背景が持っている
+    assert!(
+        wait_until(|| weak[0].strong_count() == 0, BUDGET),
+        "背景の手放しが始まらない"
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        weak[1..].iter().all(|w| w.strong_count() > 0),
+        "背景の手放しが待たずに済んだ"
+    );
+    // 持ち手を開いたまま（= 待ち行列を残したまま）終わる
+    std::mem::forget(sup);
+    std::mem::forget(queued);
+}
+
+/// #3098 の A/B（`TAKO_3098_LEGACY`）は検証プロセスの中でだけ読み、remote daemon と MCP の HTTP の両方の形
+/// （`current_for`）へ効く
+#[test]
+fn issue3098_ab_の門は検証プロセスの内側だけ() {
+    if tako_core::run_alone!(issue3098_ab_の門は検証プロセスの内側だけ) {
+        return;
+    }
+    assert!(tako_core::paths::is_verification_process());
+    std::env::remove_var(ISSUE3098_LEGACY_ENV);
+    assert!(!issue3098_legacy());
+    assert!(!AcceptConfig::current().release_inline);
+    assert!(
+        !AcceptConfig::for_arm(false).release_inline,
+        "既定は背景で手放す"
+    );
+    std::env::set_var(ISSUE3098_LEGACY_ENV, "1");
+    assert!(issue3098_legacy());
+    assert!(AcceptConfig::current().release_inline);
+    assert!(AcceptConfig::current_for(false).release_inline);
+    assert!(
+        !AcceptConfig::for_arm(false).release_inline,
+        "テストの腕は env を読まない"
+    );
+    for off in ["0", "", "off"] {
+        std::env::set_var(ISSUE3098_LEGACY_ENV, off);
+        assert!(!issue3098_legacy(), "{off:?}");
+    }
 }
