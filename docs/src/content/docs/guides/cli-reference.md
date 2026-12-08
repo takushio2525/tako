@@ -1523,7 +1523,8 @@ tako open-in dir ~/Documents/webapp   # 新タブで開く（ファイルツリ�
 tako open-in repo ~/Documents/webapp  # git root を自動検出して開く
 tako open-in remote myserver          # SSH 接続（いまのタブに新ペイン）
 
-tako recent                           # 最近開いた項目
+tako recent list                      # 最近開いた項目
+tako recent clear                     # 最近開いた項目を消す（消せなかったらエラーで終わる）
 tako ssh-hosts                        # ~/.ssh/config の Host 一覧
 ```
 

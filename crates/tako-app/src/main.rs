@@ -10006,7 +10006,24 @@ impl TakoApp {
                 }
                 PromptFlowState::WaitPromptReady => {
                     let lines = session.visible_lines();
-                    if !flow.enter_only
+                    // #3087: スラッシュコマンドの窓（エコーが見える窓は #3086 の `command_window`、
+                    // エコーが画面の上へ流れた背の高い窓は字下げしたカーソル行）の間は、本文も
+                    // Enter も送らずに閉じられるまで待つ（Enter 単独送達も含む。窓の Enter は選択・
+                    // 検索・パスの確定になる）。信頼ダイアログの自動承諾は今までどおり先に通す
+                    let window = (!claude_tui::is_trust_dialog(&lines))
+                        .then(|| claude_tui::send_block(&lines))
+                        .flatten();
+                    if window.is_some() {
+                        if flow.stall != Some(Stall::CommandWindow) {
+                            // 画面の中身（コマンド名を含む）は診断ログに出さない
+                            eprintln!(
+                                "warning: スラッシュコマンドの窓が入力欄を隠しているためプロンプト送達を保留（pane={}）",
+                                flow.pane.as_u64()
+                            );
+                        }
+                        flow.unverified_reason = Some(Stall::CommandWindow.code());
+                        flow.stall = Some(Stall::CommandWindow);
+                    } else if !flow.enter_only
                         && !claude_tui::is_trust_dialog(&lines)
                         && claude_tui::is_choice_dialog(&lines)
                     {
@@ -10077,10 +10094,18 @@ impl TakoApp {
                         }
                     } else if claude_tui::input_line(&lines).is_some()
                         || (!flow.wait_tui
-                            && flow.state_entered_at.elapsed() > std::time::Duration::from_secs(2))
+                            && flow.state_entered_at.elapsed() > std::time::Duration::from_secs(2)
+                            && claude_tui::blind_paste_allowed(
+                                self.claude_resume_sessions.seen_in_last_scan(flow.pane),
+                                session.size().1 < SHORT_PANE_ROWS,
+                            ))
                     {
                         // 入力欄（プロンプト記号）を確認して貼り付け。汎用送信（wait_tui=false）は
                         // 対象が claude TUI でなくても 2 秒待って貼る（他 TUI への送信）。
+                        // #3087: Claude Code のペインと分かっているとき（直前の走査で claude が見えた）は
+                        // 時間では貼らない（入力欄の読めない Claude Code の画面 = 窓・起動途中。
+                        // 窓の字も記号も見えない `/status` のような窓へ貼らない）。入力欄を描けない
+                        // 短いペインだけは今までどおり貼る（画面では窓と見分けられない・#1940）。
                         // bracketed paste はアプリが要求していれば paste() が括りを付ける。
                         // ダイアログ待ちを経てここへ来た場合は保留理由を解除する（#530）
                         flow.unverified_reason = None;

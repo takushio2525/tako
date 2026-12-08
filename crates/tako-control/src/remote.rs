@@ -14787,6 +14787,11 @@ mod upload_tests;
 #[cfg(test)]
 mod recv_stall_tests;
 
+/// #3101 の巨大な Content-Length の要求のテスト（本文を読まずに捨てる要求で daemon が落ちないことを、本番と
+/// 同じ組み立ての daemon と本物の `handle_request_v2` で確かめる）
+#[cfg(test)]
+mod huge_body_tests;
+
 /// #3060 の accept の誤りで daemon が降りないことのテスト（実の待ち受け + fd 表の注入）。
 /// fd の soft 上限と `/dev/null` で fd 表を埋める注入が unix の形なので、モジュールごと unix だけで組む
 #[cfg(all(test, unix))]

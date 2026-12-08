@@ -548,9 +548,177 @@ pub struct InputStatus {
     pub style: InputStyle,
 }
 
+// --- 入力欄の行を選ぶ 1 実装（#3087） ---
+
+/// [`issue3087_legacy`] の env（`1` = 修正前と同じく、入力欄の読み手が字下げした行頭の記号
+/// （窓のカーソル行）と窓の上に残った打った行のエコーを入力欄と読み、送信の入口・送達フローも
+/// 選択肢の無い窓を見ない）。検証プロセスの内側でだけ読む
+pub const ISSUE3087_LEGACY_ENV: &str = "TAKO_3087_LEGACY";
+
+/// #3087 の判定を使わず修正前へ戻すか（**門はここ 1 か所**。tako-control の入口・送達フローも
+/// これを読む）。検証プロセスでなければ常に偽（本番の GUI・daemon・CLI では env を読まない）。
+/// 値は覚えない（テストが `run_alone!` の子で切り替えられるよう、呼ぶたびに読む）
+pub fn issue3087_legacy() -> bool {
+    issue3087_legacy_in(crate::paths::is_verification_process())
+}
+
+/// [`issue3087_legacy`] の本体（門の答えを受ける。本番 = 偽で env を読まないことをテストが直に確かめる）
+fn issue3087_legacy_in(verification: bool) -> bool {
+    if !verification {
+        return false;
+    }
+    matches!(
+        std::env::var(ISSUE3087_LEGACY_ENV)
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// 画面のどの行が入力欄（エージェント TUI のプロンプト行）かを探した結果（#3087）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptRow {
+    /// 入力欄の行（`lines` の添字）
+    Input(usize),
+    /// プロンプト記号の行はあるが、どれも入力欄ではない（スラッシュコマンドの窓のカーソル行
+    /// `  ❯ All events`・窓の上に残った打った行のエコー `❯ /hooks`）= 入力欄は窓に隠れている
+    Hidden,
+    /// プロンプト記号の行が無い
+    Absent,
+}
+
+impl PromptRow {
+    /// 入力欄の行（[`Self::Input`] のときだけ）
+    pub fn input(self) -> Option<usize> {
+        match self {
+            Self::Input(at) => Some(at),
+            Self::Hidden | Self::Absent => None,
+        }
+    }
+}
+
+/// 画面から入力欄の行を選ぶ（#3087。**入力欄の読み手はすべてここを通す** = read の `input_status`
+/// （[`analyze_input_line`]）・送達フロー（tako-control の `claude_tui::input_line`）・器越しの
+/// dim の判定が同じ行を指す）。
+///
+/// `is_prompt` は行頭の空白を落とした行がプロンプト記号の行かを答える（claude `❯` だけを見るか、
+/// codex `›` / agy `>` も見るかは呼び手が決める）。範囲は画面全体。規則は 3 つ:
+///
+/// 1. **記号は 0 桁目**。claude / codex / agy の入力欄の記号はどれも 0 桁目に描かれる（実採取）。
+///    字下げした記号はスラッシュコマンドの窓のカーソル行（`  ❯ All events`・`  ❯ ✔ Dark mode`・
+///    `  ❯ ◯ frontend-design`。Claude Code 2.1.323 の写し）なので採らない
+/// 2. 0 桁目の記号の行のうち**最も下**を見る。上下を罫線に挟まれていれば入力欄（claude 2.x・agy）
+/// 3. 挟まれていない（codex の `›`・罫線を描かない版）なら、**下に「空行の直後の 0 桁目の全幅の罫線」
+///    （窓・箱の上端）が無いときだけ**入力欄。在れば、それは会話に残った打った行のエコー（`❯ /ide`）か
+///    窓の上の発話で、入力欄は窓に隠れている（Claude Code 2.1.323 の写し: エコー → 空行 → 罫線 → 窓）。
+///    入力欄の下端の罫線は本文の直後に描かれる（空行を挟まない）ので、上端が画面外へ切れた低いペインの
+///    入力欄はこの規則に当たらない
+///
+/// 窓の検知そのもの（どのコマンドの窓か）は tako-control の `claude_tui::command_window` の 1 実装で、
+/// ここは「どの行が入力欄か」だけを決める。エコーが画面の上へ流れた背の高い窓（`/theme`・`/plugin`）は
+/// 窓の検知に載らないが、ここでは字下げしたカーソル行だけが見えるので [`PromptRow::Hidden`] になる
+pub fn find_prompt_row<S: AsRef<str>>(lines: &[S], is_prompt: impl Fn(&str) -> bool) -> PromptRow {
+    let mut any_prompt = false;
+    let mut found = None;
+    for (i, line) in lines.iter().enumerate().rev() {
+        let line = line.as_ref();
+        let body = line.trim_start();
+        if !is_prompt(body) {
+            continue;
+        }
+        any_prompt = true;
+        // 規則 1: 字下げした記号（窓のカーソル行）は入力欄ではない
+        if body.len() == line.len() {
+            found = Some(i);
+            break;
+        }
+    }
+    let Some(at) = found else {
+        return if any_prompt {
+            PromptRow::Hidden
+        } else {
+            PromptRow::Absent
+        };
+    };
+    // 規則 2: 罫線に挟まれていれば入力欄
+    if prompt_row_framed(lines, at, &is_prompt) {
+        return PromptRow::Input(at);
+    }
+    // 規則 3: 罫線の無い記号の行の下に、空行の直後の 0 桁目の全幅の罫線（窓・箱の上端）があれば隠れている
+    let window_below = (at + 2..lines.len())
+        .any(|r| is_window_top_rule(lines[r].as_ref()) && lines[r - 1].as_ref().trim().is_empty());
+    if window_below {
+        PromptRow::Hidden
+    } else {
+        PromptRow::Input(at)
+    }
+}
+
+/// `at` 行（プロンプト記号の行）が入力欄の枠に収まっているか: **直上が罫線**で、下へ続きの行
+/// （複数行の本文・折り返し）を挟んで罫線がある（#3085 の `claude_tui::framed_prompt_at` を #3087 で
+/// ここへ移した。`is_prompt` は [`find_prompt_row`] と同じく行頭の空白を落とした行に答える）。
+///
+/// 会話に残った打った行のエコー `❯ /resume` は直上が空行で（claude 2.1.301 の実採取
+/// `crates/tako-core/tests/fixtures/issue2320-full-32x90.txt`・2.1.323 の窓の写し）、下の罫線は
+/// 窓の上端なので当たらない。窓のカーソル行（`  ❯ All events`）は直上が窓の本文なので当たらない
+pub fn prompt_row_framed<S: AsRef<str>>(
+    lines: &[S],
+    at: usize,
+    is_prompt: impl Fn(&str) -> bool,
+) -> bool {
+    let Some(above) = at.checked_sub(1).and_then(|i| lines.get(i)) else {
+        return false;
+    };
+    if !is_input_frame_rule(above.as_ref()) {
+        return false;
+    }
+    for line in lines.iter().skip(at + 1) {
+        let line = line.as_ref();
+        if is_input_frame_rule(line) {
+            return true;
+        }
+        if is_prompt(line.trim_start()) {
+            return false;
+        }
+    }
+    false
+}
+
+/// 入力欄の枠の罫線か（横線だけ・角なし）。[`crate::dialog::is_rule_line`] は箱の角（`╰──╯`）も
+/// 罫線と読むので使わない（歓迎の箱・窓の検索欄の下端の直下にエコーが来ても枠と読まない）
+pub fn is_input_frame_rule(line: &str) -> bool {
+    let t = line.trim();
+    t.chars().count() >= 3 && t.chars().all(|c| matches!(c, '─' | '━' | '═'))
+}
+
+/// スラッシュコマンドの窓の上端の罫線か（0 桁目から始まる 10 字以上の横線だけの行。字下げした罫線 =
+/// plan の確認の枠・`/theme` の見本の `╌╌╌` などは採らない）。窓の検知（tako-control の
+/// `claude_tui::command_window`）と [`find_prompt_row`] の規則 3 が同じ定義を使う
+pub fn is_window_top_rule(line: &str) -> bool {
+    let t = line.trim_end();
+    t.len() == t.trim_start().len()
+        && t.chars().count() >= 10
+        && t.chars().all(|c| matches!(c, '─' | '━' | '═' | '▔'))
+}
+
 /// Screen の行リストから Claude TUI の入力行（❯）を探し、入力テキストの
-/// dim 状態を分析する。❯ 行が見つからなければ None
+/// dim 状態を分析する。❯ 行が見つからなければ None。
+///
+/// どの行が入力欄かは [`find_prompt_row`] の 1 実装（#3087。画面全体・0 桁目の `❯`・窓の上の
+/// エコーを採らない）。スラッシュコマンドの窓の間は None（修正前は窓のカーソル行 `  ❯ All events` を
+/// 人の下書き `style: user` として返していた）
 pub fn analyze_input_line(screen: &Screen) -> Option<InputStatus> {
+    if issue3087_legacy() {
+        return analyze_input_line_legacy(screen);
+    }
+    let texts: Vec<&str> = screen.lines.iter().map(|l| l.text.as_str()).collect();
+    let at = find_prompt_row(&texts, |t| t.starts_with('❯')).input()?;
+    analyze_input_line_at(screen, at)
+}
+
+/// #3087 の修正前の [`analyze_input_line`]（A/B の腕。`TAKO_3087_LEGACY=1` のときだけ通る）
+fn analyze_input_line_legacy(screen: &Screen) -> Option<InputStatus> {
     // Claude TUI は ❯ の下にフッター（区切り線・モデル情報・ctx%）が 4〜6 行あるため、
     // 末尾 10 行の範囲で最後の ❯ 行を探す（wait.rs の screen_looks_idle と同じ走査範囲）。
     // 起点は「行数」ではなく**中身がある最後の行**にする。ビューポートを埋めない画面では
