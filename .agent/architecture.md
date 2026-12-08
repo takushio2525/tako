@@ -4909,12 +4909,16 @@ tako のハンドラは本文を上限つきで途中まで読むことがある
 remote daemon は `handle_request_v2` の先頭（Origin の検証より前。`dispatch_one` は TE 付きを `/ws` の腕へ回さない）、
 GUI 内蔵の MCP HTTP は `handle_http` の先頭（Origin・トークンの検証より前）で、TE ヘッダが 1 本でもある要求を
 **411 + `Connection: close`** で断る（判定は tiny_http が chunked で読むと決めるのと同じ式 = `has_transfer_encoding`。
-本文は 1 バイトも読まない）。断った接続は 1 実装 `http_transfer_encoding::respond_closing` が畳む: tiny_http は
-本文の読み手を手放した時点で次の要求の頭を読み始めるので、**受信側を畳んでから** `into_writer` し、tiny_http が
-`Response` に足した `Connection` を捨てるので頭を自分で組んで書き、**書き手を手放す前に送信側を畳む**（手放すと
-tiny_http が読み残しを読めずに書く 400 が後ろへ続く）。2 回目は `Shutdown::Write`（macOS の XNU は受信側を畳み済みの
-ソケットへの `SHUT_RDWR` を ENOTCONN で返し、**送信側を畳まない** = 実測）。畳むソケットは daemon が
-`remote_http_send` の引き当て（`ARMED`。上の #3056）、MCP HTTP が断るときだけ `adopt_upgraded_socket` で引く
+本文は 1 バイトも読まない）。断った接続は 1 実装 `http_transfer_encoding::respond_closing` が畳む: tiny_http が
+`Response` に足した `Connection` を捨てるので頭を自分で組んで書き、**書き終えてから受信側を畳み**、**書き手を手放す前に
+送信側を畳む**（手放すと tiny_http が読み残しを読めずに書く 400 が後ろへ続く）。受信側を書く前に畳まないのは、macOS が
+受信側を畳んだ後に届いたデータへ RST を返し、その後の書き込みが相手に届かないから（先に書いた分は RST の後も相手が
+読める = 実測。畳んでから書く形は、本文を送り続けている相手には断りが何も届かなかった）。2 回目は `Shutdown::Write`
+（macOS の XNU は受信側を畳み済みのソケットへの `SHUT_RDWR` を ENOTCONN で返し、**送信側を畳まない** = 実測）。
+tiny_http は本文の読み手を手放した時点で次の要求の頭を読み始めるので、受信側を畳むまでに読めた分に chunk の形を
+していない要求がまるごとあれば読まれる（送り手が本文の外に書いた自分の次の要求。前段越しには起きない = FR-6.38 の
+既知の制約）。畳むソケットは daemon が `remote_http_send` の引き当て（`ARMED`。上の #3056）、MCP HTTP が断るときだけ
+`adopt_upgraded_socket` で引く
 （Windows・UDS は引き当てない = `Connection: close` だけ）。番犬は `tests/issue3110_transfer_encoding_watchdog.rs`、
 振る舞いの全体は FR-6.38 / FR-2.3.8。
 
