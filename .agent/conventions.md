@@ -2148,6 +2148,14 @@ CI（env なし）では緑のテストが手元でだけ落ちる（偽の赤�
 - **書き換えるヘルパ**（`HomeGuard::set` / `t1479_env` / `EnvGuard::set` / `LegacyEnv::set`）は頭で
   `tako_core::test_child::assert_alone("<名前>")` を呼ぶ。子の外で呼ばれたら panic するので、
   呼び出し側が `run_alone!` を通し忘れても漏れる前に名指しされる
+- **プロセス共有の置き場も env と同じ（#3071）**: テストの `orchestrator::config_dir()`
+  （`tako-test-orchestrator-<pid>`）はプロセスに 1 つで、その `accounts.yaml` はロックを取らずに読む口が
+  多い（`tako mod` の skills の対象・worker の MCP の絞り込み・master の起動コマンド）。そこへ書くテストは
+  頭で `run_alone!` を通す（子は自分の pid の置き場を使う）。番は `AccountsConfig::save_to_typed` と
+  `with_test_accounts` の頭の `assert_shared_accounts_write_alone`（子の外で書くと書く前に panic）。
+  実物: #2413 の継ぎ目のテストが載せた一時アカウントを #2663 のテストの同期の腕だけが読んで応答が
+  食い違い、別のロック同士だった #761 の handoff のテストの後始末が `master_account_*` の
+  accounts.yaml を消していた（どちらも窓を広げる注入で 3/3）
 - **やらない**: モジュールごとの `Mutex` で書き換えを囲んで済ませる（同じロックを取らない読み手が
   別のモジュールに居る）。直列化は最後の手段で、使うなら下の目印に理由を書く
 - **番犬**: `crates/tako-control/tests/issue2400_test_env_write_watchdog.rs` が、テストの中の

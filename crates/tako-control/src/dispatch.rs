@@ -45150,9 +45150,16 @@ mod tests {
     /// #2413 × #2412 の継ぎ目: 起動待ちへ預けて tick で起こした claude worker の起動コマンドにも、
     /// 待たずに起こしたときと同じ `--settings <data_dir>/worker-mcp/deny-*.json`（user scope の
     /// MCP を止める `deniedMcpServers`）が付く。止める設定は spawn の時点で決めて書き、
-    /// 起動待ちは組み上がった起動コマンドをそのまま預かる（tick で組み直さない）
+    /// 起動待ちは組み上がった起動コマンドをそのまま預かる（tick で組み直さない）。
+    ///
+    /// accounts.yaml（プロセス共有の置き場）へ一時のアカウントを載せるので子の中で走らせる（#3071。
+    /// 親で載せると、並走する #2663 のテストの `tako mod status` の片方の腕だけがそれを読んで落ちた）
     #[test]
     fn issue2413_起動待ちから起こしたworkerにも2412のmcpの絞り込みが付く() {
+        if tako_core::run_alone!(issue2413_起動待ちから起こしたworkerにも2412のmcpの絞り込みが付く)
+        {
+            return;
+        }
         use crate::orchestrator::{AccountEntry, AccountsConfig};
         use tako_core::queue::MachineView;
         use tako_core::resources::Pressure;
@@ -52009,9 +52016,14 @@ tako | pane 2 [ compact ]       [-]
     }
 
     /// 受け入れ条件 1 / 2 の核: 3 つの要求は読み取りも書き込みも断りも準備（UI スレッド）で要求を写すだけの
-    /// background のジョブになり、同じ状態から撃った並びの応答は同期の腕（修正前の形）とバイト一致する
+    /// background のジョブになり、同じ状態から撃った並びの応答は同期の腕（修正前の形）とバイト一致する。
+    /// accounts add で accounts.yaml（プロセス共有の置き場）を書くので子の中で走らせる（#3071）
     #[test]
     fn issue3028_設定の要求はbackgroundから同期の腕と同じ応答を返す() {
+        if tako_core::run_alone!(issue3028_設定の要求はbackgroundから同期の腕と同じ応答を返す)
+        {
+            return;
+        }
         let profile = "_tako_3028_st_";
         let account = "_tako_3028_acc_";
         // 並びを撃つ前の状態を揃える（プロファイルは作り直し・アカウントは消す。mcp は並びの中で足して引く）
@@ -52094,9 +52106,13 @@ tako | pane 2 [ compact ]       [-]
     }
 
     /// 受け入れ条件 3 の境界: background で並んで走る書き込み（修正前は UI スレッドで直列だった）が 1 つも消えない。
-    /// 同じプロファイルへ別々の項目の set を 8 本・別々のアカウントの add を 8 本、同時に background のジョブで回す
+    /// 同じプロファイルへ別々の項目の set を 8 本・別々のアカウントの add を 8 本、同時に background のジョブで回す。
+    /// accounts.yaml（プロセス共有の置き場）を書くので子の中で走らせる（#3071）
     #[test]
     fn issue3028_並ぶ書き込みは1つも消えない() {
+        if tako_core::run_alone!(issue3028_並ぶ書き込みは1つも消えない) {
+            return;
+        }
         let profile = "_tako_3028_conc_";
         with_test_project(|| {
             let mut host = MockHost::new();
@@ -52673,9 +52689,15 @@ tako | pane 2 [ compact ]       [-]
     }
 
     /// #547 の規則（master_account が master の CLAUDE_CONFIG_DIR を決める）が
-    /// 起動経路の差し替え後も維持されていること
+    /// 起動経路の差し替え後も維持されていること。
+    ///
+    /// accounts.yaml（プロセス共有の置き場）を書いて最後に消すので子の中で走らせる（#3071。親で消すと、
+    /// 並走する orchestrator の `master_account_*` が用意した accounts.yaml ごと消えていた）
     #[test]
     fn handoffの後任はmaster_accountを反映する() {
+        if tako_core::run_alone!(handoffの後任はmaster_accountを反映する) {
+            return;
+        }
         let profile = "_tako_761_acct_";
         with_handoff_file(profile, "state", || {
             use crate::orchestrator::{AccountEntry, AccountsConfig, Profile};
