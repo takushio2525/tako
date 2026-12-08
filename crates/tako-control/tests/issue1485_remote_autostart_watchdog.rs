@@ -609,9 +609,13 @@ fn 逆戻りを名指しできる() {
         "意図を残さない形を名指しできていない: {found:?}"
     );
 
-    // 注入 2: 停止で意図を消さない（止めたのに次回戻ってくる）
+    // 注入 2: 停止で意図を消さない（止めたのに次回戻ってくる）。#3112 から呼び出しは消せたかを受ける形
+    // （`if let Err(error) = clear_desired()`）なので、消す呼び出しを「何もしない」へ差し替える
     let mut s = sources(&root);
-    s.remote = base.remote.replace("        clear_desired();\n", "");
+    s.remote = base.remote.replace(
+        "if let Err(error) = clear_desired() {",
+        "if let Err(error) = Ok::<(), std::io::Error>(()) {",
+    );
     assert!(s.remote != base.remote, "注入 2 の対象が見つからない");
     let found = all(&s);
     assert!(

@@ -14470,9 +14470,10 @@ fn remote_refusal_index(r: &RemoteRefusal) -> usize {
         RemoteRefusal::UploadBodyStalled { .. } => 147,
         RemoteRefusal::UploadBodyUnreadable(_) => 148,
         RemoteRefusal::UploadMultipartUnterminated => 149,
+        RemoteRefusal::StopIntentNotCleared { .. } => 150,
     }
 }
-const REMOTE_REFUSAL_VARIANTS: usize = 150;
+const REMOTE_REFUSAL_VARIANTS: usize = 151;
 
 /// `ShutdownReject` の通し番号（網羅 match = 足すとここがコンパイルで落ちる）
 fn shutdown_reject_index(r: &ShutdownReject) -> usize {
@@ -15181,6 +15182,38 @@ fn remote_refusal_table() -> Vec<(RemoteRefusal, String)> {
         (
             RemoteRefusal::UploadMultipartUnterminated,
             "ファイルの終わりの区切りがありません（途中で切れた可能性があります。送り直してください）".into(),
+        ),
+        // #3112（新設。2365 より前には無い断り）。stop 自体の断りが無い（止めた）形と、在る（もともと止まっていた）形
+        (
+            RemoteRefusal::StopIntentNotCleared {
+                path: "/tmp/state/tako-remote.desired".into(),
+                error: EACCES.into(),
+                remove: "rm /tmp/state/tako-remote.desired".into(),
+                prior: None,
+            },
+            format!(
+                "リモートサーバーは止まっていますが、「起動していた」の記録（/tmp/state/tako-remote.desired）を\
+                 消せませんでした: {EACCES}\n\
+                 このままでは、次に tako を起動したときにリモートサーバーが自動で起動し直します。\n\
+                 \x20 記録を手で消す: rm /tmp/state/tako-remote.desired\n\
+                 \x20 または置き場へ書けるようにしてから、もう一度止める: tako remote stop"
+            ),
+        ),
+        (
+            RemoteRefusal::StopIntentNotCleared {
+                path: "/tmp/state/tako-remote.desired".into(),
+                error: EACCES.into(),
+                remove: "rm /tmp/state/tako-remote.desired".into(),
+                prior: Some(Box::new(RemoteRefusal::StopNoPidFile)),
+            },
+            format!(
+                "リモートサーバーが起動していない（PID ファイルが無い）\n\
+                 リモートサーバーは止まっていますが、「起動していた」の記録（/tmp/state/tako-remote.desired）を\
+                 消せませんでした: {EACCES}\n\
+                 このままでは、次に tako を起動したときにリモートサーバーが自動で起動し直します。\n\
+                 \x20 記録を手で消す: rm /tmp/state/tako-remote.desired\n\
+                 \x20 または置き場へ書けるようにしてから、もう一度止める: tako remote stop"
+            ),
         ),
         (
             RemoteRefusal::TmuxSpawn("No such file or directory (os error 2)".into()),

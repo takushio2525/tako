@@ -236,6 +236,16 @@ pub enum RemoteRefusal {
     },
     /// 終了要求を出せず、相手もまだ生きている（OS の終了要求の失敗の文。手を加えずに載せる）
     StopTerminateFailed(String),
+    /// daemon は止まっているが「起動していた」の記録（`tako-remote.desired`）を消せなかった（#3112）。
+    /// 残った記録で次の GUI の起動が daemon を起こし直すので成功と答えない。`path` は記録のパス、`error` は
+    /// OS のエラー文、`remove` は手で消す手順（打つ OS のもの）、`prior` は stop 自体の断り（もともと止まっていた
+    /// ほか。在れば先に載せる。箱に入れて `RemoteRefusal` を小さく保つ）
+    StopIntentNotCleared {
+        path: String,
+        error: String,
+        remove: String,
+        prior: Option<Box<RemoteRefusal>>,
+    },
 
     // ---- daemon の HTTP API（PWA・管理 API が受け取る本文の `error`。#2365 の続き） ----
     /// 管理 API へ管理トークン無しで来た
@@ -970,6 +980,39 @@ impl RemoteRefusal {
             ),
             // OS の終了要求の失敗の文（境界 `platform::process::terminate` の文）は手を加えずに載せる
             (Self::StopTerminateFailed(error), _) => error.clone(),
+            (
+                Self::StopIntentNotCleared {
+                    path,
+                    error,
+                    remove,
+                    prior,
+                },
+                Ja,
+            ) => format!(
+                "{prior}リモートサーバーは止まっていますが、「起動していた」の記録（{path}）を消せませんでした: {error}\n\
+                 このままでは、次に tako を起動したときにリモートサーバーが自動で起動し直します。\n\
+                 {indent}記録を手で消す: {remove}\n\
+                 {indent}または置き場へ書けるようにしてから、もう一度止める: tako remote stop",
+                prior = prior_line(prior.as_deref(), lang),
+                indent = "  ",
+            ),
+            (
+                Self::StopIntentNotCleared {
+                    path,
+                    error,
+                    remove,
+                    prior,
+                },
+                En,
+            ) => format!(
+                "{prior}the remote server is stopped, but its \"was running\" record ({path}) could not be \
+                 removed: {error}\n\
+                 As it is, the remote server will start again automatically the next time tako launches.\n\
+                 {indent}remove the record by hand: {remove}\n\
+                 {indent}or make the folder writable, then stop it again: tako remote stop",
+                prior = prior_line(prior.as_deref(), lang),
+                indent = "  ",
+            ),
             (Self::AdminTokenRequired, Ja) => "管理 API はローカルの管理トークンが必要".to_string(),
             (Self::AdminTokenRequired, En) => {
                 "the admin API needs the local admin token".to_string()
@@ -1500,6 +1543,11 @@ fn pid_identity_prefix(pid: u32, lang: Lang) -> String {
              command could not run). Stopped nothing, to be safe."
         ),
     }
+}
+
+/// [`RemoteRefusal::StopIntentNotCleared`] の前に載せる stop 自体の断り（無ければ空。在れば同じ言語の文 + 改行。#3112）
+fn prior_line(prior: Option<&RemoteRefusal>, lang: Lang) -> String {
+    prior.map_or_else(String::new, |p| format!("{}\n", p.text_in(lang)))
 }
 
 impl ShutdownReject {
