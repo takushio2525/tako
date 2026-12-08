@@ -4886,6 +4886,20 @@ macOS は待ち受けの受信の期限も受け入れた接続が受け継が�
 
 畳む規則・添付の受け口の (a)〜(d)・A/B と注入の全体は FR-6.35。
 
+**tiny_http は写しを使う（#3101）**: tiny_http 0.12.0（crates.io の最新・上流は 2023-05 から止まっている）は、
+本文を読み切っていない要求を捨てるとき、残りの本文を読み捨てる前に「残りの長さ」ぶんを 1 回で確保する
+（`EqualReader::drop` の `vec![0; remaining_to_read]`）。長さは相手が宣言した Content-Length なので、仮想アドレス空間を
+超える値の要求 1 本でプロセスごと abort した（remote daemon は認証の前の断りでも、GUI 内蔵の MCP HTTP はトークン無しの
+401 でも）。tako 側だけでは避けられない（残りを 0 にするには本文を読み切るしかなく、EOF で止めても `FusedReader` が
+内側を drop して同じ確保を踏む。要求を `mem::forget` すると接続のスレッドと fd が漏れる）ので、crates.io の配布物
+そのものへ `EqualReader::drop` の差分（上流 PR tiny-http/tiny-http#294 と同じ = 固定の 8 KiB で読み捨てる）だけを当てた
+写し `vendor/tiny_http/` をワークスペースの `[patch.crates-io]` で使う（member にはしない = `exclude`）。写しのコードは
+tako の規約へ書き換えない。差分・理由・外す条件・配布物の各ファイルの sha256 は `vendor/tiny_http/PATCHES.md`、
+番犬は `tests/issue3101_tiny_http_drain_watchdog.rs`（写しの sha256・差分の形・配線・素の tiny_http と MCP HTTP の
+振る舞い）と `remote::huge_body_tests`（daemon の本物の `handle_request_v2`）。daemon の送り口は `into_writer` で
+要求を捨ててから書くので、本文を送らない相手への断りは捨て読みが終わってから返る（相手が送信側を閉じる = すぐ /
+送らずに待つ = 受信の期限）。振る舞いの全体は FR-6.36。
+
 ### remote の秘密のファイルの置き場（境界 B32。#1632 / #2581）
 
 管理トークン・QR（トークン入り URL）・pid / url / port・devices.json などは `<data_dir>/remote/`

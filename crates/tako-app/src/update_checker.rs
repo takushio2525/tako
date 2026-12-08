@@ -352,19 +352,15 @@ impl CheckError {
         }
     }
 
-    /// レート制限エラーならリセット時刻までの Duration を返す（最低 60 秒）
-    pub fn retry_duration(&self) -> Duration {
+    /// 次に確かめる期限（壁時計・unix 秒。#3107）。レート制限なら解除時刻（最低でも `now` の 60 秒後）、
+    /// それ以外は [`RETRY_INTERVAL`] 後。修正前の `retry_duration`（解除時刻までの長さ・最低 60 秒）と
+    /// `期限 - now` が同じ値になる（`tests::issue3107_再試行の期限は修正前の待ちの長さと同じ`）
+    pub fn retry_due_at(&self, now: u64) -> u64 {
         match self {
             CheckError::RateLimit {
                 retry_after: Some(ts),
-            } => {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                Duration::from_secs(ts.saturating_sub(now).max(60))
-            }
-            _ => RETRY_INTERVAL,
+            } => (*ts).max(now.saturating_add(60)),
+            _ => now.saturating_add(RETRY_INTERVAL.as_secs()),
         }
     }
 }
@@ -725,6 +721,274 @@ fn update_http_timeout() -> Duration {
 /// GitHub API の宛先（検証プロセスだけ [`RELEASES_URL_OVERRIDE_ENV`] で差し替えられる）
 fn releases_api_url() -> String {
     verification_env(RELEASES_URL_OVERRIDE_ENV).unwrap_or_else(|| RELEASES_API_URL.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// 自動確認の予定（#3107）
+// ---------------------------------------------------------------------------
+//
+// 自動確認（起動時 + 24 時間ごと・失敗は 1 時間後・レート制限は解除時刻。#403 / #59 / #416）の期限は
+// **壁時計（unix 秒）で持つ**。修正前は待ちの全長を GPUI の timer 1 本で待っていたが、GPUI の macOS の
+// timer は `dispatch_after(DISPATCH_TIME_NOW + 期間)` で、その時計（`mach_absolute_time`）はスリープ中に
+// 進まない。毎晩眠るノートでは「24 時間ごと」が実時間で 2〜3 日おきになっていた。
+//
+// ループ（main.rs の自動更新チェック）は [`schedule_poll`]（既定 [`SCHEDULE_POLL`] = 5 分）ごとに起き、
+// 壁時計が期限を過ぎたか・直前の確認より戻ったかを [`schedule_step`] で比べるだけ（時計の読みと整数の
+// 比較 = ネットワークにもディスクにも触らない）。期限が周期より近ければその長さだけ眠る。
+// 次の確認の予定は `tako update`（status）の `auto_check` に出る（[`auto_check_json`]）。
+//
+// 検証の口（本物のスリープ・時刻の変更をしない確かめ）はすべて [`verification_env`] の門の内側で読む
+// = 本番の GUI では効かない: ループの opt-in（[`AUTO_CHECK_OPT_IN_ENV`]）・周期（[`POLL_OVERRIDE_ENV`]）・
+// 壁時計のずらし（[`CLOCK_JUMP_ENV`]）・A/B（[`ISSUE3107_LEGACY_ENV`]）。実経路は
+// `scripts/test-update-schedule-3107.sh`、番犬は `crates/tako-control/tests/issue3107_update_schedule_watchdog.rs`
+
+/// 自動確認のループが起きる周期の上限（#3107）。スリープ明け・時刻の変更から確認が走るまでの遅れの
+/// 上限（起きていた時間で）でもある。1 日 288 回起きるが、1 回の処理は時計の読みと比較だけ
+pub const SCHEDULE_POLL: Duration = Duration::from_secs(5 * 60);
+
+/// 期限で確かめるとき、壁時計の経過が起きていた時間よりこれ以上長ければ persist.log へ残す（#3107。
+/// スリープを挟んだ = 修正前なら遅れていた回だけを書く。ふだんの 24 時間ごとの確認では書かない）
+const SLEEP_GAP_LOG: Duration = Duration::from_secs(10 * 60);
+
+/// #3107 の A/B（`1` = 修正前と同じく、待ちの全長を単調時計の timer 1 本で待つ）。検証プロセスだけが読む
+pub const ISSUE3107_LEGACY_ENV: &str = "TAKO_3107_LEGACY";
+
+/// 検証専用: 検証プロセス（隔離 GUI ほか）でも自動確認のループを走らせる。宛先の上書き
+/// （[`RELEASES_URL_OVERRIDE_ENV`]）が立っているときだけ効く = 検証から本物の GitHub へは出ない
+const AUTO_CHECK_OPT_IN_ENV: &str = "TAKO_3107_AUTO_CHECK";
+
+/// 検証専用: 周期（[`SCHEDULE_POLL`]）を秒で上書きする
+const POLL_OVERRIDE_ENV: &str = "TAKO_3107_POLL_SECS";
+
+/// 検証専用: ループの開始から N 秒（単調時計）経ったら壁時計を ±M 秒ずらす（`N:M`。例 `8:90000` =
+/// 8 秒後に 25 時間進める = 眠っていた / `8:-3600` = 1 時間戻す = 時刻の変更）
+const CLOCK_JUMP_ENV: &str = "TAKO_3107_CLOCK_JUMP";
+
+/// 「1 / true / on」を真と読む（この節の検証の口の共通の読み）
+fn env_flag_on(value: Option<String>) -> bool {
+    matches!(value.as_deref(), Some("1" | "true" | "on"))
+}
+
+/// #3107 の A/B が立っているか（検証プロセスの門の内側でだけ読む = 本番の GUI では常に偽）
+pub fn issue3107_legacy() -> bool {
+    issue3107_legacy_in(tako_core::paths::is_verification_process())
+}
+
+/// [`issue3107_legacy`] の本体（門の答えを受ける）
+fn issue3107_legacy_in(verification: bool) -> bool {
+    env_flag_on(verification_env_in(verification, ISSUE3107_LEGACY_ENV))
+}
+
+/// 自動確認のループを走らせるか（#403 / #3107）。
+///
+/// セルフテストと隔離モード（`TAKO_ISOLATED`）では外部 GitHub へ出ず、更新通知バッジも出さない（修正前と
+/// 同じ判定）。検証プロセスだけ [`AUTO_CHECK_OPT_IN_ENV`] + 宛先の上書きで走らせられる
+pub fn auto_check_enabled() -> bool {
+    let verification = tako_core::paths::is_verification_process();
+    auto_check_enabled_in(
+        std::env::var_os("TAKO_SELF_TEST").is_some(),
+        matches!(
+            std::env::var("TAKO_ISOLATED").ok().as_deref(),
+            Some("1" | "true" | "on")
+        ),
+        env_flag_on(verification_env_in(verification, AUTO_CHECK_OPT_IN_ENV)),
+        verification_env_in(verification, RELEASES_URL_OVERRIDE_ENV).is_some(),
+    )
+}
+
+/// [`auto_check_enabled`] の判定本体（env を読まない）
+fn auto_check_enabled_in(
+    self_test: bool,
+    isolated: bool,
+    opt_in: bool,
+    url_overridden: bool,
+) -> bool {
+    if !self_test && !isolated {
+        return true;
+    }
+    opt_in && url_overridden
+}
+
+/// 自動確認のループの周期（#3107。検証プロセスだけ [`POLL_OVERRIDE_ENV`] で縮められる）
+pub fn schedule_poll() -> Duration {
+    tako_core::probe::parse_timeout_secs(
+        verification_env(POLL_OVERRIDE_ENV).as_deref(),
+        SCHEDULE_POLL,
+    )
+}
+
+/// いまの壁時計（unix 秒）
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 自動確認の予定（#3107）。期限は壁時計（unix 秒）で持つ
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckSchedule {
+    /// 直前の確認を終えた壁時計（unix 秒）
+    pub checked_at: u64,
+    /// 次に確かめる期限（壁時計・unix 秒）
+    pub due_at: u64,
+}
+
+impl CheckSchedule {
+    /// 確認の結果から次の予定を組む。成功（`None`）は [`CHECK_INTERVAL`] 後、失敗は
+    /// [`CheckError::retry_due_at`]（レート制限は解除時刻・それ以外は [`RETRY_INTERVAL`] 後）
+    pub fn after(checked_at: u64, error: Option<&CheckError>) -> Self {
+        let due_at = match error {
+            None => checked_at.saturating_add(CHECK_INTERVAL.as_secs()),
+            Some(e) => e.retry_due_at(checked_at),
+        };
+        Self { checked_at, due_at }
+    }
+}
+
+/// ループの 1 周の判定（#3107）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleStep {
+    /// いま確かめる
+    CheckNow(DueReason),
+    /// この長さだけ眠ってから判定し直す
+    Sleep(Duration),
+}
+
+/// 確かめる理由（#3107）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DueReason {
+    /// 壁時計が期限を過ぎた
+    Due,
+    /// 壁時計が直前の確認より戻った（時刻の変更）。戻った分だけ期限が遠のいたまま止まらないよう、待たずに確かめる
+    ClockBack,
+}
+
+/// ループの 1 周の判定（#3107。純関数）。
+///
+/// `now` = 壁時計（unix 秒）、`awake` = 直前の確認からの単調時計の経過（スリープ中は進まない）、
+/// `poll` = 周期の上限。修正後は壁時計だけを見る: 直前の確認より戻っていれば・期限を過ぎていれば確かめ、
+/// そうでなければ期限までと周期の短い方だけ眠る。`legacy`（A/B）は修正前の 1 本の timer と同じく、単調時計で
+/// 待ちの全長（`due_at - checked_at`）を待つ（`awake` だけを見て壁時計を見ない）
+pub fn schedule_step(
+    schedule: &CheckSchedule,
+    now: u64,
+    awake: Duration,
+    poll: Duration,
+    legacy: bool,
+) -> ScheduleStep {
+    if legacy {
+        let wait = Duration::from_secs(schedule.due_at.saturating_sub(schedule.checked_at));
+        return match wait.checked_sub(awake) {
+            Some(rest) if !rest.is_zero() => ScheduleStep::Sleep(rest),
+            _ => ScheduleStep::CheckNow(DueReason::Due),
+        };
+    }
+    if now < schedule.checked_at {
+        return ScheduleStep::CheckNow(DueReason::ClockBack);
+    }
+    if now >= schedule.due_at {
+        return ScheduleStep::CheckNow(DueReason::Due);
+    }
+    let poll = poll.max(Duration::from_secs(1));
+    ScheduleStep::Sleep(Duration::from_secs(schedule.due_at - now).min(poll))
+}
+
+/// 確かめる直前に persist.log へ残す 1 行（#3107）。時計が戻ったときと、期限で確かめる回のうち壁時計の
+/// 経過が起きていた時間より [`SLEEP_GAP_LOG`] 以上長い（= スリープを挟んだ）ときだけ。それ以外は `None`
+pub fn due_log_line(
+    schedule: &CheckSchedule,
+    now: u64,
+    awake: Duration,
+    reason: DueReason,
+) -> Option<String> {
+    match reason {
+        DueReason::ClockBack => Some(format!(
+            "更新確認: 壁時計が直前の確認（unix {}）より戻っていた（いま unix {now}）ので、期限（unix {}）を待たずに確かめる（#3107）",
+            schedule.checked_at, schedule.due_at
+        )),
+        DueReason::Due => {
+            let wall = now.saturating_sub(schedule.checked_at);
+            let awake = awake.as_secs();
+            (wall >= awake.saturating_add(SLEEP_GAP_LOG.as_secs())).then(|| {
+                format!(
+                    "更新確認: 期限（unix {}）を過ぎたので確かめる。直前の確認から壁時計で {wall} 秒・\
+                     起きていた時間で {awake} 秒（スリープを挟んだ。修正前の待ち方ならまだ待っていた。#3107）",
+                    schedule.due_at
+                )
+            })
+        }
+    }
+}
+
+/// 自動確認が読む壁時計（#3107）。本番は `SystemTime::now()` そのもの。検証プロセスだけ [`CLOCK_JUMP_ENV`] で
+/// 「ループの開始から N 秒後に ±M 秒ずらす」を差し込める（本物のスリープ・時刻の変更をしない確かめ）
+pub struct ScheduleClock {
+    started: std::time::Instant,
+    jump: Option<ClockJump>,
+}
+
+/// 壁時計のずらし（[`CLOCK_JUMP_ENV`]）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClockJump {
+    /// ループの開始からの単調時計の経過がこれ以上になったらずらす
+    after: Duration,
+    /// ずらす秒数（負 = 戻す）
+    shift_secs: i64,
+}
+
+impl ScheduleClock {
+    /// 検証の口を 1 度だけ読んで作る（ループの開始で 1 回。周期ごとに env を読まない）
+    pub fn from_env() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            jump: verification_env(CLOCK_JUMP_ENV)
+                .as_deref()
+                .and_then(parse_clock_jump),
+        }
+    }
+
+    /// いまの壁時計（unix 秒。ずらしの注入があれば当てた後）
+    pub fn now_unix(&self) -> u64 {
+        shifted_now(unix_now(), self.started.elapsed(), self.jump)
+    }
+}
+
+/// [`CLOCK_JUMP_ENV`] の値（`N:M`）を読む。読めなければ `None` = ずらさない
+fn parse_clock_jump(raw: &str) -> Option<ClockJump> {
+    let (after, shift) = raw.trim().split_once(':')?;
+    Some(ClockJump {
+        after: Duration::from_secs(after.trim().parse().ok()?),
+        shift_secs: shift.trim().parse().ok()?,
+    })
+}
+
+/// 壁時計にずらしを当てる（純関数）
+fn shifted_now(real: u64, since_start: Duration, jump: Option<ClockJump>) -> u64 {
+    match jump {
+        Some(j) if since_start >= j.after => real.saturating_add_signed(j.shift_secs),
+        _ => real,
+    }
+}
+
+/// 自動確認の最新の予定（ループが確認のたびに書き、status が読む）
+static AUTO_CHECK_SCHEDULE: Mutex<Option<CheckSchedule>> = Mutex::new(None);
+
+/// 確認を終えたループが次の予定を載せる（#3107）
+pub fn publish_schedule(schedule: CheckSchedule) {
+    if let Ok(mut guard) = AUTO_CHECK_SCHEDULE.lock() {
+        *guard = Some(schedule);
+    }
+}
+
+/// `tako update`（status）の `auto_check`（#3107）。`enabled` = このプロセスで自動確認のループが走るか、
+/// `last_check_at` / `next_check_at` = 直前の確認と次の期限（壁時計・unix 秒。まだ 1 度も終えていなければ null）
+fn auto_check_json(enabled: bool, schedule: Option<CheckSchedule>) -> serde_json::Value {
+    serde_json::json!({
+        "enabled": enabled,
+        "last_check_at": schedule.map(|s| s.checked_at),
+        "next_check_at": schedule.map(|s| s.due_at),
+    })
 }
 
 /// 更新確認が問い合わせる外部 CLI の実行ファイル（#3018 / #2513）。
@@ -2573,6 +2837,9 @@ pub fn update_status_json() -> serde_json::Value {
     if let Some(timeout) = probed.timeout {
         json["probe_timeout"] = timeout.to_json_in(tako_core::i18n::lang());
     }
+    // #3107: 自動確認の直前の確認と次の期限（壁時計）
+    let schedule = AUTO_CHECK_SCHEDULE.lock().ok().and_then(|g| *g);
+    json["auto_check"] = auto_check_json(auto_check_enabled(), schedule);
     json
 }
 
@@ -2808,12 +3075,13 @@ mod tests {
     }
 
     #[test]
-    fn test_check_error_retry_duration() {
+    fn test_check_error_retry_due_at() {
+        let now = 1_765_000_000;
         let e = CheckError::Network(NetworkCause::Transport("timeout".into()));
-        assert_eq!(e.retry_duration(), RETRY_INTERVAL);
+        assert_eq!(e.retry_due_at(now), now + RETRY_INTERVAL.as_secs());
 
         let e = CheckError::RateLimit { retry_after: None };
-        assert_eq!(e.retry_duration(), RETRY_INTERVAL);
+        assert_eq!(e.retry_due_at(now), now + RETRY_INTERVAL.as_secs());
     }
 
     #[test]
@@ -5392,5 +5660,366 @@ mod tests {
                 "{r:?}: 門の断りが「見つからない」に読まれる"
             );
         }
+    }
+
+    // --- #3107: 自動確認の期限は壁時計で持つ ---
+
+    /// テストの壁時計の起点（unix 秒）
+    const T0: u64 = 1_765_000_000;
+    const HOUR: u64 = 60 * 60;
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    /// #3107: 起きていた時間（単調時計）は 1 時間でも、壁時計で 25 時間経っていれば確かめる。
+    /// A/B（修正前の待ち方）は単調時計で全長を待つので、あと 23 時間眠る
+    #[test]
+    fn issue3107_起きていた時間が短くても壁時計で期限を過ぎたら確かめる() {
+        let s = CheckSchedule::after(T0, None);
+        assert_eq!(s.due_at, T0 + 24 * HOUR);
+        let (now, awake) = (T0 + 25 * HOUR, secs(HOUR));
+        assert_eq!(
+            schedule_step(&s, now, awake, SCHEDULE_POLL, false),
+            ScheduleStep::CheckNow(DueReason::Due)
+        );
+        assert_eq!(
+            schedule_step(&s, now, awake, SCHEDULE_POLL, true),
+            ScheduleStep::Sleep(secs(23 * HOUR)),
+            "A/B は修正前と同じく単調時計で待つ"
+        );
+        // 期限ちょうどでも確かめる
+        assert_eq!(
+            schedule_step(&s, s.due_at, awake, SCHEDULE_POLL, false),
+            ScheduleStep::CheckNow(DueReason::Due)
+        );
+    }
+
+    /// #3107: 壁時計が直前の確認より戻ったら、期限を待たずに確かめる（戻った分だけ期限が遠のかない）
+    #[test]
+    fn issue3107_時計が戻ったら期限を待たずに確かめる() {
+        let s = CheckSchedule::after(T0, None);
+        for back in [1, HOUR, 30 * 24 * HOUR] {
+            assert_eq!(
+                schedule_step(&s, T0 - back, secs(300), SCHEDULE_POLL, false),
+                ScheduleStep::CheckNow(DueReason::ClockBack),
+                "{back} 秒戻った"
+            );
+        }
+        // 戻っていない（同じ秒）は待つ
+        assert_eq!(
+            schedule_step(&s, T0, secs(0), SCHEDULE_POLL, false),
+            ScheduleStep::Sleep(SCHEDULE_POLL)
+        );
+        // A/B は壁時計を見ない
+        assert_eq!(
+            schedule_step(&s, T0 - HOUR, secs(300), SCHEDULE_POLL, true),
+            ScheduleStep::Sleep(secs(24 * HOUR - 300))
+        );
+    }
+
+    /// #3107: レート制限の解除時刻を期限にし、壁時計で過ぎたら確かめる（眠っていて過ぎた場合も）
+    #[test]
+    fn issue3107_レート制限の解除時刻を過ぎたら確かめる() {
+        let reset = T0 + 1800;
+        let e = CheckError::RateLimit {
+            retry_after: Some(reset),
+        };
+        let s = CheckSchedule::after(T0, Some(&e));
+        assert_eq!(s.due_at, reset);
+        assert_eq!(
+            schedule_step(&s, reset - 1, secs(1799), SCHEDULE_POLL, false),
+            ScheduleStep::Sleep(secs(1)),
+            "解除の 1 秒前は 1 秒だけ眠る"
+        );
+        assert_eq!(
+            schedule_step(&s, reset, secs(1800), SCHEDULE_POLL, false),
+            ScheduleStep::CheckNow(DueReason::Due)
+        );
+        // 起きていたのは 10 分・壁時計では解除の 1 時間後
+        assert_eq!(
+            schedule_step(&s, reset + HOUR, secs(600), SCHEDULE_POLL, false),
+            ScheduleStep::CheckNow(DueReason::Due)
+        );
+        assert_eq!(
+            schedule_step(&s, reset + HOUR, secs(600), SCHEDULE_POLL, true),
+            ScheduleStep::Sleep(secs(1200)),
+            "A/B は起きていた時間で 30 分待つ"
+        );
+    }
+
+    /// #3107: 解除時刻が過去・不明のレート制限と、ほかの失敗の直後の期限（修正前の待ちと同じ長さ）
+    #[test]
+    fn issue3107_解除時刻が過去と失敗の直後の期限() {
+        let past = CheckError::RateLimit {
+            retry_after: Some(T0 - 100),
+        };
+        assert_eq!(CheckSchedule::after(T0, Some(&past)).due_at, T0 + 60);
+        let unknown = CheckError::RateLimit { retry_after: None };
+        assert_eq!(CheckSchedule::after(T0, Some(&unknown)).due_at, T0 + HOUR);
+        let failed = CheckError::Network(NetworkCause::UnexpectedStatus(500));
+        let s = CheckSchedule::after(T0, Some(&failed));
+        assert_eq!(s.due_at, T0 + HOUR);
+        assert_eq!(
+            schedule_step(&s, T0 + HOUR - 1, secs(HOUR - 1), SCHEDULE_POLL, false),
+            ScheduleStep::Sleep(secs(1))
+        );
+        assert_eq!(
+            schedule_step(&s, T0 + 2 * HOUR, secs(0), SCHEDULE_POLL, false),
+            ScheduleStep::CheckNow(DueReason::Due),
+            "失敗の直後に眠って 2 時間経った"
+        );
+    }
+
+    /// #3107: 期限の前は確かめず、周期（期限が近ければ期限まで）だけ眠る。周期 0 でも空回りしない
+    #[test]
+    fn issue3107_期限の前は確かめず周期で起きる() {
+        let s = CheckSchedule::after(T0, None);
+        // 確認を終えた直後
+        assert_eq!(
+            schedule_step(&s, T0, secs(0), SCHEDULE_POLL, false),
+            ScheduleStep::Sleep(SCHEDULE_POLL)
+        );
+        assert_eq!(
+            schedule_step(&s, T0 + 12 * HOUR, secs(12 * HOUR), SCHEDULE_POLL, false),
+            ScheduleStep::Sleep(SCHEDULE_POLL)
+        );
+        assert_eq!(
+            schedule_step(&s, s.due_at - 30, secs(0), SCHEDULE_POLL, false),
+            ScheduleStep::Sleep(secs(30)),
+            "期限が周期より近ければ期限まで"
+        );
+        assert_eq!(
+            schedule_step(&s, T0, secs(0), Duration::ZERO, false),
+            ScheduleStep::Sleep(secs(1)),
+            "周期 0 でも最低 1 秒"
+        );
+    }
+
+    /// #3107: 再試行の期限は、修正前の `retry_duration`（解除時刻までの長さ・最低 60 秒 / それ以外 1 時間）と
+    /// `期限 - いま` が同じ値になる
+    #[test]
+    fn issue3107_再試行の期限は修正前の待ちの長さと同じ() {
+        let before_fix = |e: &CheckError, now: u64| -> u64 {
+            match e {
+                CheckError::RateLimit {
+                    retry_after: Some(ts),
+                } => ts.saturating_sub(now).max(60),
+                _ => RETRY_INTERVAL.as_secs(),
+            }
+        };
+        let errors = [
+            CheckError::RateLimit { retry_after: None },
+            CheckError::RateLimit {
+                retry_after: Some(T0 - 1),
+            },
+            CheckError::RateLimit {
+                retry_after: Some(T0),
+            },
+            CheckError::RateLimit {
+                retry_after: Some(T0 + 59),
+            },
+            CheckError::RateLimit {
+                retry_after: Some(T0 + 61),
+            },
+            CheckError::RateLimit {
+                retry_after: Some(T0 + 5 * HOUR),
+            },
+            CheckError::Network(NetworkCause::ReleasesNotFound),
+            CheckError::Parse(ParseCause::Json("x".into())),
+        ];
+        for e in &errors {
+            for now in [T0 - HOUR, T0, T0 + 30, T0 + HOUR] {
+                assert_eq!(
+                    e.retry_due_at(now) - now,
+                    before_fix(e, now),
+                    "{e:?} / now={now}"
+                );
+            }
+        }
+    }
+
+    /// 1 日のうち `awake_h` 時間だけ起きて残りは眠るノートで、`days` 日のあいだに確認が何回走るかを数える。
+    /// 起きている間は単調時計と壁時計の両方が進み、眠っている間は壁時計だけが進む（timer は単調時計で数える）
+    fn checks_on_sleeping_laptop(days: u64, awake_h: u64, legacy: bool) -> usize {
+        let day = 24 * HOUR;
+        let end = days * day;
+        // 壁時計 t（起点 0）までに起きていた秒数
+        let mono = |t: u64| (t / day) * awake_h * HOUR + (t % day).min(awake_h * HOUR);
+        // 起きていた時間で `nap` だけ進めた壁時計
+        let advance = |mut t: u64, mut nap: u64| {
+            while nap > 0 {
+                let window_end = (t / day) * day + awake_h * HOUR;
+                if t < window_end {
+                    let take = nap.min(window_end - t);
+                    t += take;
+                    nap -= take;
+                } else {
+                    t = (t / day + 1) * day;
+                }
+            }
+            t
+        };
+        let mut t = 0;
+        let mut checks = 0;
+        while t < end {
+            checks += 1;
+            let s = CheckSchedule::after(t, None);
+            let checked_mono = mono(t);
+            while let ScheduleStep::Sleep(nap) =
+                schedule_step(&s, t, secs(mono(t) - checked_mono), SCHEDULE_POLL, legacy)
+            {
+                t = advance(t, nap.as_secs());
+            }
+        }
+        checks
+    }
+
+    /// #3107: 1 日 10 時間だけ起きているノートで 7 日。修正後は毎日 1 回（7 回）、修正前の待ち方は
+    /// 起きていた時間で 24 時間 = 実時間で 2.4 日おき（3 回）
+    #[test]
+    fn issue3107_毎晩眠るノートでも毎日確かめる() {
+        assert_eq!(checks_on_sleeping_laptop(7, 10, false), 7);
+        assert_eq!(checks_on_sleeping_laptop(7, 10, true), 3);
+        // ずっと起きているマシンは修正前後で同じ回数
+        assert_eq!(
+            checks_on_sleeping_laptop(7, 24, false),
+            checks_on_sleeping_laptop(7, 24, true)
+        );
+    }
+
+    /// #3107: persist.log へ書くのはスリープを挟んだ回と時計が戻った回だけ（ふだんの 24 時間ごとは書かない）
+    #[test]
+    fn issue3107_ログはスリープを挟んだ回と時計の戻りだけ() {
+        let s = CheckSchedule::after(T0, None);
+        assert_eq!(
+            due_log_line(&s, s.due_at, secs(24 * HOUR), DueReason::Due),
+            None
+        );
+        assert_eq!(
+            due_log_line(&s, s.due_at + 60, secs(24 * HOUR - 300), DueReason::Due),
+            None,
+            "差が 10 分未満は書かない"
+        );
+        let line = due_log_line(&s, T0 + 25 * HOUR, secs(HOUR), DueReason::Due).unwrap();
+        for want in ["#3107", "90000 秒", "3600 秒", "スリープを挟んだ"] {
+            assert!(line.contains(want), "{want}: {line}");
+        }
+        let back = due_log_line(&s, T0 - 5, secs(10), DueReason::ClockBack).unwrap();
+        assert!(
+            back.contains("戻っていた") && back.contains("#3107"),
+            "{back}"
+        );
+    }
+
+    /// #3107: 壁時計のずらしの注入（`N:M`）の読みと当て方
+    #[test]
+    fn issue3107_壁時計のずらしの注入() {
+        let forward = parse_clock_jump("8:90000");
+        assert_eq!(
+            forward,
+            Some(ClockJump {
+                after: secs(8),
+                shift_secs: 90_000
+            })
+        );
+        let back = parse_clock_jump(" 8 : -3600 ");
+        assert_eq!(back.map(|j| j.shift_secs), Some(-3600));
+        for bad in ["", "8", ":5", "x:5", "8:x", "-1:5"] {
+            assert_eq!(parse_clock_jump(bad), None, "{bad:?}");
+        }
+        assert_eq!(shifted_now(T0, secs(7), forward), T0);
+        assert_eq!(shifted_now(T0, secs(8), forward), T0 + 90_000);
+        assert_eq!(shifted_now(T0, secs(9), back), T0 - 3600);
+        assert_eq!(shifted_now(T0, secs(100), None), T0);
+    }
+
+    /// #3107: 自動確認のループを走らせる判定。本番（セルフテストでも隔離でもない）は修正前と同じく常に走り、
+    /// 検証プロセスの opt-in は宛先の上書きがあるときだけ効く（検証から本物の GitHub へ出ない）
+    #[test]
+    fn issue3107_自動確認のループの判定() {
+        assert!(auto_check_enabled_in(false, false, false, false));
+        assert!(!auto_check_enabled_in(true, false, false, false));
+        assert!(!auto_check_enabled_in(false, true, false, false));
+        assert!(!auto_check_enabled_in(false, true, true, false));
+        assert!(!auto_check_enabled_in(false, true, false, true));
+        assert!(auto_check_enabled_in(false, true, true, true));
+        assert!(auto_check_enabled_in(true, false, true, true));
+    }
+
+    /// #3107: 検証の口（A/B・opt-in・周期・壁時計のずらし）は検証プロセスでだけ読む
+    #[test]
+    fn issue3107_検証の口は検証プロセスでだけ効く() {
+        if tako_core::run_alone!(issue3107_検証の口は検証プロセスでだけ効く) {
+            return;
+        }
+        std::env::set_var(ISSUE3107_LEGACY_ENV, "1");
+        std::env::set_var(AUTO_CHECK_OPT_IN_ENV, "1");
+        std::env::set_var(POLL_OVERRIDE_ENV, "2");
+        std::env::set_var(CLOCK_JUMP_ENV, "0:90000");
+        // 門が偽（本番の GUI）なら読まない
+        assert!(!issue3107_legacy_in(false));
+        assert_eq!(verification_env_in(false, AUTO_CHECK_OPT_IN_ENV), None);
+        assert_eq!(verification_env_in(false, POLL_OVERRIDE_ENV), None);
+        assert_eq!(verification_env_in(false, CLOCK_JUMP_ENV), None);
+        // テストプロセスは検証プロセス = 効く
+        assert!(issue3107_legacy());
+        assert_eq!(schedule_poll(), secs(2));
+        let clock = ScheduleClock::from_env();
+        assert!(clock.now_unix() >= unix_now() + 90_000 - 5);
+        // 宛先の上書きが無ければ隔離では走らない
+        std::env::set_var("TAKO_ISOLATED", "1");
+        std::env::remove_var(RELEASES_URL_OVERRIDE_ENV);
+        assert!(!auto_check_enabled());
+        std::env::set_var(RELEASES_URL_OVERRIDE_ENV, "http://127.0.0.1:9/releases");
+        assert!(auto_check_enabled());
+        std::env::set_var(ISSUE3107_LEGACY_ENV, "0");
+        assert!(!issue3107_legacy());
+    }
+
+    /// #3107: 本番の GUI と同じ「検証プロセスでない」答え（`TAKO_1253_LEGACY=1` = 門が偽）の子では、検証の口の env が
+    /// 立っていても A/B・周期・ずらしは効かず、隔離でもループは走らない
+    #[test]
+    fn issue3107_検証プロセスでなければ検証の口は効かない() {
+        if tako_core::run_alone!(issue3107_検証プロセスでなければ検証の口は効かない)
+        {
+            return;
+        }
+        std::env::set_var("TAKO_1253_LEGACY", "1");
+        std::env::set_var(ISSUE3107_LEGACY_ENV, "1");
+        std::env::set_var(AUTO_CHECK_OPT_IN_ENV, "1");
+        std::env::set_var(POLL_OVERRIDE_ENV, "2");
+        std::env::set_var(CLOCK_JUMP_ENV, "0:90000");
+        std::env::set_var(RELEASES_URL_OVERRIDE_ENV, "http://127.0.0.1:9/releases");
+        assert!(
+            !tako_core::paths::is_verification_process(),
+            "門が偽になっていない（判定が env を書く前に覚えられた）"
+        );
+        assert!(!issue3107_legacy());
+        assert_eq!(schedule_poll(), SCHEDULE_POLL);
+        let clock = ScheduleClock::from_env();
+        assert!(clock.now_unix() <= unix_now() + 5);
+        std::env::set_var("TAKO_ISOLATED", "1");
+        assert!(!auto_check_enabled());
+    }
+
+    /// #3107: `tako update`（status）の `auto_check`
+    #[test]
+    fn issue3107_statusの自動確認の予定() {
+        let none = auto_check_json(true, None);
+        assert_eq!(
+            none,
+            serde_json::json!({ "enabled": true, "last_check_at": null, "next_check_at": null })
+        );
+        let s = CheckSchedule::after(T0, None);
+        assert_eq!(
+            auto_check_json(true, Some(s)),
+            serde_json::json!({
+                "enabled": true,
+                "last_check_at": T0,
+                "next_check_at": T0 + 24 * HOUR,
+            })
+        );
+        assert_eq!(auto_check_json(false, None)["enabled"], false);
     }
 }

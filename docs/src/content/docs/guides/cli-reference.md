@@ -327,7 +327,7 @@ tako の MCP サーバーは、tako の中から起動されたことを環境�
 アプリのアップデートを確認・実行します。Homebrew / ZIP（macOS）・インストーラー（Windows）のどれでインストールしたかを自動判別します。Windows はインストーラーを配布元の sha256 で確かめてから無言で実行し、tako を終了して入れ替え、終わると起動し直します（ポータブル版はアプリ内では更新しません）。更新チェックは「自分の OS 向けのアセットを含む最新リリース」を探すため、他 OS 版だけが先に出ている状況で「更新はあるが入れられない」通知が出ることはありません。
 
 ```bash
-tako update             # 配布系統・現在バージョン・PATH 上の重複 CLI を診断（= tako update status）
+tako update             # 配布系統・現在バージョン・PATH 上の重複 CLI・次の自動確認の時刻（auto_check）を診断（= tako update status）
 tako update check       # 新しいバージョンがあるか確認（更新はしない）
 tako update apply       # 更新を実行（レイアウト保存 → 更新 → 自動再起動）
 
@@ -1522,7 +1522,8 @@ tako open-in dir ~/Documents/webapp   # 新タブで開く（ファイルツリ�
 tako open-in repo ~/Documents/webapp  # git root を自動検出して開く
 tako open-in remote myserver          # SSH 接続（いまのタブに新ペイン）
 
-tako recent                           # 最近開いた項目
+tako recent list                      # 最近開いた項目
+tako recent clear                     # 最近開いた項目を消す（消せなかったらエラーで終わる）
 tako ssh-hosts                        # ~/.ssh/config の Host 一覧
 ```
 

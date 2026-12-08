@@ -2605,7 +2605,7 @@ pub fn tools() -> Vec<Value> {
             "name": "tako_update",
             "description": "アプリ内更新の診断・チェック・実行（チャンネル制）。\
                 action: status = 配布系統（homebrew / zip / broken-brew / windows-installer / windows-portable）・現在バージョン・\
-                現在チャンネル（stable / test）・PATH 上の重複 CLI・更新画面が開いているか（window_open）/ \
+                現在チャンネル（stable / test）・PATH 上の重複 CLI・更新画面が開いているか（window_open）・次の自動確認（auto_check）/ \
                 check = GitHub Releases で最新版の有無を確認（更新はしない）/ \
                 apply = 配布系統に応じた更新を実行（macOS は差し替えまで・再起動は UI 側。\
                 Windows はインストーラーを sha256 で検査して起動し tako は約 1 秒後に終了、入れ替え後に起動し直す = \
