@@ -17,19 +17,21 @@
 //!   名前の大文字小文字・本数・`Content-Length` の有無を問わない。判定（[`has_transfer_encoding`]）は tiny_http が
 //!   本文を chunked で読むと決めるのと同じ式なので、tako のハンドラが chunked の本文を読むことは無い。本文は
 //!   1 バイトも読まない
-//! - **断った接続は畳む**（[`respond_closing`]）: tiny_http は前の要求の本文の読み手を手放した時点で、同じ接続の
-//!   次の要求の頭を読み始める（`into_writer` / `respond` が要求を手放すとき）。そこで ① 受け入れた接続の受信側を
-//!   先に畳み（以後に届くバイト列は要求として読まれない）、② 応答の頭を自分で組んで `Connection: close` 付きで書き
-//!   （tiny_http は `Response` へ足した `Connection` ヘッダを捨てる = `src/response.rs` の `add_header`）、③ 書き手を
-//!   手放す前に送信側も畳む（tiny_http が読み残しを要求として読めずに書く 400 を、断りの後ろへ続けさせない）。
-//!   前段（Go の `httputil.ReverseProxy`）は `Connection: close` を見てこの接続を使い回さない
+//! - **断った接続は畳む**（[`respond_closing`]）: ① 応答の頭を自分で組んで `Connection: close` 付きで書き（tiny_http は
+//!   `Response` へ足した `Connection` ヘッダを捨てる = `src/response.rs` の `add_header`）、② 書き終えたら受け入れた
+//!   接続の受信側を畳み（以後に届くバイト列は要求として読まれない）、③ 書き手を手放す前に送信側も畳む（tiny_http が
+//!   読み残しを要求として読めずに書く 400 を、断りの後ろへ続けさせない）。前段（Go の `httputil.ReverseProxy`）は
+//!   `Connection: close` を見てこの接続を使い回さない。**受信側を畳むのは書いた後**: macOS は受信側を畳んだ後に
+//!   届いたデータへ RST を返し、その後の書き込みは相手に届かない（先に書いた分は RST の後も相手が読める = 実測）。
+//!   畳んでから書くと、本文を送り続けている相手には断りが何も届かなかった
 //! - 受け入れた接続を引き当てられない形（Windows・UDS・#3056 の旧アーム）は畳めない（`Connection: close` だけ）。
 //!   本文を読まないので、前段越しの読み残しの先頭は chunk の大きさの行になり、tiny_http が要求の行として読めずに
 //!   400 で切る
-//! - 既知の制約: 受信側を畳む前に tiny_http が先読みしていたバイト列（要求の頭と同じ読みで届いた最大 1 KiB）に
-//!   **chunk の形をしていない**要求がまるごと入っていれば、それは次の要求として読まれる。これは送り手が本文の外に
-//!   書いた自分の次の要求（パイプライン）で、本文に隠した要求ではない（前段は本文を chunk に組み直して送るので、
-//!   前段越しには起きない）。その要求も 1 本ずつ同じ検証を通る
+//! - 既知の制約: tiny_http は `into_writer` が本文の読み手を手放した時点で同じ接続の次の要求の頭を読み始めるので、
+//!   受信側を畳むまでに読めたバイト列（要求の頭と同じ読みで先読みしていた最大 1 KiB と、断りを書き終えるまでに
+//!   届いた分）に **chunk の形をしていない**要求がまるごとあれば、それは次の要求として読まれる。これは送り手が
+//!   本文の外に書いた自分の次の要求（パイプライン）で、本文に隠した要求ではない（前段は本文を chunk に組み直して
+//!   送り、応答を受けるまで同じ接続に次の要求を送らないので、前段越しには起きない）。その要求も 1 本ずつ同じ検証を通る
 //!
 //! 正規の呼び手は `Transfer-Encoding` を付けない: PWA の本文は `JSON.stringify` と `FormData` だけで長さが決まる
 //! （`web/tako-remote/src/api.js` / `pages/files.jsx`。Service Worker は `/api/` を素通しする）。CLI の管理 API と停止要求・
@@ -79,12 +81,9 @@ pub fn respond_closing(
     body: Option<&str>,
     sock: Option<&TcpStream>,
 ) -> io::Result<()> {
-    // ① 受信側を先に畳む。この後の `into_writer` が本文の読み手を手放すと、tiny_http は同じ接続の次の要求の頭を
-    //    読み始める。畳んでおけば、以後に届くバイト列は要求として読まれない
-    let read_closed = sock.is_some_and(|s| s.shutdown(Shutdown::Read).is_ok());
     let head_only = *request.method() == tiny_http::Method::Head;
     let head = response_head(headers, body);
-    // ② tiny_http は `Response` へ足した `Connection` を捨てるので、頭を自分で組んで書き手へ直に書く
+    // ① tiny_http は `Response` へ足した `Connection` を捨てるので、頭を自分で組んで書き手へ直に書く
     let mut writer = request.into_writer();
     let written = writer.write_all(head.as_bytes()).and_then(|()| {
         match body {
@@ -93,10 +92,13 @@ pub fn respond_closing(
         }
         writer.flush()
     });
-    // ③ 書き手を手放す前に送信側も畳む（手放すと、tiny_http が読み残しを読めずに書く 400 が後ろへ続く）。
-    //    受信側を畳めていたら `Write` だけを畳む: macOS（XNU の `soshutdownlock`）は受信側を畳み済みのソケットへの
-    //    `SHUT_RDWR` を ENOTCONN で返し、**送信側を畳まない**（実測）
     if let Some(s) = sock {
+        // ② 書き終えてから受信側を畳む（以後に届くバイト列は要求として読まれない）。先に畳むと、本文を送り続けている
+        //    相手へ macOS が RST を返し、断りが届かない（先に書いた分は RST の後も相手が読める = 実測）
+        let read_closed = s.shutdown(Shutdown::Read).is_ok();
+        // ③ 書き手を手放す前に送信側も畳む（手放すと、tiny_http が読み残しを読めずに書く 400 が後ろへ続く）。
+        //    受信側を畳めていたら `Write` だけを畳む: macOS（XNU の `soshutdownlock`）は受信側を畳み済みのソケットへの
+        //    `SHUT_RDWR` を ENOTCONN で返し、**送信側を畳まない**（実測）
         let _ = s.shutdown(if read_closed {
             Shutdown::Write
         } else {

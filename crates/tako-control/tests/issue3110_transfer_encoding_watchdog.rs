@@ -14,13 +14,15 @@
 //!    Origin の検証・管理 API・層①・本文の読みのどれよりも前にある。`dispatch_one` の `/ws` の腕の条件は
 //!    `Transfer-Encoding` 付きの要求を除く（`/ws` の腕へ回すと断りを通らない）。`refuse_transfer_encoding` は
 //!    `remote_http_send::respond_closing`（引き当てたソケットで畳む送り口）で書き、`respond_closing` は `ARMED` を渡す
-//! 2. MCP HTTP: `handle_http` の断りが Origin・トークンの検証・本文の読みより前にあり、受け入れた接続を
-//!    `adopt_upgraded_socket` で引き当てて `respond_closing` で畳む
+//! 2. MCP HTTP: `handle_http` の断り（`return refuse_transfer_encoding(request, local)`）が Origin・トークンの検証・
+//!    本文の読みより前にあり、`refuse_transfer_encoding` は受け入れた接続を `adopt_upgraded_socket` で引き当てて
+//!    `respond_closing` で畳む
 //! 3. 判定と送り口（`http_transfer_encoding.rs`）:
 //!    - `has_transfer_encoding` は tiny_http が chunked で読むと決めるのと同じ式（`headers.iter().any(|h| h.field.equiv("Transfer-Encoding"))`）
 //!    - `refuses` は A/B の旧アームの外で断る
-//!    - `respond_closing` は 受信側を畳む → `into_writer()` → 書いて `flush()` → 送信側を畳む（受信側を畳めたら `Shutdown::Write`。
-//!      macOS は受信側を畳み済みのソケットへの `SHUT_RDWR` を ENOTCONN で返し送信側を畳まない）→ 書き手を手放す、の順
+//!    - `respond_closing` は `into_writer()` → 書いて `flush()` → 受信側を畳む → 送信側を畳む（受信側を畳めたら
+//!      `Shutdown::Write`。macOS は受信側を畳み済みのソケットへの `SHUT_RDWR` を ENOTCONN で返し送信側を畳まない）→
+//!      書き手を手放す、の順。受信側を書く前に畳むと、本文を送り続けている相手へ macOS が RST を返して断りが届かない
 //!    - 応答の頭に `Connection: close` を書く（tiny_http は `Response` に足した `Connection` を捨てる）
 //! 4. A/B のゲート（`TAKO_3110_LEGACY`）は製品コードに 1 か所で、検証プロセスの門の内側で読む
 //!
@@ -192,39 +194,36 @@ fn daemon_offenders(remote_raw: &str, send_raw: &str) -> Vec<String> {
 fn mcp_offenders(mcp_raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mcp = view(MCP, mcp_raw);
+    let code = &mcp.src.code;
     match fn_body(&mcp, "handle_http") {
         None => out.push(missing(MCP, "fn handle_http")),
         Some((s, e, line)) => {
-            let body = &mcp.src.code[s..e];
-            match first_before(
-                body,
-                "if crate::http_transfer_encoding::refuses(&request) {",
-                &["header_value(", "as_reader(", "respond("],
-            ) {
+            let body = &code[s..e];
+            let refusal = "if crate::http_transfer_encoding::refuses(&request) {\n        return refuse_transfer_encoding(request, local);";
+            match first_before(body, refusal, &["header_value(", "as_reader(", "respond("]) {
                 None => out.push(format!(
                     "{MCP}:{line}（fn handle_http）: `Transfer-Encoding` 付きの要求を断る \
-                     `if crate::http_transfer_encoding::refuses(&request) {{` が無い（#3110）"
+                     `if crate::http_transfer_encoding::refuses(&request) {{ return refuse_transfer_encoding(request, local); }}` が無い（#3110）"
                 )),
                 Some(earlier) if !earlier.is_empty() => out.push(format!(
                     "{MCP}:{line}（fn handle_http）: `Transfer-Encoding` の断りより前に {earlier:?} がある \
                      = Origin・トークンの検証や本文の読みの後で断っている（#3110）"
                 )),
-                Some(_) => {
-                    let at = body
-                        .find("if crate::http_transfer_encoding::refuses(&request) {")
-                        .unwrap_or(0);
-                    let arm = &body[at..];
-                    let arm = &arm[..arm.find("return;").map_or(arm.len(), |p| p + 7)];
-                    if !arm.contains("adopt_upgraded_socket(local, peer)")
-                        || !arm.contains("crate::http_transfer_encoding::respond_closing(")
-                        || !arm.ends_with("return;")
-                    {
-                        out.push(format!(
-                            "{MCP}:{line}（fn handle_http）: 断りの腕が受け入れた接続を引き当てて \
-                             （`adopt_upgraded_socket(local, peer)`）`respond_closing` で畳み、`return;` していない（#3110）"
-                        ));
-                    }
-                }
+                Some(_) => {}
+            }
+        }
+    }
+    match fn_body(&mcp, "refuse_transfer_encoding") {
+        None => out.push(missing(MCP, "fn refuse_transfer_encoding")),
+        Some((s, e, line)) => {
+            let body = &code[s..e];
+            if !body.contains("adopt_upgraded_socket(local, peer)")
+                || !body.contains("crate::http_transfer_encoding::respond_closing(")
+            {
+                out.push(format!(
+                    "{MCP}:{line}（fn refuse_transfer_encoding）: 受け入れた接続を引き当てて \
+                     （`adopt_upgraded_socket(local, peer)`）`respond_closing` で畳んでいない（#3110）"
+                ));
             }
         }
     }
@@ -270,9 +269,9 @@ fn module_offenders(te_raw: &str) -> Vec<String> {
         Some((s, e, line)) => {
             let body = &code[s..e];
             let steps = [
-                "s.shutdown(Shutdown::Read)",
                 "request.into_writer()",
                 "writer.flush()",
+                "s.shutdown(Shutdown::Read)",
                 "Shutdown::Write",
                 "drop(writer)",
             ];
@@ -283,9 +282,10 @@ fn module_offenders(te_raw: &str) -> Vec<String> {
                     .all(|w| matches!(w, [Some(a), Some(b)] if a < b));
             if !ordered {
                 out.push(format!(
-                    "{TE}:{line}（fn respond_closing）: 受信側を畳む → `into_writer()` → 書いて `flush()` → 送信側を畳む \
+                    "{TE}:{line}（fn respond_closing）: `into_writer()` → 書いて `flush()` → 受信側を畳む → 送信側を畳む \
                      （受信側を畳めたら `Shutdown::Write`。macOS は畳み済みの受信側があると `SHUT_RDWR` で送信側を畳まない）\
-                     → 書き手を手放す、の順になっていない = 断りの後ろに tiny_http の 400 が続く・次の要求が読まれる（#3110）: {steps:?} → {at:?}"
+                     → 書き手を手放す、の順になっていない = 書く前に受信側を畳むと本文を送り続ける相手へ RST で断りが届かない・\
+                     断りの後ろに tiny_http の 400 が続く・次の要求が読まれる（#3110）: {steps:?} → {at:?}"
                 ));
             }
         }
@@ -423,8 +423,14 @@ fn 修正前の形の注入を名指す() {
         (
             "MCP の入口で断らない",
             MCP,
-            "    if crate::http_transfer_encoding::refuses(&request) {\n        let sock = request",
-            "    if false {\n        let sock = request",
+            "    if crate::http_transfer_encoding::refuses(&request) {\n        return refuse_transfer_encoding(request, local);\n    }\n",
+            "",
+        ),
+        (
+            "MCP の断りを Origin の検証の後ろへ動かす",
+            MCP,
+            "    if crate::http_transfer_encoding::refuses(&request) {\n        return refuse_transfer_encoding(request, local);\n    }\n",
+            "    let _ = header_value(&request, \"origin\");\n    if crate::http_transfer_encoding::refuses(&request) {\n        return refuse_transfer_encoding(request, local);\n    }\n",
         ),
         (
             "MCP の断った接続を引き当てない",
@@ -441,8 +447,14 @@ fn 修正前の形の注入を名指す() {
         (
             "受信側を畳まない",
             TE,
-            "    let read_closed = sock.is_some_and(|s| s.shutdown(Shutdown::Read).is_ok());\n",
-            "    let read_closed = false;\n",
+            "        let read_closed = s.shutdown(Shutdown::Read).is_ok();\n",
+            "        let read_closed = false;\n",
+        ),
+        (
+            "受信側を書く前に畳む（本文を送り続ける相手へ RST で断りが届かない）",
+            TE,
+            "    let head_only = *request.method() == tiny_http::Method::Head;\n",
+            "    let _ = sock.map(|s| s.shutdown(Shutdown::Read));\n    let head_only = *request.method() == tiny_http::Method::Head;\n",
         ),
         (
             "受信側を畳んだ後に SHUT_RDWR で畳む（macOS では送信側が畳まれない）",

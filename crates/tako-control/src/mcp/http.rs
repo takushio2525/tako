@@ -322,6 +322,20 @@ fn respond(request: tiny_http::Request, status: u16, body: Option<String>) {
     }
 }
 
+/// `Transfer-Encoding` 付きの要求の断り（#3110）。本文を読まずに 411 + `Connection: close` で返し、受け入れた接続を
+/// 4 つ組で引き当てて畳む（引き当てない Windows は `Connection: close` だけ）
+fn refuse_transfer_encoding(request: tiny_http::Request, local: SocketAddr) {
+    let sock = request
+        .remote_addr()
+        .copied()
+        .and_then(|peer| local_endpoint::adopt_upgraded_socket(local, peer));
+    if let Err(e) =
+        crate::http_transfer_encoding::respond_closing(request, &[], None, sock.as_ref())
+    {
+        tracing::debug!("MCP 応答の送信に失敗: {e}");
+    }
+}
+
 /// `local` は待ち受けの自分側の名前（`127.0.0.1:<port>`。断った接続を 4 つ組で引き当てるのに使う）
 fn handle_http(
     mut request: tiny_http::Request,
@@ -330,19 +344,9 @@ fn handle_http(
     local: SocketAddr,
 ) {
     // #3110: Transfer-Encoding 付きの要求は本文を 1 バイトも読まずに断り、接続を畳む（Origin・トークンの検証より前。
-    // chunked の読み残しが同じ接続の次の要求として読まれる型を塞ぐ。説明は `http_transfer_encoding`）。
-    // 接続を引き当てられない Windows は畳めず `Connection: close` だけ
+    // chunked の読み残しが同じ接続の次の要求として読まれる型を塞ぐ。説明は `http_transfer_encoding`）
     if crate::http_transfer_encoding::refuses(&request) {
-        let sock = request
-            .remote_addr()
-            .copied()
-            .and_then(|peer| local_endpoint::adopt_upgraded_socket(local, peer));
-        if let Err(e) =
-            crate::http_transfer_encoding::respond_closing(request, &[], None, sock.as_ref())
-        {
-            tracing::debug!("MCP 応答の送信に失敗: {e}");
-        }
-        return;
+        return refuse_transfer_encoding(request, local);
     }
     // Origin 検証: ブラウザからの DNS リバインディング対策（MCP 仕様の要請）。
     // 非ブラウザクライアントは通常 Origin を送らない

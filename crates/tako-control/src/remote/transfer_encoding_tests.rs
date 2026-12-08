@@ -227,13 +227,7 @@ impl Drop for Daemon {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
-        for name in [
-            "TAKO_REMOTE_STATE_DIR",
-            "TAKO_REMOTE_TRUSTED_PEER_NAMES",
-            ISSUE3110_LEGACY_ENV,
-        ] {
-            std::env::remove_var(name);
-        }
+        // env は `run_alone!` の子のプロセスと一緒に消える（ここで戻さない）
     }
 }
 
@@ -263,6 +257,14 @@ fn statuses(text: &str) -> Vec<u16> {
 /// serve と同じ形の転送ヘッダ（接続元の検証を通るかは `TAKO_REMOTE_TRUSTED_PEER_NAMES` で決まる）
 fn forwarded(ip: &str) -> String {
     format!("X-Forwarded-For: {ip}\r\nX-Forwarded-Host: {HOST}\r\n")
+}
+
+/// 終わりの印の無い chunk 1 つ（`<大きさ>\r\n<中身>\r\n`）
+fn one_chunk_body(data: &[u8]) -> Vec<u8> {
+    let mut out = format!("{:x}\r\n", data.len()).into_bytes();
+    out.extend_from_slice(data);
+    out.extend_from_slice(b"\r\n");
+    out
 }
 
 /// 本文 `body` を 1 つの chunk にした `Transfer-Encoding: chunked` の本文
@@ -390,6 +392,47 @@ fn issue3110_断った後の同じ接続の要求は捌かれない() {
         forwarded(ADMIN_IP)
     );
     assert_eq!(d.first_status(&health), Some(200));
+    assert!(d.panics().is_empty(), "{:?}", d.panics());
+}
+
+/// 本文を送り続けている相手にも断り（411）が届く。macOS は受信側を畳んだ後に届いたデータへ RST を返し、
+/// その後の書き込みは相手に届かない（先に書いた分は RST の後も相手が読める = 実測）。受信側を畳んでから書く形だと、
+/// 本文がまだ届いている間の断りは相手に何も届かなかった（全体のテストの負荷の下で MCP 側が `[]` で落ちた）。
+/// 畳んでから書くまでの間はマイクロ秒なので、このテストは負荷の無い実行では古い順でも通りうる（順は番犬
+/// `issue3110_transfer_encoding_watchdog` が字面で固定する）。ここで見るのは今の順で断りが届くこと
+#[cfg(unix)]
+#[test]
+fn issue3110_本文を送り続ける相手にも断りが届く() {
+    if tako_core::run_alone!(issue3110_本文を送り続ける相手にも断りが届く) {
+        return;
+    }
+    let d = Daemon::start();
+    let s = d.connect();
+    let mut w = s.try_clone().expect("書き手");
+    let head = format!(
+        "POST /api/pair HTTP/1.1\r\nHost: localhost\r\n{}Content-Type: application/json\r\n\
+         Transfer-Encoding: chunked\r\n\r\n",
+        forwarded(STRANGER_IP)
+    );
+    let writer = std::thread::spawn(move || {
+        if w.write_all(head.as_bytes()).is_err() {
+            return;
+        }
+        // 相手が畳むまで chunk を送り続ける（上限 64 MiB。負荷にならない 1 本の接続）
+        let chunk = one_chunk_body(&[b'a'; 16 * 1024]);
+        for _ in 0..4096 {
+            if w.write_all(&chunk).is_err() {
+                return;
+            }
+        }
+    });
+    let out = read_to_close(s);
+    let _ = writer.join();
+    assert_eq!(
+        statuses(&out),
+        vec![411],
+        "本文を送り続ける相手にも断りが届く: {out:.400}"
+    );
     assert!(d.panics().is_empty(), "{:?}", d.panics());
 }
 
