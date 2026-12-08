@@ -136,10 +136,13 @@ gpui = { git = "https://github.com/zed-industries/zed", rev = "cafbf4b5df7fedb67
 # font-kit feature 必須: 無いとテキストシステムがスタブ化し文字が一切描画されない（poc/README.md）
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "cafbf4b5df7fedb67fc0f248850a5654efcec5d9", features = ["font-kit"] }
 
-# 依存の写し（#3101）。tiny_http 0.12.0（上流の最新）は、本文を読まずに捨てる要求の残りの本文を
+# 依存の写し（#3101 / #3125）。tiny_http 0.12.0（上流の最新）は、本文を読まずに捨てる要求の残りの本文を
 # 「宣言された Content-Length の大きさ」で 1 回で確保するため、巨大な Content-Length の要求 1 本で
-# remote daemon と GUI 内蔵の MCP HTTP がプロセスごと abort した。crates.io の配布物そのものへ
-# `EqualReader::drop` の差分（上流 PR tiny-http/tiny-http#294 と同じ）だけを当てた写しを使う。
-# 差分・理由・外す条件は vendor/tiny_http/PATCHES.md、番犬は tests/issue3101_tiny_http_drain_watchdog.rs
+# remote daemon と GUI 内蔵の MCP HTTP がプロセスごと abort した。また、待ち行列に溜まった接続を一度に
+# 受け入れると、接続ごとのスレッドの溜まりが同じ待ち手を 2 回あてにして要求を積み残した（#3125）。
+# crates.io の配布物そのものへ `EqualReader::drop` の差分（上流 PR tiny-http/tiny-http#294 と同じ）と
+# `TaskPool::spawn` の差分（上流 PR tiny-http/tiny-http#291 と同じ）だけを当てた写しを使う。
+# 差分・理由・外す条件は vendor/tiny_http/PATCHES.md、番犬は tests/issue3101_tiny_http_drain_watchdog.rs と
+# tests/issue3125_tiny_http_task_pool_watchdog.rs
 [patch.crates-io]
 tiny_http = { path = "vendor/tiny_http" }

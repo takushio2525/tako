@@ -13,11 +13,12 @@
 //!
 //! crates.io の配布物そのものへ `EqualReader::drop` の差分（上流 PR tiny-http/tiny-http#294 と同じ = 固定の
 //! 8 KiB のバッファで読み捨てる）だけを当てた写し（`vendor/tiny_http/`）を `[patch.crates-io]` で使う。
-//! 差分・理由・外す条件は `vendor/tiny_http/PATCHES.md`。
+//! 差分・理由・外す条件は `vendor/tiny_http/PATCHES.md`。同じ写しへ #3125 で `TaskPool::spawn` の差分
+//! （上流 PR tiny-http/tiny-http#291 と同じ）も当てた（その形と振る舞いは `issue3125_tiny_http_task_pool_watchdog.rs`）。
 //!
 //! ## この番犬が見ること
 //!
-//! - 写しの各ファイルが PATCHES.md の表（配布物の sha256）と一致する。差分を当てた 2 ファイルと PATCHES.md
+//! - 写しの各ファイルが PATCHES.md の表（配布物の sha256）と一致する。差分を当てた 3 ファイルと PATCHES.md
 //!   だけが例外で、表に無いファイルが増えていない・写さなかったファイルが戻っていない（一括の書き換えで
 //!   写しが黙って変わらない）
 //! - `EqualReader::drop` が残りの長さで確保しない
@@ -44,8 +45,13 @@ const ISIZE_MAX_PLUS_1: u64 = i64::MAX as u64 + 1;
 /// 応答を待つ上限（混み合った CI を見込む。届けば待たない）
 const BUDGET: Duration = Duration::from_secs(20);
 
-/// 差分を当てたファイル（配布物の sha256 と一致しないのが正しい。中身は下の検査で見る）
-const PATCHED: [&str; 2] = ["src/util/equal_reader.rs", "Cargo.toml"];
+/// 差分を当てたファイル（配布物の sha256 と一致しないのが正しい。中身は下の検査と
+/// `issue3125_tiny_http_task_pool_watchdog.rs`（`task_pool.rs`）で見る）
+const PATCHED: [&str; 3] = [
+    "src/util/equal_reader.rs",
+    "src/util/task_pool.rs",
+    "Cargo.toml",
+];
 /// 写しに足したファイル
 const ADDED: [&str; 1] = ["PATCHES.md"];
 /// 写さなかったファイル（上流の TLS の例の鍵と証明書。鍵・証明書をリポジトリへ入れない = ルートの `.gitignore`）
@@ -146,7 +152,7 @@ fn 写しは配布物そのものに差分だけを当てた形() {
     }
     assert!(
         drifted.is_empty(),
-        "写しのファイルが配布物と違う（差分は EqualReader::drop と Cargo.toml の lints だけ）: {drifted:?}"
+        "写しのファイルが配布物と違う（差分は EqualReader::drop・TaskPool::spawn（#3125）と Cargo.toml の lints だけ）: {drifted:?}"
     );
     for path in &PATCHED {
         assert_ne!(
