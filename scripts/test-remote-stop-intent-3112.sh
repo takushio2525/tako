@@ -88,6 +88,7 @@ remember_daemon() {
 }
 
 cleanup() {
+  # tako:chmod-ok state の置き場の権限を戻す（スタブではない = 一時 dir の後片付けが消せるように）
   chmod 755 "$STATE" 2>/dev/null
   if [ -s "$STATE/tako-remote.pid" ]; then
     "$TAKO_BIN" remote stop >/dev/null 2>&1 || true
@@ -170,6 +171,7 @@ read_only_stop() {
   local stage="$1" legacy="$2"
   shift 2
   start_daemon || return
+  # tako:chmod-ok state の置き場を読めるが書けない形にする（記録の削除の失敗の注入。スタブではない）
   chmod 555 "$STATE"
   stop_and_show "書けない置き場で stop（${stage}）" "$@"
   if [ "$legacy" = 1 ]; then
@@ -190,6 +192,7 @@ read_only_stop() {
   else
     fail "${stage}: 記録が消えている"
   fi
+  # tako:chmod-ok state の置き場の権限を戻す（スタブではない）
   chmod 755 "$STATE"
   # 書けるようになれば、もう一度の stop で消える（stop 自体は「もう止まっている」で非 0 = 修正前と同じ）
   stop_and_show "置き場を戻してもう一度 stop（${stage}）" tk
@@ -209,6 +212,7 @@ if [ -z "$BEFORE" ] && want en; then
   echo "== en: 英語表示の断り =="
   set_lang en
   start_daemon
+  # tako:chmod-ok state の置き場を読めるが書けない形にする（記録の削除の失敗の注入。スタブではない）
   chmod 555 "$STATE"
   stop_and_show "書けない置き場で stop（en）" tk
   check_eq "en: 終了コード 1" "1" "$CODE"
@@ -221,6 +225,7 @@ if [ -z "$BEFORE" ] && want en; then
   else
     pass "en: 断りに日本語が混ざらない"
   fi
+  # tako:chmod-ok state の置き場の権限を戻す（スタブではない）
   chmod 755 "$STATE"
   tk remote stop >/dev/null 2>&1
   set_lang ja
