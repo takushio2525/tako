@@ -147,6 +147,39 @@ pub(crate) fn assert_shared_accounts_write_alone(path: &Path) {
     );
 }
 
+/// テストのプロセス共有の `profiles/` / `solo-profiles/`（[`test_config_dir`] の中）でプロファイルを
+/// 作る・変える・消すのは `tako_core::run_alone!` の子だけ（#3099。[`assert_shared_accounts_write_alone`]
+/// の profiles 版）。子は自分の pid の隔離先を使うので親の読み手へ漏れない。
+///
+/// プロファイルの一覧と中身はロックを取らずに読む口が多い（`tako check-health` の profiles の項目 =
+/// `diagnostics::profiles_item`・role からの既定の配布・master の起動コマンド）。実物: #1453 の adopt の
+/// テストが `TEST_PROJECT_LOCK` の下で作って消した `_tako_1453_d1_` を、ロックを取らない diagnostics の
+/// テストの片方の腕だけが読み、2 つの腕の答えが食い違った。`default.yaml` の種まき（[`ensure_defaults`]）は
+/// この番を通さない（親の共有の置き場には [`test_config_dir`] が誰より先に同じ種をまくので、以後の種まきは
+/// 何も書かない）。テストの生の `fs::write` / `remove_file` はこの番を通らないので、番犬
+/// `crates/tako-control/tests/issue3099_shared_profiles_write_watchdog.rs` が静的に名指す
+#[cfg(test)]
+pub(crate) fn assert_shared_profiles_write_alone(path: &Path) {
+    // 隔離先の初期化（種まき）の中からも呼ばれうるので `config_dir` を通さない（`OnceLock` の再入を避ける）。
+    // まだ初期化されていなければ共有の置き場も無い
+    let Some(shared_root) = test_config_dir_override().get() else {
+        return;
+    };
+    let shared = ["profiles", "solo-profiles"].iter().any(|sub| {
+        let dir = shared_root.join(sub);
+        path == dir || path.parent() == Some(dir.as_path())
+    });
+    if !shared || tako_core::test_child::in_alone_child() {
+        return;
+    }
+    panic!(
+        "テストのプロセス共有のプロファイル（{}）を作る・変える・消すのは `tako_core::run_alone!(<テスト名>)` を\
+         通した子の中だけ。親で書くと、ロックを取らずにプロファイルを読む並走のテスト（tako check-health の\
+         profiles の項目ほか）が一時のプロファイルを読んで間欠的に落ちる（#3099）",
+        path.display()
+    );
+}
+
 /// テストの隔離先（プロセスごとに 1 つ）。[`config_dir`] が必ずここへ倒す
 #[cfg(test)]
 fn test_config_dir() -> PathBuf {
@@ -158,6 +191,15 @@ fn test_config_dir() -> PathBuf {
             // 作る経路が消す経路を持つ（#1296 の 2 段構え。#1312 でここにも配線）
             tako_core::test_residue::arm_self_cleanup(&dir);
             tako_core::test_residue::sweep_stale_on_start();
+            // 親（並走するテストが共有する置き場）は `ensure_defaults` と同じ種を最初にまいておく（#3099）。
+            // 種まきは「無ければ置く」なので、最初の 1 回だけは読み手の答えを変える（`profiles` の項目が
+            // 「まだ無い」→「1 個（default）」）。ロックを取らない読み手の 2 つの腕の間にどこかのテストの
+            // 最初の `ensure_defaults` が入ると食い違うので、誰も読む前に済ませる。`run_alone!` の子は
+            // 自分だけの置き場なので種をまかない（初回の起動を見るテストは子で空の置き場から始められる）
+            if !tako_core::test_child::in_alone_child() {
+                seed_defaults_at(&dir).expect("テストの隔離先へ既定の種をまける");
+                seed_solo_defaults_at(&dir).expect("テストの隔離先へ solo の既定の種をまける");
+            }
             dir
         })
         .clone()
@@ -2764,8 +2806,14 @@ pub fn ensure_solo_defaults() -> Result<PathBuf, String> {
 
 /// [`ensure_solo_defaults`] の型の口
 pub fn ensure_solo_defaults_typed() -> Result<PathBuf, ConfigError> {
-    ensure_defaults_typed()?;
-    let dir = solo_profiles_dir().ok_or(ConfigError::HomeUnresolved)?;
+    let root = config_dir().ok_or(ConfigError::HomeUnresolved)?;
+    seed_defaults_at(&root)?;
+    seed_solo_defaults_at(&root)
+}
+
+/// [`ensure_solo_defaults_typed`] の solo の段（置き場を引数で受ける。[`seed_defaults_at`] と同じ理由 = #3099）
+fn seed_solo_defaults_at(root: &Path) -> Result<PathBuf, ConfigError> {
+    let dir = root.join("solo-profiles");
     std::fs::create_dir_all(&dir).map_err(|e| ConfigError::CreateDir(e.to_string()))?;
     let default_profile = dir.join("default.yaml");
     if !default_profile.is_file() {
@@ -2814,6 +2862,8 @@ fn read_profile_file(path: &Path) -> Result<Profile, ConfigError> {
 
 /// プロファイルを YAML で書き出す（アトミック書き込み + 世代バックアップ。#169）
 fn write_profile_file(path: &Path, profile: &Profile) -> Result<(), ConfigError> {
+    #[cfg(test)]
+    assert_shared_profiles_write_alone(path);
     let content =
         serde_yaml::to_string(profile).map_err(|e| ConfigError::Serialize(e.to_string()))?;
     Ok(crate::config_io::atomic_write_with_backup_typed(
@@ -2827,6 +2877,9 @@ fn mutate_profile_at<R>(
     path: &Path,
     f: impl FnOnce(&mut Profile) -> R,
 ) -> Result<(PathBuf, R), ConfigError> {
+    // 錠のファイル（`<name>.yaml.lock`）も置き場へ作るので、錠より先に見る（#3099）
+    #[cfg(test)]
+    assert_shared_profiles_write_alone(path);
     let _lock = crate::config_io::lock_exclusive_typed(path)?;
     let mut profile = Profile::load_from_or_default_typed(path)?;
     let result = f(&mut profile);
@@ -3655,6 +3708,9 @@ pub enum CreateError {
 /// パス指定版 create。**ロックを取ってから存在確認する**ので、並行 create で
 /// 「両方が不在と判断して片方が消える」TOCTOU が起きない（#169 と同じ方針）
 pub fn create_profile_at(path: &Path, profile: &Profile) -> Result<(), CreateError> {
+    // 錠のファイルも置き場へ作るので、錠より先に見る（#3099）
+    #[cfg(test)]
+    assert_shared_profiles_write_alone(path);
     let _lock =
         crate::config_io::lock_exclusive_typed(path).map_err(|e| CreateError::Failed(e.into()))?;
     if path.is_file() {
@@ -3686,6 +3742,8 @@ pub fn delete_profile_of_typed(kind: ProfileKind, name: &str) -> Result<PathBuf,
 
 /// パス指定版 delete。`Err(None)` = 不在（呼び出し側が名前つきの文言を作る）
 pub fn delete_profile_at(path: &Path) -> Result<(), Option<ConfigError>> {
+    #[cfg(test)]
+    assert_shared_profiles_write_alone(path);
     if !path.is_file() {
         return Err(None);
     }
@@ -4299,14 +4357,21 @@ pub fn ensure_defaults() -> Result<PathBuf, String> {
 /// [`ensure_defaults`] の型の口（断りを表示言語で返す dispatch が使う。#2365）
 pub fn ensure_defaults_typed() -> Result<PathBuf, ConfigError> {
     let dir = config_dir().ok_or(ConfigError::HomeUnresolved)?;
-    std::fs::create_dir_all(&dir).map_err(|e| ConfigError::CreateDir(e.to_string()))?;
+    seed_defaults_at(&dir)?;
+    Ok(dir)
+}
+
+/// [`ensure_defaults_typed`] の本体（置き場を引数で受ける。テストの隔離先の初期化が `config_dir` を
+/// 再入せずに同じ種をまくため = #3099）
+fn seed_defaults_at(dir: &Path) -> Result<(), ConfigError> {
+    std::fs::create_dir_all(dir).map_err(|e| ConfigError::CreateDir(e.to_string()))?;
     // projects.yaml が無ければ空テンプレートを作る。ロック付き mutate 経由なので
     // 「is_file 確認と書き込みの間に他プロセスが実データを書き、それを空で潰す」
     // TOCTOU が起きない（既存があれば内容不変でスキップ、破損なら Err で中断。#169）
     let yaml_path = dir.join("projects.yaml");
     ProjectsConfig::mutate_at_typed(&yaml_path, |_| ())?;
     // デフォルトプロファイルが無ければ作成
-    let profiles = profiles_dir().ok_or(ConfigError::HomeUnresolved)?;
+    let profiles = dir.join("profiles");
     std::fs::create_dir_all(&profiles)
         .map_err(|e| ConfigError::CreateProfilesDir(e.to_string()))?;
     let default_profile = profiles.join("default.yaml");
@@ -4314,7 +4379,7 @@ pub fn ensure_defaults_typed() -> Result<PathBuf, ConfigError> {
         std::fs::write(&default_profile, DEFAULT_PROFILE_YAML)
             .map_err(|e| ConfigError::WriteDefaultProfile(e.to_string()))?;
     }
-    Ok(dir)
+    Ok(())
 }
 
 // #27 の「旧既定モデル [1m] を外す」移行は #916 の一般機構（`crate::migrations`）へ
@@ -5163,20 +5228,28 @@ mod tests {
     // `config_dir` はテストビルドで必ず隔離先へ倒れる（`test_config_dir`）ので、
     // ここから本番の profiles/ は触れない。キーは `_tako_1453_` 接頭辞で名前空間を切る
 
-    /// 生成の下ごしらえ。projects.yaml へ 1 件登録し、前回の残骸を消す
+    /// 生成の下ごしらえ。projects.yaml へ 1 件登録し、前回の残骸を消す。
+    /// 共有の profiles/ を書くので、**呼ぶテストは頭で `run_alone!` を通す**（#3099）
     fn t1453_setup(key: &str, cwd: &str) -> std::sync::MutexGuard<'static, ()> {
         // config_dir はプロセス共有。projects.yaml を書くので直列化する
         let guard = TEST_PROJECT_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         ensure_defaults().expect("隔離先の初期化");
-        let _ = std::fs::remove_file(ProfileKind::Master.path(key).expect("パス"));
+        let path = ProfileKind::Master.path(key).expect("パス");
+        assert_shared_profiles_write_alone(&path);
+        let _ = std::fs::remove_file(&path);
         ProjectsConfig::mutate(|c| c.add(key.into(), cwd.into(), None)).expect("プロジェクト登録");
         guard
     }
 
     #[test]
     fn issue1453_自動生成はdefaultから継承しprojectsとcwdだけを差し替える() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(issue1453_自動生成はdefaultから継承しprojectsとcwdだけを差し替える)
+        {
+            return;
+        }
         let key = "_tako_1453_gen_";
         let _guard = t1453_setup(key, "/tmp/_tako_1453_repo_");
         // default 側に「継承されるべき個人設定」を置く
@@ -5217,6 +5290,11 @@ mod tests {
     /// 「候補のどれか 1 つ」を選ぶと、返答が無関係な master へ届く症状が戻る
     #[test]
     fn issue1466_管轄プロファイルは一意なときだけ引ける() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(issue1466_管轄プロファイルは一意なときだけ引ける)
+        {
+            return;
+        }
         let key = "_tako_1466_proj_";
         let _guard = t1453_setup(key, "/tmp/_tako_1466_repo_");
         let rival = "_tako_1466_rival_";
@@ -5252,6 +5330,10 @@ mod tests {
 
     #[test]
     fn issue1453_自動生成は冪等で既存を書き換えない() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(issue1453_自動生成は冪等で既存を書き換えない) {
+            return;
+        }
         let key = "_tako_1453_idem_";
         let _guard = t1453_setup(key, "/tmp/_tako_1453_repo_");
         assert!(ensure_project_profile(key).created());
@@ -8035,6 +8117,10 @@ worker_agents:
     /// 触らない（ここが緩むと worker の spawn 引数による明示 OFF を踏み潰す）
     #[test]
     fn 自動復帰の配布先はmasterとsoloのroleだけ() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(自動復帰の配布先はmasterとsoloのroleだけ) {
+            return;
+        }
         let dir = config_dir().expect("テストは隔離先を返す");
         let _ = std::fs::create_dir_all(dir.join("profiles"));
         let _ = std::fs::create_dir_all(dir.join("solo-profiles"));
@@ -8519,6 +8605,122 @@ worker_agents:
         let own = scratch.path().join("accounts.yaml");
         empty().save_to(&own).expect("一時のパスへは書ける");
         assert!(own.is_file());
+    }
+
+    /// #3099: 親のプロセスでテストの共有の profiles/ / solo-profiles/ のプロファイルを作る・変える・消す・
+    /// 保存すると、**書く前に**（錠のファイルも置く前に）名指して落ちる。`run_alone!` を通し忘れた書き手を、
+    /// ロックを取らずに一覧を読む並走のテスト（`tako check-health` の profiles の項目ほか）へ漏れる前に
+    /// 止める。共有の置き場でなければ親でも書ける
+    #[test]
+    fn issue3099_共有のprofilesへ子の外から書くと書く前に名指す() {
+        assert!(!tako_core::test_child::in_alone_child(), "親で走らせる");
+        const NAME: &str = "_tako_3099_guard_";
+        // 置き場の中身（`.yaml` 以外の錠のファイルも含めて）
+        let listing = |kind: ProfileKind| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(kind.dir().expect("隔離先"))
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names
+        };
+        // 書き込みの試み（名前, 呼ぶと番で panic するはずの閉包）
+        type Attempt = (&'static str, Box<dyn Fn()>);
+        for kind in [ProfileKind::Master, ProfileKind::Solo] {
+            let before = listing(kind);
+            let mut tries: Vec<Attempt> = vec![
+                (
+                    "create",
+                    Box::new(move || drop(create_profile_of(kind, NAME, None))),
+                ),
+                (
+                    "mutate",
+                    Box::new(move || {
+                        drop(mutate_profile_of(kind, NAME, |p| p.effort = "low".into()))
+                    }),
+                ),
+                (
+                    "delete",
+                    Box::new(move || drop(delete_profile_of(kind, NAME))),
+                ),
+                (
+                    "dir",
+                    Box::new(move || {
+                        assert_shared_profiles_write_alone(&kind.dir().expect("隔離先"))
+                    }),
+                ),
+            ];
+            if kind == ProfileKind::Master {
+                tries.push(("save", Box::new(|| drop(Profile::default().save(NAME)))));
+            }
+            for (what, attempt) in &tries {
+                let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(attempt))
+                    .expect_err("子の外の書き込みは落ちる");
+                let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
+                assert!(
+                    msg.contains("#3099") && msg.contains("run_alone!"),
+                    "{kind:?} の {what}: {msg}"
+                );
+                assert_eq!(listing(kind), before, "{kind:?} の {what}: 書く前に止める");
+            }
+        }
+        // 共有の置き場でなければ親でも書ける（パス指定で一時の置き場へ書く単体テストは今のまま）
+        let scratch = tako_core::test_residue::ScratchDir::new("issue3099-profiles");
+        let own = scratch.path().join("own.yaml");
+        assert!(create_profile_at(&own, &Profile::default()).is_ok());
+        assert!(mutate_profile_at(&own, |p| p.effort = "low".into()).is_ok());
+        assert!(delete_profile_at(&own).is_ok());
+    }
+
+    /// #3099: 親の共有の置き場は、誰が読むより先に `ensure_defaults` と同じ種をまいてある（最初の
+    /// `ensure_defaults` がロックを取らない読み手の 2 つの腕の間に入っても「まだ無い」→「default」と
+    /// 答えを変えない）。親のテストは種の中身を変えない（変えるテストは子へ移した）
+    #[test]
+    fn issue3099_親の共有の置き場は既定の種をまいてある() {
+        assert!(!tako_core::test_child::in_alone_child(), "親で走らせる");
+        for (kind, seed) in [
+            (ProfileKind::Master, DEFAULT_PROFILE_YAML),
+            (ProfileKind::Solo, SOLO_DEFAULT_PROFILE_YAML),
+        ] {
+            let path = kind.path("default").expect("パス");
+            assert_eq!(
+                std::fs::read_to_string(&path).ok().as_deref(),
+                Some(seed),
+                "{} が種のままでない",
+                path.display()
+            );
+        }
+        assert!(projects_yaml_path().expect("パス").is_file());
+    }
+
+    /// #3099: `run_alone!` の子は自分だけの置き場なので種をまかない（初回の起動を見るテストは空の置き場から
+    /// 始められる）。最初の `ensure_defaults` が種をまく形は本番の初回起動と同じ
+    #[test]
+    fn issue3099_子の置き場は種をまかずに空から始まる() {
+        if tako_core::run_alone!(issue3099_子の置き場は種をまかずに空から始まる) {
+            return;
+        }
+        assert_eq!(
+            list_profiles_of(ProfileKind::Master).expect("一覧"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            list_profiles_of(ProfileKind::Solo).expect("一覧"),
+            Vec::<String>::new()
+        );
+        assert!(!projects_yaml_path().expect("パス").exists());
+        ensure_solo_defaults().expect("種をまける");
+        assert_eq!(
+            list_profiles_of(ProfileKind::Master).expect("一覧"),
+            vec!["default"]
+        );
+        assert_eq!(
+            list_profiles_of(ProfileKind::Solo).expect("一覧"),
+            vec!["default"]
+        );
     }
 
     const TEST_ACCOUNTS_YAML: &str = "accounts:\n  \

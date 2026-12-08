@@ -37106,6 +37106,11 @@ mod tests {
     /// **`TAKO_1140_LEGACY=1` の A/B ではこのテストが落ちる**（= 検出力）
     #[test]
     fn issue1140_masterとsoloのroleでプロファイル既定が配られる() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(issue1140_masterとsoloのroleでプロファイル既定が配られる)
+        {
+            return;
+        }
         let dir = crate::orchestrator::config_dir().expect("テストは隔離先を返す");
         let _ = std::fs::create_dir_all(dir.join("profiles"));
         let _ = std::fs::create_dir_all(dir.join("solo-profiles"));
@@ -50818,6 +50823,10 @@ tako | pane 2 [ compact ]       [-]
     /// 採用の検証用に「素の master ペイン」と登録済みプロジェクトを用意する。
     /// `config_dir` はテストビルドで隔離先へ倒れるので本番の profiles/ は触らない
     fn t1453_master_host(project: &str) -> (MockHost, u64) {
+        // 共有の profiles/ を消して作るので、呼ぶテストは頭で `run_alone!` を通す（#3099）
+        crate::orchestrator::assert_shared_profiles_write_alone(
+            &crate::orchestrator::profiles_dir().expect("隔離先"),
+        );
         crate::orchestrator::ensure_defaults().expect("隔離先の初期化");
         // 前回の残骸を消す（同じ隔離先を全テストで共有するので、引き継ぎファイルが
         // 残っていると「材料が無い」を見る既存テストを汚す）
@@ -50855,6 +50864,8 @@ tako | pane 2 [ compact ]       [-]
     /// この Issue の検証が隔離先へ作ったものを消す（**共有の config_dir を汚さない**）
     fn t1453_cleanup(project: &str) {
         if let Ok(path) = crate::orchestrator::ProfileKind::Master.path(project) {
+            // 呼ぶテストは頭で `run_alone!` を通す（#3099）
+            crate::orchestrator::assert_shared_profiles_write_alone(&path);
             let _ = std::fs::remove_file(&path);
         }
         if let Some(path) = crate::orchestrator::handoff_store::project_handoff_path(project) {
@@ -50897,6 +50908,11 @@ tako | pane 2 [ compact ]       [-]
     /// handoff_path / project_handoffs が切り替わる
     #[test]
     fn issue1453_adoptは同じペインのままprofileを切り替える() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(issue1453_adoptは同じペインのままprofileを切り替える)
+        {
+            return;
+        }
         // config_dir はプロセス共有。引き継ぎファイルを作る / 消すので直列化する
         let _guard = TEST_PROJECT_LOCK
             .lock()
@@ -50978,6 +50994,10 @@ tako | pane 2 [ compact ]       [-]
     /// 引き継ぎファイルもそちら側になる
     #[test]
     fn issue1453_採用後のhandoffは採用先で後任を立てる() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(issue1453_採用後のhandoffは採用先で後任を立てる) {
+            return;
+        }
         // config_dir はプロセス共有。引き継ぎファイルを作る / 消すので直列化する
         let _guard = TEST_PROJECT_LOCK
             .lock()
@@ -51046,6 +51066,11 @@ tako | pane 2 [ compact ]       [-]
     /// 冪等（2 回目は何もしない）と、汎用へ戻せること
     #[test]
     fn issue1453_同じ採用の2回目は変化なしでdefaultへ戻せる() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(issue1453_同じ採用の2回目は変化なしでdefaultへ戻せる)
+        {
+            return;
+        }
         // config_dir はプロセス共有。引き継ぎファイルを作る / 消すので直列化する
         let _guard = TEST_PROJECT_LOCK
             .lock()
@@ -51086,6 +51111,10 @@ tako | pane 2 [ compact ]       [-]
     /// 知らない名前は**候補つきで**断る（黙って作らない）
     #[test]
     fn issue1453_未知の名前は候補つきで断る() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(issue1453_未知の名前は候補つきで断る) {
+            return;
+        }
         // config_dir はプロセス共有。引き継ぎファイルを作る / 消すので直列化する
         let _guard = TEST_PROJECT_LOCK
             .lock()
@@ -51113,6 +51142,10 @@ tako | pane 2 [ compact ]       [-]
     /// master でないペインには効かない（worker の role を master へ書き換えない）
     #[test]
     fn issue1453_masterでないペインは断る() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(issue1453_masterでないペインは断る) {
+            return;
+        }
         // config_dir はプロセス共有。引き継ぎファイルを作る / 消すので直列化する
         let _guard = TEST_PROJECT_LOCK
             .lock()
@@ -51204,6 +51237,11 @@ tako | pane 2 [ compact ]       [-]
     /// （自動名）になり、ユーザーが手で付けた名前は採用でも上書きされない
     #[test]
     fn issue2120_採用でタブ名がプロジェクト名になり手動名は残る() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(issue2120_採用でタブ名がプロジェクト名になり手動名は残る)
+        {
+            return;
+        }
         if tako_core::master_tab::legacy() {
             return; // A/B の旧挙動で回しているときは対象外
         }
@@ -52584,6 +52622,10 @@ tako | pane 2 [ compact ]       [-]
 
     #[test]
     fn handoffの後任はmaster用のモデルとeffortで起動する() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(handoffの後任はmaster用のモデルとeffortで起動する) {
+            return;
+        }
         let profile = "_tako_761_model_";
         with_handoff_file(profile, "state", || {
             save_761_profile(profile);
@@ -52635,6 +52677,11 @@ tako | pane 2 [ compact ]       [-]
 
     #[test]
     fn handoffの後任のrole_envはmaster形式でselfが同じプロファイルを返す() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(handoffの後任のrole_envはmaster形式でselfが同じプロファイルを返す)
+        {
+            return;
+        }
         let profile = "_tako_761_role_";
         with_handoff_file(profile, "state", || {
             save_761_profile(profile);
@@ -53243,6 +53290,10 @@ tako | pane 2 [ compact ]       [-]
     /// 前任と食い違うときは理由 + 次の一手を warnings に出す
     #[test]
     fn handoffはプロファイルのcwdを前任より優先する() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(handoffはプロファイルのcwdを前任より優先する) {
+            return;
+        }
         let profile = "_tako_1055_prof_";
         with_handoff_file(
             profile,
@@ -53311,6 +53362,10 @@ tako | pane 2 [ compact ]       [-]
     /// #1056: `--cwd` / `--clear-cwd` が効き、存在しないパスは設定時点で弾かれる
     #[test]
     fn プロファイルのcwdはsetで設定と解除ができる() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(プロファイルのcwdはsetで設定と解除ができる) {
+            return;
+        }
         let profile = "_tako_1056_";
         with_handoff_file(profile, "state", || {
             let dir = std::env::temp_dir().join(format!("tako-1056-{}", std::process::id()));
@@ -53426,6 +53481,10 @@ tako | pane 2 [ compact ]       [-]
 
     #[test]
     fn selfの閾値はプロファイル設定を反映する() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(selfの閾値はプロファイル設定を反映する) {
+            return;
+        }
         use crate::orchestrator;
         with_handoff_file("_tako_749_", "state", || {
             let (mut host, pane) = master_host("orchestrator-master:_tako_749_");
@@ -53509,6 +53568,10 @@ tako | pane 2 [ compact ]       [-]
     /// 既定は false・set した値が show へ往復する（開発不変条件の 1:1）
     #[test]
     fn issue981_サンドボックス解除は既定offで往復する() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(issue981_サンドボックス解除は既定offで往復する) {
+            return;
+        }
         let profile = "_tako_981_";
         let show = || {
             dispatch_orchestrator_profiles(ProfilesParams {
@@ -53681,6 +53744,11 @@ tako | pane 2 [ compact ]       [-]
     /// spawn 引数は両方向でプロファイルに勝つ（Some(false) は明示 OFF）
     #[test]
     fn issue822_プロファイルのlimit_resumeがspawn先ペインへ適用される() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(issue822_プロファイルのlimit_resumeがspawn先ペインへ適用される)
+        {
+            return;
+        }
         let profile = "_tako_822_";
         let set = |limit_resume: Option<bool>, clear: bool| {
             dispatch_orchestrator_profiles(ProfilesParams {
@@ -53752,6 +53820,10 @@ tako | pane 2 [ compact ]       [-]
     /// プロファイルの明示 OFF は全体の ON より強い
     #[test]
     fn issue1945_spawnは全体の既定を最後の段に採る() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(issue1945_spawnは全体の既定を最後の段に採る) {
+            return;
+        }
         let profile = "_tako_1945_";
         let set = |limit_resume: Option<bool>, clear: bool| {
             dispatch_orchestrator_profiles(ProfilesParams {
@@ -53816,6 +53888,10 @@ tako | pane 2 [ compact ]       [-]
     /// #822: set / clear / 排他エラーと、実効値の併記（GUI のトグルはこれを読む）
     #[test]
     fn issue822_limit_resumeのsetとclearと排他() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(issue822_limit_resumeのsetとclearと排他) {
+            return;
+        }
         let name = "_tako_822_set_";
         let set = |limit_resume: Option<bool>, clear: bool| {
             dispatch_orchestrator_profiles(ProfilesParams {
@@ -53880,6 +53956,11 @@ tako | pane 2 [ compact ]       [-]
     /// 黙って死んだ設定にせず警告として見せる（GUI / CLI / MCP 共通）
     #[test]
     fn issue822_soloプロファイルのlimit_resumeは効かない旨を警告する() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(issue822_soloプロファイルのlimit_resumeは効かない旨を警告する)
+        {
+            return;
+        }
         let name = "_tako_822_solo_";
         let set = |kind: &str, on: bool| {
             dispatch_orchestrator_profiles(ProfilesParams {
@@ -63469,6 +63550,10 @@ tako | pane 2 [ compact ]       [-]
     /// spawn 元の枝が失われていても、**一意な管轄**があればそこへ戻る
     #[test]
     fn issue1466_枝が無くても管轄から解ける() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(issue1466_枝が無くても管轄から解ける) {
+            return;
+        }
         // config_dir はプロセス共有。プロファイルを作る / 消すので直列化する
         let _guard = crate::orchestrator::TEST_PROJECT_LOCK
             .lock()
@@ -65465,6 +65550,8 @@ tako | pane 2 [ compact ]       [-]
             .expect("オーケストレーターの置き場")
             .join("profiles");
         assert!(profiles.starts_with(sandbox.root()), "{profiles:?}");
+        // 呼ぶテストは頭で `run_alone!` を通す（#3099）
+        crate::orchestrator::assert_shared_profiles_write_alone(&profiles);
         std::fs::create_dir_all(&profiles).unwrap();
         for i in 0..n {
             std::fs::write(
