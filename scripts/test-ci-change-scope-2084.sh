@@ -299,8 +299,9 @@ job_ids() {
 # 配線の検査。問題を 1 行 1 件で出す（何も出なければ合格）
 wiring_problems() {
   local yml="$1" body id step
-  # windows-clippy は Windows の clippy のゲート（#2850。windows ジョブと並走する別ジョブ）
-  for id in macos windows windows-clippy licenses; do
+  # windows-clippy は Windows の clippy のゲート（#2850。windows ジョブと並走する別ジョブ）。
+  # macos-checks は macOS の lint + スクリプトの検査（#3126。テストの列の macos ジョブと並走する別ジョブ）
+  for id in macos macos-checks windows windows-clippy licenses; do
     body="$(job_body "${yml}" "${id}")"
     grep -qE '^    needs: changes[ \t]*$' <<<"${body}" || echo "${id}: needs: changes が無い"
     grep -qF "if: needs.changes.outputs.rust == 'true'" <<<"${body}" || echo "${id}: rust=true のときだけ走る if が無い"
@@ -337,18 +338,18 @@ wiring_problems() {
 }
 probs="$(wiring_problems "${CI_YML}")"
 assert_eq "本物の ci.yml の配線に問題が無い" "${probs}" ""
-assert_eq "job は changes / docs / docs-watchdogs / macos / windows / windows-clippy / licenses" "$(job_ids "${CI_YML}" | tr '\n' ' ')" "changes docs docs-watchdogs macos windows windows-clippy licenses "
+assert_eq "job は changes / docs / docs-watchdogs / macos / macos-checks / windows / windows-clippy / licenses" "$(job_ids "${CI_YML}" | tr '\n' ' ')" "changes docs docs-watchdogs macos macos-checks windows windows-clippy licenses "
 
 echo "== D 検出力: 壊した写しを配線の検査が名指しする =="
 # macOS ジョブの if を消す
 grep -v "^    if: needs.changes.outputs.rust == 'true'" "${CI_YML}" > "${TMP}/ci-noif.yml"
 probs="$(wiring_problems "${TMP}/ci-noif.yml")"
 assert_has "（注入）macOS の if が無いことを名指しする" "macos: rust=true のときだけ走る if が無い" "${probs}"
+assert_has "（注入）macOS の lint + スクリプトの検査の if が無いことを名指しする（#3126）" "macos-checks: rust=true のときだけ走る if が無い" "${probs}"
 assert_has "（注入）Windows の clippy のゲートの if が無いことを名指しする（#2850）" "windows-clippy: rust=true のときだけ走る if が無い" "${probs}"
 # docs の検査を macOS ジョブへ戻す（docs ジョブから消して macOS の steps 先頭へ足す）
 awk '
-  /^  macos:/ { in_mac = 1 }
-  /^  windows:/ { in_mac = 0 }
+  /^  [A-Za-z0-9_-]+:[ \t]*$/ { in_mac = ($0 ~ /^  macos:/) }
   { print }
   in_mac && /^    steps:/ { print "      - name: docs の内部リンクを検査"; print "        working-directory: docs"; print "        run: node scripts/verify-links.mjs" }
 ' "${CI_YML}" | awk '!(/node scripts\/verify-links.mjs/ && seen++ == 0)' > "${TMP}/ci-moved.yml"
@@ -456,11 +457,12 @@ printf '#!/usr/bin/env bash\necho "no checks reported on the '"'"'x'"'"' branch"
 chmod +x "${TMP}/ghbin/gh"
 out="$(PATH="${TMP}/ghbin:${PATH}" bash "${REPO_ROOT}/scripts/wait-pr-checks.sh" 2084 --timeout 0 --interval 1 2>&1)"
 for name in "変更範囲の判定（#2084）" "docs（ビルド + 検査）" "docs / .agent を読む Rust の番犬（ubuntu。#2084）" \
-  "macOS（build + lint + test）" "Windows（build + test スモーク）" "Windows（clippy の指摘 0 件のゲート。#2850）" \
+  "macOS（build + test）" "macOS（lint + スクリプトの検査 + PWA e2e）" \
+  "Windows（build + test スモーク）" "Windows（clippy の指摘 0 件のゲート。#2850）" \
   "ライセンス一覧が依存と一致（#1851）" "Cloudflare Pages"; do
   assert_has "期待名: ${name}" "期待: ${name}" "${out}"
 done
-assert_eq "期待は 8 本" "$(grep -c '^  期待: ' <<<"${out}" | tr -d ' ')" "8"
+assert_eq "期待は 9 本" "$(grep -c '^  期待: ' <<<"${out}" | tr -d ' ')" "9"
 
 echo
 echo "=== 結果: PASS=${PASS} FAIL=${FAIL} ==="
