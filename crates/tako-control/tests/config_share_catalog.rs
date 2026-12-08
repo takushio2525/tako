@@ -237,7 +237,11 @@ fn 動的に名前が決まるファイルも分類されている() {
         // ペインごとの平文ログ
         ("tako", "pane-logs/pane-42.log", Class::Local),
         // 閉じたのに kill できなかった器の印（#3109。名前は器のセッション名）
-        ("tako", "backend-kill-pending/tako-0123456789ab.json", Class::Local),
+        (
+            "tako",
+            "backend-kill-pending/tako-0123456789ab.json",
+            Class::Local,
+        ),
         // 順番待ちの過去の記録と回した古い方（#2254）
         ("tako", "resources/history.jsonl", Class::Local),
         ("tako", "resources/history.1.jsonl", Class::Local),
