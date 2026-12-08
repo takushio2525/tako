@@ -173,14 +173,100 @@ jobs:
       - name: docs / .agent を読む Rust の番犬（#2084）
         run: bash scripts/ci-docs-watchdogs.sh
 
+  # macOS は 2 本のジョブを並走させる（#3126）。以前は 1 本（build + lint + test）で、fmt + clippy の 3 宇宙・
+  # ビルド・全テスト・シェルのモックテスト・PWA e2e を直列に回し、12/07〜12/08 の 18 run で 79〜87 分・
+  # 3 本が上限 90 分で打ち切られた（緑の PR が cancelled で赤になり、回し直しにまた 90 分）。
+  # 内訳の実測（run 47978533436 = 87.5 分・rust-cache 無し）: 準備 0.9 / lint 19.5 / ビルド 7.8 /
+  # テスト 37.9（コンパイル 8.7 + 実行 29.2。テストバイナリ 634 本）/ シェルのモックテスト・docs の同期 18.4 /
+  # PWA e2e 1.8 / 後片付け 1.2 分。テストの列を他から外し、残り（lint・スクリプト・e2e）を別ジョブで並走させる。
+  #   - macos（この job）: ビルド + 全テスト + 実 tmux の台帳。最長の列。#2106 の番犬がこのジョブの段の並びを見る
+  #   - macos-checks: fmt + clippy の 3 宇宙 + ビルド + docs の同期 + シェルのモックテスト + PWA e2e
+  # 分け方の比べ方: 3 本以上に割ると各ジョブにビルドと準備が重なり、macOS のランナーの同時枠（5 本）を
+  # 1 run で 3 本使う（PR が重なった回は既に 11〜35 分 queued）。2 本ならビルド 1 回ぶん（キャッシュが
+  # 当たれば約 4.5 分）と準備の重なりだけで、テストの列を lint とスクリプトから外せる。上限を上げるだけの案は
+  # 回し直しの 90 分が延びるうえ、テストの増加（1 日に数本）でまた上限に届くので採らない。
+  # rust-cache は main の push でだけ保存する（save-if。#3126）: PR のキャッシュは GitHub の仕様でその PR の
+  # ref からしか読めず、他の PR に効かないまま 1 本 1.7〜1.9 GB で上限 10 GB を埋め（12/08 実測 11.6 GB）、
+  # main のキャッシュを押し出していた。加えて main の run が上限で打ち切られると保存されない（失敗では
+  # 保存しないのが rust-cache の既定）ので、ルートの Cargo.toml の指紋が変わった（#1915）後は
+  # main に新しいキャッシュが載らず、全 run がコールド（lint +6〜8 分・ビルド +4〜5 分）のまま打ち切りを呼んでいた
+  # 所要とキャッシュの実測・比べた案の全文は .agent/conventions.md「CI の macOS は 2 本を並走させる（#3126）」
   macos:
-    name: macOS（build + lint + test）
+    name: macOS（build + test）
     needs: changes
     # 定期実行（#2791 の上流の install.ps1 の確かめ）では回さない。macOS の列を週 1 で 1 時間ふさがない
     if: needs.changes.outputs.rust == 'true' && github.event_name != 'schedule'
     runs-on: macos-latest
-    # 60 分では足りない（10/27: main でも 37〜54 分。PR の CI が重なるとビルドが 10 → 20 分に延びて
-    # 2 本続けて 60 分で打ち切られた）。Windows ジョブと同じ 90 分にする
+    # 上限は 90 分のまま（scripts/wait-pr-checks.sh の既定の待ち 6600 秒の根拠。#2501 の番犬が突き合わせる）。
+    # 分けた後の所要は上の内訳の lint とスクリプトの分だけ縮む（PR の CI の実測は #3126）
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/tako-remote/package-lock.json
+      # rust_embed が web/tako-remote/dist/ をコンパイル時に埋め込むため、
+      # cargo の全ステップ（clippy 含む）より前に PWA をビルドする必要がある。
+      # dist/ は .gitignore 対象なのでクリーンチェックアウトには存在しない（Issue #574）。
+      # 手順は scripts/build-app.sh の「PWA ビルド」節と同じ
+      - name: PWA をビルド（rust_embed が dist/ を要求する）
+        working-directory: web/tako-remote
+        run: npm ci --no-audit --no-fund && npm run build
+      # macos-checks と同じ版。fmt / clippy はこのジョブでは回さないが、テストの環境を分ける前と揃えるため入れる（数秒）
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+      # macos-checks と同じ理由（#1915）。指紋のテストは macos-checks が走らせる
+      - name: ルートの Cargo.toml の指紋（rust-cache のキー。#1915）
+        id: cargo-root
+        shell: bash
+        run: key=$(bash scripts/lib/cargo-root-manifest-key.sh) && echo "key=$key" >> "$GITHUB_OUTPUT"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: manifest-${{ steps.cargo-root.outputs.key }}
+          # 保存は main の push だけ（#3126）。PR のキャッシュはその PR からしか読めないのに上限 10 GB を食い、
+          # main のキャッシュを押し出していた。理由の全文は macos ジョブの上のコメント
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: ビルド
+        run: cargo build --workspace
+      # 実 tmux を使うテスト（tmux_backend の番犬 = #2095 の pane-died・#1857 の attach 専用・
+      # #2100 の conf 差し替え ほか）のための tmux。ランナーの image（macos-26-arm64）には
+      # 入っていないので、以前は全部が skip して `ok` と出ていた（#2106 の実測: 該当テストの
+      # バイナリの所要が 0.00〜0.03 秒）。auto update はしない（時間がかかるうえ、
+      # 要るのは tmux の bottle だけ）
+      - name: tmux を入れる（実 tmux のテストを走らせる。#2106）
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew install tmux
+          tmux -V
+      # TAKO_TEST_REQUIRE_TMUX: 実 tmux のテストの skip を panic に変える（tmux が消えたら
+      # 黙って skip へ戻らずに落ちる）。TAKO_TEST_TMUX_LEDGER: 実 tmux で走ったテストの名前の
+      # 台帳。どちらも tako_core::tmux_test_gate の 1 実装が読む（#2106）
+      - name: テスト
+        env:
+          TAKO_TEST_REQUIRE_TMUX: "1"
+          TAKO_TEST_TMUX_LEDGER: ${{ runner.temp }}/real-tmux-tests.tsv
+        run: cargo test --workspace
+      # cargo test は通ったテストの出力を捨てるので、実 tmux で走ったかは台帳でしか見えない。
+      # 件数と名前をログへ出し、0 件（配線切れ）なら落とす（#2106）
+      - name: 実 tmux のテストが走った件数と名前（#2106）
+        run: bash scripts/ci-real-tmux-report.sh "$RUNNER_TEMP/real-tmux-tests.tsv"
+
+  # macOS の lint とスクリプトの検査（#3126。macos ジョブと並走する）。分けた理由と実測は macos ジョブの上のコメント。
+  # 段の並びは分ける前の 1 本のジョブから「ビルド → tmux → テスト → 台帳」のテストの列を抜いたもの
+  # （ビルドと tmux はスクリプトが target/debug/tako と PATH の tmux を前提にするので、このジョブでも同じ順で置く）。
+  # 走らせる判定は macos ジョブと同じ行（docs だけなら skip = #2084・定期実行では回さない。Windows の clippy の
+  # ゲートもこの行と揃える = 番犬 ci_windows_test_compile.rs）
+  macos-checks:
+    name: macOS（lint + スクリプトの検査 + PWA e2e）
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' && github.event_name != 'schedule'
+    runs-on: macos-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
@@ -225,6 +311,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: manifest-${{ steps.cargo-root.outputs.key }}
+          # 保存は main の push だけ（#3126）。PR のキャッシュはその PR からしか読めないのに上限 10 GB を食い、
+          # main のキャッシュを押し出していた。理由の全文は macos ジョブの上のコメント
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: フォーマット検査
         run: cargo fmt --all --check
       - name: Clippy（warning をエラー扱い）
@@ -264,18 +353,6 @@ jobs:
         run: |
           brew install tmux
           tmux -V
-      # TAKO_TEST_REQUIRE_TMUX: 実 tmux のテストの skip を panic に変える（tmux が消えたら
-      # 黙って skip へ戻らずに落ちる）。TAKO_TEST_TMUX_LEDGER: 実 tmux で走ったテストの名前の
-      # 台帳。どちらも tako_core::tmux_test_gate の 1 実装が読む（#2106）
-      - name: テスト
-        env:
-          TAKO_TEST_REQUIRE_TMUX: "1"
-          TAKO_TEST_TMUX_LEDGER: ${{ runner.temp }}/real-tmux-tests.tsv
-        run: cargo test --workspace
-      # cargo test は通ったテストの出力を捨てるので、実 tmux で走ったかは台帳でしか見えない。
-      # 件数と名前をログへ出し、0 件（配線切れ）なら落とす（#2106）
-      - name: 実 tmux のテストが走った件数と名前（#2106）
-        run: bash scripts/ci-real-tmux-report.sh "$RUNNER_TEMP/real-tmux-tests.tsv"
       # 対応マトリクス（support.rs）から生成している docs ページが古いまま
       # コミットされるのを止める。宣言は system prompt にも流れるので
       # 「docs だけ古い」を許すと利用者と AI で見えている事実が食い違う（#591 / #516）
@@ -476,7 +553,7 @@ jobs:
       # macos-latest（3 vCPU）では 1 worker に落ち、2026-09-26 時点の 109 項目に 2.2 分かかっていた。
       # 同じランナーでの実測は 1 worker 124〜152 秒 / 2 workers 73〜87 秒 / 3 workers 55〜64 秒で、
       # `--repeat-each=3` の 327 項目 × 2 台は 2 でも 3 でも flaky 0。3 は vCPU を chromium で
-      # 埋めて dev サーバーとランナーの取り分が無くなるので 2 にした（上の cargo test とは
+      # 埋めて dev サーバーとランナーの取り分が無くなるので 2 にした（同じジョブの他の段とは
       # 直列のステップなので CPU の取り合いは無い）。手順とローカルでの回し方は
       # web/tako-remote/README.md
       - name: PWA e2e のブラウザを取得（#1357）
@@ -541,6 +618,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: manifest-${{ steps.cargo-root.outputs.key }}
+          # 保存は main の push だけ（macOS ジョブと同じ理由。#3126）。PR ごとの保存は 1 本約 1.9 GB で、
+          # 他の PR から読めないまま main のキャッシュを押し出していた。PR の run の保存の段（2〜4 分）も消える
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: ビルド
         run: cargo build --workspace
       # #2767: `tako setup` 一式を Windows で通しに回す（macOS の test-setup-*.sh に当たる実経路テスト）。
