@@ -43,8 +43,8 @@ use tako_core::tmux_backend::{KillOutcome, OrphanSweep};
 /// 印の置き場（`<data_dir>/backend-kill-pending/`）
 pub const PENDING_DIR: &str = "backend-kill-pending";
 
-/// 印のファイルの拡張子
-const SUFFIX: &str = ".json";
+/// 印のファイルの拡張子（`<セッション名>.json`）
+const EXTENSION: &str = "json";
 
 /// 失敗した kill を再試行するまでの間。器のサーバーの一瞬の詰まり（#1979 / #2985 の系）が
 /// 解けるのを待つ。kill のスレッドは背景なので、この間に UI は止まらない
@@ -126,7 +126,7 @@ impl PendingKills {
         {
             return None;
         }
-        Some(self.dir.join(format!("{session}{SUFFIX}")))
+        Some(self.dir.join(format!("{session}.{EXTENSION}")))
     }
 
     /// 印を書く（同じ器の印は置き換える）
@@ -155,7 +155,7 @@ impl PendingKills {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some(&SUFFIX[1..]) {
+            if path.extension().and_then(|e| e.to_str()) != Some(EXTENSION) {
                 continue; // 書きかけの一時ファイル等
             }
             let parsed = std::fs::read_to_string(&path)

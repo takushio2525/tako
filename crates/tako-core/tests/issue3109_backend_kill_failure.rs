@@ -46,29 +46,44 @@ esac
 exit 2
 "#;
 
-/// 子の役を起こして `RESULT ...` の行を返す（上限 30 秒。修正後の打ち切りは 5 秒で返る）
-fn run_child(bin: &Path, fake: &str, legacy: bool) -> (String, Duration) {
+/// 子が出した `RESULT …` を読む（#2248: 直列の libtest は `test 子の役 ... ` の後ろへ改行なしで続けるので、
+/// 行頭ではなく行の途中から拾う）。`Ok(())` = kill が成功、`Err(文)` = kill の誤り
+fn parse_result(stdout: &str) -> Option<Result<(), String>> {
+    let (_, rest) = stdout.split_once("RESULT ")?;
+    let line = rest.lines().next().unwrap_or("");
+    if line == "ok" {
+        return Some(Ok(()));
+    }
+    line.strip_prefix("err ").map(|e| Err(e.to_string()))
+}
+
+/// 子の役を起こして kill の結果を返す（修正後の打ち切りは 5 秒で返る）
+fn run_child(bin: &Path, fake: &str, legacy: bool) -> (Result<(), String>, Duration) {
     let exe = std::env::current_exe().expect("テストバイナリ");
     let mut cmd = Command::new(exe);
-    cmd.args(["--exact", "子の役", "--ignored", "--nocapture"])
-        .env(ROLE_ENV, "kill")
-        .env("TAKO_TMUX_BIN", bin)
-        .env(FAKE_ENV, fake)
-        .env_remove("TAKO_3109_LEGACY")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
+    // 子は直列で起こし、出力の形を親の env（RUST_TEST_THREADS）に依らず 1 つに決める（#2248）
+    cmd.args([
+        "--exact",
+        "子の役",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .env(ROLE_ENV, "kill")
+    .env("TAKO_TMUX_BIN", bin)
+    .env(FAKE_ENV, fake)
+    .env_remove("TAKO_3109_LEGACY")
+    .stdin(Stdio::null())
+    .stderr(Stdio::null());
     if legacy {
         cmd.env("TAKO_3109_LEGACY", "1");
     }
     let started = Instant::now();
     let out = cmd.output().expect("子の役を起こす");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let line = stdout
-        .lines()
-        .find(|l| l.starts_with("RESULT "))
-        .unwrap_or_else(|| panic!("子の役が RESULT を出していない（{fake}）: {stdout}"))
-        .to_string();
-    (line, started.elapsed())
+    let result = parse_result(&stdout)
+        .unwrap_or_else(|| panic!("子の役が RESULT を出していない（{fake}）: {stdout}"));
+    (result, started.elapsed())
 }
 
 /// 子の役: 親が選んだ偽の tmux で `TmuxBackend::kill` を 1 回呼び、結果を 1 行で出す
@@ -106,10 +121,13 @@ fn 打ち切りは誤りで返し旧腕はokへ戻る() {
     let fixed = fixed.join().unwrap();
     eprintln!("打ち切り: 修正後 {fixed:?} / 修正前 {legacy:?}");
     assert!(
-        fixed.0.starts_with("RESULT err ") && fixed.0.contains("5 秒応答しない"),
+        fixed
+            .0
+            .as_ref()
+            .is_err_and(|e| e.contains("5 秒応答しない")),
         "修正後は打ち切りを誤りで返す: {fixed:?}"
     );
-    assert_eq!(legacy.0, "RESULT ok", "修正前（A/B）は打ち切りも Ok");
+    assert_eq!(legacy.0, Ok(()), "修正前（A/B）は打ち切りも Ok");
 }
 
 /// 受け入れ条件 1: tmux を起こせない（`Spawn`）は修正後に誤り・修正前は `Ok`。
@@ -121,10 +139,12 @@ fn 起こせないは誤りで返し旧腕はokへ戻る() {
     let (fixed, _) = run_child(&missing, "ok", false);
     let (legacy, _) = run_child(&missing, "ok", true);
     assert!(
-        fixed.starts_with("RESULT err ") && fixed.contains("tmux を実行できない"),
-        "修正後は起こせないを誤りで返す: {fixed}"
+        fixed
+            .as_ref()
+            .is_err_and(|e| e.contains("tmux を実行できない")),
+        "修正後は起こせないを誤りで返す: {fixed:?}"
     );
-    assert_eq!(legacy, "RESULT ok", "修正前（A/B）は起こせないも Ok");
+    assert_eq!(legacy, Ok(()), "修正前（A/B）は起こせないも Ok");
 }
 
 /// 「無い」系は修正後も `Ok`（潰す）、生死が分からない断りは誤り
@@ -140,12 +160,12 @@ fn 無い系だけを潰す() {
         ("eacces", false),
         ("exited", false),
     ] {
-        let (line, _) = run_child(&bin, fake, false);
-        assert_eq!(line == "RESULT ok", ok, "{fake}: {line}");
-        if !ok {
+        let (result, _) = run_child(&bin, fake, false);
+        assert_eq!(result.is_ok(), ok, "{fake}: {result:?}");
+        if let Err(e) = &result {
             assert!(
-                !line.contains("/tmp/tmux-0"),
-                "誤りの文にソケットのパスを出さない（#927）: {line}"
+                !e.contains("/tmp/tmux-0"),
+                "誤りの文にソケットのパスを出さない（#927）: {e}"
             );
         }
     }
