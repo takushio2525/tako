@@ -1,6 +1,7 @@
 //! localhost 限定の Streamable HTTP トランスポート。
 
 use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,7 @@ use tako_core::PaneOrigin;
 
 use super::{handle_message, McpSession};
 use crate::ipc::IncomingRequest;
-use crate::platform::local_endpoint::Endpoint;
+use crate::platform::local_endpoint::{self, Endpoint};
 use crate::protocol::Request;
 use crate::remote_accept::{AcceptConfig, AcceptSupervisor, GaveUp, Next};
 
@@ -179,6 +180,8 @@ impl McpServer {
             .ok_or_else(|| io::Error::other("MCP サーバーのポートを特定できない"))?
             .port();
         let url = format!("http://127.0.0.1:{port}/mcp");
+        // 待ち受けの自分側の名前（#3110: 断った接続を 4 つ組で引き当てて畳む）
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let token = Arc::new(token);
         // 持ち手を引き当て、受け入れのスレッドが止まったら同じソケットで張り直す（失敗しない）。
         // 持ち手が無い Windows は同じポートへ張り直す（送信の期限は最初の bind と同じく当てない）
@@ -196,7 +199,7 @@ impl McpServer {
                         std::thread::Builder::new()
                             .name("tako-mcp-req".into())
                             .spawn(move || {
-                                handle_http(request, &token, &tx);
+                                handle_http(request, &token, &tx, local);
                             })
                             .ok();
                     },
@@ -319,11 +322,32 @@ fn respond(request: tiny_http::Request, status: u16, body: Option<String>) {
     }
 }
 
+/// `Transfer-Encoding` 付きの要求の断り（#3110）。本文を読まずに 411 + `Connection: close` で返し、受け入れた接続を
+/// 4 つ組で引き当てて畳む（引き当てない Windows は `Connection: close` だけ）
+fn refuse_transfer_encoding(request: tiny_http::Request, local: SocketAddr) {
+    let sock = request
+        .remote_addr()
+        .copied()
+        .and_then(|peer| local_endpoint::adopt_upgraded_socket(local, peer));
+    if let Err(e) =
+        crate::http_transfer_encoding::respond_closing(request, &[], None, sock.as_ref())
+    {
+        tracing::debug!("MCP 応答の送信に失敗: {e}");
+    }
+}
+
+/// `local` は待ち受けの自分側の名前（`127.0.0.1:<port>`。断った接続を 4 つ組で引き当てるのに使う）
 fn handle_http(
     mut request: tiny_http::Request,
     token: &str,
     tx: &UnboundedSender<IncomingRequest>,
+    local: SocketAddr,
 ) {
+    // #3110: Transfer-Encoding 付きの要求は本文を 1 バイトも読まずに断り、接続を畳む（Origin・トークンの検証より前。
+    // chunked の読み残しが同じ接続の次の要求として読まれる型を塞ぐ。説明は `http_transfer_encoding`）
+    if crate::http_transfer_encoding::refuses(&request) {
+        return refuse_transfer_encoding(request, local);
+    }
     // Origin 検証: ブラウザからの DNS リバインディング対策（MCP 仕様の要請）。
     // 非ブラウザクライアントは通常 Origin を送らない
     if let Some(origin) = header_value(&request, "origin") {
@@ -1033,3 +1057,8 @@ mod tests {
         }
     }
 }
+
+/// #3110 の `Transfer-Encoding` 付きの要求の断りのテスト（認証の前に断る・chunked の読み残しが次の要求として
+/// 読まれない・断った接続を読まない・`Content-Length` の要求は今までどおり通る）
+#[cfg(test)]
+mod transfer_encoding_tests;

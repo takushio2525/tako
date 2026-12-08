@@ -4900,6 +4900,28 @@ tako の規約へ書き換えない。差分・理由・外す条件・配布物
 要求を捨ててから書くので、本文を送らない相手への断りは捨て読みが終わってから返る（相手が送信側を閉じる = すぐ /
 送らずに待つ = 受信の期限）。振る舞いの全体は FR-6.36。
 
+**`Transfer-Encoding` 付きの要求は入口で断る（#3110）**: tiny_http 0.12.0 は `Transfer-Encoding` 付きの要求の本文を
+値を見ずに chunked で読み、途中までしか読まずに応答すると**読み残しを読み捨てずに同じ接続の次の要求として読む**
+（`util/sequential.rs` の `Drop`。Content-Length の本文は `EqualReader` の drop が読み捨てる。上流 tiny-http#147 と同じ性質）。
+tako のハンドラは本文を上限つきで途中まで読むことがあるので、前段から見れば本文の続きのバイト列が tiny_http には
+次の要求になった（要求の区切りが前段と後段で分かれる）。写しの内部
+（`SequentialReader` / `ClientConnection`）に読み捨てを足すのは上流にもフォークにも手本が無いので、tako の入口で断る:
+remote daemon は `handle_request_v2` の先頭（Origin の検証より前。`dispatch_one` は TE 付きを `/ws` の腕へ回さない）、
+GUI 内蔵の MCP HTTP は `handle_http` の先頭（Origin・トークンの検証より前）で、TE ヘッダが 1 本でもある要求を
+**411 + `Connection: close`** で断る（判定は tiny_http が chunked で読むと決めるのと同じ式 = `has_transfer_encoding`。
+本文は 1 バイトも読まない）。断った接続は 1 実装 `http_transfer_encoding::respond_closing` が畳む: tiny_http が
+`Response` に足した `Connection` を捨てるので頭を自分で組んで書き、**書き終えてから受信側を畳み**、**書き手を手放す前に
+送信側を畳む**（手放すと tiny_http が読み残しを読めずに書く 400 が後ろへ続く）。受信側を書く前に畳まないのは、macOS が
+受信側を畳んだ後に届いたデータへ RST を返し、その後の書き込みが相手に届かないから（先に書いた分は RST の後も相手が
+読める = 実測。畳んでから書く形は、本文を送り続けている相手には断りが何も届かなかった）。2 回目は `Shutdown::Write`
+（macOS の XNU は受信側を畳み済みのソケットへの `SHUT_RDWR` を ENOTCONN で返し、**送信側を畳まない** = 実測）。
+tiny_http は本文の読み手を手放した時点で次の要求の頭を読み始めるので、受信側を畳むまでに読めた分に chunk の形を
+していない要求がまるごとあれば読まれる（送り手が本文の外に書いた自分の次の要求。前段越しには起きない = FR-6.38 の
+既知の制約）。畳むソケットは daemon が `remote_http_send` の引き当て（`ARMED`。上の #3056）、MCP HTTP が断るときだけ
+`adopt_upgraded_socket` で引く
+（Windows・UDS は引き当てない = `Connection: close` だけ）。番犬は `tests/issue3110_transfer_encoding_watchdog.rs`、
+振る舞いの全体は FR-6.38 / FR-2.3.8。
+
 ### remote の秘密のファイルの置き場（境界 B32。#1632 / #2581）
 
 管理トークン・QR（トークン入り URL）・pid / url / port・devices.json などは `<data_dir>/remote/`

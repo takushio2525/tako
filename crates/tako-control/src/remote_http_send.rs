@@ -168,6 +168,21 @@ pub fn respond<R: io::Read>(
     }
 }
 
+/// 断りを書いて接続を畳む（#3110。`Transfer-Encoding` 付きの要求の断り = `http_transfer_encoding`）。
+///
+/// [`serve`] が引き当てたソケット（[`ARMED`]）で、断りを書き終えてから受信側と送信側を畳む。引き当てていない形
+/// （Windows・UDS・#3056 の旧アーム・`serve` の外）では畳めず、応答の `Connection: close` だけになる。
+/// 断りの本文は 100 バイトほどで送信のバッファに収まるので、見切りの止め（[`StallGuard`]）は挟まない
+/// （引き当てた接続には送信の期限が当たっているので、読まない相手でも書き込みは期限で戻る）
+pub fn respond_closing(
+    request: tiny_http::Request,
+    headers: &[tiny_http::Header],
+    body: Option<&str>,
+) -> io::Result<()> {
+    let sock = ARMED.with(|a| a.borrow().clone());
+    crate::http_transfer_encoding::respond_closing(request, headers, body, sock.as_deref())
+}
+
 /// tiny_http の `Request::respond` と同じ手順で書く（`raw_print` → `flush`・相手が閉じた誤りは握る）が、
 /// 書き手を [`StallGuard`] で包む。
 ///

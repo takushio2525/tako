@@ -276,6 +276,8 @@ pub enum RemoteRefusal {
     BodyJsonInvalid(String),
     /// Origin が daemon の URL と違う（中身はヘッダの値）
     OriginNotAllowed(String),
+    /// `Transfer-Encoding` 付きの要求（本文は `Content-Length` で送ること。#3110）
+    TransferEncodingNotAccepted,
     /// serve 経由を名乗る接続の接続元を確かめられない（#841）
     PeerUnverified(crate::platform::local_endpoint::PeerReject),
     /// serve 経由でない（`X-Forwarded-For` の無い）アクセス
@@ -1033,6 +1035,14 @@ impl RemoteRefusal {
             (Self::BodyJsonInvalid(error), En) => format!("JSON parse error: {error}"),
             (Self::OriginNotAllowed(origin), Ja) => format!("Origin '{origin}' は許可されていない"),
             (Self::OriginNotAllowed(origin), En) => format!("Origin '{origin}' is not allowed"),
+            (Self::TransferEncodingNotAccepted, Ja) => {
+                "Transfer-Encoding 付きの要求は受け付けない（本文は Content-Length を付けて送ること）"
+                    .to_string()
+            }
+            (Self::TransferEncodingNotAccepted, En) => {
+                "requests with Transfer-Encoding are not accepted (send the body with Content-Length)"
+                    .to_string()
+            }
             (Self::PeerUnverified(reject), Ja) => format!(
                 "serve 経由を名乗る接続の接続元を検証できない: {}",
                 reject.describe_in(lang)
