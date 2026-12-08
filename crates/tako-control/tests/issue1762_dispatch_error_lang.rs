@@ -14471,9 +14471,10 @@ fn remote_refusal_index(r: &RemoteRefusal) -> usize {
         RemoteRefusal::UploadBodyUnreadable(_) => 148,
         RemoteRefusal::UploadMultipartUnterminated => 149,
         RemoteRefusal::StopIntentNotCleared { .. } => 150,
+        RemoteRefusal::TransferEncodingNotAccepted => 151,
     }
 }
-const REMOTE_REFUSAL_VARIANTS: usize = 151;
+const REMOTE_REFUSAL_VARIANTS: usize = 152;
 
 /// `ShutdownReject` の通し番号（網羅 match = 足すとここがコンパイルで落ちる）
 fn shutdown_reject_index(r: &ShutdownReject) -> usize {
@@ -15037,6 +15038,11 @@ fn remote_refusal_table() -> Vec<(RemoteRefusal, String)> {
         (
             RemoteRefusal::OriginNotAllowed("https://evil.example".into()),
             "Origin 'https://evil.example' は許可されていない".into(),
+        ),
+        // #3110（新設。2365 より前には無い断り）
+        (
+            RemoteRefusal::TransferEncodingNotAccepted,
+            "Transfer-Encoding 付きの要求は受け付けない（本文は Content-Length を付けて送ること）".into(),
         ),
         (
             RemoteRefusal::PeerUnverified(PeerReject::NoPeerAddr),
