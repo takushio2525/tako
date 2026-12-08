@@ -3826,7 +3826,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 使用しているクレート / Used by:
 
-- [tiny_http 0.12.0](https://github.com/tiny-http/tiny-http)
+- [tiny_http 0.12.0](https://github.com/tiny-http/tiny-http)（リポジトリ内の写し / vendored copy）
 
 ```text
 Copyright (c) 2014-2019 The tiny-http contributors

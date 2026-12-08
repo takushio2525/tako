@@ -1,0 +1,139 @@
+# tiny_http 0.12.0 の写し（tako が当てた差分）
+
+> English summary: this is the crates.io release of tiny_http 0.12.0, used through
+> `[patch.crates-io]` in the workspace `Cargo.toml`. The only code change is the one in
+> tiny-http/tiny-http#294 (drain unread request bodies through a fixed-size buffer). Remove this copy
+> once crates.io ships a tiny_http release that contains that fix.
+
+## 何の写しか
+
+crates.io の配布物 `tiny_http-0.12.0.crate`（sha256
+`389915df6413a2e74fb181895f933386023c71110878cd0825588928e64cdc82` = 写す前の `Cargo.lock` の checksum と同じ）を
+展開したもの。ワークスペースの `Cargo.toml` の `[patch.crates-io]` で当て、`exclude` で member から外している
+（fmt / clippy / test の対象にしない）。tako の規約（日本語のコメント等）へ書き換えない。
+
+## 当てた差分
+
+### 1. `src/util/equal_reader.rs` の `EqualReader::drop`（上流 PR と同じ）
+
+上流 PR: https://github.com/tiny-http/tiny-http/pull/294 （2026-12 時点で未 merge）。+/- の行はこの PR と同じ。
+
+```diff
+--- a/src/util/equal_reader.rs
++++ b/src/util/equal_reader.rs
+@@ -65,11 +65,14 @@
+ {
+     fn drop(&mut self) {
+         let mut remaining_to_read = self.size;
++        // `size` comes from the request's declared Content-Length, which the peer controls.
++        // Drain through a fixed-size buffer instead of allocating that many bytes.
++        let mut buf = [0u8; 8192];
+ 
+         while remaining_to_read > 0 {
+-            let mut buf = vec![0; remaining_to_read];
++            let want = remaining_to_read.min(buf.len());
+ 
+-            match self.reader.read(&mut buf) {
++            match self.reader.read(&mut buf[..want]) {
+                 Err(e) => {
+                     self.last_read_signal.send(Err(e)).ok();
+                     break;
+```
+
+**理由**（tako の Issue #3101）: 本文を読み切らずに要求を捨てると、tiny_http は残りの本文を読み捨てる前に
+「残りの長さ」ぶんのバッファを 1 回で確保していた。長さは相手が宣言した Content-Length そのものなので、
+仮想アドレス空間を超える値（例 2^50）の要求 1 本で確保が失敗し、`handle_alloc_error` でプロセスごと abort した
+（`catch_unwind` では受け止められない）。実測では、remote daemon（Origin 不一致の 403・接続元の検証の 403・
+`/api/health`）と GUI 内蔵の MCP HTTP（トークン無しの 401・Origin 不一致の 403・本文の途中で閉じる）の
+どれでも、要求 1 本で SIGABRT（`memory allocation of 1125899906842624 bytes failed`）になった。
+`isize::MAX` を超える値は `capacity overflow` の panic になり、応答が返らなかった。
+
+### 2. `Cargo.toml` の末尾に `[lints.rust] warnings = "allow"`
+
+registry の依存は cargo が `--cap-lints allow` で警告を黙らせるが、path の写しは local の扱いになり、
+上流のコードの警告（未使用の import・使われない trait の 2 件）が毎回のビルドに出て、警告ゲート
+（`scripts/warning-gate.sh`。Windows の CI）を落とす。registry の依存だった頃と同じ扱いに戻すための 2 行で、
+コードには触れていない。
+
+## 写さなかったファイル
+
+- `examples/ssl-key.pem` / `examples/ssl-cert.pem`: 上流の TLS の例（`examples/ssl.rs`）が読む秘密鍵と証明書。
+  tako は SSL の feature を使わず、例は依存としては組まれない。鍵・証明書をリポジトリへ入れない規約（秘密鍵を
+  コミットしない・ルートの `.gitignore` の `*.key` / `*.pem`）に従って写していない
+
+## 足したファイル
+
+- `PATCHES.md`（このファイル）
+
+## 外す条件
+
+crates.io の tiny_http が、この確保を直した版を出したら外す。0.12.x の版なら、ワークスペースの
+`Cargo.toml` の `[patch.crates-io]` と `exclude` の `vendor`、この `vendor/tiny_http/` を消し、番犬
+（`crates/tako-control/tests/issue3101_tiny_http_drain_watchdog.rs`）の写しの検査を外して
+`cargo update -p tiny_http` する（`THIRD-PARTY-LICENSES.md` は `bash scripts/third-party-licenses.sh` で
+作り直す）。0.13 以上でしか直らないなら、破壊的変更を確かめてから上げる。
+差分の振る舞いのテスト（巨大な Content-Length の要求の後も答える）は、写しを外した後も残す。
+
+## 番犬が見ること
+
+`crates/tako-control/tests/issue3101_tiny_http_drain_watchdog.rs` が次を検査する。
+
+- 写しの各ファイルが、下の表の配布物の sha256 と一致する（差分を当てた 2 ファイルとこのファイルを除く）。
+  表に無いファイルが増えていない・写さなかったファイルが戻っていない
+- `EqualReader::drop` が残りの長さで確保しない（固定の大きさのバッファで読み捨てる）
+- `Cargo.toml` の `[patch.crates-io]` と `exclude`、`Cargo.lock` の tiny_http が registry ではなく写しを指す
+- 巨大な Content-Length の要求を捨てた後も、tiny_http のサーバー・GUI 内蔵の MCP HTTP が生きていて次の要求に答える
+
+## 配布物の各ファイルの sha256
+
+`tiny_http-0.12.0.crate` を展開した直後の値（`shasum -a 256`）。`examples/ssl-key.pem` と `examples/ssl-cert.pem` は写していない。
+
+```text
+d2a5c2966bca9bcb96f1fb22d7839be5e6dc329dd4e3237696b5c0682720faef  .cargo_vcs_info.json
+dcc4e04a9952ff446b9d78c624d80379b0f20f5817a89b9b2b1ab8b55b82fd52  .gitattributes
+862b496fc6c3802d87dc5472252d5ca0c3622ac8d511938e23d0b99b0b3421a7  .github/workflows/ci.yaml
+ae721fd622577df42b792ff6f37834da5bfddcf4ae9647af71e7a53470ad3283  .gitignore
+f502b2cccd3ea9e63111b8cecd540a07ed4fedf00c46c6361607d8fbdfabc2ee  CHANGELOG.md
+7cb7bf8e1832e3a4d1be881a334fbe26cb63d8d1d215c9024da2a2a7defb0f3c  Cargo.lock
+03c7dfc1df0bbf4274890d33e256baddd4c77e0f9eaee1035ef07a250d229db8  Cargo.toml
+43a7c801ff2acd0fd3af6c26bbdd8824bc0cf188fb19e479cd3c58cdc8d56ea6  Cargo.toml.orig
+a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2  LICENSE-APACHE
+e69bb98ae371fc43e5ef9cb1fc648762faf92edd93a8afd71411fac419b1b550  LICENSE-MIT
+3f8d7fb0101454ba4a3704d7bd4e29b81a142014b66640f3a0cce936214d95c8  README.md
+803e8ac58aadee8bf3c037d622e04473b597c4c3399dfe0951065943599254ab  benches/bench.rs
+cc095046b2e9ae44dc095032185db2d478e6e556159614e93917f64c60ba3430  examples/hello-world.rs
+72b51bbf38c4b60638ea635752fe071c4f329dcf8a615badaf8228078d63030f  examples/php-cgi-example.php
+f2650e84a807f11cec6568a9893169bea17dd2eb0013302d7dda38b5da249a55  examples/php-cgi.rs
+5b93dd6584c3bea80896391842ceca5f2f350435b2470c7c0a5dd33fb4a46d92  examples/readme-example.rs
+05d84565ef1e38f5782296ae8bc014b621f4e0b9e7827274b5468efbc1aa3921  examples/serve-root.rs
+8a171360b51c9bf4fc9b108e263cfe90c689891c56674cea38e4c29e98c9b836  examples/ssl-cert.pem
+e345c5c79dba8fd849f31fb06ee871a32d1f1bf1ef4c15b510e70a2524009626  examples/ssl-key.pem
+1595c78153214ffc5e5724aba903164e61f33fca1083c727f1d5c417aeee85b5  examples/ssl.rs
+69c96aa370a0378f072dab65fa3ab935309032fe2ddf537c523abce6e9662a0f  examples/websockets.rs
+8fcc6344c2259e91677c267cd9e022a316463a1b03bb805c0a2ec692ef94c898  src/client.rs
+5cae33d9517acdf3f559488acbd4fd727b565ac5e10234b060d37f6398ef2c7b  src/common.rs
+67dbb92f1d7b3edc8b9fb85b6d770bd50250fb08cde0fdc9e75ceacb68125ac0  src/connection.rs
+5545e94107ab9b4474ad8253d6367f0a20a696ad3f647c97136e21c2824b4a90  src/lib.rs
+ef8fcf8d36706a0e1a146f3262917b4631ecf8db925408d4b6959a0d7423695a  src/request.rs
+946c4aa551b7a16cc2ea5f86f8ae2ce9b9bda3faecb2f9d1057d5bc17cb2dbdc  src/response.rs
+dd38964c51c5d9fe6dbafd383e172f89d0f62f8d52042e94247cc1d67e07c29e  src/ssl.rs
+7a7317d2d6d5e75b7e57caa282180a21ec0639e71813e5498a75dcba0dab7e7d  src/ssl/openssl.rs
+d39f329d74f611ec992c0a559a8ea32280b66981380f78683142102a0b758268  src/ssl/rustls.rs
+b6a2a4848acb46fbacc7593629cf6d2fac745e852ead9bf57e014e32623ca1b4  src/test.rs
+a6921b2eb16600070647c41a339c57eb2f616f24116b8b7135cf9a26b2e5ceec  src/util/custom_stream.rs
+7d7916b42316d745c12185509fa5719dd9a032fef1c19fe8057b154f48e8db55  src/util/equal_reader.rs
+2c92bf51a069ec7d6aa647fb44709bbb013131c43cd1667a4a0d1784a57eab6b  src/util/fused_reader.rs
+ac283569e0e24d4f5ff7515a4c74ea08a2cc8439152a17dd1121030429ebcb4f  src/util/messages_queue.rs
+107ceae83c9a10672be797a1805e13772f9c25e68b74e02bef6f45af85018293  src/util/mod.rs
+f1ee3a06ded63843209120d2d9bf94ae113bc781be91daedce7f5ce9e537a6a1  src/util/refined_tcp_stream.rs
+5ad84c87bd412edec8b289639d6d21486201e84f25a7edc1be4284be59c5570c  src/util/sequential.rs
+08e3cc8139d1512bb751f828e9838579d8848607e7172ae41b4033d8ecc46fdb  src/util/task_pool.rs
+591757acb069d74c6f3a36acee1d931ddb13fe9bc06fe8527d23527071c36e35  tests/input-tests.rs
+ccb382c4c2205caa6025ad8c53c8c101f4fb7f2288c6891c6e04ddb6b31882d3  tests/network.rs
+66548e609ce52e8b20e557c3cebab465ed276af5246ea60921a3c344507a0a94  tests/non-chunked-buffering.rs
+1a59a54cde25b90d737f1285a5173b560f962bb8ca9e0a6c74477a5b366b431d  tests/promptness.rs
+0bf6f66c281fb0ac1b59228c6933cfe49ba8423b7c4fb211b72fa0d800153250  tests/simple-test.rs
+2aed60864d0edb33157bfb3da9fe5d373001cf411a2e6b6fcb065dc972cc8887  tests/support/mod.rs
+f4a474b808bc0832cf6b1c0e1db754d81a2ae2ea6cf1f539838ac23051e5f8f7  tests/unblock-test.rs
+9b104a35858ef9b11d8c7e8803c2399d01b01b2faaf75a10d66dc110356f7dca  tests/unix-test.rs
+```
