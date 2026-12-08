@@ -33,6 +33,22 @@ const FONT_MIN = 9;
 const FONT_MAX = 22;
 const FONT_KEY = 'tako-remote-fs';
 
+// #3121: WS のつなぎ直しの間隔。続けて切れるほど伸ばし（最後の値で頭打ち）、init が届けば最初へ戻す
+// （修正前は理由を見ずに 3 秒ごとに撃ち続けた = 電池と回線）
+const RECONNECT_DELAYS_MS = [3000, 6000, 12000, 30000];
+// #3121: 一覧にこのペインが無い状態がこの時間以上続いたら「閉じられました」とする
+// （1 回の取りこぼし・PC の画面の組み替えの途中では閉じない。一覧は 5 秒ごとなので 2 回以上続けて無い）
+const GONE_CONFIRM_MS = 4000;
+
+/**
+ * 一覧の 1 件がこのペインか。GUI が居ない間に開いたペイン（ID = tmux のターゲット文字列）は、
+ * GUI が戻った一覧（ID = 数値）でも tmux のターゲットで当てる
+ */
+function isThisPane(p, paneId) {
+  const id = String(paneId);
+  return String(p.id) === id || (!!p.tmux_target && p.tmux_target === id);
+}
+
 // --- 行 DOM 組み立て（Preact 外） ---
 
 function charWidth(cp) {
@@ -185,6 +201,8 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
   const [hasNew, setHasNew] = useState(false);
   // #3120: 送信の失敗（文字・キー・チャットの送信）。画面の上に出し、押すか次の送信で消える
   const [sendError, setSendError] = useState(null);
+  // #3121: PC でこのペインが閉じられた（一覧から消えた）。WS とつなぎ直しを畳み、一覧へ戻る導線を出す
+  const [gone, setGone] = useState(false);
   const [fontSize, setFontSize] = useState(() => {
     const saved = parseInt(localStorage.getItem(FONT_KEY) || '', 10);
     return Number.isFinite(saved) && saved >= FONT_MIN && saved <= FONT_MAX ? saved : 13;
@@ -199,6 +217,17 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
   const touchRef = useRef({ x: 0, y: 0 });
   const reconnectTimerRef = useRef(null);
   const paneListTimerRef = useRef(null);
+  // #3121: WS の callback（古い閉包）から読む値は ref に置く
+  const goneRef = useRef(false);
+  const reconnectAttemptRef = useRef(0);
+  const missSinceRef = useRef(null);
+  const paneIdRef = useRef(paneId);
+  paneIdRef.current = paneId;
+  const refreshPanesRef = useRef(null);
+  // App は描くたびに新しい onMeRefresh を渡すので、一覧の問い合わせの依存に入れず ref で読む
+  // （依存に入れると描くたびに WS を張り直す）
+  const onMeRefreshRef = useRef(onMeRefresh);
+  onMeRefreshRef.current = onMeRefresh;
   const atBottomRef = useRef(true);
   // 端末の状態（#3075）。init / update は表示に関係なくここへ当て、term の DOM はここから作る
   // （#426 / #428 の保留 init もこれに含まれる: chat の間に届いた init もモデルへ入る）
@@ -296,8 +325,10 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
     else if (frag) setHasNew(true);
   };
 
-  const connectWs = useCallback(() => {
-    if (!clientRef.current || !paneId) return;
+  // 開いている WS と、積んであるつなぎ直しを畳む（ref だけを触る = どの閉包から呼んでもよい）
+  const closeWs = () => {
+    clearTimeout(reconnectTimerRef.current);
+    reconnectTimerRef.current = null;
     if (wsRef.current) {
       wsRef.current.onclose = null;
       wsRef.current.onerror = null;
@@ -305,19 +336,35 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
       wsRef.current.close();
       wsRef.current = null;
     }
+  };
+
+  const connectWs = useCallback(() => {
+    if (!clientRef.current || !paneId || goneRef.current) return;
+    closeWs();
     const ws = new WebSocket(clientRef.current.wsUrl(paneId), clientRef.current.wsProtocols());
     ws.onopen = () => setConnected(true);
     ws.onmessage = (ev) => {
       let data;
       try { data = JSON.parse(ev.data); } catch { return; }
       // 表示（chat / term）に関係なくモデルへ当てる。term を描いていれば DOM へも当てる（#3075）
-      if (data.type === 'init') applyInit(data);
-      else if (data.type === 'update') applyUpdate(data);
+      if (data.type === 'init') {
+        // #3121: init が届いた = 繋がった。次に切れたときは最初の間隔から
+        reconnectAttemptRef.current = 0;
+        applyInit(data);
+      } else if (data.type === 'update') applyUpdate(data);
     };
     ws.onclose = () => {
       setConnected(false);
       wsRef.current = null;
-      reconnectTimerRef.current = setTimeout(connectWs, 3000);
+      if (goneRef.current) return;
+      // #3121: 続けて切れるほど間隔を伸ばす
+      const n = reconnectAttemptRef.current;
+      reconnectAttemptRef.current = n + 1;
+      const delay = RECONNECT_DELAYS_MS[Math.min(n, RECONNECT_DELAYS_MS.length - 1)];
+      reconnectTimerRef.current = setTimeout(connectWs, delay);
+      // 切れた理由（ペインの閉鎖 = 404・端末の削除 = 403）は WS からは読めない（upgrade の答えは
+      // ブラウザが見せない）ので、一覧を引いて確かめる
+      if (refreshPanesRef.current) refreshPanesRef.current();
     };
     ws.onerror = () => ws.close();
     wsRef.current = ws;
@@ -325,36 +372,84 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
 
   // terminal-less ペインでは WS を接続しない。info 確定後に判定
   useEffect(() => {
-    if (!info) return;
+    // #3121: 前のペインの info のまま新しいペインへ繋がない（ペインを替えた直後の 1 回）。
+    // 閉じられたペインへも繋がない
+    if (!info || gone || !isThisPane(info, paneId)) return;
     if (info.tmux_target) {
       connectWs();
     } else {
+      // #3121: 端末の無いペインへ替わったら、開いている WS とつなぎ直しを畳む
+      closeWs();
       setLoading(false);
     }
-  }, [info?.id, info?.tmux_target, connectWs]);
+  }, [info?.id, info?.tmux_target, gone, connectWs]);
 
   // term の DOM を描いたら、モデルから作り直す（1 回目は #426 / #428 の保留 init、2 回目以降は
   // chat の間に届いた update も含む = #3075）。描画の直後・ペイントの前に当てて空の一瞬を出さない
-  const termShown = view === 'term' && hasTerminal;
+  const termShown = view === 'term' && hasTerminal && !gone;
   useLayoutEffect(() => {
     if (termShown) renderModel();
   }, [termShown]);
 
   const refreshPanes = useCallback(async () => {
     if (!clientRef.current) return;
+    const asked = paneId;
+    let result;
     try {
-      const result = await clientRef.current.panes();
-      const list = result.panes || [];
-      setAllPanes(list);
-      setInfo(list.find(p => String(p.id) === String(paneId)) || null);
-    } catch {}
+      result = await clientRef.current.panes();
+    } catch (e) {
+      // #3121: 403 = この端末が削除された（または権限が変わった）。一覧画面と同じく /api/me を
+      // 取り直す（削除ならペアリング画面へ移り、この画面ごと外れる = WS と timer も畳まれる）
+      if (e && e.status === 403 && onMeRefreshRef.current) onMeRefreshRef.current();
+      return;
+    }
+    // 別のペインへ移った後に届いた答えは捨てる
+    if (asked !== paneIdRef.current) return;
+    const list = result.panes || [];
+    setAllPanes(list);
+    const found = list.find(p => isThisPane(p, paneId));
+    if (found) {
+      missSinceRef.current = null;
+      setInfo(found);
+      if (goneRef.current) {
+        // 一覧へ戻った（GUI の再起動で同じペインが戻った等）。画面を戻してつなぎ直す（上の effect）
+        goneRef.current = false;
+        reconnectAttemptRef.current = 0;
+        setLoading(true);
+        setGone(false);
+      }
+      return;
+    }
+    // #3121: 見つからなくても、直前の info は消さない（1 回の取りこぼしでチャットが消えない）。
+    // GUI と繋がっていない一覧（daemon が tmux を直に読んだ = ID が tmux のターゲット）では、
+    // 無いことを閉じた証拠にしない
+    if (result.app_connected !== true) {
+      missSinceRef.current = null;
+      return;
+    }
+    const now = Date.now();
+    if (missSinceRef.current == null) missSinceRef.current = now;
+    if (!goneRef.current && now - missSinceRef.current >= GONE_CONFIRM_MS) {
+      goneRef.current = true;
+      closeWs();
+      setConnected(false);
+      setLoading(false);
+      setGone(true);
+    }
   }, [paneId]);
+  refreshPanesRef.current = refreshPanes;
 
   useEffect(() => {
     clientRef.current = createClient();
     setLoading(true);
     setConnected(false);
     setHasNew(false);
+    // #3121: 前のペインの info・閉じた印・つなぎ直しの回数を持ち越さない
+    setInfo(null);
+    setGone(false);
+    goneRef.current = false;
+    missSinceRef.current = null;
+    reconnectAttemptRef.current = 0;
     atBottomRef.current = true;
     modelRef.current = emptyTermModel();
     userPinnedViewRef.current = false;
@@ -365,14 +460,7 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
     paneListTimerRef.current = setInterval(refreshPanes, 5000);
     return () => {
       clearInterval(paneListTimerRef.current);
-      clearTimeout(reconnectTimerRef.current);
-      if (wsRef.current) {
-        wsRef.current.onclose = null;
-        wsRef.current.onerror = null;
-        wsRef.current.onmessage = null;
-        wsRef.current.close();
-        wsRef.current = null;
-      }
+      closeWs();
     };
   }, [paneId, connectWs, refreshPanes]);
 
@@ -545,7 +633,7 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
           </div>
         </div>
         {/* #1080: SSH の切り替え / 新規接続。端末を見ている状態からだけ辿れる */}
-        {view === 'term' && hasTerminal && (
+        {termShown && (
           <button
             class="pane-header-ssh"
             data-testid="ssh-open-btn"
@@ -574,15 +662,17 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
 
       {/* #1724: AI が PC のこのペインに出したコマンドカード。chat / term のどちらでも出す
           （カードは会話の外 = PC でもターミナル領域の下の帯に出ている） */}
-      <CommandCards
-        client={clientRef.current}
-        paneId={paneId}
-        me={me}
-        onMeRefresh={onMeRefresh}
-      />
+      {!gone && (
+        <CommandCards
+          client={clientRef.current}
+          paneId={paneId}
+          me={me}
+          onMeRefresh={onMeRefresh}
+        />
+      )}
 
       {/* chat ビュー */}
-      {view === 'chat' && hasChatSupport && (
+      {view === 'chat' && hasChatSupport && !gone && (
         <ChatView
           paneId={paneId}
           info={info}
@@ -595,7 +685,7 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
       )}
 
       {/* term ビュー */}
-      {view === 'term' && hasTerminal && (
+      {termShown && (
         <>
           {/* #1080: 接続待ち / 失敗 / 再接続中（#1010 / #1040）。成功したら消える */}
           <SshConnectBar state={info?.ssh_connect} />
@@ -616,7 +706,9 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
               <button class="jump-latest" onClick={jumpToLatest}>{'↓'} latest</button>
             )}
             {!connected && !loading && (
-              <div class="reconnect-bar">Disconnected — reconnecting...</div>
+              <div class="reconnect-bar">
+                {tr(me, '切断されました。つなぎ直しています…', 'Disconnected — reconnecting...')}
+              </div>
             )}
           </div>
 
@@ -684,7 +776,7 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
       )}
 
       {/* terminal-less ペイン（プレビュー等） */}
-      {view === 'term' && !hasTerminal && !loading && (
+      {view === 'term' && !hasTerminal && !loading && !gone && (
         <div class="no-terminal-view">
           <svg width="48" height="48" viewBox="0 0 48 48" fill="none">
             <rect x="4" y="10" width="40" height="28" rx="4" stroke="var(--fg3)" stroke-width="2" />
@@ -694,6 +786,26 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
           </svg>
           <p class="no-terminal-title">No terminal session</p>
           <p class="no-terminal-detail">This pane does not have a terminal (e.g. preview, web view)</p>
+        </div>
+      )}
+
+      {/* #3121: PC でこのペインが閉じられた。WS とつなぎ直しは畳んである（一覧は引き続き見て、
+          戻れば画面を戻す） */}
+      {gone && (
+        <div class="no-terminal-view pane-gone" data-testid="pane-gone" role="status">
+          <p class="no-terminal-title">{tr(me, 'このペインは閉じられました', 'This pane was closed')}</p>
+          <p class="no-terminal-detail">
+            {tr(
+              me,
+              'PC でこのペインが閉じられたため、画面の更新を止めました。',
+              'It was closed on the PC, so this screen stopped updating.',
+            )}
+          </p>
+          <button
+            class="btn btn-primary"
+            data-testid="pane-gone-back"
+            onClick={() => { window.location.hash = '#/'; }}
+          >{tr(me, '一覧へ戻る', 'Back to the list')}</button>
         </div>
       )}
 

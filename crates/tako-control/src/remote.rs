@@ -21,7 +21,9 @@
 //!   「どれがどれだか分かる」ために、1 ペイン 1 回の画面キャプチャから
 //!   `preview`（TUI クロムを落とした中身のスニペット）・`activity`
 //!   （permission / busy / error / idle）・`permission_dialog`・`error` を付けて返す
-//!   （#621。要約ロジックは `remote_preview`）
+//!   （#621。要約ロジックは `remote_preview`）。最上位の `app_connected` は GUI と繋がって
+//!   引いた一覧か（false = GUI 不在で tmux を直に読んだ = ID は tmux のターゲット文字列。
+//!   PWA はこの一覧に無いことを「ペインが閉じられた」証拠にしない = #3121）
 //! - `GET  /api/agents` — claude agents --json プロキシ + tmux ペイン対応付け
 //! - `GET  /api/sessions/:id/messages?tail=N` — Claude Code transcript の正規化読み取り
 //! - `GET  /ws?pane=<id>` — WebSocket 画面プッシュ（読み取り専用・ペインサイズ不干渉。
@@ -5492,7 +5494,13 @@ fn tmux_list_panes_v2(
         }
     }
 
-    json!({ "panes": panes, "api_version": 2 })
+    panes_v2_body(panes, false)
+}
+
+/// `/api/v2/panes` の応答の最上位（2 経路で同じ形）。`app_connected` = GUI と繋がって引いた一覧か
+/// （#3121: GUI 不在の一覧は ID の形が違うので、PWA はそこに無いことを閉じた証拠にしない）
+fn panes_v2_body(panes: Vec<Value>, app_connected: bool) -> Value {
+    json!({ "panes": panes, "api_version": 2, "app_connected": app_connected })
 }
 
 /// tmux の特定 window 内のペイン一覧を取得する
@@ -6152,7 +6160,7 @@ fn list_to_api_v2(list: &Value, live: &HashMap<String, crate::agents::LiveClaude
             panes.push(entry);
         }
     }
-    json!({ "panes": panes, "api_version": 2 })
+    panes_v2_body(panes, true)
 }
 
 /// ペイン一覧の各エントリへ Remote Control の公式リンクを付ける（#1069）。
@@ -11207,6 +11215,21 @@ esac
             p700["agent_type"], "claude",
             "role ありは live 不在でも claude"
         );
+    }
+
+    #[test]
+    fn issue3121_v2_panesはgui経由かをapp_connectedで返す() {
+        // GUI 経由の一覧（ID = GUI の数値）は true
+        let v2 = list_to_api_v2(&sample_list(), &HashMap::new());
+        assert_eq!(v2["app_connected"], true, "{v2}");
+        assert_eq!(v2["api_version"], 2);
+        assert_eq!(v2["panes"].as_array().unwrap().len(), 3);
+        // GUI 不在の一覧（tmux_list_panes_v2 が組む形 = ID は tmux のターゲット文字列）は false。
+        // PWA はこの一覧に無いことを「閉じられた」証拠にしない
+        let absent = panes_v2_body(vec![json!({ "id": "tako-s9:0.0" })], false);
+        assert_eq!(absent["app_connected"], false, "{absent}");
+        assert_eq!(absent["api_version"], 2);
+        assert_eq!(absent["panes"][0]["id"], "tako-s9:0.0");
     }
 
     // --- #425: 画面ダイアログ実在ベースの承認判定 ---
