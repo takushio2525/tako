@@ -247,11 +247,14 @@ jobs:
       # TAKO_TEST_REQUIRE_TMUX: 実 tmux のテストの skip を panic に変える（tmux が消えたら
       # 黙って skip へ戻らずに落ちる）。TAKO_TEST_TMUX_LEDGER: 実 tmux で走ったテストの名前の
       # 台帳。どちらも tako_core::tmux_test_gate の 1 実装が読む（#2106）
+      # `--no-fail-fast` は Windows（#1278）と同じ理由: 既定の cargo は最初に落ちたバイナリで打ち切り、
+      # その後ろの番犬が 1 本も走らない（#3126 の PR では tako-control の lib の間欠 1 件で残りの約 590 本が
+      # 走らなかった）。分けた後のこのジョブはテストだけなので、全部を走らせ切っても上限に余裕がある
       - name: テスト
         env:
           TAKO_TEST_REQUIRE_TMUX: "1"
           TAKO_TEST_TMUX_LEDGER: ${{ runner.temp }}/real-tmux-tests.tsv
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
       # cargo test は通ったテストの出力を捨てるので、実 tmux で走ったかは台帳でしか見えない。
       # 件数と名前をログへ出し、0 件（配線切れ）なら落とす（#2106）
       - name: 実 tmux のテストが走った件数と名前（#2106）
