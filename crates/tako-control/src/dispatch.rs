@@ -30552,12 +30552,21 @@ fn tmux_cleanup_orphans_reply(report: tako_core::tmux_cleanup::CleanupReport) ->
     if let Some(line) = report.log_line(tako_core::tmux_cleanup::CleanupScope::Explicit) {
         crate::diag::persist_log(&line);
     }
+    // #3109: 「閉じたのに残っている器」の印の片付け
+    for line in &report.closed_notes {
+        crate::diag::persist_log(line);
+    }
     if tako_core::tmux_cleanup::legacy_1187() {
         return json!({ "killed": report.killed });
     }
     json!({
         "socket": report.socket,
         "killed": report.killed,
+        // #3109: kill に失敗した器（修正前は失敗も killed へ数えていた）
+        "failed": report.failed.iter().map(|(session, reason)| json!({
+            "session": session,
+            "reason": reason,
+        })).collect::<Vec<_>>(),
         "skipped": report.skipped.as_ref().map(|s| s.code()),
         "detail": report.skipped.as_ref().map(|s| s.detail()),
     })
@@ -30664,6 +30673,10 @@ pub fn collect_tmux_context(host: &dyn ControlHost) -> TmuxContext {
 /// tmux コマンド実行（ソケットごとに数本。1 本の上限 5 秒）を含むため、**background thread で
 /// 呼ぶこと**（#1984）。`socket` 省略 = 既定サーバー + tako のバックエンド
 pub fn fetch_tmux_sessions(ctx: &TmuxContext, socket: Option<&str>) -> Vec<Value> {
+    // #3109: 明示 close で kill に失敗して残っている器（印あり）。読むのはこの背景の段
+    let left_after_close = crate::close_kill::PendingKills::in_data_dir()
+        .map(|store| store.names_for(&tako_core::tmux_backend::socket_name()))
+        .unwrap_or_default();
     let session_json = |s: &tako_core::TmuxSession, backend: bool, socket: &Value| {
         let clients: Vec<Value> = s
             .client_ttys
@@ -30690,6 +30703,9 @@ pub fn fetch_tmux_sessions(ctx: &TmuxContext, socket: Option<&str>) -> Vec<Value
             // backend セッションを保持している tako ペイン（orphan なら null）
             "backend_pane": owner.map(|(_, pane, _)| *pane),
             "backend_tab": owner.map(|(_, _, tab)| *tab),
+            // 閉じたのに残っている器か（#3109。ペインを閉じたときの kill が失敗した = 印がある。
+            // 次の起動の回収が kill する。今すぐ消すなら `tako tmux kill <name>`）
+            "left_after_close": backend && left_after_close.contains(&s.name),
             "pane_pid": s.pane_pid,
             "pane_command": s.pane_command,
             "pane_current_path": s.pane_current_path,

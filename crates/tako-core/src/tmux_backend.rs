@@ -1362,10 +1362,46 @@ pub fn set_session_env(socket: &str, session: &str, name: &str, value: &str) {
     );
 }
 
+/// 器の kill の結末（#3109。失敗は [`kill_session`] の `Err` で返す）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KillOutcome {
+    /// tmux が kill に成功した
+    Killed,
+    /// 既に無かった（シェルの exit で消えた後など。中身は tmux の断りの文 = 診断用）
+    AlreadyGone(String),
+}
+
+/// #3109 の A/B（`TAKO_3109_LEGACY=1`）。**検証プロセスの中でだけ**読む（本番の GUI では効かない）。
+/// 修正前へ戻すのは: [`kill_session`] が失敗を捨てて常に成功を返す・GUI の close が結末を
+/// 記録せず再試行も印も残さない・起動時の復帰 / 回収が印を見ない
+pub fn issue3109_legacy() -> bool {
+    static LEGACY: OnceLock<bool> = OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        crate::paths::is_verification_process()
+            && matches!(
+                std::env::var("TAKO_3109_LEGACY").ok().as_deref(),
+                Some("1" | "true" | "on")
+            )
+    })
+}
+
 /// セッションを破棄する（ペインの明示 close 時。tako 終了時は呼ばない = 永続化）。
-/// セッションが既に無い（シェル exit で消えた後）のエラーは無害なので潰す
-pub fn kill_session(socket: &str, session: &str) {
-    let _ = crate::tmux::kill_session(Some(socket), session);
+///
+/// 「既に無い」（シェルの exit で消えた後・サーバーごと居ない）は成功の [`KillOutcome::AlreadyGone`]
+/// として潰し、それ以外の失敗（上限まで応答しない・tmux を起こせない・読めない断り）は
+/// `Err` で返す（#3109。修正前はすべて捨てていたので、器のサーバーが詰まった瞬間に閉じたペインの
+/// 中身 = claude や dev サーバーが裏で動き続け、persist.log には kill できたと読める行だけが残った）。
+/// 「無い」の判定は [`crate::tmux::TmuxRunError::means_gone`] の 1 実装
+pub fn kill_session(socket: &str, session: &str) -> Result<KillOutcome, crate::tmux::TmuxRunError> {
+    let result = crate::tmux::kill_session(Some(socket), session);
+    if issue3109_legacy() {
+        return Ok(KillOutcome::Killed);
+    }
+    match result {
+        Ok(()) => Ok(KillOutcome::Killed),
+        Err(error) if error.means_gone() => Ok(KillOutcome::AlreadyGone(error.diag_text())),
+        Err(error) => Err(error),
+    }
 }
 
 /// layout.json に載っていない生存中の `tako-*` セッション（orphan）を返す。
@@ -1419,6 +1455,9 @@ fn list_session_rows(socket: &str) -> Vec<crate::tmux_cleanup::SessionRow> {
 /// これらにより、ユーザーの実セッション（既定サーバー・非 `tako-` 名）や使用中ビューは
 /// 構造上 kill されない。対象は「クラッシュ等で取り残された detached な裸のバックエンド
 /// セッション」だけになる
+///
+/// 返すのは kill した（既に無かったものを含む）名前だけ。kill に失敗した器は含めない（#3109。
+/// 修正前は結果を見ずに「kill した」へ数えていた）。失敗まで要る呼び手は [`cleanup_orphans_with`]
 pub fn cleanup_orphans(
     socket: &str,
     protected: &std::collections::HashSet<String>,
@@ -1428,38 +1467,87 @@ pub fn cleanup_orphans(
         socket,
         protected,
         min_idle_secs,
+        &std::collections::HashSet::new(),
+        false,
         crate::tmux_cleanup::legacy_1188(),
     )
+    .killed
 }
 
-/// `cleanup_orphans` の A/B 用（`legacy` = #1188 前の `session_grouped` 判定）
+/// orphan の回収 1 回の結末（#3109）
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrphanSweep {
+    /// kill した（既に無かったものを含む）
+    pub killed: Vec<String>,
+    /// kill に失敗した（器は残っている見込み）。名前と失敗の理由
+    pub failed: Vec<(String, crate::tmux::TmuxRunError)>,
+    /// `list-sessions` に出た行。`None` = 一覧を読めなかった（打ち切り・起こせない =
+    /// 器があるのか分からない）。「閉じたのに残っている器」の印を、器が無いこと・使用中へ戻ったことを
+    /// 確かめてから外すのに使う（読めなかった回は外さない）
+    pub listed: Option<Vec<crate::tmux_cleanup::SessionRow>>,
+}
+
+/// `cleanup_orphans` の本体。
+///
+/// `closed` は「明示 close で kill に失敗し、閉じたのに残っている器」（#3109 の印）。これらにだけ
+/// `min_idle_secs` の猶予を当てない（猶予は「layout.json の巻き戻りで protected から漏れた**使用中**の器」を
+/// 守るためのもので、利用者が閉じた器には当たらない。中で claude が動き続けるので activity は新しいまま =
+/// 猶予を当てると永久に回収されない）。接頭辞・attached・グループ・protected の守りは印があっても外さない。
+/// `closed_only` = 印の器だけを回収する（起動時の回収が別の tako-app の存在で見送られたが、対象のサーバーを
+/// 共有する相手はいないとき = [`crate::tmux_cleanup::closed_only_when_blocked`]）。
+/// `legacy` = #1188 前の `session_grouped` 判定
 pub fn cleanup_orphans_with(
     socket: &str,
     protected: &std::collections::HashSet<String>,
     min_idle_secs: Option<u64>,
+    closed: &std::collections::HashSet<String>,
+    closed_only: bool,
     legacy: bool,
-) -> Vec<String> {
+) -> OrphanSweep {
     use crate::tmux_cleanup::{is_orphan, OrphanPurpose};
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let mut killed = Vec::new();
-    for row in list_session_rows(socket) {
-        if !is_orphan(
-            &row,
-            protected,
-            OrphanPurpose::Cleanup,
-            min_idle_secs,
-            now,
-            legacy,
-        ) {
+    let mut sweep = OrphanSweep::default();
+    let rows = match list_session_rows_checked(socket) {
+        Ok(rows) => rows,
+        Err(_) => return sweep,
+    };
+    sweep.listed = Some(rows.clone());
+    for row in rows {
+        let marked = closed.contains(&row.name);
+        if closed_only && !marked {
             continue;
         }
-        kill_session(socket, &row.name);
-        killed.push(row.name);
+        let grace = if marked { None } else { min_idle_secs };
+        if !is_orphan(&row, protected, OrphanPurpose::Cleanup, grace, now, legacy) {
+            continue;
+        }
+        match kill_session(socket, &row.name) {
+            Ok(_) => sweep.killed.push(row.name),
+            Err(error) => sweep.failed.push((row.name, error)),
+        }
     }
-    killed
+    sweep
+}
+
+/// [`list_session_rows`] の失敗を分ける版（#3109）。サーバーが居ない（[`crate::tmux::TmuxRunError::means_gone`]）は
+/// 「セッションは 1 つも無い」= 空の一覧、打ち切り・起こせないは `Err`（器があるのか分からない）
+fn list_session_rows_checked(
+    socket: &str,
+) -> Result<Vec<crate::tmux_cleanup::SessionRow>, crate::tmux::TmuxRunError> {
+    match crate::tmux::run_tmux_typed(
+        Some(socket),
+        &["list-sessions", "-F", crate::tmux_cleanup::LIST_FORMAT],
+    ) {
+        Ok(out) => Ok(out
+            .lines()
+            .filter_map(crate::tmux_cleanup::parse_session_row)
+            .collect()),
+        Err(error) if error.means_gone() => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
 }
 
 /// 器の tmux サーバーの fd の上限と使用数（#2367。`check_health` の `fd_limit.container` と
@@ -3112,7 +3200,9 @@ set -gq copy-mode-position-format ''
 
         // ④ 修正前（legacy）は見送り、修正後は掃除する
         assert!(
-            cleanup_orphans_with(&socket, &unprotected, None, true).is_empty(),
+            cleanup_orphans_with(&socket, &unprotected, None, &unprotected, false, true)
+                .killed
+                .is_empty(),
             "#1188 の修正前は永久に見送る（A/B の片側）"
         );
         assert!(
@@ -3120,7 +3210,7 @@ set -gq copy-mode-position-format ''
             "legacy アームでは生き残っている"
         );
         assert_eq!(
-            cleanup_orphans_with(&socket, &unprotected, None, false),
+            cleanup_orphans_with(&socket, &unprotected, None, &unprotected, false, false).killed,
             vec![orig.to_string()],
             "修正後は掃除対象へ戻る"
         );
@@ -6292,7 +6382,7 @@ mod pane_died_tests {
         start_server(&socket, &conf);
         new_vessel(&socket, &conf, "tako-live", "seq 1 50; sleep 300");
         std::thread::sleep(std::time::Duration::from_millis(300));
-        kill_session(&socket, "tako-live");
+        kill_session(&socket, "tako-live").expect("明示の kill が通る");
         assert_gone(&socket, &tmp.0, "tako-live", "明示の kill の後に器が残る");
         assert!(take_pane_died_dump(&tmp.0, "tako-live").is_none());
     }
@@ -6443,7 +6533,7 @@ mod pane_died_tests {
                 .then_some(())
         });
         // tako がペインを閉じるのと同じ明示の kill（フックは待ち行列に並んだまま）
-        kill_session(&socket, "tako-x");
+        kill_session(&socket, "tako-x").expect("明示の kill が通る");
         new_vessel(&socket, &conf, "tako-live", "exec sleep 300");
         hold.release();
         wait(

@@ -48,6 +48,8 @@ pub mod claude_remote;
 pub mod claude_remote_link;
 pub mod claude_session;
 pub mod claude_tui;
+/// 明示 close の器の kill の結末・再試行・「閉じたのに残っている器」の印（#3109）
+pub mod close_kill;
 pub mod close_record;
 pub mod codex_session;
 pub mod config_io;

@@ -216,7 +216,7 @@ mod e2e {
         // 製品の閉じ方: 端末を落とし（#2625）、kill-session（`drop_backend_session` と同じ口）
         drop(first);
         drop(rx1);
-        kill_session(&server.0, "tako-e2e-2741-a");
+        let _ = kill_session(&server.0, "tako-e2e-2741-a");
         std::thread::sleep(Duration::from_millis(300));
         assert!(alive(pid), "最後のセッションが消えた 300ms 後もサーバーのプロセスは居る（修正後は残る・修正前は終わり際で止まっている）");
 
@@ -275,7 +275,7 @@ mod e2e {
         assert_eq!(exit_empty(&server.0), if legacy() { "on" } else { "off" });
         drop(first);
         drop(rx1);
-        kill_session(&server.0, "tako-e2e-2741-w");
+        let _ = kill_session(&server.0, "tako-e2e-2741-w");
         let killed = Instant::now();
         if legacy() {
             while alive(pid) && killed.elapsed() < Duration::from_secs(5) {
@@ -377,7 +377,7 @@ mod e2e {
             }
             drop(second);
             drop(rx2);
-            kill_session(&server.0, &b);
+            let _ = kill_session(&server.0, &b);
         }
         println!(
             "TAKO_2741_GAP: 21 周で死んだ器のペイン {} 本 {dead:?}",
