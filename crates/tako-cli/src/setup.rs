@@ -3311,10 +3311,19 @@ fn run_config_share_link(
     remote: Option<&str>,
 ) -> Result<(), String> {
     let (action, target) = match repo {
-        Some(repo) => ("link", Some(repo)),
+        Some(repo) => ("link", Some(crate::share_target_for_cli(repo))),
         None => ("init", None),
     };
-    match tako_control::dispatch::dispatch_config_share(action, target, path, remote, None, false) {
+    // #3084: 打たれた相対パスは呼び手の cwd で絶対にしてから渡す（共通の関数は相対を断る）
+    let path = path.map(crate::absolutize_keep_tilde);
+    match tako_control::dispatch::dispatch_config_share(
+        action,
+        target.as_deref(),
+        path.as_deref(),
+        remote,
+        None,
+        false,
+    ) {
         Ok(result) => {
             let repo_path = result["repo"]
                 .as_str()

@@ -408,6 +408,12 @@ pub fn expand_tilde(path: &str) -> String {
     path.to_string()
 }
 
+/// [`expand_tilde`] が展開する形（`~/` 始まり）か（#3084）。相対パスの欄でも、この形は基準のペインで解かずに
+/// そのまま運ぶ（projects.yaml・設定共有は `~/` の形のまま保存し、読む側が展開する = デバイス間で共有する形）
+pub fn is_tilde_path(path: &str) -> bool {
+    path.starts_with("~/")
+}
+
 pub(crate) fn home_dir() -> Option<PathBuf> {
     tako_core::paths::home_dir().filter(|p| p.is_absolute())
 }

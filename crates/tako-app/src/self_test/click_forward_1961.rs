@@ -302,6 +302,7 @@ fn split_with(
             command: Some(command),
             cwd: None,
             focus: Some(true),
+            base_pane: None,
         },
     );
     reply["pane"]

@@ -14,6 +14,11 @@
 //! ときは日英の理由で断る。写しはパス系の欄を `pane_path_arg` / `pane_paths_arg` で読み、基準のペイン
 //! （`path_base(args, caller)` / `target_pane(args, caller)` / `pane: caller`）を要求へ載せる。
 //!
+//! #3084 で、CLI も相対を素通ししていた欄（split / links の `cwd`・send の `attachments`・projects / task gate /
+//! context budget の `cwd`・config share の `path`）も同じ小道具へ寄せた。`pane` が対象（分割元・送り先・
+//! 読むペイン）を指すツールと `pane` を持たないツールは、基準（呼び出し元）を `base_pane: caller` で運ぶ。
+//! 表 [`DECLARED`] に残るのは、別の機械のパス・ファイルのパスでない欄・dispatch が相対を断る欄だけ。
+//!
 //! ## ここで止めるもの
 //!
 //! 1. [`パス系の引数は解く小道具か宣言を通る`] — `build_request` の各ツールの腕で、パス系の欄
@@ -54,25 +59,12 @@ const BASES: &[&str] = &[
     "path_base(args, caller)",
     "target_pane(args, caller)",
     "pane: caller",
+    // #3084: `pane` が対象（分割元・送り先・読むペイン）を指すツールと、`pane` を持たないツールの基準の欄
+    "base_pane: caller",
 ];
 
 /// 解く小道具を通らないパス系の欄の扱いの宣言（ツール, 欄, 扱い）。足すときは扱いを 1 行で書く
 const DECLARED: &[(&str, &str, &str)] = &[
-    (
-        "tako_split_pane",
-        "cwd",
-        "CLI の `tako split --cwd` も相対を素通しする（1:1 は保たれている。GUI の cwd で解く疑いは #3084）",
-    ),
-    (
-        "tako_send_input",
-        "attachments",
-        "dispatch が相対を断る（`tako_core::uploads::check_source` の NotAbsolute。基準は送り先の pane ではなく呼び出し元 = #3084）",
-    ),
-    (
-        "tako_links",
-        "cwd",
-        "画面テキストのリンク判定の基準（ファイルを開かない。相対の扱いは #3084）",
-    ),
     (
         "tako_menu",
         "path",
@@ -89,29 +81,14 @@ const DECLARED: &[(&str, &str, &str)] = &[
         "git が対象ペインの cwd のリポジトリで解く（git の引数そのもの）",
     ),
     (
-        "tako_orchestrator_projects",
-        "cwd",
-        "projects.yaml へ書く値（相対の扱いは #3084）",
-    ),
-    (
         "tako_orchestrator_profiles",
         "cwd",
-        "プロファイルへ書く値（相対の扱いは #3084）",
+        "dispatch が相対を断る（`CwdNotAbsolute`。#1056。CLI も同じ関数を通る = 1:1。#3084 で確かめた）",
     ),
     (
         "tako_remote_shortcuts",
         "path",
-        "スマホの全体閲覧のお気に入り（相対の扱いは #3084）",
-    ),
-    (
-        "tako_config_share",
-        "path",
-        "設定共有のリポジトリの置き場（相対の扱いは #3084）",
-    ),
-    (
-        "tako_context_budget",
-        "cwd",
-        "予算を測るフォルダ（`~` は展開する。相対の扱いは #3084）",
+        "add も remove も相対を断る（`ShortcutError::NotAbsolute`。remove は #3084。CLI も同じ関数を通る = 1:1）",
     ),
     (
         "tako_tree_folder",
@@ -127,11 +104,6 @@ const DECLARED: &[(&str, &str, &str)] = &[
         "tako_task_checkpoint",
         "cwd",
         "チェックポイントに記録する値（ファイルを開かない）",
-    ),
-    (
-        "tako_task_gate",
-        "cwd",
-        "Command 述語を走らせるフォルダ（相対の扱いは #3084）",
     ),
     (
         "tako_run_defaults",
@@ -502,6 +474,49 @@ fn 修正前の形を名指しできる() {
             .iter()
             .any(|p| p.contains("(tako_run_defaults, cwd)") && p.contains("当たる読みが無い")),
         "古い宣言を名指ししない: {problems:#?}"
+    );
+
+    // (j) #3084: split の cwd を修正前の素の読みへ戻す（表から外したので扱いの無い読みとして名指す）
+    let injected = inject(
+        &request,
+        "                cwd: pane_path_arg(args, \"cwd\")?,\n                focus: bool_arg(args, \"focus\")?,\n",
+        "                cwd: str_arg(args, \"cwd\")?,\n                focus: bool_arg(args, \"focus\")?,\n",
+    );
+    assert_names(
+        &request_problems(&injected),
+        REQUEST,
+        &injected,
+        "                cwd: str_arg(args, \"cwd\")?,\n                focus",
+        "tako_split_pane の `cwd` を `str_arg`",
+    );
+
+    // (k) #3084: `pane` を持たないツールで基準（呼び出し元）を外す
+    let injected = inject(
+        &request,
+        "            no_push: bool_arg(args, \"no_push\")?.unwrap_or(false),\n            // #3084: 相対の path / target（ローカルのとき）の基準は呼び出し元\n            base_pane: caller,\n",
+        "            no_push: bool_arg(args, \"no_push\")?.unwrap_or(false),\n            base_pane: None,\n",
+    );
+    assert_names(
+        &request_problems(&injected),
+        REQUEST,
+        &injected,
+        "            path: pane_path_arg(args, \"path\")?,\n            remote:",
+        "基準の\
+         ペインを渡していない",
+    );
+
+    // (l) #3084: send の添付を修正前の素の読みへ戻す
+    let injected = inject(
+        &request,
+        "            let attachments = pane_paths_arg(args, \"attachments\")?.unwrap_or_default();\n",
+        "            let attachments = str_vec_arg(args, \"attachments\")?.unwrap_or_default();\n",
+    );
+    assert_names(
+        &request_problems(&injected),
+        REQUEST,
+        &injected,
+        "            let attachments = str_vec_arg(args, \"attachments\")?",
+        "tako_send_input の `attachments` を `str_vec_arg`",
     );
 
     let dispatch = original(DISPATCH);

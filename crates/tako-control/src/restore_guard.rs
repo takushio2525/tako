@@ -774,6 +774,7 @@ mod tests {
             await_prompt: false,
             paste_guard: None,
             attachments: Vec::new(),
+            base_pane: None,
         };
         assert!(counts_as_input(&send));
         // CLI / MCP の明示 close も数える（GUI の × と違って dispatch が器を片付ける経路）

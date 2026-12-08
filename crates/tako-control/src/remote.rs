@@ -1019,7 +1019,9 @@ struct PeerRejectState {
 /// デバイスごとの WS 接続状態
 struct WsDeviceState {
     count: usize,
-    last_disconnect: Option<std::time::Instant>,
+    /// 最後の WS が切れた時刻。単調時計 + 壁時計の組で持つ（#3106: `Instant` だけだと、切断の直後に
+    /// 蓋を閉じた Mac で朝のつなぎ直しが「10 秒以内の再接続」に見え、接続の通知と `conn_open` が出なかった）
+    last_disconnect: Option<tako_core::monotonic::Stamp>,
 }
 
 /// 再接続で通知を抑制する猶予時間
@@ -1029,6 +1031,12 @@ impl DaemonCtx {
     /// デバイスの WS 接続数を +1 する。
     /// 接続通知を出すべきなら true（0→1 かつ直前の切断から猶予時間以上経過）
     fn ws_connect(&self, device_id: &str) -> bool {
+        self.ws_connect_at(device_id, tako_core::monotonic::Stamp::now())
+    }
+
+    /// [`Self::ws_connect`] の時刻を注入できる口（#3106）。猶予の経過はスリープをまたいでも縮まない
+    /// （`Stamp::gap_since` = `max(単調時計の差, 壁時計の差)`）
+    fn ws_connect_at(&self, device_id: &str, now: tako_core::monotonic::Stamp) -> bool {
         let mut map = self.ws_connections.lock().unwrap();
         let state = map.entry(device_id.to_string()).or_insert(WsDeviceState {
             count: 0,
@@ -1038,7 +1046,7 @@ impl DaemonCtx {
         if state.count == 1 {
             let recently = state
                 .last_disconnect
-                .is_some_and(|t| t.elapsed() < WS_NOTIFY_GRACE);
+                .is_some_and(|t| now.gap_since(&t) < WS_NOTIFY_GRACE);
             return !recently;
         }
         false
@@ -1049,6 +1057,11 @@ impl DaemonCtx {
     /// ただし通知は即時ではなく、猶予時間内の再接続で抑制されるため
     /// 呼び出し側は切断時刻を記録し、猶予後に改めて判定する
     fn ws_disconnect(&self, device_id: &str) -> bool {
+        self.ws_disconnect_at(device_id, tako_core::monotonic::Stamp::now())
+    }
+
+    /// [`Self::ws_disconnect`] の時刻を注入できる口（#3106）
+    fn ws_disconnect_at(&self, device_id: &str, now: tako_core::monotonic::Stamp) -> bool {
         let mut map = self.ws_connections.lock().unwrap();
         match map.get_mut(device_id) {
             Some(state) if state.count > 1 => {
@@ -1057,7 +1070,7 @@ impl DaemonCtx {
             }
             Some(state) => {
                 state.count = 0;
-                state.last_disconnect = Some(std::time::Instant::now());
+                state.last_disconnect = Some(now);
                 true
             }
             None => false,
@@ -6264,6 +6277,7 @@ fn input_request(
             await_prompt: false,
             paste_guard: None,
             attachments: Vec::new(),
+            base_pane: None,
         },
         None => crate::protocol::Request::Send {
             pane,
@@ -6273,6 +6287,7 @@ fn input_request(
             await_prompt: false,
             paste_guard: paste_guard.map(str::to_string),
             attachments: Vec::new(),
+            base_pane: None,
         },
     }
 }
@@ -7791,6 +7806,7 @@ fn handle_tab_master(
             await_prompt: false,
             paste_guard: None,
             attachments: Vec::new(),
+            base_pane: None,
         },
         crate::remote_refusal::AppVia::MasterLaunch,
     ) {
@@ -14783,6 +14799,11 @@ mod upload_tests;
 /// 組み立ての daemon で確かめる）
 #[cfg(test)]
 mod recv_stall_tests;
+
+/// #3106 の操作セッションの区切り・接続の通知の猶予のテスト（スリープをまたいだ時刻を注入し、本番と同じ
+/// 組み立ての受け口 `handle_api_v2_routes` へスマホの入力と同じ要求を送って、`session_start` の監査と通知を数える）
+#[cfg(test)]
+mod session_clock_tests;
 
 /// #3101 の巨大な Content-Length の要求のテスト（本文を読まずに捨てる要求で daemon が落ちないことを、本番と
 /// 同じ組み立ての daemon と本物の `handle_request_v2` で確かめる）

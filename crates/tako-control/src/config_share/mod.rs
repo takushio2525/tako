@@ -498,19 +498,28 @@ pub fn unlink() -> Result<Value, ShareRefusal> {
     }))
 }
 
-fn is_git_url(target: &str) -> bool {
+/// `link` の対象が git の URL か（ローカルのパスでないか）。CLI と dispatch が相対パスを絶対にするかの判定にも
+/// 使う（#3084。URL は解かない）
+pub fn is_git_url(target: &str) -> bool {
     target.contains("://") || target.starts_with("git@") || target.ends_with(".git")
 }
 
+/// `~/` を展開し、絶対パスだけを受ける（#3084）。相対パスは呼び手が基準で絶対にしてから渡す
+/// （CLI = 呼び手の cwd・MCP = 呼び出し元のペインの cwd）。修正前はこのプロセスの `current_dir()` で解いていたので、
+/// GUI のプロセス（.app は `/`）で走る MCP の要求は呼び手と関係の無い場所を指した
 fn expand_path(raw: &str) -> Result<PathBuf, ShareRefusal> {
     let expanded = crate::orchestrator::expand_tilde(raw);
     let path = PathBuf::from(&expanded);
     if path.is_absolute() {
         return Ok(path);
     }
-    std::env::current_dir()
-        .map(|d| d.join(path))
-        .map_err(|e| ShareRefusal::CwdUnresolved(e.to_string()))
+    if tako_core::paths::issue3084_legacy() {
+        // A/B の旧アーム（修正前の形 = このプロセスの cwd で解く）
+        return std::env::current_dir()
+            .map(|d| d.join(path))
+            .map_err(|e| ShareRefusal::CwdUnresolved(e.to_string()));
+    }
+    Err(ShareRefusal::RelativePath(raw.to_string()))
 }
 
 fn resolve_repo_path(path: Option<&str>) -> Result<PathBuf, ShareRefusal> {

@@ -205,6 +205,7 @@ async fn open_printer(
             command: Some(printer()),
             cwd: None,
             focus: Some(true),
+            base_pane: None,
         },
     );
     let pane = reply["pane"]
