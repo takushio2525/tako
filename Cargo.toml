@@ -4,7 +4,8 @@
 resolver = "2"
 members = ["crates/*"]
 # poc/ は Phase 0 の使い捨て検証コード。各自が独立ワークスペースを持つ
-exclude = ["poc"]
+# vendor/ は依存の写し（[patch.crates-io] で当てる。#3101）。member にしない = fmt / clippy / test の対象外
+exclude = ["poc", "vendor"]
 
 [workspace.package]
 version = "0.8.46"
@@ -134,3 +135,11 @@ lopdf = { version = "0.44", default-features = false }
 gpui = { git = "https://github.com/zed-industries/zed", rev = "cafbf4b5df7fedb67fc0f248850a5654efcec5d9" }
 # font-kit feature 必須: 無いとテキストシステムがスタブ化し文字が一切描画されない（poc/README.md）
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "cafbf4b5df7fedb67fc0f248850a5654efcec5d9", features = ["font-kit"] }
+
+# 依存の写し（#3101）。tiny_http 0.12.0（上流の最新）は、本文を読まずに捨てる要求の残りの本文を
+# 「宣言された Content-Length の大きさ」で 1 回で確保するため、巨大な Content-Length の要求 1 本で
+# remote daemon と GUI 内蔵の MCP HTTP がプロセスごと abort した。crates.io の配布物そのものへ
+# `EqualReader::drop` の差分（上流 PR tiny-http/tiny-http#294 と同じ）だけを当てた写しを使う。
+# 差分・理由・外す条件は vendor/tiny_http/PATCHES.md、番犬は tests/issue3101_tiny_http_drain_watchdog.rs
+[patch.crates-io]
+tiny_http = { path = "vendor/tiny_http" }
