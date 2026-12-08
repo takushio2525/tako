@@ -198,6 +198,8 @@ fn mcp_call(host: &mut Host, tool: &str, arguments: Value) -> Result<Value, Stri
 
 /// 旧アーム（`TAKO_3108_LEGACY=1`）で 1 件通す
 fn mcp_call_legacy(host: &mut Host, tool: &str, arguments: Value) -> Result<Value, String> {
+    // env を書き換えるので `run_alone!` の子の中でだけ呼ぶ（#2400）
+    tako_core::test_child::assert_alone("mcp_call_legacy");
     std::env::set_var(LEGACY_ENV, "1");
     let r = mcp_call(host, tool, arguments);
     std::env::remove_var(LEGACY_ENV);
