@@ -186,6 +186,66 @@ function pushModelHistory(model, lines, tailSgr) {
   model.tailSgr = tailSgr;
 }
 
+// --- 遡って読んでいる位置（#3122） ---
+//
+// init（つなぎ直し・購読の溢れ = #3047・動いているペインへの購読 = #3074）は履歴の DOM を作り直す。
+// 遡って読んでいる間は、作り直しの前に窓の上端に見えている履歴の行を控え、作り直しの後にその行を
+// 同じ位置へ戻す（update の経路と同じ約束 = 読んでいる位置を捨てない）。行は文字列で当てる
+// （init の履歴は daemon の窓 = 最新 2000 行なので、DOM の何行目かは前後で変わる）
+
+// 控える行数。同じ文字の行（空行・区切り線）が多くても、続く数行の並びで当たりを絞る
+const READ_ANCHOR_KEY_LINES = 8;
+
+/**
+ * 窓の上端に見えている履歴の行を控える。履歴がすべて窓より上（画面 = screen の側を読んでいる）なら null
+ */
+function captureReadAnchor(reader, hist) {
+  const rows = hist.children;
+  if (!rows.length) return null;
+  const top = reader.getBoundingClientRect().top;
+  // 下端が窓の上端より下にある最初の行（行は上から順に並ぶので二分探索）
+  let lo = 0;
+  let hi = rows.length - 1;
+  let idx = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (rows[mid].getBoundingClientRect().bottom > top) { idx = mid; hi = mid - 1; } else lo = mid + 1;
+  }
+  if (idx < 0) return null;
+  const key = [];
+  const end = Math.min(rows.length, idx + READ_ANCHOR_KEY_LINES);
+  for (let i = idx; i < end; i++) key.push(rows[i].textContent);
+  return { idx, total: rows.length, key, offset: rows[idx].getBoundingClientRect().top - top };
+}
+
+/**
+ * 作り直した履歴の中で控えた行を探す（見つからなければ -1）。
+ *
+ * init の履歴は前の履歴から「前を何行か落とし（daemon の窓から押し出された）、後ろへ何行か足した」
+ * 形なので、読んでいた行は 前と同じ何行目 以下、かつ 末尾からの距離が前と同じ位置 以下にある。
+ * 並びが何か所かで当たれば（同じ文字の行が繰り返す出力）、その上限以下で最も後ろのもの。
+ * 上限以下に無ければ（画面の消去などで形が崩れた）、上限に最も近いもの
+ */
+function findReadAnchor(rows, anchor) {
+  const n = rows.length;
+  const k = anchor.key.length;
+  if (!k || n < k) return -1;
+  const texts = Array.from(rows, r => r.textContent);
+  const bound = Math.min(anchor.idx, n - (anchor.total - anchor.idx));
+  let below = -1;
+  let above = -1;
+  for (let i = 0; i + k <= n; i++) {
+    let hit = true;
+    for (let j = 0; j < k; j++) {
+      if (texts[i + j] !== anchor.key[j]) { hit = false; break; }
+    }
+    if (!hit) continue;
+    if (i <= bound) below = i;
+    else if (above < 0) above = i;
+  }
+  return below >= 0 ? below : above;
+}
+
 export function TerminalPage({ paneId, me, onMeRefresh }) {
   // #2050: 鍵らしき文字の確認（判定は PC 側。409 なら確認シート）
   const pasteGuard = usePasteGuard();
@@ -269,17 +329,47 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
     scr.appendChild(buildScreen(screenLines, cursor));
   };
 
-  // モデルから term の DOM を作り直し、最下段を見せる（term を描いた直後と init で呼ぶ）
-  const renderModel = () => {
-    if (!termMounted()) return;
+  // モデルから term の DOM を作り直す（位置は呼び手が決める）
+  const rebuildDom = () => {
     const model = modelRef.current;
     const hist = historyRef.current;
     hist.textContent = '';
     if (model.history.length) hist.appendChild(buildHistory(model.history, model.headSgr).frag);
     replaceScreen(model.screen, model.cursor);
+  };
+
+  // モデルから term の DOM を作り直し、最下段を見せる（term を描いた直後と、最下段を追っている間の init）
+  const renderModel = () => {
+    if (!termMounted()) return;
+    rebuildDom();
     setHasNew(false);
     atBottomRef.current = true;
     readerRef.current.scrollTop = readerRef.current.scrollHeight;
+  };
+
+  // #3122: 遡って読んでいる間の init。作り直しの前に窓の上端の行を控え、作り直しの後に同じ位置へ戻して
+  // 「新着」を出す。読んでいた行が新しい履歴から押し出されていれば、残っている最も古い行へ。
+  // 履歴がすべて窓より上（画面の側を読んでいる）なら、最下段からの距離を保つ
+  const renderModelKeepingPosition = () => {
+    const reader = readerRef.current;
+    const anchor = captureReadAnchor(reader, historyRef.current);
+    const fromBottom = reader.scrollHeight - reader.scrollTop;
+    rebuildDom();
+    if (anchor) {
+      const rows = historyRef.current.children;
+      const at = findReadAnchor(rows, anchor);
+      if (at < 0) {
+        reader.scrollTop = 0;
+      } else {
+        reader.scrollTop += rows[at].getBoundingClientRect().top
+          - reader.getBoundingClientRect().top - anchor.offset;
+      }
+    } else {
+      reader.scrollTop = reader.scrollHeight - fromBottom;
+    }
+    const atBottom = reader.scrollHeight - reader.scrollTop - reader.clientHeight < AT_BOTTOM_PX;
+    atBottomRef.current = atBottom;
+    setHasNew(!atBottom);
   };
 
   const applyInit = (data) => {
@@ -290,7 +380,9 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
     pushModelHistory(model, lines, advanceSgr(lines, 0, lines.length, defaultSgrState()));
     modelRef.current = model;
     setLoading(false);
-    renderModel();
+    // 最下段を追っている時だけ最下段へ（renderModel は term を描いた直後にも使うので、分岐はここに持つ）
+    if (termMounted() && !atBottomRef.current) renderModelKeepingPosition();
+    else renderModel();
   };
 
   const applyUpdate = (data) => {
@@ -703,7 +795,9 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
             </div>
             {loading && <div class="reader-loading"><div class="spinner" /></div>}
             {hasNew && !loading && (
-              <button class="jump-latest" onClick={jumpToLatest}>{'↓'} latest</button>
+              <button class="jump-latest" onClick={jumpToLatest}>
+                {'↓'} {tr(me, '新着', 'latest')}
+              </button>
             )}
             {!connected && !loading && (
               <div class="reconnect-bar">
