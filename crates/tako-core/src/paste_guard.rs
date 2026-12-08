@@ -44,9 +44,11 @@
 //!   mod の送信時の確認（2 段目）で同じ値を二度確かめない
 
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+use crate::monotonic::Stamp;
 
 /// 既定は on（Issue #2046 のユーザー確定。`settings.json` に項目が無い人も on で読む）
 pub const DEFAULT_ENABLED: bool = true;
@@ -84,7 +86,8 @@ const MAX_SPANS: usize = MAX_FINDINGS * 4;
 pub const MAX_ALLOW: usize = 200;
 
 /// 確認済みの値を覚えておく時間（[`Acks`]）。tako が流したプロンプトが入力欄に入ってから
-/// 送信されるまで・人が確かめてから Enter を押すまでの余裕
+/// 送信されるまで・人が確かめてから Enter を押すまでの余裕。**人の時間**なので Mac のスリープ中も数える
+/// （#3106: `Instant` だけだと前夜に確かめた値が翌朝まで確認なしで通った。測り方は [`Stamp::gap_since`]）
 pub const ACK_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// 確認済みの値の上限（件。古いものから捨てる）
@@ -625,15 +628,16 @@ pub fn fingerprints(text: &str, report: &ScanReport) -> Vec<String> {
 /// tako が自分で流した値・人が確かめた値（#2050）。ペインごとの指紋を [`ACK_TTL`] だけ
 /// **メモリにだけ**覚える。mod の送信時の確認（2 段目）は、ここに載った値を二度確かめない
 /// （GUI の確認で「送る」を選んだ鍵・worker へ流した初回プロンプトで、Enter のたびに止めない）。
-/// `Debug` を付けない（指紋も診断ログへ出す理由が無い）
+/// `Debug` を付けない（指紋も診断ログへ出す理由が無い）。
+/// 時刻は単調時計 + 壁時計の組（[`Stamp`]）で持ち、期限はスリープをまたいでも縮まない（#3106）
 #[derive(Default)]
 pub struct Acks {
-    entries: Vec<(u64, String, Instant)>,
+    entries: Vec<(u64, String, Stamp)>,
 }
 
 impl Acks {
     /// `text` の当たり（規則・許可リストを当てない全部）をそのペインの確認済みとして覚える
-    pub fn note_text(&mut self, pane: u64, text: &str, now: Instant) {
+    pub fn note_text(&mut self, pane: u64, text: &str, now: Stamp) {
         if text.is_empty() {
             return;
         }
@@ -645,9 +649,9 @@ impl Acks {
     }
 
     /// 指紋をそのペインの確認済みとして覚える
-    pub fn note(&mut self, pane: u64, fingerprints: Vec<String>, now: Instant) {
+    pub fn note(&mut self, pane: u64, fingerprints: Vec<String>, now: Stamp) {
         self.entries
-            .retain(|(_, _, at)| now.saturating_duration_since(*at) < ACK_TTL);
+            .retain(|(_, _, at)| now.gap_since(at) < ACK_TTL);
         for fp in fingerprints {
             self.entries.retain(|(p, f, _)| !(*p == pane && *f == fp));
             self.entries.push((pane, fp, now));
@@ -659,21 +663,21 @@ impl Acks {
     }
 
     /// その指紋がそのペインの確認済みか
-    pub fn covers(&self, pane: u64, fingerprint: &str, now: Instant) -> bool {
-        self.entries.iter().any(|(p, f, at)| {
-            *p == pane && f == fingerprint && now.saturating_duration_since(*at) < ACK_TTL
-        })
+    pub fn covers(&self, pane: u64, fingerprint: &str, now: Stamp) -> bool {
+        self.entries
+            .iter()
+            .any(|(p, f, at)| *p == pane && f == fingerprint && now.gap_since(at) < ACK_TTL)
     }
 
     /// 覚えている件数（期限切れを含まない。状態の応答用）
-    pub fn len(&self, now: Instant) -> usize {
+    pub fn len(&self, now: Stamp) -> usize {
         self.entries
             .iter()
-            .filter(|(_, _, at)| now.saturating_duration_since(*at) < ACK_TTL)
+            .filter(|(_, _, at)| now.gap_since(at) < ACK_TTL)
             .count()
     }
 
-    pub fn is_empty(&self, now: Instant) -> bool {
+    pub fn is_empty(&self, now: Stamp) -> bool {
         self.len(now) == 0
     }
 }
@@ -2475,7 +2479,7 @@ mod tests {
     /// 確認済みの値（tako が流した・人が確かめた）はペインごと・期限つきで覚える
     #[test]
     fn acks_cover_per_pane_until_ttl() {
-        let t0 = Instant::now();
+        let t0 = Stamp::now();
         let mut acks = Acks::default();
         let text = format!("worker への指示: {} を使う", github());
         acks.note_text(7, &text, t0);
@@ -2484,7 +2488,7 @@ mod tests {
         let fp = fingerprint(&github());
         assert!(acks.covers(7, &fp, t0));
         assert!(!acks.covers(8, &fp, t0), "別のペインは確認済みでない");
-        let later = t0 + ACK_TTL;
+        let later = Stamp::at(t0.mono() + ACK_TTL, t0.wall() + ACK_TTL);
         assert!(!acks.covers(7, &fp, later), "期限を過ぎたら忘れる");
         assert!(acks.is_empty(later));
         // 規則の無効化・許可リストに関係なく、当たる値をすべて覚える
@@ -2497,6 +2501,55 @@ mod tests {
             !many.covers(1, &format!("{:064x}", 0), t0),
             "古いものから捨てる"
         );
+    }
+
+    /// 前夜に確かめた値 → 蓋を閉じて 8 時間 → 朝の送信（起きていた時間は 1 分）は確認済みとして通さない（#3106）。
+    /// 壁時計が後退しても期限は縮まない（単調時計の差で測る）。戻り値は（朝に確認済みか, 朝に空か）
+    fn acks_ttl_across_sleep_case() -> (bool, bool) {
+        let night = Stamp::now();
+        let mut acks = Acks::default();
+        acks.note_text(7, &format!("鍵: {}", github()), night);
+        let fp = fingerprint(&github());
+        let minute = Duration::from_secs(60);
+        let morning = Stamp::at(
+            night.mono() + minute,
+            night.wall() + Duration::from_secs(8 * 60 * 60),
+        );
+        let wall_back = Stamp::at(
+            night.mono() + minute,
+            night
+                .wall()
+                .checked_sub(Duration::from_secs(60 * 60))
+                .expect("壁時計は 1 時間戻せる"),
+        );
+        assert!(
+            acks.covers(7, &fp, wall_back),
+            "壁時計の後退で期限を縮めない"
+        );
+        (acks.covers(7, &fp, morning), acks.is_empty(morning))
+    }
+
+    #[test]
+    fn issue3106_acks_expire_across_sleep() {
+        if std::env::var_os(crate::monotonic::ISSUE3106_LEGACY_ENV).is_some() {
+            return; // A/B の腕は下の run_alone の子で見る
+        }
+        assert_eq!(
+            acks_ttl_across_sleep_case(),
+            (false, true),
+            "寝ていた時間も数えて忘れる"
+        );
+    }
+
+    /// A/B（`TAKO_3106_LEGACY=1`）: 修正前の形は起きていた時間だけを数え、翌朝も確認済みのまま
+    #[test]
+    fn issue3106_acks_legacy_arm_keeps_overnight() {
+        if crate::run_alone!(issue3106_acks_legacy_arm_keeps_overnight) {
+            return;
+        }
+        std::env::set_var(crate::monotonic::ISSUE3106_LEGACY_ENV, "1");
+        assert!(crate::monotonic::issue3106_legacy());
+        assert_eq!(acks_ttl_across_sleep_case(), (true, false));
     }
 
     /// 指紋は区切りの語つき（ただの SHA-256 と一致しない）・生の値を含まない

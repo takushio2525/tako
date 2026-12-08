@@ -15,9 +15,9 @@
 //! `tako_core::paste_guard::log_line` の 1 行だけ（番犬 `issue2046_paste_guard_watchdog`）
 
 use std::sync::Mutex;
-use std::time::Instant;
 
 use serde_json::{json, Value};
+use tako_core::monotonic::Stamp;
 use tako_core::paste_guard::{self as pg, Acks};
 
 /// 判定する経路（累計の区分。GUI の貼り付けの累計は GUI が持つ `PasteGuardStats`）
@@ -83,13 +83,13 @@ pub fn note_delivered(pane: u64, text: &str) {
     if pg::legacy_2050() || text.is_empty() {
         return;
     }
-    let now = Instant::now();
+    let now = Stamp::now();
     with_state(|s| s.acks.note_text(pane, text, now));
 }
 
 /// その指紋がそのペインの確認済みか（`fingerprints` と同じ並びで返す）
 pub fn acknowledged(pane: u64, fingerprints: &[String]) -> Vec<bool> {
-    let now = Instant::now();
+    let now = Stamp::now();
     with_state(|s| {
         fingerprints
             .iter()
@@ -110,7 +110,7 @@ pub fn counts(route: Route) -> RouteCounts {
 
 /// 状態の応答に載せる部分（経路ごとの累計と、覚えている確認済みの値の数）
 pub fn status_json() -> Value {
-    let now = Instant::now();
+    let now = Stamp::now();
     with_state(|s| {
         let mut routes = serde_json::Map::new();
         for r in Route::ALL {

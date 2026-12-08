@@ -3003,7 +3003,8 @@ theme の表（theme が知らない名前なら GUI のモードの表）で、
 
 tako がペインへ流した値（AI の送信・worker の初回プロンプト）と人が確かめて送った値は、そのペインの**確認済み**として
 指紋だけをメモリに 10 分覚え、mod の送信時の確認は二度確かめない（GUI で「送る」を選んだ直後の Enter・worker の claude が
-初回プロンプトを送るときに止めない）。
+初回プロンプトを送るときに止めない）。10 分は**スリープ中も数える**（単調時計と壁時計の大きい方 = `tako_core::monotonic::Stamp`。
+前夜に確かめた値を翌朝まで確認なしで通さない。#3106）。
 
 | ID | 要件 | 優先度 |
 |---|---|---|
@@ -3164,7 +3165,7 @@ master 1 セッション分の工数がかかった。事故の内訳は「確�
 | FR-6.4 | **層② 機器ペアリング**: ノードの恒久 ID（`Node.StableID`）をデバイス識別子として `<state_dir>/devices.json`（0600・atomic 書き込み・破損時は起動拒否）と照合する。未登録端末はペアリング要求（`POST /api/pair`）だけができ、画面データを 1 バイトも受け取れない。role = **Observe**（画面閲覧のみ・既定）⊂ **Interact**（+ 入力）⊂ **Manage**（+ close / resize）⊂ **Admin**（+ 端末管理）。role 不足の操作は 403 | M | ✅ #283 |
 | FR-6.5 | **ペアリング承認・role 昇格は Mac 側 GUI ダイアログ限定**（設計原則 5 の例外。冒頭に理由明記）。承認 API はローカル管理トークン（`<state_dir>/tako-remote.token`、0600。Windows は継承を切った本人 + SYSTEM だけの DACL = 境界 `platform::private_file`・#1632）+ ローカル直結限定で保護し、serve 経由（`X-Forwarded-For` あり）の管理 API アクセスは管理トークンが正しくても拒否 + 監査記録する | M | ✅ #283 |
 | FR-6.6 | **端末失効の即時反映**: `tako remote devices revoke <id>` / MCP `tako_remote_devices` / GUI から失効でき、接続中端末の WS を即時切断する（broadcaster の subscriber をデバイス単位で drop）。長寿命 bearer token / QR への token 埋め込み / `--show-token` は全廃（QR は恒久固定 URL のみ） | M | ✅ #283 |
-| FR-6.7 | **interact session の idle timeout**（既定 15 分）+ **接続開始終了・操作開始の macOS 通知**（osascript・`TAKO_REMOTE_NO_NOTIFY=1` で抑止）+ **status bar インジケータ**（接続端末数・承認待ちバッジ）とクリックで端末一覧・kill switch（全遮断 = `tako remote stop` 相当） | M | ✅ #283 |
+| FR-6.7 | **interact session の idle timeout**（既定 15 分。経過は**単調時計と壁時計の大きい方**で測る = `tako_core::monotonic::Stamp`。`Instant` だけだと Mac のスリープ中の時間が抜け、前夜の入力 → 蓋を閉じる → 朝の入力が「続きの操作」になって通知も `session_start` も出なかった。壁時計の後退では単調時計の差を下回らない。WS の接続の通知の猶予 10 秒も同じ測り方。A/B は `TAKO_3106_LEGACY=1`・番犬 `issue3106_session_clock_watchdog`。#3106）+ **接続開始終了・操作開始の macOS 通知**（osascript・`TAKO_REMOTE_NO_NOTIFY=1` で抑止）+ **status bar インジケータ**（接続端末数・承認待ちバッジ）とクリックで端末一覧・kill switch（全遮断 = `tako remote stop` 相当） | M | ✅ #283 |
 | FR-6.8 | **監査 metadata**: 接続開始終了・ペアリング・入力 byte 数・revoke を `<state_dir>/audit.log`（JSONL・256KB ローテート）へ記録する。**ペイン内容・入力テキストは記録しない**（診断ログ規約の維持。ペインログ FR-5.13 と異なりこちらは内容を持たない） | M | ✅ #283 |
 | FR-6.9 | start / stop / status / devices list / devices revoke / **devices role（降格）** は MCP・CLI に 1:1 公開（フルコントロール維持）。**承認と role 昇格のみ** GUI 限定（FR-6.5 / FR-6.21） | M | ✅ #283 / #1452 |
 | FR-6.10 | **status bar インジケータは daemon 停止中も常時表示**する（消えるとリモート機能の存在ごと GUI から消え、`tako remote start` を知らないユーザーが到達できない）。停止中は中空リング + オフ文言で稼働中（塗りドット）と区別し、クリックで**起動パネル**（起動ボタン + `remote setup` の check と同じ不足項目の列挙 + `tako remote setup` のコピー行）を出す。起動失敗は daemon が返した理由をパネルへ出す（黙って失敗しない）。稼働中クリックは従来どおり端末一覧 + kill switch（+ 接続 URL のコピー行）。GUI の起動 / 停止 / 不足項目確認は dispatch と同じ操作関数（`remote::spawn_daemon` / `remote::daemon_stop` / `remote_setup::check_status`）を background で呼ぶ = CLI / MCP と 1:1（`dispatch::dispatch` は同期 API で UI スレッドを最長 30 秒塞ぐため直呼びしない。NFR-8） | M | ✅ #590 |

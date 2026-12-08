@@ -30,6 +30,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use tako_core::monotonic::{self, Stamp};
+
 use crate::tailscale::{WhoisError, WhoisInfo};
 use crate::RemoteRefusal;
 
@@ -151,10 +153,14 @@ pub struct DeviceRegistry {
     denied: HashMap<String, Instant>,
     /// whois 照合キャッシュ（IP → 結果）
     whois_cache: HashMap<String, (Instant, WhoisInfo)>,
-    /// interact session: デバイス ID → 最終入力時刻
-    interact_sessions: HashMap<String, Instant>,
+    /// interact session: デバイス ID → 最終入力時刻。
+    /// 単調時計 + 壁時計の組で持つ（#3106: `Instant` だけだと Mac のスリープ中の時間が抜け、
+    /// 前夜の入力の続きと判定されて「操作を開始しました」の通知と `session_start` が出なかった）
+    interact_sessions: HashMap<String, Stamp>,
     /// idle timeout（TAKO_REMOTE_IDLE_TIMEOUT_SECS で差し替え可能・テスト用）
     idle_timeout: Duration,
+    /// #3106 の A/B（開いた時点の門 = `monotonic::issue3106_legacy`。テストは [`Self::set_clock_legacy`] で腕を選ぶ）
+    clock_legacy: bool,
 }
 
 impl DeviceRegistry {
@@ -201,12 +207,24 @@ impl DeviceRegistry {
             whois_cache: HashMap::new(),
             interact_sessions: HashMap::new(),
             idle_timeout,
+            clock_legacy: monotonic::issue3106_legacy(),
         })
     }
 
     /// idle timeout を明示設定する（テスト用）
     pub fn set_idle_timeout(&mut self, timeout: Duration) {
         self.idle_timeout = timeout;
+    }
+
+    /// #3106 の A/B の腕を明示する（テスト用。`true` = 修正前 = 単調時計の差だけで測る）
+    pub fn set_clock_legacy(&mut self, legacy: bool) {
+        self.clock_legacy = legacy;
+    }
+
+    /// 最終入力 `last` から `now` までの経過（#3106: `max(単調時計の差, 壁時計の差)`。
+    /// スリープをまたいでも縮まず、壁時計が後退しても単調時計の差を下回らない）
+    fn idle_gap(&self, last: &Stamp, now: &Stamp) -> Duration {
+        monotonic::gap(last, now, self.clock_legacy)
     }
 
     /// devices.json へ永続化する（0600・atomic rename。secrets ではないが
@@ -491,9 +509,14 @@ impl DeviceRegistry {
     /// input 実行を記録する。idle timeout を超えた（または初回の）input なら
     /// 新しい interact session の開始として true を返す（呼び出し側が通知を出す）
     pub fn record_input(&mut self, device_id: &str) -> bool {
-        let now = Instant::now();
+        self.record_input_at(device_id, Stamp::now())
+    }
+
+    /// [`Self::record_input`] の時刻を注入できる口（#3106。スリープ・時計の後退をテストで与える）。
+    /// 経過は [`Self::idle_gap`]（スリープをまたいでも縮まない）。ちょうど idle timeout で新しい session
+    pub fn record_input_at(&mut self, device_id: &str, now: Stamp) -> bool {
         let is_new = match self.interact_sessions.get(device_id) {
-            Some(last) => last.elapsed() >= self.idle_timeout,
+            Some(last) => self.idle_gap(last, &now) >= self.idle_timeout,
             None => true,
         };
         self.interact_sessions.insert(device_id.to_string(), now);
@@ -511,11 +534,16 @@ impl DeviceRegistry {
     /// idle timeout を超えた interact session を回収する。
     /// 終了した session のデバイス ID を返す（定期スイープから呼ぶ）
     pub fn sweep_idle_sessions(&mut self) -> Vec<String> {
+        self.sweep_idle_sessions_at(Stamp::now())
+    }
+
+    /// [`Self::sweep_idle_sessions`] の時刻を注入できる口（#3106）。経過の測り方は [`Self::record_input_at`] と同じ
+    pub fn sweep_idle_sessions_at(&mut self, now: Stamp) -> Vec<String> {
         let timeout = self.idle_timeout;
         let expired: Vec<String> = self
             .interact_sessions
             .iter()
-            .filter(|(_, last)| last.elapsed() >= timeout)
+            .filter(|(_, last)| self.idle_gap(last, &now) >= timeout)
             .map(|(id, _)| id.clone())
             .collect();
         for id in &expired {
@@ -879,6 +907,141 @@ mod tests {
             !reg.record_input("nDEV1"),
             "timeout 内の連続入力は同一 session"
         );
+    }
+
+    // --- #3106: 操作セッションの区切りはスリープをまたいで測る ---
+    // 時刻はすべて注入（本物のスリープ・OS の時刻の変更はしない）。`Instant` は起点から足すだけで組む（#1627）
+
+    const MINUTE: Duration = Duration::from_secs(60);
+    const EIGHT_HOURS: Duration = Duration::from_secs(8 * 60 * 60);
+
+    /// 起点から単調時計を `mono`・壁時計を `wall` だけ進めた時刻
+    fn after(base: Stamp, mono: Duration, wall: Duration) -> Stamp {
+        Stamp::at(base.mono() + mono, base.wall() + wall)
+    }
+
+    /// 監査ログ（JSONL）のその event の行数
+    fn audit_count(dir: &TempDir, event: &str) -> usize {
+        std::fs::read_to_string(dir.path().join("audit.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["event"] == event)
+            .count()
+    }
+
+    /// 既定の idle timeout（15 分）のレジストリを A/B の腕を決めて開く
+    fn session_registry(tag: &str, legacy: bool) -> (TempDir, DeviceRegistry) {
+        let (dir, mut reg) = temp_registry(tag);
+        reg.set_idle_timeout(DEFAULT_IDLE_TIMEOUT);
+        reg.set_clock_legacy(legacy);
+        (dir, reg)
+    }
+
+    /// 前夜に入力 → 蓋を閉じて 8 時間 → 朝に入力（起きていた時間は 1 分）。
+    /// 修正後は新しい session（通知 + `session_start`）、修正前は前夜の続き
+    #[test]
+    fn issue3106_スリープをまたいだ入力は新しいsessionになる() {
+        for (legacy, want_new) in [(false, true), (true, false)] {
+            let (dir, mut reg) = session_registry(&format!("3106-sleep-{legacy}"), legacy);
+            let night = Stamp::now();
+            assert!(reg.record_input_at("nDEV1", night), "前夜の初回は開始");
+            let morning = after(night, MINUTE, EIGHT_HOURS);
+            assert_eq!(
+                reg.record_input_at("nDEV1", morning),
+                want_new,
+                "legacy={legacy}: 起きていた時間 1 分・壁時計 8 時間の後の入力"
+            );
+            let starts = if want_new { 2 } else { 1 };
+            assert_eq!(
+                audit_count(&dir, "session_start"),
+                starts,
+                "legacy={legacy}"
+            );
+        }
+    }
+
+    /// 定期スイープも同じ測り方: 寝ていた 8 時間の後の見回りで session_end を記録して回収する
+    #[test]
+    fn issue3106_スリープをまたいだ見回りはsessionを回収する() {
+        for (legacy, want_swept) in [(false, true), (true, false)] {
+            let (dir, mut reg) = session_registry(&format!("3106-sweep-{legacy}"), legacy);
+            let night = Stamp::now();
+            assert!(reg.record_input_at("nDEV1", night));
+            let morning = after(night, MINUTE, EIGHT_HOURS);
+            let swept = reg.sweep_idle_sessions_at(morning);
+            let want: Vec<String> = if want_swept {
+                vec!["nDEV1".to_string()]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(swept, want, "legacy={legacy}");
+            assert_eq!(
+                audit_count(&dir, "session_end"),
+                usize::from(want_swept),
+                "legacy={legacy}"
+            );
+            // 回収した後の入力は新しい session（修正前は前夜の続きのまま）
+            assert_eq!(
+                reg.record_input_at("nDEV1", after(morning, MINUTE, MINUTE)),
+                want_swept,
+                "legacy={legacy}"
+            );
+        }
+    }
+
+    /// 境界: ちょうど 15 分は新しい session、1 秒手前は続き（単調時計だけ進めても壁時計だけ進めても同じ）
+    #[test]
+    fn issue3106_ちょうど15分で区切り1秒手前は続き() {
+        let just = DEFAULT_IDLE_TIMEOUT;
+        let short = DEFAULT_IDLE_TIMEOUT - Duration::from_secs(1);
+        let cases = [
+            ("両方の時計", just, just, true),
+            ("単調時計だけ", just, Duration::ZERO, true),
+            ("壁時計だけ", Duration::ZERO, just, true),
+            ("両方 1 秒手前", short, short, false),
+            ("壁時計だけ 1 秒手前", Duration::ZERO, short, false),
+        ];
+        for (what, mono, wall, want_new) in cases {
+            let (_dir, mut reg) = session_registry("3106-boundary", false);
+            let first = Stamp::now();
+            assert!(reg.record_input_at("nDEV1", first));
+            assert_eq!(
+                reg.record_input_at("nDEV1", after(first, mono, wall)),
+                want_new,
+                "{what}"
+            );
+            let (_dir, mut reg) = session_registry("3106-boundary-sweep", false);
+            assert!(reg.record_input_at("nDEV1", first));
+            assert_eq!(
+                reg.sweep_idle_sessions_at(after(first, mono, wall)).len(),
+                usize::from(want_new),
+                "見回り: {what}"
+            );
+        }
+    }
+
+    /// 壁時計が後退しても（NTP の巻き戻し・手で戻す）session は短く切れない = 単調時計の差で測る
+    #[test]
+    fn issue3106_壁時計が後退してもsessionは短く切れない() {
+        let (dir, mut reg) = session_registry("3106-wall-back", false);
+        let first = Stamp::now();
+        assert!(reg.record_input_at("nDEV1", first));
+        let back = first
+            .wall()
+            .checked_sub(EIGHT_HOURS)
+            .expect("壁時計は 8 時間戻せる");
+        // 単調時計は 5 分（idle timeout の内側）・壁時計は 8 時間戻った = 差は負
+        let next = Stamp::at(first.mono() + 5 * MINUTE, back);
+        assert!(!reg.record_input_at("nDEV1", next), "後退で区切らない");
+        assert!(
+            reg.sweep_idle_sessions_at(next).is_empty(),
+            "後退で回収しない"
+        );
+        // 後退した壁時計のまま単調時計が 15 分進めば区切る（後退が窓を延ばし続けない）
+        let later = Stamp::at(next.mono() + DEFAULT_IDLE_TIMEOUT, back);
+        assert!(reg.record_input_at("nDEV1", later), "単調時計の差で区切る");
+        assert_eq!(audit_count(&dir, "session_start"), 2);
     }
 
     #[test]
