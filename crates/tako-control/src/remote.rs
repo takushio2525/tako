@@ -3160,10 +3160,27 @@ pub fn run_daemon() -> io::Result<()> {
             .ok();
     }
 
-    // `/ws` 以外の応答の送信の期限（#3056。A/B と注入は起動時に 1 回だけ読む）
-    let send_cfg = crate::remote_http_send::SendConfig::current();
+    // 受信の期限（#3068。A/B と注入は起動時に 1 回だけ読む）。要求の頭が期限のうちに届かない接続
+    // （何も送らない相手・ヘッダの途中で止まった相手・keep-alive で黙った相手）を、受け入れた接続の見張りが畳む
+    // （unix のループバック TCP。Windows は待ち受けから受け継いだ期限で tiny_http が 408 を返して閉じる）。
+    // 畳んだ数は audit.log へ `http_recv_stall`（相手の名前は載せない）。fd 表が満杯でも書けるよう監督の予備の
+    // fd を手放して書く
+    let recv_cfg = crate::remote_http_recv::RecvConfig::current();
+    let conn_watch = crate::remote_http_recv::ConnWatch::new(&endpoint, &recv_cfg);
+    {
+        let server_audit = server.clone();
+        crate::remote_http_recv::spawn_watch(conn_watch.clone(), shutdown.clone(), move |e, v| {
+            server_audit.with_spare_fd(|| audit_serve(e, v))
+        });
+    }
+    // `/ws` 以外の応答の送信の期限（#3056。A/B と注入は起動時に 1 回だけ読む）。同じ引き当てに受信の期限も
+    // 当てる（#3068: 本文の読み・要求を捨てるときの残りの本文の読み・同じ接続の次の要求のヘッダの読み）
+    let send_cfg =
+        crate::remote_http_send::SendConfig::current().with_recv_stall(recv_cfg.request_stall());
     // リクエスト 1 件の処理（自己疎通チェック中と本ループで同じ経路を通す）
     let dispatch_one = |request: tiny_http::Request| {
+        // #3068: 要求の頭を受けた接続は捌き終えるまで見張りの外（捌き終えた時刻から次の要求の頭の期限を数える）
+        let _busy = conn_watch.begin(request.remote_addr().copied());
         let path = request.url().split('?').next().unwrap_or("");
         if path == "/ws" && is_ws_upgrade(&request) {
             handle_ws_v2(
@@ -3173,6 +3190,7 @@ pub fn run_daemon() -> io::Result<()> {
                 broadcasters.clone(),
                 &app_conn,
                 &pane_mapping,
+                &conn_watch,
             );
         } else {
             // 読まない相手への書き込みで HTTP ワーカーが止まり続けないよう、受け入れた接続へ送信の期限を
@@ -7507,9 +7525,13 @@ fn handle_api_v2_routes(
             }
         }
         // --- ファイルアップロード（#285）: Interact role 必須 ---
-        (tiny_http::Method::Post, "/api/upload") => {
-            handle_upload(request, ctx, device, pane_mapping)
-        }
+        (tiny_http::Method::Post, "/api/upload") => handle_upload(
+            request,
+            ctx,
+            device,
+            pane_mapping,
+            crate::remote_http_recv::issue3068_legacy(),
+        ),
         // --- #1078: スマホから「新しいタブ + master 起動」---
         // 一覧（Observe）: どのプロファイルで立てられるか + Remote Control の opt-in 状態
         (tiny_http::Method::Get, "/api/master/profiles") => handle_master_profiles(request),
@@ -7845,30 +7867,41 @@ fn app_dispatch(
     }
 }
 
+/// 添付の上限（正本は `tako_core::uploads`。`tako_send_input` の attachments と共有。#2743）
+const MAX_UPLOAD_SIZE: u64 = tako_core::uploads::MAX_BYTES; // 20MB
+
 /// POST /api/upload: リモート端末からのファイルアップロード（#285）
 ///
 /// Interact role 必須 / 20MB 上限 / 保存先は対象ペインの cwd 配下
 /// `.tako-remote-uploads/` 固定 / パス traversal 検証 / 実行権限なし。
 /// 書くのは CLI / MCP の添付と同じ 1 実装（[`store_upload`] → `tako_core::uploads::stage_bytes`。
-/// #3055）なので、同じ名前は上書きせずにずらし（返す `path` が実際の名前）、置き場に `.gitignore` を置く
+/// #3055）なので、同じ名前は上書きせずにずらし（返す `path` が実際の名前）、置き場に `.gitignore` を置く。
+///
+/// 本文の読み（#3068）: 読みの誤りを本文の終わりにしない（受信の期限切れは 408・ほかは 400 で理由つき）・
+/// Content-Length と読んだ量を突き合わせる・上限を 1 バイト超えたら 413・multipart の終わりの区切りを必須にする。
+/// 修正前は期限で止まった添付が「本文の終わり」と読まれ、`pane` が無いという見当違いの 400 になっていた。
+/// `legacy` = #3068 の A/B の旧アーム（本文の読みと multipart の判定が修正前の形。呼び手が
+/// `remote_http_recv::issue3068_legacy()` を渡す = テストは両方の腕を同じテストの中で走らせる）
 fn handle_upload(
     mut request: tiny_http::Request,
     ctx: &Arc<DaemonCtx>,
     device: &crate::remote_auth::Device,
     pane_mapping: &Arc<RwLock<PaneMapping>>,
+    legacy: bool,
 ) {
-    // 置き場の名前と上限の正本は `tako_core::uploads`（`tako_send_input` の attachments と共有。#2743）
-    const MAX_UPLOAD_SIZE: u64 = tako_core::uploads::MAX_BYTES; // 20MB
     const UPLOAD_DIR: &str = tako_core::uploads::DIR_NAME;
 
-    // Content-Length の事前チェック
-    let content_length = request
+    // Content-Length の事前チェック（無い・読めないなら None = tiny_http も無いものとして読む）
+    let declared = request
         .headers()
         .iter()
         .find(|h| h.field.equiv("Content-Length"))
-        .and_then(|h| h.value.as_str().parse::<u64>().ok())
-        .unwrap_or(0);
-    if content_length > MAX_UPLOAD_SIZE {
+        .and_then(|h| h.value.as_str().parse::<u64>().ok());
+    if declared.unwrap_or(0) > MAX_UPLOAD_SIZE {
+        // #3068: 読まない本文を tiny_http が要求を捨てるときに読み切ろうとして止まらないよう、受信側を畳む
+        if !legacy {
+            crate::remote_http_send::abandon_request_body();
+        }
         return refuse(
             request,
             413,
@@ -7888,30 +7921,20 @@ fn handle_upload(
         return refuse(request, 400, crate::RemoteRefusal::UploadNotMultipart);
     };
 
-    // ボディを全て読む（サイズ上限を超えたら中断）
-    use std::io::Read as _;
-    let mut body = Vec::new();
-    let mut reader = request.as_reader().take(MAX_UPLOAD_SIZE);
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                body.extend_from_slice(&buf[..n]);
-                if body.len() as u64 > MAX_UPLOAD_SIZE {
-                    return refuse(
-                        request,
-                        413,
-                        crate::RemoteRefusal::UploadTooLarge(MAX_UPLOAD_SIZE / (1024 * 1024)),
-                    );
-                }
-            }
-            Err(_) => break,
-        }
-    }
+    // ボディを全て読む（#3068: 読みの誤りを本文の終わりにしない・上限を 1 バイト超えたら 413・
+    // Content-Length と読んだ量を突き合わせる。1 実装 `remote_http_recv::read_upload_body`）
+    let body = match crate::remote_http_recv::read_upload_body(
+        request.as_reader(),
+        declared,
+        MAX_UPLOAD_SIZE,
+        legacy,
+    ) {
+        Ok(body) => body,
+        Err(e) => return refuse_upload_body(request, e),
+    };
 
     // multipart パーシング（最小実装: file と pane フィールドを抽出）
-    let (file_name, file_data, pane_id) = match parse_multipart(&body, &boundary) {
+    let (file_name, file_data, pane_id) = match parse_multipart(&body, &boundary, legacy) {
         Ok(parts) => parts,
         Err(e) => {
             return respond(request, 400, Some(json!({ "error": e }).to_string()));
@@ -7974,6 +7997,45 @@ fn handle_upload(
             .to_string(),
         ),
     )
+}
+
+/// 添付の本文を読めなかったときの断り（#3068）。応答の前に受信側を畳み（tiny_http が要求を捨てるときに残りの本文を
+/// 読み切ろうとして、止まった相手を受信の期限ぶんもう一度待たない = `remote_http_send::abandon_request_body`）、
+/// 受信の期限切れは audit.log へ `http_recv_stall` の 1 行を残す（経路と届いたバイト数だけ。ファイル名・
+/// ペインの cwd・トークンは載せない）
+fn refuse_upload_body(
+    request: tiny_http::Request,
+    error: crate::remote_http_recv::UploadBodyError,
+) {
+    use crate::remote_http_recv::UploadBodyError as E;
+    // 実際に当たっている期限を畳む前に読む（受信側を畳んだソケットは macOS で SO_RCVTIMEO を読めない = 実測）。
+    // 引き当てていない Windows は待ち受けへ当てた値 = 起動時の設定
+    let stall = crate::remote_http_send::armed_read_timeout()
+        .unwrap_or_else(|| crate::remote_http_recv::RecvConfig::current().stall);
+    crate::remote_http_send::abandon_request_body();
+    let refusal = match &error {
+        E::TooLarge => crate::RemoteRefusal::UploadTooLarge(MAX_UPLOAD_SIZE / (1024 * 1024)),
+        E::Incomplete { expected, received } => crate::RemoteRefusal::UploadBodyIncomplete {
+            expected: *expected,
+            received: *received,
+        },
+        E::Stalled { received } => {
+            audit_serve(
+                "http_recv_stall",
+                json!({
+                    "phase": "body",
+                    "route": "/api/upload",
+                    "received": received,
+                    "stall_ms": u64::try_from(stall.as_millis()).unwrap_or(u64::MAX),
+                }),
+            );
+            crate::RemoteRefusal::UploadBodyStalled {
+                secs: stall.as_millis().div_ceil(1000) as u64,
+            }
+        }
+        E::Read { error, .. } => crate::RemoteRefusal::UploadBodyUnreadable(error.clone()),
+    };
+    refuse(request, error.status(), refusal)
 }
 
 /// スマホの添付を対象ペインの作業ディレクトリの置き場へ写す（#3055）。返すのは置き場の中で
@@ -8110,9 +8172,24 @@ fn extract_multipart_boundary(content_type: &str) -> Option<String> {
     })
 }
 
-/// multipart ボディから file パートと pane フィールドを抽出する最小実装
-fn parse_multipart(body: &[u8], boundary: &str) -> Result<(String, Vec<u8>, String), String> {
+/// multipart ボディから file パートと pane フィールドを抽出する最小実装。
+///
+/// #3068: 終わりの区切り（`\r\n--<boundary>--`）を必須にし、ファイルの部分は次の区切りまでに限る（区切りが
+/// 無ければ途中で切れた本文 = 断る）。修正前（`legacy` = A/B の旧アーム）は終わりの区切りを見ず、次の区切りが
+/// 無ければファイルを本文の末尾までとして受けていた（途中で切れたファイルを 200 で保存しうる）
+fn parse_multipart(
+    body: &[u8],
+    boundary: &str,
+    legacy: bool,
+) -> Result<(String, Vec<u8>, String), String> {
     let delimiter = format!("--{boundary}");
+    let unterminated = || crate::RemoteRefusal::UploadMultipartUnterminated.to_string();
+    if !legacy {
+        let close = format!("\r\n{delimiter}--");
+        if !body.windows(close.len()).any(|w| w == close.as_bytes()) {
+            return Err(unterminated());
+        }
+    }
     let body_str_lossy = String::from_utf8_lossy(body);
     let parts: Vec<&str> = body_str_lossy.split(&delimiter).collect();
 
@@ -8154,8 +8231,13 @@ fn parse_multipart(body: &[u8], boundary: &str) -> Result<(String, Vec<u8>, Stri
                 let data_end = body[data_start..]
                     .windows(next_delim.len())
                     .position(|w| w == next_delim.as_bytes())
-                    .map(|p| data_start + p)
-                    .unwrap_or(body.len());
+                    .map(|p| data_start + p);
+                // #3068: 次の区切りが無いファイルは途中で切れている（修正前は本文の末尾までを受けた）
+                let data_end = match data_end {
+                    Some(end) => end,
+                    None if legacy => body.len(),
+                    None => return Err(unterminated()),
+                };
                 file_data = Some(body[data_start..data_end].to_vec());
             }
         }
@@ -8179,6 +8261,9 @@ fn parse_multipart(body: &[u8], boundary: &str) -> Result<(String, Vec<u8>, Stri
 /// WS の upgrade リクエストにも載る（弾 0 実測）ため、REST と同じ認可を通せる。
 /// デバイスの WS 接続数 0→1 / 1→0 で接続開始・終了の通知と監査を行い、
 /// revoke 時は該当デバイスの subscriber を落として即時切断する
+///
+/// 受信の期限の見張り（#3068 `conn_watch`）: upgrade する接続は購読が続く間は見張りの外にする
+/// （何も送らない購読が正しい形。送り出しが終わったら印を落とす）
 fn handle_ws_v2(
     request: tiny_http::Request,
     ctx: &Arc<DaemonCtx>,
@@ -8186,6 +8271,7 @@ fn handle_ws_v2(
     broadcasters: BroadcasterMap,
     app_conn: &Arc<RwLock<AppConnection>>,
     pane_mapping: &Arc<RwLock<PaneMapping>>,
+    conn_watch: &Arc<crate::remote_http_recv::ConnWatch>,
 ) {
     // #287 P1: WS upgrade でも Origin を検証（ブラウザは WS に必ず Origin を付与する）
     if let Err(e) = check_request_origin(ctx, &request) {
@@ -8232,6 +8318,8 @@ fn handle_ws_v2(
         );
     // upgrade で箱に入る前に、接続の 4 つ組の相手側を控える（#3047。送り出しが同じソケットを引き当てる）
     let peer = request.remote_addr().copied();
+    // #3068: 購読の間は受信の期限の見張りの外（送り出しのスレッドが終わるまで印を持つ）
+    let ws_hold = conn_watch.hold_ws(peer);
     // PWA のタブごとの印（#3047。同じ端末・同じ印のつなぎ直しで前の購読を外す）
     let client =
         query_param(&url_full, "client").filter(|c| crate::remote_ws_feed::valid_client_key(c));
@@ -8278,6 +8366,8 @@ fn handle_ws_v2(
                 _ => None,
             };
             crate::remote_ws_feed::forward(stream, sock, rx, &feed_cfg);
+            // 購読が終わった = 受信の期限の見張りへ戻す（#3068。接続はもう閉じている）
+            drop(ws_hold);
             // 全 WS 切断（このデバイスの最後の 1 本）なら通知 + 監査。
             // 短時間の再接続（ネットワーク揺れ等）で通知が嵐にならないよう、
             // 猶予時間後にまだ切断中の場合のみ通知する（#423）
@@ -13594,17 +13684,77 @@ esac
         let body = "------boundary\r\nContent-Disposition: form-data; name=\"pane\"\r\n\r\n42\r\n\
              ------boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test.txt\"\r\n\
              Content-Type: text/plain\r\n\r\nhello world\r\n------boundary--\r\n";
-        let (name, data, pane) = parse_multipart(body.as_bytes(), boundary).unwrap();
-        assert_eq!(name, "test.txt");
-        assert_eq!(data, b"hello world");
-        assert_eq!(pane, "42");
+        // 修正の前後（#3068 の A/B の両腕）で同じ答え
+        for legacy in [false, true] {
+            let (name, data, pane) = parse_multipart(body.as_bytes(), boundary, legacy).unwrap();
+            assert_eq!(name, "test.txt");
+            assert_eq!(data, b"hello world");
+            assert_eq!(pane, "42");
+        }
     }
 
     #[test]
     fn parse_multipartはファイルなしでエラーを返す() {
         let boundary = "----boundary";
         let body = "------boundary\r\nContent-Disposition: form-data; name=\"pane\"\r\n\r\n42\r\n------boundary--\r\n";
-        assert!(parse_multipart(body.as_bytes(), boundary).is_err());
+        for legacy in [false, true] {
+            assert!(parse_multipart(body.as_bytes(), boundary, legacy).is_err());
+        }
+    }
+
+    /// PWA と同じ形（`file` → `pane` の順。`api.js` の `FormData`）の本文
+    fn pwa_multipart(boundary: &str, data: &[u8], pane: &str) -> Vec<u8> {
+        let mut body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(data);
+        body.extend_from_slice(
+            format!(
+                "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"pane\"\r\n\r\n{pane}\r\n\
+                 --{boundary}--\r\n"
+            )
+            .as_bytes(),
+        );
+        body
+    }
+
+    /// #3068 (c): 終わりの区切りが無い本文（途中で切れた添付）は断る。修正前は切れた位置次第で、
+    /// 切れたファイルや別のペイン（`pane` の値の途中で切れた = `42` → `4`）を 200 で受けていた
+    #[test]
+    fn issue3068_multipartは終わりの区切りが無ければ断る() {
+        let boundary = "----tako3068";
+        let data: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let whole: Vec<u8> = pwa_multipart(boundary, &data, "42");
+        let (_, got, pane) =
+            parse_multipart(&whole, boundary, false).expect("ふつうの添付は受ける");
+        assert_eq!((got.as_slice(), pane.as_str()), (data.as_slice(), "42"));
+        let unterminated = crate::RemoteRefusal::UploadMultipartUnterminated.to_string();
+        // `pane` の値の途中で切れた（`42` の `2` から後ろが届かない）
+        let cut_in_pane = whole.len() - format!("2\r\n--{boundary}--\r\n").len();
+        // ファイルの途中で切れた（次の区切りが無い）
+        let cut_in_file = 200;
+        for (label, cut) in [
+            ("pane の値の途中", cut_in_pane),
+            ("ファイルの途中", cut_in_file),
+        ] {
+            let truncated = &whole[..cut];
+            assert_eq!(
+                parse_multipart(truncated, boundary, false),
+                Err(unterminated.clone()),
+                "{label}で切れた本文は断る"
+            );
+        }
+        // 修正前の形: pane の値の途中で切れた本文を別のペイン（4）へ受けていた
+        let legacy =
+            parse_multipart(&whole[..cut_in_pane], boundary, true).expect("修正前は受けた");
+        assert_eq!(legacy.2, "4", "修正前は切れた pane の値（42 → 4）を受けた");
+        // 修正前の形: ファイルの途中で切れた本文は pane が無いので「pane が要る」（見当違いの断り）
+        assert_eq!(
+            parse_multipart(&whole[..cut_in_file], boundary, true),
+            Err(crate::RemoteRefusal::UploadPaneRequired.to_string())
+        );
     }
 
     #[test]
@@ -14628,6 +14778,16 @@ mod http_send_tests;
 /// #3055 のスマホの添付の受け取りのテスト（上書きしない・`.gitignore`・既存の守り）
 #[cfg(test)]
 mod upload_tests;
+
+/// #3068 の受信の期限のテスト（要求の頭が届かない接続の見張り・`/ws` の購読・添付の本文の読みを、本番と同じ
+/// 組み立ての daemon で確かめる）
+#[cfg(test)]
+mod recv_stall_tests;
+
+/// #3101 の巨大な Content-Length の要求のテスト（本文を読まずに捨てる要求で daemon が落ちないことを、本番と
+/// 同じ組み立ての daemon と本物の `handle_request_v2` で確かめる）
+#[cfg(test)]
+mod huge_body_tests;
 
 /// #3060 の accept の誤りで daemon が降りないことのテスト（実の待ち受け + fd 表の注入）。
 /// fd の soft 上限と `/dev/null` で fd 表を埋める注入が unix の形なので、モジュールごと unix だけで組む

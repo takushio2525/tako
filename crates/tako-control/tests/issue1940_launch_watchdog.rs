@@ -273,8 +273,12 @@ fn 依頼文の送達は終了と短いペインを見る(s: &Sources) -> Result
             return Err(format!("{APP}:{at}: drive_prompt_flows が{why}"));
         }
     }
-    // 短いペインの枝は peer 送達を試す（キー経路へは落とせない）
-    let short = first_line(&win, "SHORT_PANE_ROWS").unwrap();
+    // 短いペインの枝は peer 送達を試す（キー経路へは落とせない）。錨は枝の条件の行
+    // （#3087 で貼り付けの枝の条件も `SHORT_PANE_ROWS` を読む = 「時間で貼る」の例外なので、
+    // 最初の `SHORT_PANE_ROWS` だと貼り付けの枝を指す）
+    let short = first_line(&win, "&& session.size().1 < SHORT_PANE_ROWS").ok_or_else(|| {
+        format!("{APP}:{at}: drive_prompt_flows に短いペインの枝の条件が見つからない")
+    })?;
     let tail: Vec<_> = win.iter().filter(|(n, _)| *n > short).take(25).collect();
     if !tail.iter().any(|(_, l)| l.contains("drive_peer_attempt(")) {
         return Err(format!(

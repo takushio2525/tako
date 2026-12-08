@@ -934,9 +934,11 @@ fn reason_index(r: &Reason) -> usize {
         Reason::PreviewClosedDuringSave { .. } => 366,
         // #3086: スラッシュコマンドの窓の表示中の送信の断り
         Reason::CommandWindowBlocksSend { .. } => 367,
+        // #3087: 選択肢として読めないスラッシュコマンドの窓の表示中の送信の断り
+        Reason::CommandWindowHidesInput { .. } => 368,
     }
 }
-const REASON_VARIANTS: usize = 368;
+const REASON_VARIANTS: usize = 369;
 
 /// 全バリアントの見本（値は ASCII。英語側の検査で値の日本語を拾わないため）
 fn reason_samples() -> Vec<Reason> {
@@ -1608,6 +1610,10 @@ fn reason_samples() -> Vec<Reason> {
             options: "1. Claude account / 2. Console".into(),
             pane: Some(7),
         },
+        Reason::CommandWindowHidesInput {
+            command: "/hooks".into(),
+            pane: Some(7),
+        },
     ]
 }
 
@@ -2064,6 +2070,12 @@ const REASON_OLD_JA: [&str; REASON_VARIANTS] = [
      （選ぶとログイン・モデル・設定などが替わる）。選択肢: 1. Claude account / 2. Console。\
      閉じるなら `tako send --pane 7 --key Escape`、自分で開いて選ぶなら \
      `tako orchestrator respond --pane 7 --choice <番号|ラベル>`",
+    // #3087: 新しい理由（#2365 より前の文は無いので今の日本語）
+    "スラッシュコマンド /hooks の窓（command_window）が開いているため送信を中止した。\
+     AI の問いではなく打ったコマンドの窓で、入力欄は窓に隠れている\
+     （テキストは窓の検索欄・パスの欄などへ入り、Enter は窓の選択や確定になる）。\
+     Esc で閉じてから送る: `tako send --pane 7 --key Escape` の後に送り直す\
+     （人が開いた窓なら、閉じてよいか先に確かめる）",
 ];
 
 /// [`REASON_OLD_JA`] の旧文。引き継ぎの材料が無い断りは、dispatch の固定文の後ろに tako-core の雛形
@@ -14454,9 +14466,13 @@ fn remote_refusal_index(r: &RemoteRefusal) -> usize {
         RemoteRefusal::DaemonNoScreenCapture { .. } => 143,
         RemoteRefusal::UploadNamesExhausted => 144,
         RemoteRefusal::DaemonServeRefused(_) => 145,
+        RemoteRefusal::UploadBodyIncomplete { .. } => 146,
+        RemoteRefusal::UploadBodyStalled { .. } => 147,
+        RemoteRefusal::UploadBodyUnreadable(_) => 148,
+        RemoteRefusal::UploadMultipartUnterminated => 149,
     }
 }
-const REMOTE_REFUSAL_VARIANTS: usize = 146;
+const REMOTE_REFUSAL_VARIANTS: usize = 150;
 
 /// `ShutdownReject` の通し番号（網羅 match = 足すとここがコンパイルで落ちる）
 fn shutdown_reject_index(r: &ShutdownReject) -> usize {
@@ -15144,6 +15160,27 @@ fn remote_refusal_table() -> Vec<(RemoteRefusal, String)> {
         (
             RemoteRefusal::UploadNamesExhausted,
             "置き場に同じ名前のファイルが多すぎます（名前を変えて送ってください）".into(),
+        ),
+        // #3068（新設。2365 より前には無い断り）
+        (
+            RemoteRefusal::UploadBodyIncomplete {
+                expected: 2048,
+                received: 1000,
+            },
+            "ファイルが途中で切れています（2048 バイトのうち 1000 バイトしか届いていません。送り直してください）"
+                .into(),
+        ),
+        (
+            RemoteRefusal::UploadBodyStalled { secs: 30 },
+            "ファイルが 30 秒届かなかったので受け取りをやめました（通信を確かめて送り直してください）".into(),
+        ),
+        (
+            RemoteRefusal::UploadBodyUnreadable("Connection reset by peer (os error 54)".into()),
+            "ファイルを受け取れませんでした: Connection reset by peer (os error 54)".into(),
+        ),
+        (
+            RemoteRefusal::UploadMultipartUnterminated,
+            "ファイルの終わりの区切りがありません（途中で切れた可能性があります。送り直してください）".into(),
         ),
         (
             RemoteRefusal::TmuxSpawn("No such file or directory (os error 2)".into()),

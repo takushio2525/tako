@@ -333,6 +333,14 @@ pub enum RemoteRefusal {
     UploadTraversal,
     /// 置き場に同じ名前が多すぎてずらせない（`名前-99` まで在る。#3055）
     UploadNamesExhausted,
+    /// 本文が Content-Length より手前で終わった（相手が途中で閉じた。#3068）
+    UploadBodyIncomplete { expected: u64, received: u64 },
+    /// 本文が受信の期限のあいだ届かなかった（中身は期限の秒。#3068）
+    UploadBodyStalled { secs: u64 },
+    /// 本文の読みが失敗した（OS のエラー文。#3068）
+    UploadBodyUnreadable(String),
+    /// multipart の終わりの区切り（`--<boundary>--`）が無い（本文が途中で切れた。#3068）
+    UploadMultipartUnterminated,
     /// tmux を起こせない（OS のエラー文）
     TmuxSpawn(String),
     /// tmux の出力を読むスレッドを起こせない（`stream` は `stdout` / `stderr`）
@@ -1150,6 +1158,32 @@ impl RemoteRefusal {
             }
             (Self::UploadNamesExhausted, En) => {
                 "too many files with the same name in the upload folder (send it under another name)"
+                    .to_string()
+            }
+            (Self::UploadBodyIncomplete { expected, received }, Ja) => format!(
+                "ファイルが途中で切れています（{expected} バイトのうち {received} バイトしか届いていません。送り直してください）"
+            ),
+            (Self::UploadBodyIncomplete { expected, received }, En) => format!(
+                "the file was cut short (only {received} of {expected} bytes arrived; send it again)"
+            ),
+            (Self::UploadBodyStalled { secs }, Ja) => format!(
+                "ファイルが {secs} 秒届かなかったので受け取りをやめました（通信を確かめて送り直してください）"
+            ),
+            (Self::UploadBodyStalled { secs }, En) => format!(
+                "stopped receiving the file after nothing arrived for {secs}s (check the connection and send it again)"
+            ),
+            (Self::UploadBodyUnreadable(error), Ja) => {
+                format!("ファイルを受け取れませんでした: {error}")
+            }
+            (Self::UploadBodyUnreadable(error), En) => {
+                format!("failed to receive the file: {error}")
+            }
+            (Self::UploadMultipartUnterminated, Ja) => {
+                "ファイルの終わりの区切りがありません（途中で切れた可能性があります。送り直してください）"
+                    .to_string()
+            }
+            (Self::UploadMultipartUnterminated, En) => {
+                "the upload has no closing boundary (it may have been cut short; send it again)"
                     .to_string()
             }
             (Self::TmuxSpawn(error), Ja) => format!("tmux コマンドの起動に失敗: {error}"),
