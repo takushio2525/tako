@@ -21,7 +21,9 @@
 //!   「どれがどれだか分かる」ために、1 ペイン 1 回の画面キャプチャから
 //!   `preview`（TUI クロムを落とした中身のスニペット）・`activity`
 //!   （permission / busy / error / idle）・`permission_dialog`・`error` を付けて返す
-//!   （#621。要約ロジックは `remote_preview`）
+//!   （#621。要約ロジックは `remote_preview`）。最上位の `app_connected` は GUI と繋がって
+//!   引いた一覧か（false = GUI 不在で tmux を直に読んだ = ID は tmux のターゲット文字列。
+//!   PWA はこの一覧に無いことを「ペインが閉じられた」証拠にしない = #3121）
 //! - `GET  /api/agents` — claude agents --json プロキシ + tmux ペイン対応付け
 //! - `GET  /api/sessions/:id/messages?tail=N` — Claude Code transcript の正規化読み取り
 //! - `GET  /ws?pane=<id>` — WebSocket 画面プッシュ（読み取り専用・ペインサイズ不干渉。
@@ -5492,7 +5494,13 @@ fn tmux_list_panes_v2(
         }
     }
 
-    json!({ "panes": panes, "api_version": 2 })
+    panes_v2_body(panes, false)
+}
+
+/// `/api/v2/panes` の応答の最上位（2 経路で同じ形）。`app_connected` = GUI と繋がって引いた一覧か
+/// （#3121: GUI 不在の一覧は ID の形が違うので、PWA はそこに無いことを閉じた証拠にしない）
+fn panes_v2_body(panes: Vec<Value>, app_connected: bool) -> Value {
+    json!({ "panes": panes, "api_version": 2, "app_connected": app_connected })
 }
 
 /// tmux の特定 window 内のペイン一覧を取得する
@@ -6152,7 +6160,7 @@ fn list_to_api_v2(list: &Value, live: &HashMap<String, crate::agents::LiveClaude
             panes.push(entry);
         }
     }
-    json!({ "panes": panes, "api_version": 2 })
+    panes_v2_body(panes, true)
 }
 
 /// ペイン一覧の各エントリへ Remote Control の公式リンクを付ける（#1069）。
@@ -6272,6 +6280,16 @@ fn capture_pane_for_card(tmux_socket: &str, target: &str) -> Option<Vec<String>>
 /// `={session}:` を組み立てるため、`:0.0` が残ると can't find pane になる。#428）
 fn session_name_of(target: &str) -> String {
     target.split(':').next().unwrap_or(target).to_string()
+}
+
+/// `/api/me` の応答へ daemon の表示言語（`ja` / `en`）を載せる（#3120）。PWA は daemon の断りの文
+/// （`error`）を表示に使うだけで言語の判定を持たないので、応答が無かった・ペインが閉じられたのように
+/// **daemon の文が無い場面**で PWA が組む文の言語をこれで選ぶ（`web/tako-remote/src/i18n.js`）。
+/// 登録済み / 未登録のどちらの枝にも載せる（ペアリング画面も同じ言語で出せる）
+fn insert_display_lang(body: &mut Value, lang: tako_core::i18n::Lang) {
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("lang".into(), json!(lang.as_str()));
+    }
 }
 
 /// スマホの入力（`/api/panes/<id>/input`）の応答（#2050）。送らなかった（確認の段で鍵らしき文字が
@@ -6689,6 +6707,8 @@ fn handle_request_v2(
                 })
             }
         };
+        let mut body = body;
+        insert_display_lang(&mut body, tako_core::i18n::lang());
         return respond_sensitive(request, 200, Some(body.to_string()));
     }
 
@@ -9155,6 +9175,28 @@ esac
         }
     }
 
+    /// #3120: `/api/me` は daemon の表示言語を `lang` で返す（PWA が自分で組む文の言語。
+    /// 登録済み / 未登録のどちらの枝にも載り、他の欄は変えない）
+    #[test]
+    fn issue3120_api_meは表示言語をlangで返す() {
+        use tako_core::i18n::Lang;
+        for (lang, want) in [(Lang::Ja, "ja"), (Lang::En, "en")] {
+            let mut registered = json!({ "registered": true, "role": "observe" });
+            insert_display_lang(&mut registered, lang);
+            assert_eq!(
+                registered,
+                json!({ "registered": true, "role": "observe", "lang": want })
+            );
+            let mut unregistered = json!({ "registered": false, "pending": false });
+            insert_display_lang(&mut unregistered, lang);
+            assert_eq!(unregistered["lang"], want);
+        }
+        // 本文が object でない（起こりえないが）なら何もしない = 壊さない
+        let mut not_object = Value::Null;
+        insert_display_lang(&mut not_object, Lang::Ja);
+        assert_eq!(not_object, Value::Null);
+    }
+
     /// 既定の state_dir（差し替えない = テストの data dir の下の `remote/`）を共有するテストを直列にする。
     ///
     /// env（`TAKO_REMOTE_STATE_DIR` 等）を書き換えるテストは、#2400 から `run_alone!` で
@@ -9863,6 +9905,14 @@ esac
         std::env::set_var("TAKO_REMOTE_TRUSTED_PEER_NAMES", &own);
         let (status, body) = call(&forged("/api/me"));
         assert_eq!(status, 200, "信頼できる接続元なら従来どおり通る: {body}");
+        // #3120: 実際の応答に daemon の表示言語が載る（PWA が自分で組む文の言語）
+        assert!(
+            body.contains(&format!(
+                "\"lang\":\"{}\"",
+                tako_core::i18n::lang().as_str()
+            )),
+            "/api/me に lang が載る: {body}"
+        );
         std::env::remove_var("TAKO_REMOTE_TRUSTED_PEER_NAMES");
 
         handle.join().expect("サーバースレッド");
@@ -11165,6 +11215,21 @@ esac
             p700["agent_type"], "claude",
             "role ありは live 不在でも claude"
         );
+    }
+
+    #[test]
+    fn issue3121_v2_panesはgui経由かをapp_connectedで返す() {
+        // GUI 経由の一覧（ID = GUI の数値）は true
+        let v2 = list_to_api_v2(&sample_list(), &HashMap::new());
+        assert_eq!(v2["app_connected"], true, "{v2}");
+        assert_eq!(v2["api_version"], 2);
+        assert_eq!(v2["panes"].as_array().unwrap().len(), 3);
+        // GUI 不在の一覧（tmux_list_panes_v2 が組む形 = ID は tmux のターゲット文字列）は false。
+        // PWA はこの一覧に無いことを「閉じられた」証拠にしない
+        let absent = panes_v2_body(vec![json!({ "id": "tako-s9:0.0" })], false);
+        assert_eq!(absent["app_connected"], false, "{absent}");
+        assert_eq!(absent["api_version"], 2);
+        assert_eq!(absent["panes"][0]["id"], "tako-s9:0.0");
     }
 
     // --- #425: 画面ダイアログ実在ベースの承認判定 ---
