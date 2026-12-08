@@ -608,11 +608,14 @@ mod tests {
                 let log_file = scratch.path().join("persist.log");
                 let events: Events = Arc::new(Mutex::new(Vec::new()));
                 let (sink, file) = (Arc::clone(&events), log_file.clone());
+                // persist.log の行とメモリ上の配列は同じ錠の内側で足す（#3125。ファイルにだけ先に見える窓があると、
+                // `logged` で待った直後の `named` が空を返した）。読む側の `logged` も同じ錠を取る
                 let log: AcceptLog = Arc::new(move |event: &str, fields: Value| {
+                    let mut events = sink
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     crate::diag::append_log_at(&file, &accept_log_line(event, &fields));
-                    sink.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push((event.to_string(), fields));
+                    events.push((event.to_string(), fields));
                 });
                 let (tx, rx) = futures::channel::mpsc::unbounded();
                 let (server, handle) =
@@ -643,8 +646,13 @@ mod tests {
                     .collect()
             }
 
-            /// persist.log（ファイル）に書けた `event` の行数
+            /// persist.log（ファイル）に書けた `event` の行数。記録の口と同じ錠の内側で読む（ファイルと `named` の
+            /// 配列が同じ時点を指す = #3125）
             fn logged(&self, event: &str) -> usize {
+                let _same_moment = self
+                    .events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 std::fs::read_to_string(&self.log_file)
                     .unwrap_or_default()
                     .lines()
@@ -877,6 +885,9 @@ mod tests {
         /// 受け入れ条件 1・2（#3079）: 諦めた後も受けのループは抜けずにポートを持ったまま待ち、fd 表に空きが
         /// 戻るまでは立て直さない。空くと同じポートで立て直して `initialize` に 200 を返し、試行と結果を
         /// persist.log へ 1 行ずつ残す。諦めている間に来た要求も、立て直した後に同じ接続で答える
+        /// （#3125: 立て直した直後に待ち行列の相手を一度に受け入れると、tiny_http の接続ごとのスレッドの溜まりが
+        /// 同じ待ち手を 2 回あてにし、繋いだままの相手（`held`）の後ろのこの要求を積み残していた = CI の macOS で
+        /// 読みの上限まで答えない間欠。写しの `TaskPool::spawn` を直した。番犬 `tests/issue3125_tiny_http_task_pool_watchdog.rs`）
         #[test]
         fn issue3079_諦めた後もfd表が空けば同じポートでinitializeに答える() {
             if tako_core::run_alone!(issue3079_諦めた後もfd表が空けば同じポートでinitializeに答える)
@@ -960,6 +971,8 @@ mod tests {
 
         /// エッジ（#3079）: fd 表が埋まったまま空きを待つ上限を過ぎると立て直しを試し、また諦めたらその試行の結果
         /// （`http_accept_revive_failed`・何回目か）を 1 行残して次の回へ進む。空いたら同じポートで答える
+        /// （#3125: 空いた後の `initialize` も、立て直した直後の一斉受け入れで繋いだままの相手の後ろに積み残され、
+        /// CI の macOS で読みの上限まで答えない間欠があった。写しの `TaskPool::spawn` を直した）
         #[test]
         fn issue3079_埋まったまま試してまた諦めたら結果を残して次の回へ進む() {
             if tako_core::run_alone!(issue3079_埋まったまま試してまた諦めたら結果を残して次の回へ進む)

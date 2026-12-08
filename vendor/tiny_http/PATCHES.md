@@ -1,9 +1,10 @@
 # tiny_http 0.12.0 の写し（tako が当てた差分）
 
 > English summary: this is the crates.io release of tiny_http 0.12.0, used through
-> `[patch.crates-io]` in the workspace `Cargo.toml`. The only code change is the one in
-> tiny-http/tiny-http#294 (drain unread request bodies through a fixed-size buffer). Remove this copy
-> once crates.io ships a tiny_http release that contains that fix.
+> `[patch.crates-io]` in the workspace `Cargo.toml`. The only code changes are the ones in
+> tiny-http/tiny-http#294 (drain unread request bodies through a fixed-size buffer) and
+> tiny-http/tiny-http#291 (do not reserve an idle worker twice during a burst of connections).
+> Remove this copy once crates.io ships a tiny_http release that contains both fixes.
 
 ## 何の写しか
 
@@ -48,7 +49,52 @@ crates.io の配布物 `tiny_http-0.12.0.crate`（sha256
 どれでも、要求 1 本で SIGABRT（`memory allocation of 1125899906842624 bytes failed`）になった。
 `isize::MAX` を超える値は `capacity overflow` の panic になり、応答が返らなかった。
 
-### 2. `Cargo.toml` の末尾に `[lints.rust] warnings = "allow"`
+### 2. `src/util/task_pool.rs` の `TaskPool::spawn`（上流 PR と同じ）
+
+上流 PR: https://github.com/tiny-http/tiny-http/pull/291 （2026-12 時点で未 merge）。+/- の行はこの PR と同じ
+（判定を `dispatch` へ切り出す。PR の回帰テスト `a_burst_of_blocking_jobs_does_not_reserve_an_idle_worker_twice`
+もファイルの末尾にそのまま入っている。写しは member ではないので tako の CI では走らない）。
+
+```diff
+--- a/src/util/task_pool.rs
++++ b/src/util/task_pool.rs
+@@ -69,7 +69,17 @@ impl TaskPool {
+     pub fn spawn(&self, code: Box<dyn FnMut() + Send>) {
+         let mut queue = self.sharing.todo.lock().unwrap();
+ 
+-        if self.sharing.waiting_tasks.load(Ordering::Acquire) == 0 {
++        self.dispatch(&mut queue, code);
++    }
++
++    fn dispatch(
++        &self,
++        queue: &mut VecDeque<Box<dyn FnMut() + Send>>,
++        code: Box<dyn FnMut() + Send>,
++    ) {
++        // Queued jobs already reserve idle workers, even before those workers
++        // wake and decrement waiting_tasks. Do not reserve them twice.
++        if self.sharing.waiting_tasks.load(Ordering::Acquire) <= queue.len() {
+             self.add_thread(Some(code));
+         } else {
+             queue.push_back(code);
+```
+
+**理由**（tako の Issue #3125）: 接続ごとのスレッドの溜まり（`TaskPool`）は、待っているスレッドの数
+（`waiting_tasks`）が 0 でなければ仕事を列へ積んでスレッドを 1 本起こすだけだった。待っている数が減るのは、
+起こされたスレッドが列の錠を取り直した後なので、受け入れのスレッドが接続を続けて受け入れると、同じ待ち手を
+2 回以上あてにして、取り手の居ない仕事が列に残る。先に取られた仕事が読み終わらない接続（keep-alive で次の要求を
+待つ・何も送らない）だと、残った仕事（= 後ろの接続の要求）は、別の接続の仕事が終わってスレッドが空くまで
+誰も読まない。待ち行列に溜まった接続を一度に受け入れる場面（受け入れのスレッドを立て直した直後。tako の
+#3060 / #3067 / #3079）で起き、GUI 内蔵の MCP HTTP では、待ち受けを諦めている間に来た要求に、立て直した後も
+20 秒答えなかった（CI の macOS で間欠的に落ちたテスト
+`mcp::http::tests::accept_error::issue3079_諦めた後もfd表が空けば同じポートでinitializeに答える`）。
+実測（素の tiny_http。何も送らない接続 4 本 + 要求を書いた接続 1 本を待ち行列に溜めてから受け入れを始める）:
+修正前の判定（`== 0`）は 20 回中 17 回、要求に 3 秒答えなかった。PR の回帰テスト（列の錠を持ったまま続けて
+渡す = 壊れる順序を決定的に作る）は、修正前の判定で 10 回中 10 回落ち（6 本中 4 本しか始まらない）、修正後は
+10 回中 10 回通る。列に積むのは「待っている数 > 列に残っている仕事の数」のときだけになり、残りはスレッドを
+足して走らせる（待っている数の増減は列の錠の内側だけで起きるので、列に積んだ仕事には必ず取り手が居る）。
+
+### 3. `Cargo.toml` の末尾に `[lints.rust] warnings = "allow"`
 
 registry の依存は cargo が `--cap-lints allow` で警告を黙らせるが、path の写しは local の扱いになり、
 上流のコードの警告（未使用の import・使われない trait の 2 件）が毎回のビルドに出て、警告ゲート
@@ -67,22 +113,31 @@ registry の依存は cargo が `--cap-lints allow` で警告を黙らせるが�
 
 ## 外す条件
 
-crates.io の tiny_http が、この確保を直した版を出したら外す。0.12.x の版なら、ワークスペースの
-`Cargo.toml` の `[patch.crates-io]` と `exclude` の `vendor`、この `vendor/tiny_http/` を消し、番犬
-（`crates/tako-control/tests/issue3101_tiny_http_drain_watchdog.rs`）の写しの検査を外して
+crates.io の tiny_http が、この確保（差分 1）と仕事の積み残し（差分 2）の両方を直した版を出したら外す。
+片方だけなら、直っていない差分を残したまま版を上げる（写しを作り直し、表を新しい配布物の値にする）。
+0.12.x の版なら、ワークスペースの `Cargo.toml` の `[patch.crates-io]` と `exclude` の `vendor`、
+この `vendor/tiny_http/` を消し、番犬（`crates/tako-control/tests/issue3101_tiny_http_drain_watchdog.rs` と
+`crates/tako-control/tests/issue3125_tiny_http_task_pool_watchdog.rs`）の写しの検査を外して
 `cargo update -p tiny_http` する（`THIRD-PARTY-LICENSES.md` は `bash scripts/third-party-licenses.sh` で
 作り直す）。0.13 以上でしか直らないなら、破壊的変更を確かめてから上げる。
-差分の振る舞いのテスト（巨大な Content-Length の要求の後も答える）は、写しを外した後も残す。
+差分の振る舞いのテスト（巨大な Content-Length の要求の後も答える・待ち行列に溜まった接続を一度に受け入れても
+要求を積み残さない）は、写しを外した後も残す。
 
 ## 番犬が見ること
 
 `crates/tako-control/tests/issue3101_tiny_http_drain_watchdog.rs` が次を検査する。
 
-- 写しの各ファイルが、下の表の配布物の sha256 と一致する（差分を当てた 2 ファイルとこのファイルを除く）。
+- 写しの各ファイルが、下の表の配布物の sha256 と一致する（差分を当てた 3 ファイルとこのファイルを除く）。
   表に無いファイルが増えていない・写さなかったファイルが戻っていない
 - `EqualReader::drop` が残りの長さで確保しない（固定の大きさのバッファで読み捨てる）
 - `Cargo.toml` の `[patch.crates-io]` と `exclude`、`Cargo.lock` の tiny_http が registry ではなく写しを指す
 - 巨大な Content-Length の要求を捨てた後も、tiny_http のサーバー・GUI 内蔵の MCP HTTP が生きていて次の要求に答える
+
+`crates/tako-control/tests/issue3125_tiny_http_task_pool_watchdog.rs` が次を検査する。
+
+- `TaskPool::spawn` が列に残っている仕事の数と待っているスレッドの数を比べて積むか足すかを決める
+  （`waiting_tasks == 0` の判定へ戻っていない）
+- 何も送らない接続と要求を書いた接続を待ち行列に溜めてから受け入れを始めても、要求に答える
 
 ## 配布物の各ファイルの sha256
 
