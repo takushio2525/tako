@@ -4788,7 +4788,9 @@ mod issue3139_tests {
         // 利用者のグローバルな設定 = 一時のファイル（本物の ~/.gitconfig・システムの設定は読まない）
         std::env::set_var("GIT_CONFIG_GLOBAL", &fx.user_config);
         std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
-        // `column.ui=always` の段組みの幅（tty でない git は COLUMNS か 80 を使う）を手元の端末に左右させない
+        // `column.ui=always` の段組みは全項目の最大幅で決まり、tty でない git は COLUMNS（無ければ 80）を
+        // 使う。材料の件名（日本語・長い）は 80 では 1 段に 2 本収まらないので 200 に決める（手元の端末にも
+        // 左右させない）。80 でも件名が短いリポジトリなら詰まる（件名がすべて `fix` の 7 本が 4 行 = 砂場の実測）
         std::env::set_var("COLUMNS", "200");
 
         arm(false);

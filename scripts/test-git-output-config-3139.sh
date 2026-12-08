@@ -15,6 +15,9 @@
 #   bash scripts/test-git-output-config-3139.sh      （両方の腕を順に回す。1 回の起動で 1 つの腕）
 #
 # 署名の検証は偽の gpg（`gpg.program`）が「通った」と答える（本物の gpg・鍵は使わない）。
+# `column.ui=always` の段組みは全項目の最大幅で決まり、tty でない git は `COLUMNS`（無ければ 80）を
+# 使う。材料の件名（日本語・長い）は 80 では 1 段に 2 本収まらないので GUI へ `COLUMNS=200` を渡す
+# （80 でも件名が短いリポジトリなら詰まる = 件名がすべて `fix` の 7 本が 4 行になるのを砂場で実測）。
 # CI には登録しない（実ディスプレイが要る）。窓は常設の仮想ディスプレイ `tako-vd` へ出す（#1141 / #1150）。
 # 落とすのは自分で起こしたプロセスだけ。
 set -uo pipefail
@@ -104,7 +107,8 @@ write_user_config() {
 
 # CLI の JSON（diff 3 本・log・show）を 1 行の要約へ。$1..$5 = 各 JSON のファイル
 summarize() {
-    /usr/bin/perl -MJSON::PP -e '
+    # -Mutf8: ラベルの日本語を文字列として持つ（無いとバイト列を :utf8 で出して二重に符号化する）
+    /usr/bin/perl -Mutf8 -MJSON::PP -e '
         my @j = map { local $/; open my $f, "<", $_ or die; my $t = <$f>; my $v = eval { JSON::PP->new->utf8->decode($t) }; $v } @ARGV;
         my $files = sub { my $d = shift; return "ERR" unless $d; join ",", map { "[" . $_->{path} . "]x" . scalar(@{$_->{hunks}}) } @{$d->{files}} };
         my ($u, $s, $c, $l, $sh) = @j;
@@ -129,6 +133,7 @@ run_arm() {
         TAKO_SESSIONS_FILE="$TMP/sessions-$arm.yaml" TAKO_PANE_LOG_DIR="$TMP/panelogs-$arm" \
         TAKO_TMUX_SOCKET="tako-3139-$arm-$$" \
         GIT_CONFIG_GLOBAL="$USER_CONFIG" GIT_CONFIG_NOSYSTEM=1 \
+        COLUMNS=200 \
         TAKO_3139_LEGACY="$legacy" || exit $?   # 面を用意できない = 4（未実測）で止まる
     if ! wait_isolated_gui "$TMP/run-$arm.log"; then
         fail "[${arm}] GUI へ繋がらない（ログ: $TMP/run-$arm.log）"
