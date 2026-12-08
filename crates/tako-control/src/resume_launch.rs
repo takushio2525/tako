@@ -797,6 +797,11 @@ mod tests {
     /// 末尾に `--resume` が付くだけ（model / effort / system prompt / Remote Control が落ちない）
     #[test]
     fn master_の再開は_tako_master_と同じ組み立てに_resume_を足すだけ() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(master_の再開は_tako_master_と同じ組み立てに_resume_を足すだけ)
+        {
+            return;
+        }
         save_profile(
             "rl1967a",
             "model: claude-opus-5-5\neffort: xhigh\nremote_control: true\n",
@@ -862,6 +867,11 @@ mod tests {
     /// materialize で書く（`--mcp-config` のファイルが無いと claude ごと起動しない）
     #[test]
     fn issue2912_masterの再開も起動の行でtakoのmcpを渡しmaterializeで書く() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(issue2912_masterの再開も起動の行でtakoのmcpを渡しmaterializeで書く)
+        {
+            return;
+        }
         save_profile("rl2912a", "effort: high\n");
         let loc = location("/tmp/rl2912a-config", false);
         // 他のテストと設定ファイルを共有しない実行ファイルの名前（並走で消し合わない）
@@ -895,6 +905,10 @@ mod tests {
     /// `TAKO_ORCHESTRATOR_ROLE='master:minige' claude --resume <id>`（model / effort / prompt 無し）
     #[test]
     fn 旧挙動はカタログのメタだけで組む() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(旧挙動はカタログのメタだけで組む) {
+            return;
+        }
         save_profile("rl1967b", "model: claude-opus-5-5\neffort: xhigh\n");
         let loc = location("/tmp/rl1967b-config", false);
         let got = resume_launch_in(
@@ -939,6 +953,10 @@ mod tests {
     /// プロファイルのアカウントと食い違ったら warnings に出す（黙って寄せない）
     #[test]
     fn 設定_dir_は会話の記録の所在へ寄せる() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(設定_dir_は会話の記録の所在へ寄せる) {
+            return;
+        }
         save_profile("rl1967c", "effort: high\n");
         let in_default = resume_launch_in(
             ID,
@@ -986,6 +1004,10 @@ mod tests {
     /// ファイルが無いとき（ラベルだけの旧い master）だけ既定で組み、warnings に出す
     #[test]
     fn 壊れたプロファイルを既定へ化けさせない() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(壊れたプロファイルを既定へ化けさせない) {
+            return;
+        }
         let dir = orchestrator::profiles_dir().unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("rl1967d.yaml"), "effort: [壊れた\n").unwrap();
@@ -1027,6 +1049,10 @@ mod tests {
 
     #[test]
     fn solo_は_tako_solo_と同じ_role_と_prompt() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(solo_は_tako_solo_と同じ_role_と_prompt) {
+            return;
+        }
         let dir = orchestrator::solo_profiles_dir().unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -1064,6 +1090,10 @@ mod tests {
     /// worker: spawn と同じ組み立て（許可スキップ・追加引数・記録した model / effort）
     #[test]
     fn worker_は_spawn_と同じ組み立て() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(worker_は_spawn_と同じ組み立て) {
+            return;
+        }
         save_profile(
             "rl1967f",
             "effort: xhigh\nworker_agents:\n  claude:\n    args: [\"--permission-mode\", \"auto\"]\n",
@@ -1211,6 +1241,10 @@ mod tests {
     /// 許可スキップは付かない（プロファイルが opt-in していない = spawn も付けない）
     #[test]
     fn i2473_claude_の_worker_の再開は_spawn_の起動コマンドに_resume_を足しただけ() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(i2473_claude_の_worker_の再開は_spawn_の起動コマンドに_resume_を足しただけ) {
+            return;
+        }
         save_profile(
             "rl2473a",
             "env:\n  T2473_ENV: from-profile\nremote_control: true\nbypass_sandbox: false\n\
@@ -1283,6 +1317,12 @@ mod tests {
     /// （`--model` / `-c model_reasoning_effort=` / tako の MCP / プロファイルの args）がそのまま並ぶ
     #[test]
     fn i2473_codex_の_worker_の再開は_spawn_と同じ引数を_codex_resume_へ渡す() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(
+            i2473_codex_の_worker_の再開は_spawn_と同じ引数を_codex_resume_へ渡す
+        ) {
+            return;
+        }
         save_profile(
             "rl2473b",
             "bypass_sandbox: false\nworker_agents:\n  codex:\n    model: gpt-5.6-terra\n    \
@@ -1338,6 +1378,11 @@ mod tests {
     /// カタログの model（`claude agents` の実モデル）を混ぜない。記録が無いときだけカタログへ落ちる
     #[test]
     fn i2473_記録の_none_は_spawn_の値でカタログの実モデルを混ぜない() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(i2473_記録の_none_は_spawn_の値でカタログの実モデルを混ぜない)
+        {
+            return;
+        }
         save_profile("rl2473c", "bypass_sandbox: false\n");
         let loc = location("/tmp/rl2473c", false);
         let run = |worker_launch: Option<RecordedLaunch>| {
@@ -1372,6 +1417,11 @@ mod tests {
     /// 本番の worker の形。opt-in していれば spawn も再開も同じく付く = 片方だけ外れない）
     #[test]
     fn i2473_許可スキップは_spawn_と同じ判断で_既定では付かない() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(i2473_許可スキップは_spawn_と同じ判断で_既定では付かない)
+        {
+            return;
+        }
         let loc = location("/tmp/rl2473d", false);
         for (name, yaml, claude_skip, codex_bypass) in [
             (
@@ -1523,6 +1573,11 @@ mod tests {
     /// プロファイルの args（`--permission-mode auto`）・env・role・model / effort・設定 dir が落ちない
     #[test]
     fn i2470_レジストリの記録から_spawn_と同じ組み立てで組む() {
+        // プロセス共有の profiles/ を書くので子の中で走らせる（#3099）
+        if tako_core::run_alone!(i2470_レジストリの記録から_spawn_と同じ組み立てで組む)
+        {
+            return;
+        }
         use crate::orchestrator::registry::WorkerEntry;
         save_profile(
             "rl2470a",

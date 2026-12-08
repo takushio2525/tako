@@ -2156,6 +2156,19 @@ CI（env なし）では緑のテストが手元でだけ落ちる（偽の赤�
   実物: #2413 の継ぎ目のテストが載せた一時アカウントを #2663 のテストの同期の腕だけが読んで応答が
   食い違い、別のロック同士だった #761 の handoff のテストの後始末が `master_account_*` の
   accounts.yaml を消していた（どちらも窓を広げる注入で 3/3）
+- **`profiles/` / `solo-profiles/` も同じ（#3099）**: プロファイルの一覧と中身もロックを取らずに読む口が
+  多い（`tako check-health` の profiles の項目・role からの既定の配布・master の起動コマンド）。プロファイルを
+  作る・変える・消すテストは頭で `run_alone!` を通す。番は 2 段: 型の書き口（`write_profile_file` /
+  `create_profile_at` / `mutate_profile_at` / `delete_profile_at`・移行の書き手）の頭の
+  `assert_shared_profiles_write_alone`（子の外なら錠のファイルも置く前に panic）と、生の `fs::write` /
+  `remove_file` を見る番犬 `crates/tako-control/tests/issue3099_shared_profiles_write_watchdog.rs`
+  （置き場のパスを作る関数が子の入口・番より前に書くと `file:line`）。置き場を消して作るヘルパは頭で番を呼ぶ。
+  親の置き場には隔離先の初期化が `ensure_defaults` と同じ種を先にまく（最初の種まきが 2 つの腕の間に入ると
+  「まだ無い」→「default」と答えが変わるため。子は空の置き場から始まる）。実物: #1453 の adopt のテストが
+  作って消したプロファイルを `diagnostics` の 2 つの腕の片方だけが読んで落ち、#1453 の自動生成のテストは
+  共有の `default.yaml` に個人ルールと cwd を書いたまま戻していなかった。projects.yaml は広げていない
+  （親の書き手は `with_test_project` の `TEST_PROJECT_LOCK` の下で足して消すだけで、一覧全体を読む読み手も
+  同じロックの持ち主。ロックを取らない読み手はプロファイルに載ったキーだけを引く = 2026-12 の実測）
 - **やらない**: モジュールごとの `Mutex` で書き換えを囲んで済ませる（同じロックを取らない読み手が
   別のモジュールに居る）。直列化は最後の手段で、使うなら下の目印に理由を書く
 - **番犬**: `crates/tako-control/tests/issue2400_test_env_write_watchdog.rs` が、テストの中の
