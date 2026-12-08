@@ -8,7 +8,7 @@ members = ["crates/*"]
 exclude = ["poc", "vendor"]
 
 [workspace.package]
-version = "0.8.46"
+version = "0.8.47"
 edition = "2021"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/takushio2525/tako"
