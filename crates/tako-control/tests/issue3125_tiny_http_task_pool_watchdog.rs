@@ -105,9 +105,7 @@ fn answered_after_burst(silent: usize) -> Option<u16> {
         .map(|_| TcpStream::connect(("127.0.0.1", port)).expect("待ち行列へ繋がる"))
         .collect();
     let mut request = TcpStream::connect(("127.0.0.1", port)).expect("待ち行列へ繋がる");
-    request
-        .write_all(REQUEST.as_bytes())
-        .expect("要求を書ける");
+    request.write_all(REQUEST.as_bytes()).expect("要求を書ける");
     // ここで受け入れのスレッドが立ち、溜まった接続を一度に受け入れる
     let server = Arc::new(tiny_http::Server::from_listener(listener, None).expect("立てる"));
     let responder = {
