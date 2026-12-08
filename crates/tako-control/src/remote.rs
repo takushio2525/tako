@@ -6274,6 +6274,16 @@ fn session_name_of(target: &str) -> String {
     target.split(':').next().unwrap_or(target).to_string()
 }
 
+/// `/api/me` の応答へ daemon の表示言語（`ja` / `en`）を載せる（#3120）。PWA は daemon の断りの文
+/// （`error`）を表示に使うだけで言語の判定を持たないので、応答が無かった・ペインが閉じられたのように
+/// **daemon の文が無い場面**で PWA が組む文の言語をこれで選ぶ（`web/tako-remote/src/i18n.js`）。
+/// 登録済み / 未登録のどちらの枝にも載せる（ペアリング画面も同じ言語で出せる）
+fn insert_display_lang(body: &mut Value, lang: tako_core::i18n::Lang) {
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("lang".into(), json!(lang.as_str()));
+    }
+}
+
 /// スマホの入力（`/api/panes/<id>/input`）の応答（#2050）。送らなかった（確認の段で鍵らしき文字が
 /// 当たった）ときは 409 と伏せ字を返し、PWA が「送る / やめる」を出す。警告だけの段で送ったときは
 /// 200 に伏せ字の警告を添える。**本文は載せない**（dispatch の応答も伏せ字だけ）
@@ -6689,6 +6699,8 @@ fn handle_request_v2(
                 })
             }
         };
+        let mut body = body;
+        insert_display_lang(&mut body, tako_core::i18n::lang());
         return respond_sensitive(request, 200, Some(body.to_string()));
     }
 
@@ -9155,6 +9167,28 @@ esac
         }
     }
 
+    /// #3120: `/api/me` は daemon の表示言語を `lang` で返す（PWA が自分で組む文の言語。
+    /// 登録済み / 未登録のどちらの枝にも載り、他の欄は変えない）
+    #[test]
+    fn issue3120_api_meは表示言語をlangで返す() {
+        use tako_core::i18n::Lang;
+        for (lang, want) in [(Lang::Ja, "ja"), (Lang::En, "en")] {
+            let mut registered = json!({ "registered": true, "role": "observe" });
+            insert_display_lang(&mut registered, lang);
+            assert_eq!(
+                registered,
+                json!({ "registered": true, "role": "observe", "lang": want })
+            );
+            let mut unregistered = json!({ "registered": false, "pending": false });
+            insert_display_lang(&mut unregistered, lang);
+            assert_eq!(unregistered["lang"], want);
+        }
+        // 本文が object でない（起こりえないが）なら何もしない = 壊さない
+        let mut not_object = Value::Null;
+        insert_display_lang(&mut not_object, Lang::Ja);
+        assert_eq!(not_object, Value::Null);
+    }
+
     /// 既定の state_dir（差し替えない = テストの data dir の下の `remote/`）を共有するテストを直列にする。
     ///
     /// env（`TAKO_REMOTE_STATE_DIR` 等）を書き換えるテストは、#2400 から `run_alone!` で
@@ -9863,6 +9897,14 @@ esac
         std::env::set_var("TAKO_REMOTE_TRUSTED_PEER_NAMES", &own);
         let (status, body) = call(&forged("/api/me"));
         assert_eq!(status, 200, "信頼できる接続元なら従来どおり通る: {body}");
+        // #3120: 実際の応答に daemon の表示言語が載る（PWA が自分で組む文の言語）
+        assert!(
+            body.contains(&format!(
+                "\"lang\":\"{}\"",
+                tako_core::i18n::lang().as_str()
+            )),
+            "/api/me に lang が載る: {body}"
+        );
         std::env::remove_var("TAKO_REMOTE_TRUSTED_PEER_NAMES");
 
         handle.join().expect("サーバースレッド");

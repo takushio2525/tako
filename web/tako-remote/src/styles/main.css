@@ -249,6 +249,15 @@ body {
 .pg-notice-title { font-size: 12.5px; font-weight: 600; color: var(--fg); margin-bottom: 6px; }
 .pg-notice .pg-findings { margin: 0; }
 
+/* 送信の失敗（#3120）。ターミナル・チャットの送信が届かなかった / 届いたか分からないときの帯。押すと消える */
+.send-error {
+  position: fixed; z-index: 71; left: 12px; right: 12px;
+  top: calc(10px + env(safe-area-inset-top, 0px));
+  padding: 10px 12px; background: var(--panel); border: 1px solid rgba(240, 101, 90, .55);
+  border-radius: var(--radius-sm); box-shadow: 0 6px 20px rgba(0, 0, 0, .35); cursor: pointer;
+  color: var(--red); font-size: 12.5px; line-height: 1.5;
+}
+
 /* 「+」の 3 択（#1449） */
 .launch-kind-list { display: flex; flex-direction: column; gap: 8px; }
 .launch-kind {
@@ -958,6 +967,12 @@ body {
   font-size: 17px;
 }
 .term-send-btn:active { background: var(--accent-dim); }
+/* #3120: observe の端末は入力欄とキーを押せない（見た目でも押せないと分かる） */
+.term-send-btn:disabled, .quick-key:disabled { opacity: .4; cursor: not-allowed; }
+.quick-key:disabled:active { background: var(--panel3); color: var(--fg); border-color: var(--line2); }
+.term-input-field:disabled { opacity: .6; cursor: not-allowed; }
+.composer-input:disabled, .composer-btn-attach:disabled, .composer-chip:disabled,
+.chat-stop-btn:disabled { opacity: .5; cursor: not-allowed; }
 
 .no-terminal-view {
   flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;

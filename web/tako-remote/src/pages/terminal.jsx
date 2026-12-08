@@ -12,6 +12,9 @@ import { SshSheet, SshConnectBar } from '../components/ssh';
 import { RemoteLinkRow } from '../components/remote-link';
 import { CommandCards } from '../components/command-cards';
 import { usePasteGuard } from '../components/paste-guard';
+import { roleAtLeast } from '../components/permission-request';
+import { SendError, describeSendFailure, isForbidden, restoreInput } from '../components/send-error';
+import { tr } from '../i18n';
 
 const QUICK_KEYS = [
   { label: 'esc',    seq: 'Escape' },
@@ -180,6 +183,8 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
   // #1080: SSH の切り替え / 新規接続シート
   const [sshOpen, setSshOpen] = useState(false);
   const [hasNew, setHasNew] = useState(false);
+  // #3120: 送信の失敗（文字・キー・チャットの送信）。画面の上に出し、押すか次の送信で消える
+  const [sendError, setSendError] = useState(null);
   const [fontSize, setFontSize] = useState(() => {
     const saved = parseInt(localStorage.getItem(FONT_KEY) || '', 10);
     return Number.isFinite(saved) && saved >= FONT_MIN && saved <= FONT_MAX ? saved : 13;
@@ -206,6 +211,9 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
   const color = agentColor(agentType);
   const hasChatSupport = !!info?.session_id && (agentType === 'claude' || agentType === 'codex' || agentType === 'agy');
   const hasTerminal = info ? !!info.tmux_target : true;
+  // #3120: 入力は interact 以上（daemon の `required_role` と同じ線）。observe の端末は入力欄とキーを押せなくする
+  // （修正前は権限を見ずに出していて、打った文字がすべて 403 で黙って消えた）
+  const canInteract = roleAtLeast((me && me.role) || 'observe', 'interact');
 
   // ユーザーがトグルで明示選択したか（選択後は自動切替しない。ペイン移動でリセット）
   const userPinnedViewRef = useRef(false);
@@ -398,38 +406,68 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
     el.style.height = el.scrollHeight + 'px';
   }
 
+  // #3120: 送信の失敗を出す（握りつぶさない）。`kept` = 入力欄へ文字を戻した。
+  // 403 は権限が変わった（降格・削除）ので /api/me を取り直す（observe なら入力欄が押せなくなり、
+  // 削除ならペアリング画面へ移る）。チャット画面の送信もここへ寄せる（帯は 1 つ）
+  function reportSendFailure(e, opts) {
+    setSendError(describeSendFailure(me, e, opts));
+    if (isForbidden(e) && onMeRefresh) onMeRefresh();
+  }
+
   async function termSend() {
-    if (!clientRef.current) return;
+    if (!clientRef.current || !canInteract) return;
     const text = input;
     setInput('');
+    setSendError(null);
     if (inputRef.current) inputRef.current.style.height = 'auto';
     if (navigator.vibrate) navigator.vibrate(10);
     let sent = true;
-    try { sent = await pasteGuard.sendText(clientRef.current, paneId, text, true); } catch {}
-    // 鍵らしき文字の確認でやめたら、直せるように入力欄へ戻す（#2050）
-    if (!sent) setInput(text);
+    try {
+      sent = await pasteGuard.sendText(clientRef.current, paneId, text, true);
+    } catch (e) {
+      // #3120: 失敗したら文字を戻して理由を出す。届いたか分からない（応答の前に切れた）ときも
+      // **自動で再送しない**（daemon が既に送っていれば二重になる）
+      sent = false;
+      reportSendFailure(e, { kept: !!text });
+    }
+    // 鍵らしき文字の確認でやめた（#2050）/ 送れなかった（#3120）なら、直せるように入力欄へ戻す。
+    // 送っている間に打ち足した文字は消さない
+    if (!sent) {
+      setInput(cur => restoreInput(text, cur));
+      requestAnimationFrame(() => autoResizeTextarea(inputRef.current));
+    }
     inputRef.current?.focus();
   }
 
   async function sendKey(k) {
-    if (!clientRef.current) return;
+    if (!clientRef.current || !canInteract) return;
     if (navigator.vibrate) navigator.vibrate(10);
-    if (k.literal) {
-      try { await clientRef.current.input(paneId, k.literal, false); } catch {}
-    } else if (k.seq) {
-      let seq = k.seq;
-      if (ctrlMode && seq.length === 1) {
-        seq = `C-${seq}`;
-        setCtrlMode(false);
+    setSendError(null);
+    try {
+      if (k.literal) {
+        await clientRef.current.input(paneId, k.literal, false);
+      } else if (k.seq) {
+        let seq = k.seq;
+        if (ctrlMode && seq.length === 1) {
+          seq = `C-${seq}`;
+          setCtrlMode(false);
+        }
+        await clientRef.current.sendKeys(paneId, seq);
       }
-      try { await clientRef.current.sendKeys(paneId, seq); } catch {}
+    } catch (e) {
+      reportSendFailure(e, { kept: false });
     }
   }
 
   async function sendStop() {
     if (!clientRef.current) return;
     if (navigator.vibrate) navigator.vibrate(10);
-    try { await clientRef.current.sendKeys(paneId, 'Escape'); } catch {}
+    setSendError(null);
+    try {
+      await clientRef.current.sendKeys(paneId, 'Escape');
+    } catch (e) {
+      reportSendFailure(e, { kept: false });
+    }
   }
 
   function onTouchStart(e) {
@@ -455,7 +493,8 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
       e.preventDefault();
       setCtrlMode(false);
       if (navigator.vibrate) navigator.vibrate(10);
-      clientRef.current?.sendKeys(paneId, `C-${e.key}`).catch(() => {});
+      setSendError(null);
+      clientRef.current?.sendKeys(paneId, `C-${e.key}`).catch(err => reportSendFailure(err, { kept: false }));
       return;
     }
     // 送信は cmd/ctrl+Enter か送信ボタンのみ。素の Enter は改行として入力する
@@ -550,6 +589,8 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
           agentType={agentType}
           onStop={sendStop}
           me={me}
+          onSendStart={() => setSendError(null)}
+          onSendFailure={reportSendFailure}
         />
       )}
 
@@ -584,6 +625,7 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
               <button
                 key={k.label}
                 class={`quick-key${k.accent ? ' key-accent' : ''}${k.toggle && ctrlMode ? ' key-active' : ''}`}
+                disabled={!canInteract}
                 onClick={() => {
                   if (k.toggle) setCtrlMode(!ctrlMode);
                   else sendKey(k);
@@ -599,7 +641,10 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
               value={input}
               onInput={e => { setInput(e.target.value); autoResizeTextarea(e.target); }}
               onKeyDown={onTermKeyDown}
-              placeholder="$ command..."
+              placeholder={canInteract
+                ? '$ command...'
+                : tr(me, '見るだけの端末のため入力できません', 'View-only device: input is off')}
+              disabled={!canInteract}
               autocomplete="off"
               autocorrect="off"
               autocapitalize="off"
@@ -607,12 +652,15 @@ export function TerminalPage({ paneId, me, onMeRefresh }) {
               enterkeyhint="enter"
               rows={1}
             />
-            <button class="term-send-btn" onClick={termSend}>
+            <button class="term-send-btn" onClick={termSend} disabled={!canInteract}>
               {'↵'}
             </button>
           </div>
         </>
       )}
+
+      {/* #3120: 送信の失敗（ターミナル・チャットの両方）。押すと消える */}
+      <SendError text={sendError} onClose={() => setSendError(null)} />
 
       {/* #1080: ホスト選択 → 接続。開き先は #1006 の語彙をそのまま送る */}
       {sshOpen && (

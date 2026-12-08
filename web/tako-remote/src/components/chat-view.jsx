@@ -4,6 +4,8 @@ import DOMPurify from 'dompurify';
 import { createClient } from '../api';
 import { AgentIcon, agentColor, agentDarkColor } from './agent-icon';
 import { usePasteGuard } from './paste-guard';
+import { restoreInput } from './send-error';
+import { tr } from '../i18n';
 
 marked.setOptions({
   breaks: true,
@@ -388,7 +390,8 @@ function PendingAttachment({ entry, onRemove }) {
 }
 
 
-export function ChatView({ paneId, info, agentType, onStop, me }) {
+// `onSendStart` / `onSendFailure(e, { kept })` は送信の失敗の帯（#3120。帯はターミナル画面が 1 つ持つ）
+export function ChatView({ paneId, info, agentType, onStop, me, onSendStart, onSendFailure }) {
   // #2050: 鍵らしき文字の確認（判定は PC 側。409 なら確認シート）
   const pasteGuard = usePasteGuard();
   const [messages, setMessages] = useState([]);
@@ -447,38 +450,53 @@ export function ChatView({ paneId, info, agentType, onStop, me }) {
     atBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
   }
 
-  // 送れたら true、鍵らしき文字の確認で「やめる」を選んだら false（#2050）
-  async function send(text) {
+  // 送れたら true。鍵らしき文字の確認で「やめる」を選んだ（#2050）・送れなかった（#3120）なら false。
+  // 修正前は失敗を握りつぶして true を返し、呼び手は消した文字も添付も戻さなかった。
+  // 届いたか分からない失敗（応答の前に切れた）も**自動で再送しない**（二重になりうる）。
+  // `kept` = 呼び手が入力欄へ文字を戻す（帯の文に「入力は残してあります」を付ける）
+  async function send(text, { kept = false } = {}) {
     const t = (text || '').trim();
     if (!t) return true;
+    if (!canInteract) return false;
     if (navigator.vibrate) navigator.vibrate(10);
+    if (onSendStart) onSendStart();
     try {
       return await pasteGuard.sendText(createClient(), paneId, t, true);
-    } catch {
-      return true;
+    } catch (e) {
+      if (onSendFailure) onSendFailure(e, { kept });
+      return false;
     }
   }
 
   // permission ダイアログへの応答（#425）。サーバーがダイアログ実在を再検証する。
-  // 409（既に解消済み）は次の panes ポーリングでカードが消えるため黙って無視する
+  // 409（既に解消済み）は次の panes ポーリングでカードが消えるため黙って無視する。
+  // それ以外の失敗は黙らない（#3120。押した人は応答できたと思ったままになる）
   async function respondToDialog(choice) {
     if (respondSending) return;
     setRespondSending(true);
     if (navigator.vibrate) navigator.vibrate(10);
+    if (onSendStart) onSendStart();
     try {
       await createClient().respond(paneId, choice);
-    } catch {}
+    } catch (e) {
+      if (e.status !== 409 && onSendFailure) onSendFailure(e, { kept: false });
+    }
     setRespondSending(false);
   }
 
   async function sendFromComposer() {
     const text = input.trim();
     if (!text) return;
+    const sentAttachments = attachments;
     setInput('');
     setShowSlash(false);
     setAttachments([]);
-    // 鍵らしき文字の確認でやめたら、直せるように入力欄へ戻す（#2050）
-    if (!(await send(text))) setInput(text);
+    // 鍵らしき文字の確認でやめた（#2050）/ 送れなかった（#3120）なら、直せるように文字と添付を戻す。
+    // 送っている間に打ち足した文字・足した添付は消さない
+    if (!(await send(text, { kept: true }))) {
+      setInput(cur => restoreInput(text, cur));
+      setAttachments(cur => [...sentAttachments, ...cur.filter(a => !sentAttachments.some(s => s.id === a.id))]);
+    }
     inputRef.current?.focus();
   }
 
@@ -512,7 +530,8 @@ export function ChatView({ paneId, info, agentType, onStop, me }) {
     }
     setInput('');
     setShowSlash(false);
-    send(cmd);
+    // 送れなかったら（#3120）選んだコマンドを入力欄へ戻す
+    send(cmd, { kept: true }).then(ok => { if (!ok) setInput(cur => restoreInput(cmd, cur)); });
   }
 
   function onModelSelect(modelName) {
@@ -575,7 +594,10 @@ export function ChatView({ paneId, info, agentType, onStop, me }) {
 
   const color = agentColor(agentType);
   const darkColor = agentDarkColor(agentType);
-  const placeholder = `${agentType || 'agent'} に返信...`;
+  // #3120: observe の端末は送れない（daemon が 403 で断る）ので、入力欄を押せなくして先に言う
+  const placeholder = canInteract
+    ? `${agentType || 'agent'} に返信...`
+    : tr(me, '見るだけの端末のため返信できません', 'View-only device: replying is off');
 
   let lastDate = null;
 
@@ -634,7 +656,7 @@ export function ChatView({ paneId, info, agentType, onStop, me }) {
             <span class="chat-running-text">
               {'実行中…'}
             </span>
-            <button class="chat-stop-btn" onClick={() => onStop?.()}>
+            <button class="chat-stop-btn" onClick={() => onStop?.()} disabled={!canInteract}>
               <svg width="8" height="8" viewBox="0 0 8 8" style="margin-right:4px;vertical-align:middle"><rect width="8" height="8" rx="1" fill="currentColor"/></svg>停止
             </button>
           </div>
@@ -667,6 +689,7 @@ export function ChatView({ paneId, info, agentType, onStop, me }) {
             onInput={onInputChange}
             onKeyDown={onKeyDown}
             placeholder={placeholder}
+            disabled={!canInteract}
             autocomplete="off"
             autocorrect="off"
             autocapitalize="off"
@@ -678,14 +701,15 @@ export function ChatView({ paneId, info, agentType, onStop, me }) {
               class={`composer-btn-attach${attachments.length ? ' composer-btn-attach-active' : ''}`}
               style={attachments.length ? `border-color:${color};color:${color}` : ''}
               onClick={() => setShowAttachSheet(true)}
+              disabled={!canInteract}
             >+</button>
             {info?.model && (
-              <button class="composer-chip" onClick={() => setShowModelSheet(true)}>
+              <button class="composer-chip" onClick={() => setShowModelSheet(true)} disabled={!canInteract}>
                 {info.model} ▾
               </button>
             )}
             {info?.effort && (
-              <button class="composer-chip" onClick={() => setShowModelSheet(true)}>
+              <button class="composer-chip" onClick={() => setShowModelSheet(true)} disabled={!canInteract}>
                 {info.effort} ▾
               </button>
             )}
@@ -693,7 +717,7 @@ export function ChatView({ paneId, info, agentType, onStop, me }) {
               class="composer-send"
               style={`background:${color};color:${darkColor}`}
               onClick={sendFromComposer}
-              disabled={!input.trim()}
+              disabled={!input.trim() || !canInteract}
             >
               {'↑'}
             </button>
