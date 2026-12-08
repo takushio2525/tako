@@ -354,7 +354,7 @@ tako split --down --cwd ~/Documents/webapp --focus
 |---|---|
 | `--right` / `--down` / `--up` / `--left` | 分割方向（省略時は右） |
 | `--ratio <0.0–1.0>` | 新ペイン側の取り分（省略時は等分） |
-| `--cwd <パス>` | 新ペインの作業ディレクトリ |
+| `--cwd <パス>` | 新ペインの作業ディレクトリ（相対パスはその場のフォルダが基準） |
 | `--focus` | 新ペインにフォーカスを移す |
 | `--pane <ID>` / `--tab <ID>` | 分割元の指定（省略時は呼び出し元ペイン） |
 | `-- <コマンド>` | シェルの代わりに実行するコマンド |
@@ -399,7 +399,8 @@ Ctrl + 英字 / 1 文字で、知らない名前が 1 つでもあれば何も�
 
 選択肢ダイアログ（承認・利用上限など）が出ている間は、テキストと同じく `--key` も送りません
 （数字や Enter が選択を確定してしまうため）。ダイアログには `tako orchestrator respond` で答えます。
-MCP では `tako_send_input` の `keys: ["Escape"]` / `attachments: ["<絶対パス>"]` が同じ操作です。
+MCP では `tako_send_input` の `keys: ["Escape"]` / `attachments: ["<パス>"]` が同じ操作です（相対パスは CLI では
+その場のフォルダ、MCP では呼び出し元のペインのフォルダが基準です）。
 
 ### tako click
 
@@ -1565,7 +1566,7 @@ tako remote setup --yes
 # 起動・停止・状態
 tako remote start
 tako remote status      # 恒久固定 URL・登録端末数（secret は含まれない）
-tako remote stop
+tako remote stop        # 「起動していた」の記録も消す（消せなければ成功と言わず終了コード 1）
 
 # ペアリング済み端末の一覧・失効（失効すると接続中の端末は即座に切断）
 tako remote devices list

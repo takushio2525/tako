@@ -499,6 +499,7 @@ fn run(lang: Lang, scenario: Scenario, failures: &mut Vec<String>) {
                 cwd: Some(case.work().display().to_string()),
                 description: None,
                 servers: Vec::new(),
+                base_pane: None,
             },
         ) {
             Ok(v) => {

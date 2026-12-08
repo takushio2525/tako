@@ -166,6 +166,7 @@ pub(super) fn load_profiles_snapshot(
         cwd: None,
         description: None,
         servers: Vec::new(),
+        base_pane: None,
     })
     .and_then(|v| v["projects"].as_array().cloned())
     .map(|arr| {

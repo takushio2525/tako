@@ -71,6 +71,7 @@ pub(super) async fn show_command_caller_visual(
                     command: None,
                     cwd: None,
                     focus: Some(true),
+                    base_pane: None,
                 },
                 PaneOrigin::Cli,
             );

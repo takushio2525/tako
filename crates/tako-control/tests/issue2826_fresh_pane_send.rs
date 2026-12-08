@@ -315,6 +315,7 @@ fn send(host: &mut Host, line: String) -> serde_json::Value {
             await_prompt: false,
             paste_guard: None,
             attachments: Vec::new(),
+            base_pane: None,
         },
         PaneOrigin::Mcp,
     )

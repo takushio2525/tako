@@ -373,6 +373,11 @@ pub enum Request {
         /// 新ペインにフォーカスを移すか（省略時は false = 分割元を維持）
         #[serde(default)]
         focus: Option<bool>,
+        /// 相対の `cwd` の基準のペイン（#3084。`pane` は分割元で基準ではない）。
+        /// MCP は呼び出し元を載せる。CLI は呼び手の cwd で絶対にしてから送るので無し（無ければ相対を断る）。
+        /// 省略時は wire に現れない（旧クライアントの JSON がそのまま通る）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_pane: Option<u64>,
     },
     /// ペイン削除（FR-2.5.4。呼び出し元自身の削除 = 自己片付けを含む）
     Close {
@@ -433,8 +438,8 @@ pub enum Request {
     /// 止めずに送って応答に `paste_guard`（規則名と伏せ字）を付けるだけ
     ///
     /// `attachments`（Issue #2743）は送る前にペインの作業ディレクトリの添付の置き場
-    /// （`tako_core::uploads`。スマホの添付と同じ）へ写すファイル（絶対パス）。写した先の
-    /// パスを `text` の後ろへ足して送り、応答の `attachments` に写した先を載せる
+    /// （`tako_core::uploads`。スマホの添付と同じ）へ写すファイル（相対は `base_pane` の cwd 基準 =
+    /// #3084）。写した先のパスを `text` の後ろへ足して送り、応答の `attachments` に写した先を載せる
     Send {
         pane: Option<u64>,
         text: String,
@@ -448,6 +453,11 @@ pub enum Request {
         paste_guard: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<String>,
+        /// 相対の `attachments` の基準のペイン（#3084。`pane` は送り先で基準ではない）。
+        /// MCP は呼び出し元を載せる。CLI は呼び手の cwd で絶対にしてから送るので無し（無ければ相対を断る）。
+        /// 省略時は wire に現れない（旧クライアントの JSON がそのまま通る）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_pane: Option<u64>,
     },
     /// ペインへ生のキーを名前で送る（Issue #2743。MCP は `tako_send_input` の `keys`、
     /// CLI は `tako send --key`）。語彙は `tako_core::backend::key_name_bytes` の 1 か所
@@ -481,6 +491,11 @@ pub enum Request {
         cols: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
+        /// 相対の `cwd` の基準のペイン（#3084。`pane` は読むペインで基準ではない）。
+        /// MCP は呼び出し元を載せる。CLI は呼び手の cwd で絶対にしてから送るので無し（無ければ相対を断る）。
+        /// 省略時は wire に現れない（旧クライアントの JSON がそのまま通る）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_pane: Option<u64>,
     },
     /// スクロールバック表示の操作（FR-2.5.13）。`to` は絶対位置（0 = 最下部）、
     /// `delta` は相対行数（正 = 過去方向）。両方省略はエラー
@@ -1492,6 +1507,11 @@ pub enum Request {
         /// mcp_add / mcp_remove の対象（user scope の MCP サーバー名。`*` = 全部持ち込む）
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         servers: Vec<String>,
+        /// add の相対の `cwd` の基準のペイン（#3084。絶対にしてから projects.yaml へ保存する）。
+        /// MCP は呼び出し元を載せる。CLI は呼び手の cwd で絶対にしてから送るので無し（無ければ相対を断る）。
+        /// 省略時は wire に現れない（旧クライアントの JSON がそのまま通る）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_pane: Option<u64>,
     },
     /// オーケストレーター: 走っている master を専用プロファイルへ**その場で**寄せる（Issue #1453）。
     ///
@@ -2618,6 +2638,11 @@ pub enum Request {
         /// true のとき、全 Passed で checkpoint.phase を Done に遷移させる
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sync_checkpoint: Option<bool>,
+        /// 相対の `cwd` の基準のペイン（#3084。絶対にしてから保存する）。
+        /// MCP は呼び出し元を載せる。CLI は呼び手の cwd で絶対にしてから送るので無し（無ければ相対を断る）。
+        /// 省略時は wire に現れない（旧クライアントの JSON がそのまま通る）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_pane: Option<u64>,
     },
     /// 対話コマンドのペイン委譲（Issue #305）。split → タイトル設定 → コマンド投入を
     /// アトミックに実行し、pane_id を返す。コマンドは exit code 回収マーカーでラップされる
@@ -2817,6 +2842,11 @@ pub enum Request {
         /// push でリモートへ送らない（コミットまでで止める）
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         no_push: bool,
+        /// 相対の `path` / `target`（ローカルのパス）の基準のペイン（#3084）。
+        /// MCP は呼び出し元を載せる。CLI は呼び手の cwd で絶対にしてから送るので無し（無ければ相対を断る）。
+        /// 省略時は wire に現れない（旧クライアントの JSON がそのまま通る）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_pane: Option<u64>,
     },
     /// AI コマンド提案カード（FR-2.22 / Issue #666）。AI が「ユーザーに実行してほしい
     /// コマンド」を渡すと、対象ペイン下部にコピー / 新規ペイン実行つきのカードを出す。
@@ -3524,6 +3554,7 @@ mod tests {
                 command: Some(vec!["npm".into(), "run".into(), "dev".into()]),
                 cwd: None,
                 focus: None,
+                base_pane: None,
             },
         );
         let json = serde_json::to_string(&envelope).unwrap();
@@ -3556,6 +3587,7 @@ mod tests {
                 await_prompt: false,
                 paste_guard: None,
                 attachments: Vec::new(),
+                base_pane: None,
             }
         );
     }
@@ -3582,6 +3614,7 @@ mod tests {
             await_prompt: false,
             paste_guard: None,
             attachments: Vec::new(),
+            base_pane: None,
         };
         assert_eq!(send.kind_name(), "Send");
         // #2046: 判定を試す本文（鍵らしき文字）も種別名の外へ出ない
@@ -3780,6 +3813,7 @@ mod tests {
                 command: None,
                 cwd: None,
                 focus: None,
+                base_pane: None,
             },
             Request::Resize {
                 pane: None,
@@ -3871,6 +3905,7 @@ mod tests {
                 await_prompt: false,
                 paste_guard: None,
                 attachments: Vec::new(),
+                base_pane: None,
             },
             Request::Scroll {
                 pane: None,
