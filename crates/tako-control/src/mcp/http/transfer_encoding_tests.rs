@@ -51,6 +51,7 @@ impl Mcp {
     }
 
     /// 要求を書き（別のスレッド = 相手が読まずに畳んでも止まらない）、相手が閉じるか上限まで読んだ応答を返す
+    #[cfg(unix)]
     fn exchange(&self, raw: Vec<u8>) -> String {
         let s = self.connect();
         let mut w = s.try_clone().expect("書き手");
@@ -78,6 +79,7 @@ impl Mcp {
     }
 }
 
+#[cfg(unix)]
 fn read_to_close(mut s: TcpStream) -> String {
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
@@ -111,6 +113,7 @@ fn initialize_request() -> String {
 
 /// 本文の読みの上限（`MAX_BODY_BYTES`）を超える chunked の本文で、上限の後ろに別の要求（`initialize`）を置いた
 /// POST。修正前は上限まで読んで断った後、読み残しが同じ接続の次の要求として捌かれた
+#[cfg(unix)]
 fn chunked_post_with_trailing_request() -> Vec<u8> {
     let limit = usize::try_from(MAX_BODY_BYTES).expect("上限は usize に収まる");
     let mut body = br#"{"jsonrpc":""#.to_vec();

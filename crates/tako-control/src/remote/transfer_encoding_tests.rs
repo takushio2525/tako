@@ -260,6 +260,7 @@ fn forwarded(ip: &str) -> String {
 }
 
 /// 終わりの印の無い chunk 1 つ（`<大きさ>\r\n<中身>\r\n`）
+#[cfg(unix)]
 fn one_chunk_body(data: &[u8]) -> Vec<u8> {
     let mut out = format!("{:x}\r\n", data.len()).into_bytes();
     out.extend_from_slice(data);
@@ -268,6 +269,7 @@ fn one_chunk_body(data: &[u8]) -> Vec<u8> {
 }
 
 /// 本文 `body` を 1 つの chunk にした `Transfer-Encoding: chunked` の本文
+#[cfg(unix)]
 fn one_chunk(body: &[u8]) -> Vec<u8> {
     let mut out = format!("{:x}\r\n", body.len()).into_bytes();
     out.extend_from_slice(body);
@@ -278,6 +280,7 @@ fn one_chunk(body: &[u8]) -> Vec<u8> {
 /// 本文の読みの上限（`MAX_BODY_BYTES`）を超える chunked の本文で、上限の後ろに別の要求（Observe の端末の取り消し）
 /// を置いた `POST /api/pair`（未登録のノードから）。修正前は上限まで読んで断った後、読み残しが同じ接続の次の
 /// 要求として捌かれた
+#[cfg(unix)]
 fn chunked_pair_with_trailing_request() -> Vec<u8> {
     let inner_body = format!(r#"{{"device_id":"{OBSERVER_ID}"}}"#);
     let inner = format!(
