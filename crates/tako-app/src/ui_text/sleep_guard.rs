@@ -274,6 +274,7 @@ mod tests {
             lid_setup_required: false,
             thermal_state,
             display_sleep_forced: false,
+            display_sleep_skip: None,
             lid_power_condition: PowerCondition::AcOnly,
             lid_battery_floor: tako_control::sleep_guard::DEFAULT_LID_BATTERY_FLOOR,
             battery_percent: Some(100),

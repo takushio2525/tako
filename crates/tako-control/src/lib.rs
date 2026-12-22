@@ -48,6 +48,8 @@ pub mod claude_remote;
 pub mod claude_remote_link;
 pub mod claude_session;
 pub mod claude_tui;
+/// 明示 close の器の kill の結末・再試行・「閉じたのに残っている器」の印（#3109）
+pub mod close_kill;
 pub mod close_record;
 pub mod codex_session;
 pub mod config_io;
@@ -70,6 +72,8 @@ pub mod health_text;
 pub mod host;
 /// GUI 側の口（ControlHost の実装）が自分で組む断りの日英の対（#2365）
 pub mod host_refusal;
+/// `Transfer-Encoding` 付きの要求を入口で断る（remote daemon と GUI 内蔵の MCP HTTP。#3110）
+pub mod http_transfer_encoding;
 pub mod ipc;
 pub mod jobserver;
 pub mod launch_cmd;

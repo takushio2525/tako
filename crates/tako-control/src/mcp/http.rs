@@ -1,6 +1,7 @@
 //! localhost 限定の Streamable HTTP トランスポート。
 
 use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,7 @@ use tako_core::PaneOrigin;
 
 use super::{handle_message, McpSession};
 use crate::ipc::IncomingRequest;
-use crate::platform::local_endpoint::Endpoint;
+use crate::platform::local_endpoint::{self, Endpoint};
 use crate::protocol::Request;
 use crate::remote_accept::{AcceptConfig, AcceptSupervisor, GaveUp, Next};
 
@@ -179,6 +180,8 @@ impl McpServer {
             .ok_or_else(|| io::Error::other("MCP サーバーのポートを特定できない"))?
             .port();
         let url = format!("http://127.0.0.1:{port}/mcp");
+        // 待ち受けの自分側の名前（#3110: 断った接続を 4 つ組で引き当てて畳む）
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let token = Arc::new(token);
         // 持ち手を引き当て、受け入れのスレッドが止まったら同じソケットで張り直す（失敗しない）。
         // 持ち手が無い Windows は同じポートへ張り直す（送信の期限は最初の bind と同じく当てない）
@@ -196,7 +199,7 @@ impl McpServer {
                         std::thread::Builder::new()
                             .name("tako-mcp-req".into())
                             .spawn(move || {
-                                handle_http(request, &token, &tx);
+                                handle_http(request, &token, &tx, local);
                             })
                             .ok();
                     },
@@ -319,11 +322,32 @@ fn respond(request: tiny_http::Request, status: u16, body: Option<String>) {
     }
 }
 
+/// `Transfer-Encoding` 付きの要求の断り（#3110）。本文を読まずに 411 + `Connection: close` で返し、受け入れた接続を
+/// 4 つ組で引き当てて畳む（引き当てない Windows は `Connection: close` だけ）
+fn refuse_transfer_encoding(request: tiny_http::Request, local: SocketAddr) {
+    let sock = request
+        .remote_addr()
+        .copied()
+        .and_then(|peer| local_endpoint::adopt_upgraded_socket(local, peer));
+    if let Err(e) =
+        crate::http_transfer_encoding::respond_closing(request, &[], None, sock.as_ref())
+    {
+        tracing::debug!("MCP 応答の送信に失敗: {e}");
+    }
+}
+
+/// `local` は待ち受けの自分側の名前（`127.0.0.1:<port>`。断った接続を 4 つ組で引き当てるのに使う）
 fn handle_http(
     mut request: tiny_http::Request,
     token: &str,
     tx: &UnboundedSender<IncomingRequest>,
+    local: SocketAddr,
 ) {
+    // #3110: Transfer-Encoding 付きの要求は本文を 1 バイトも読まずに断り、接続を畳む（Origin・トークンの検証より前。
+    // chunked の読み残しが同じ接続の次の要求として読まれる型を塞ぐ。説明は `http_transfer_encoding`）
+    if crate::http_transfer_encoding::refuses(&request) {
+        return refuse_transfer_encoding(request, local);
+    }
     // Origin 検証: ブラウザからの DNS リバインディング対策（MCP 仕様の要請）。
     // 非ブラウザクライアントは通常 Origin を送らない
     if let Some(origin) = header_value(&request, "origin") {
@@ -608,11 +632,14 @@ mod tests {
                 let log_file = scratch.path().join("persist.log");
                 let events: Events = Arc::new(Mutex::new(Vec::new()));
                 let (sink, file) = (Arc::clone(&events), log_file.clone());
+                // persist.log の行とメモリ上の配列は同じ錠の内側で足す（#3125。ファイルにだけ先に見える窓があると、
+                // `logged` で待った直後の `named` が空を返した）。読む側の `logged` も同じ錠を取る
                 let log: AcceptLog = Arc::new(move |event: &str, fields: Value| {
+                    let mut events = sink
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     crate::diag::append_log_at(&file, &accept_log_line(event, &fields));
-                    sink.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push((event.to_string(), fields));
+                    events.push((event.to_string(), fields));
                 });
                 let (tx, rx) = futures::channel::mpsc::unbounded();
                 let (server, handle) =
@@ -643,8 +670,13 @@ mod tests {
                     .collect()
             }
 
-            /// persist.log（ファイル）に書けた `event` の行数
+            /// persist.log（ファイル）に書けた `event` の行数。記録の口と同じ錠の内側で読む（ファイルと `named` の
+            /// 配列が同じ時点を指す = #3125）
             fn logged(&self, event: &str) -> usize {
+                let _same_moment = self
+                    .events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 std::fs::read_to_string(&self.log_file)
                     .unwrap_or_default()
                     .lines()
@@ -877,6 +909,9 @@ mod tests {
         /// 受け入れ条件 1・2（#3079）: 諦めた後も受けのループは抜けずにポートを持ったまま待ち、fd 表に空きが
         /// 戻るまでは立て直さない。空くと同じポートで立て直して `initialize` に 200 を返し、試行と結果を
         /// persist.log へ 1 行ずつ残す。諦めている間に来た要求も、立て直した後に同じ接続で答える
+        /// （#3125: 立て直した直後に待ち行列の相手を一度に受け入れると、tiny_http の接続ごとのスレッドの溜まりが
+        /// 同じ待ち手を 2 回あてにし、繋いだままの相手（`held`）の後ろのこの要求を積み残していた = CI の macOS で
+        /// 読みの上限まで答えない間欠。写しの `TaskPool::spawn` を直した。番犬 `tests/issue3125_tiny_http_task_pool_watchdog.rs`）
         #[test]
         fn issue3079_諦めた後もfd表が空けば同じポートでinitializeに答える() {
             if tako_core::run_alone!(issue3079_諦めた後もfd表が空けば同じポートでinitializeに答える)
@@ -960,6 +995,8 @@ mod tests {
 
         /// エッジ（#3079）: fd 表が埋まったまま空きを待つ上限を過ぎると立て直しを試し、また諦めたらその試行の結果
         /// （`http_accept_revive_failed`・何回目か）を 1 行残して次の回へ進む。空いたら同じポートで答える
+        /// （#3125: 空いた後の `initialize` も、立て直した直後の一斉受け入れで繋いだままの相手の後ろに積み残され、
+        /// CI の macOS で読みの上限まで答えない間欠があった。写しの `TaskPool::spawn` を直した）
         #[test]
         fn issue3079_埋まったまま試してまた諦めたら結果を残して次の回へ進む() {
             if tako_core::run_alone!(issue3079_埋まったまま試してまた諦めたら結果を残して次の回へ進む)
@@ -1033,3 +1070,8 @@ mod tests {
         }
     }
 }
+
+/// #3110 の `Transfer-Encoding` 付きの要求の断りのテスト（認証の前に断る・chunked の読み残しが次の要求として
+/// 読まれない・断った接続を読まない・`Content-Length` の要求は今までどおり通る）
+#[cfg(test)]
+mod transfer_encoding_tests;

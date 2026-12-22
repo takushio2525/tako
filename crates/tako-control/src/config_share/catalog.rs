@@ -174,6 +174,11 @@ pub mod notes {
         "Records which local instance (pid) owns each session container; sharing it across \
          machines would break ownership detection, so it is not shared",
     );
+    pub const BACKEND_KILL_PENDING: Note = Note::new(
+        "閉じたのに kill できなかった器の印（#3109）。このマシンの器の名前を指すので共有しない",
+        "Marks for closed panes whose session container could not be killed (#3109); they name \
+         this machine's containers, so they are not shared",
+    );
     pub const DIAGNOSTIC: Note = Note::new(
         "診断ログ。デバイス固有かつ肥大化するので共有しない",
         "Diagnostic logs: device-specific and ever-growing, so they are not shared",
@@ -511,6 +516,14 @@ pub const CATALOG: &[Entry] = &[
         path: "backend-owners",
         class: Class::Local,
         note: notes::BACKEND_OWNER,
+        local_fields: &[],
+        needs_local_unless: &[],
+    },
+    Entry {
+        root: Root::TakoData,
+        path: "backend-kill-pending/",
+        class: Class::Local,
+        note: notes::BACKEND_KILL_PENDING,
         local_fields: &[],
         needs_local_unless: &[],
     },

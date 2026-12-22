@@ -2156,6 +2156,19 @@ CI（env なし）では緑のテストが手元でだけ落ちる（偽の赤�
   実物: #2413 の継ぎ目のテストが載せた一時アカウントを #2663 のテストの同期の腕だけが読んで応答が
   食い違い、別のロック同士だった #761 の handoff のテストの後始末が `master_account_*` の
   accounts.yaml を消していた（どちらも窓を広げる注入で 3/3）
+- **`profiles/` / `solo-profiles/` も同じ（#3099）**: プロファイルの一覧と中身もロックを取らずに読む口が
+  多い（`tako check-health` の profiles の項目・role からの既定の配布・master の起動コマンド）。プロファイルを
+  作る・変える・消すテストは頭で `run_alone!` を通す。番は 2 段: 型の書き口（`write_profile_file` /
+  `create_profile_at` / `mutate_profile_at` / `delete_profile_at`・移行の書き手）の頭の
+  `assert_shared_profiles_write_alone`（子の外なら錠のファイルも置く前に panic）と、生の `fs::write` /
+  `remove_file` を見る番犬 `crates/tako-control/tests/issue3099_shared_profiles_write_watchdog.rs`
+  （置き場のパスを作る関数が子の入口・番より前に書くと `file:line`）。置き場を消して作るヘルパは頭で番を呼ぶ。
+  親の置き場には隔離先の初期化が `ensure_defaults` と同じ種を先にまく（最初の種まきが 2 つの腕の間に入ると
+  「まだ無い」→「default」と答えが変わるため。子は空の置き場から始まる）。実物: #1453 の adopt のテストが
+  作って消したプロファイルを `diagnostics` の 2 つの腕の片方だけが読んで落ち、#1453 の自動生成のテストは
+  共有の `default.yaml` に個人ルールと cwd を書いたまま戻していなかった。projects.yaml は広げていない
+  （親の書き手は `with_test_project` の `TEST_PROJECT_LOCK` の下で足して消すだけで、一覧全体を読む読み手も
+  同じロックの持ち主。ロックを取らない読み手はプロファイルに載ったキーだけを引く = 2026-12 の実測）
 - **やらない**: モジュールごとの `Mutex` で書き換えを囲んで済ませる（同じロックを取らない読み手が
   別のモジュールに居る）。直列化は最後の手段で、使うなら下の目印に理由を書く
 - **番犬**: `crates/tako-control/tests/issue2400_test_env_write_watchdog.rs` が、テストの中の
@@ -5222,13 +5235,13 @@ CI 完了前に merge され（merge 04:24:10 / Windows 完了 04:48:24）、過
 - **clippy の指摘も 0 件に保つ**（#2850）。Windows でだけコンパイルされる行は macOS の clippy から見えず、
   Windows の clippy は一度も回っていなかった（着手時 13 件。うち 1 件は visual-test の宇宙にしか出ない）。
   **windows ジョブと並走する別ジョブ `windows-clippy`**（「Windows（clippy の指摘 0 件のゲート。#2850）」）が
-  macOS ジョブの clippy と**同じ 3 つの feature 宇宙**を同じ `scripts/warning-gate.sh` に通す
+  macOS の lint のジョブ（`macos-checks`。#3126）の clippy と**同じ 3 つの feature 宇宙**を同じ `scripts/warning-gate.sh` に通す
   （`-- -D warnings` は付けない = 最初に指摘の出たクレートで止まり依存先が検査されない）。
   **windows ジョブの段にしない**: clippy は check の単位でビルドの成果物を使い回せず約 13 分かかるので、段にすると
   windows ジョブがそのぶん伸びる（段だった PR #2862 の run で 81.5 分 = 上限 90 分の手前）。別ジョブは約 15 分で
   windows ジョブより先に終わる。**キャッシュは持たない**（licenses ジョブと同じ。速くしても CI の待ちは縮まず、
   clippy の単位の rust-cache 約 1.4 GiB が Actions のキャッシュの上限 10 GiB をあふれさせる）。
-  走らせる判定は macOS ジョブの lint と同じ（docs だけなら skip = #2084・定期実行では走らない）。
+  走らせる判定は `macos-checks` と同じ（docs だけなら skip = #2084・定期実行では走らない）。
   実測と直し方の順は `.agent/commands.md` の Windows のクロス検査の行。手元は `scripts/check-windows.sh` が
   xwin の clippy で同じ 3 つを回す。番犬 `ci_windows_test_compile.rs` の
   `windowsのclippyの指摘を並走するジョブで0件に保つ`（windows ジョブへ戻す・宇宙の足し引き・判定や
@@ -5268,7 +5281,9 @@ Windows ランナーには **psmux / tmux / claude / codex CLI が無く、セ�
 rust-cache（`Swatinem/rust-cache@v2`）を使う箇所（`ci.yml` の macOS / Windows）は、
 **直前のステップで `scripts/lib/cargo-root-manifest-key.sh` の
 指紋を作り、rust-cache の `key` へ渡す**。rust-cache を新しく足すときもこの 2 ステップの組にする
-（テスト `scripts/test-cargo-root-manifest-key-1915.sh` が CI の macOS ジョブで数と並びを見る）。
+（テスト `scripts/test-cargo-root-manifest-key-1915.sh` が CI の `macos-checks` ジョブで数と並びを見る）。
+**保存は main の push だけ**（`save-if: ${{ github.ref == 'refs/heads/main' }}`。#3126）。同じテストが
+rust-cache の本数とこの行の本数の一致を見る（理由は下の「CI の macOS は 2 本を並走させる」節）。
 
 **タグで起動する workflow（`release-windows.yml`）には rust-cache を置かない（#1921）**。
 GitHub のキャッシュは ref ごとに分かれ、タグの run が復元できるのは「そのタグ」と
@@ -5290,10 +5305,67 @@ release / create）の rust-cache は 0 本」を見る。
   version は夜間リリースがほぼ毎日上げる（直近 90 日で 65 回）ので、混ぜると毎日キャッシュが外れる
 - `key` 入力は**復元の前方一致キーの側にも入る**（rust-cache の `restoreKey` = 接頭辞 + 環境のハッシュ）。
   だから指紋が変わった最初の 1 回は復元無し（コールド）で組む。Cargo.lock の変更のような
-  部分復元にはならない。版以外の変更は直近 90 日で 9 コミットなので、その回だけの費用として受け入れている
+  部分復元にはならない。版以外の変更は直近 90 日で 9 コミットなので、その回だけの費用として受け入れている。
+  **「最初の 1 回だけ」は main の run がコールドのまま上限の内に緑で終わることが前提**（rust-cache は失敗・
+  打ち切りの run では保存しない）。#3126 では指紋の変更（12/08 01:27 頃）の後の main の macOS が 2 本続けて
+  90 分で打ち切られ、新しいキーのキャッシュが main に載らないまま PR の run が全部コールドになった。
+  ジョブはコールドでも上限に余裕を残す形に保つ（次の節）
 - 設定の置き場で効き方が違う: `.cargo/config.toml` はキーの末尾に入る（変えると部分復元 + 保存）、
   ルートの Cargo.toml は指紋経由で接頭辞に入る（変えるとコールド 1 回 + 保存）。
   どちらも「変えたのにキャッシュが古いまま」にはならない
+
+## CI の macOS は 2 本を並走させる（Issue #3126）
+
+`ci.yml` の macOS は **`macos`「macOS（build + test）」= ビルド + 全テスト + 実 tmux の台帳**と、
+**`macos-checks`「macOS（lint + スクリプトの検査 + PWA e2e）」= fmt + clippy の 3 宇宙 + ビルド + docs の同期 +
+シェルのモックテスト + PWA e2e** の 2 本を並走させる。以前は 1 本（「macOS（build + lint + test）」）で全部を
+直列に回し、2026-12-07〜08 の完了した 18 run で 79〜87 分・3 本が上限 90 分で打ち切られた（緑の PR が
+cancelled で赤になり、回し直しにまた 90 分。PR #3102 の run 47978455146 はシェルのモックテストの途中で切れた）。
+
+分ける前の内訳（分。`gh api …/actions/runs/<id>/jobs` の step の started_at → completed_at。準備・後片付けは省く）:
+
+| run | 結果 | 全体 | lint（fmt + clippy 3 宇宙） | ビルド | テスト（コンパイル + 実行） | スクリプト・docs の同期 | PWA e2e | rust-cache |
+|---|---|---|---|---|---|---|---|---|
+| 47948413627（main） | success | 79.3 | 12.7 | 4.3 | 41.1 | 17.6 | 1.7 | 当たり |
+| 47974364607 | success | 85.3 | 14.4 | 4.5 | 43.6 | 18.5 | 1.8 | 当たり |
+| 47978533436 | success | 87.5 | 19.5 | 7.8 | 37.9 | 18.4 | 1.8 | 外れ |
+| 47962702259 | success | 87.4 | 18.9 | 8.5 | 37.7 | 18.6 | 1.7 | 外れ |
+| 47974993039（main） | cancelled | 90.3 | 20.8 | 8.7 | 41.1 | 18.9 で打ち切り | — | 外れ |
+| 47978318665（main） | cancelled | 90.5 | 21.7 | 8.4 | 44.0 | 15.0 で打ち切り | — | 外れ |
+
+テストの 38〜44 分はコンパイル約 9 分 + テストバイナリ 634 本の直列の実行 29〜35 分。実行の 71% は 5 秒以上かかる
+82 本が占め（0.5 秒未満が 313 本）、起動の固定費ではない。遅いテストは別 Issue で 1 本ずつ追う
+（#3129・#3130 = Rust の番犬・#3131〜#3133 = シェルのテスト）。
+
+- **テストの列（`macos`）に lint・シェルのモックテスト・docs の同期を戻さない**。clippy は check の単位で組むので
+  ビルドの成果物を使い回せず、どれも最長の列へそのまま足される。番犬 `ci_windows_test_compile.rs` が
+  `macos` に clippy の段があれば落とし、Windows の clippy の宇宙と `if:` は `macos-checks` と突き合わせる。
+  `issue2106_real_tmux_gate_watchdog.rs` は `macos` の「tmux を入れる → テスト → 台帳」の並びを見る
+- **`macos` の `cargo test` は `--no-fail-fast`**（Windows の #1278 と同じ理由。分ける前の macOS には無かった）。
+  無いと最初に落ちたバイナリで打ち切り、後ろの番犬が走らない。PR #3128 の 1 回目は tako-control の lib の
+  間欠 1 件（#3125）で残りの約 590 本が走らなかった。テストだけのジョブなので、走らせ切っても上限に余裕がある
+- **並走は macOS の同時枠（5 本）が空いているときだけ**。PR #3128 の 1 回目は枠が埋まっていて、`macos-checks` が
+  `macos` の終わりまで queued だった。上限はジョブの開始から数えるので打ち切りには効かないが、PR の待ちは延びる
+- **新しいシェルのモックテスト・docs の同期の検査は `macos-checks` に足す**。`target/debug/tako` と PATH の tmux を
+  前提にするスクリプトのため、`macos-checks` も分ける前と同じ順でビルドと tmux を置いている
+- **2 本にした理由**（比べた案）: 3 本以上（lint / テスト / スクリプト）に割ると各ジョブにビルドと準備が重なり、
+  macOS のランナーの同時枠（5 本）を 1 run で 3 本使う（PR が重なった回は分ける前から 11〜35 分 queued）。
+  2 本ならビルド 1 回ぶん（キャッシュが当たれば約 4.5 分）と準備の重なりだけで、テストの列から lint と
+  スクリプトの約 30 分を外せる。上限を上げるだけの案は回し直しの待ちが延びるうえ、テストは 1 日に数本ずつ
+  増えるのでまた上限に届く。テストの列を 2 本へ割る案（`--test` の glob で分ける）は、割った両方で
+  ライブラリのコンパイルが重なり枠も食うので、テストの列が再び上限の 75% に近づくまで採らない
+- **rust-cache は main の push でだけ保存する**（`save-if`。macOS 2 本と Windows）。PR のキャッシュは GitHub の仕様で
+  その PR の ref からしか読めず、他の PR に効かないまま 1 本 1.7〜1.9 GB で上限 10 GB を埋め（12/08 実測 11.6 GB）、
+  main のキャッシュを押し出していた。PR の run は main のキャッシュを復元するだけになり、保存の段（macOS 約 1 分・
+  Windows 2〜4 分）も消える。指紋（#1915）を変える PR は、その PR の run が毎回コールドになる（以前は 2 回目から
+  自分の保存が当たった）。直近 90 日で 9 コミットなので受け入れる
+- **切り替えの日の注意**: 2 本に分ける前の main から分かれた PR は、`wait-pr-checks.sh` / `merge-pr.sh` が
+  終了コード 6（base にだけある job = `macos-checks`。#2883）を返す。古い head の 1 本のジョブ
+  「macOS（build + lint + test）」は lint とスクリプトも回しているので、`TAKO_WAIT_PR_CHECKS_SET=head` で
+  判定してよい（main を取り込んで回し直してもよい）
+- Windows ジョブ（上限 90 分）はランナーの速さが 3 段あり、テストの実行が 19 / 28 / 34 分と一律にずれる。
+  遅い段ではキャッシュが当たっても 74〜77 分、外れると 83〜87 分（同じ 18 run）。`save-if` で消えるのは外れの
+  ビルド +6 分と保存 2〜4 分で、遅い段の当たりの 77 分は残る（テストの列の分け方は #3134）
 
 ## docs だけの変更で Rust の重いジョブを skip する（Issue #2084）
 
@@ -6688,6 +6760,7 @@ file:line を名指して落ちる（除外はヘルパ自身と `test-virtual-d
 |---|---|---|
 | 本番の env を渡さない | `ISOLATED_GUI_DROP_ENV` を `env -u` する。制御プレーン（`TAKO_SOCKET` / `TAKO_TOKEN` / `TAKO_MCP_URL` / `TAKO_PANE_ID` / `TAKO_TAB_ID`）・器（`TAKO_OSC_SINK` / `TAKO_BACKEND_SOCKET`）・mod（`CLAUDE_CODE_PLUGIN_DIRS` / `TAKO_CLI`）・`TAKO_ORCHESTRATOR_ROLE`・`TAKO_ORIG_ZDOTDIR`・呼び出し元の claude のセッションの印（`CLAUDECODE` / `CLAUDE_CODE_SESSION_ID` など） | 同じ名前を並べればその値が届く |
 | 自動リネームを止める | `TAKO_AUTO_RENAME=0`（export された値は尊重する） | `TAKO_AUTO_RENAME=1 TAKO_CLAUDE_BIN=<偽の claude>` を並べる（`test-solo-tab-title-2127.sh`） |
+| 本物の `pmset` を打たせない（#3142） | `TAKO_2904_FAKE_PMSET` を、ログの置き場の隣の空の dir `isolated-pmset` へ向ける（`SleepDisabled` = 0・sudoers 未登録と読む）。蓋を閉じて外部ディスプレイで使っている利用者の画面を、#3142 より前のバイナリの `pmset displaysleepnow` が起動のたびに消してロックするのを防ぐ | 偽の `sudo` などを置いた自分の dir を並べるか export する（`test-sync-arm-offload-2961.sh`。空の export は未指定と同じ） |
 | 本物の claude の設定 dir を使わせない | export された `CLAUDE_CONFIG_DIR` は使わない。GUI の HOME が一時の dir なら外すだけ（claude はその HOME の `.claude`）、利用者のホームのままならログの置き場の隣の一時 dir（`$ISOLATED_GUI_CLAUDE_CONFIG_DIR`） | 本物の認証で実物の claude を動かす検証だけが `CLAUDE_CONFIG_DIR="$CCD"` を並べる（`test-claude-mod-1879.sh` ほか mod の 4 本） |
 | 既定の `.zshrc` | GUI の ZDOTDIR（無ければ HOME）が利用者のホームの外で、zsh の rc が 1 つも無ければ固定プロンプト（`tako %1~ %% `）の `.zshrc` を置く。zsh の初回設定メニューが `tako send` の入力を食う（#1945）・画面に実ユーザー名を出さない（#927） | 自分の rc を先に置けば書かない |
 | 発見の置き場を決める（#2598） | GUI へ届く `TAKO_DISCOVERY_DIR` が空ならログの置き場の隣の `isolated-discovery`（`$ISOLATED_GUI_DISCOVERY_DIR`）。待ち（`wait_isolated_gui` → `iso_cli`）は同じ置き場を読み、この GUI へだけ繋ぐ | `TAKO_DISCOVERY_DIR=<dir>` を並べるか export する（空の指定は未指定と同じに読む） |

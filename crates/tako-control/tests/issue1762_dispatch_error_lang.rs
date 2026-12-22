@@ -14471,9 +14471,10 @@ fn remote_refusal_index(r: &RemoteRefusal) -> usize {
         RemoteRefusal::UploadBodyUnreadable(_) => 148,
         RemoteRefusal::UploadMultipartUnterminated => 149,
         RemoteRefusal::StopIntentNotCleared { .. } => 150,
+        RemoteRefusal::TransferEncodingNotAccepted => 151,
     }
 }
-const REMOTE_REFUSAL_VARIANTS: usize = 151;
+const REMOTE_REFUSAL_VARIANTS: usize = 152;
 
 /// `ShutdownReject` の通し番号（網羅 match = 足すとここがコンパイルで落ちる）
 fn shutdown_reject_index(r: &ShutdownReject) -> usize {
@@ -15037,6 +15038,11 @@ fn remote_refusal_table() -> Vec<(RemoteRefusal, String)> {
         (
             RemoteRefusal::OriginNotAllowed("https://evil.example".into()),
             "Origin 'https://evil.example' は許可されていない".into(),
+        ),
+        // #3110（新設。2365 より前には無い断り）
+        (
+            RemoteRefusal::TransferEncodingNotAccepted,
+            "Transfer-Encoding 付きの要求は受け付けない（本文は Content-Length を付けて送ること）".into(),
         ),
         (
             RemoteRefusal::PeerUnverified(PeerReject::NoPeerAddr),
@@ -19043,9 +19049,11 @@ fn reply_note_index(n: &ReplyNote) -> usize {
         ReplyNote::PreviewClosedDuringSave { .. } => 345,
         // #3086: スラッシュコマンドの窓の案内
         ReplyNote::DialogCommandWindow => 346,
+        // #3142: 蓋閉じ継続が効いているのにディスプレイを消していない理由
+        ReplyNote::SleepGuardDisplayKept(_) => 347,
     }
 }
-const REPLY_NOTE_VARIANTS: usize = 347;
+const REPLY_NOTE_VARIANTS: usize = 348;
 
 /// 見本の Remote Control の理由・次の一手（中身は `claude_remote` の日英の `Note`）
 const RC_REASON: tako_core::platform::support::Note =
@@ -20062,6 +20070,25 @@ fn reply_note_table() -> Vec<(ReplyNote, String)> {
         (
             ReplyNote::SleepGuardDisplayOff,
             "ディスプレイ: 消灯済み（蓋閉じ中）".into(),
+        ),
+        // #3142 で足した行（#2365 より前の固定文は無い = 今の日本語を固定する）
+        (
+            ReplyNote::SleepGuardDisplayKept(
+                tako_control::platform::lid::DisplaySleepSkip::ExternalDisplay,
+            ),
+            "ディスプレイ: 蓋閉じ中も消さない（外部ディスプレイを使用中）".into(),
+        ),
+        (
+            ReplyNote::SleepGuardDisplayKept(
+                tako_control::platform::lid::DisplaySleepSkip::DisplaysUnknown,
+            ),
+            "ディスプレイ: 蓋閉じ中も消さない（外部ディスプレイの有無を調べられない）".into(),
+        ),
+        (
+            ReplyNote::SleepGuardDisplayKept(
+                tako_control::platform::lid::DisplaySleepSkip::Verification,
+            ),
+            "ディスプレイ: 蓋閉じ中も消さない（検証用の起動は本物の画面を消さない）".into(),
         ),
         // #2904 で足した行（#2365 より前の固定文は無い = 今の日本語を固定する）
         (

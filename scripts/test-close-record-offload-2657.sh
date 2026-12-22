@@ -281,7 +281,7 @@ YAML
     fail "[$r] ⑤ busy 用の worker を spawn できない"
   fi
 
-  grep -F 'セッション kill:' "$D/data/persist.log" 2>/dev/null \
+  grep -F 'セッション kill を要求:' "$D/data/persist.log" 2>/dev/null \
     | sed -E 's/^\[[^]]*\] //; s/pane=[0-9]+/pane=N/; s/session=tako-[0-9a-f]+/session=S/; s/\[pid [0-9]+\]/[pid P]/' \
     > "$D/persist-kill.txt"
   check_ge "[$r] persist.log に「セッション kill」の行（器の worker の close ぶん）" $((ROUNDS + 2)) \
