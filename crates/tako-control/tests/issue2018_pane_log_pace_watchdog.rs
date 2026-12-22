@@ -355,8 +355,8 @@ const INJECTIONS: &[Injection] = &[
     },
     Injection {
         name: "kill してから最後の増分を取り込む",
-        from: "                if let Some(close) = pending_log {\n                    finish_backend_pane_log_close(&logs, &socket, pane_id, close);\n                }\n                tako_core::tmux_backend::kill_session(&socket, &name)",
-        to: "                let killed = tako_core::tmux_backend::kill_session(&socket, &name);\n                if let Some(close) = pending_log {\n                    finish_backend_pane_log_close(&logs, &socket, pane_id, close);\n                }\n                killed",
+        from: "                if let Some(close) = pending_log {\n                    finish_backend_pane_log_close(&logs, &socket, pane_id, close);\n                }\n                closing.settle(\n                    &mut || tako_core::tmux_backend::kill_session(&socket, &name),",
+        to: "                let killed = tako_core::tmux_backend::kill_session(&socket, &name);\n                if let Some(close) = pending_log {\n                    finish_backend_pane_log_close(&logs, &socket, pane_id, close);\n                }\n                closing.settle(\n                    &mut || killed.clone(),",
         expect: "finish_backend_pane_log_close",
     },
 ];

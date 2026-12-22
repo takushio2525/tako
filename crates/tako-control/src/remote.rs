@@ -367,11 +367,41 @@ pub fn set_desired() {
 }
 
 /// 「起動していた」を消す（#1485。`daemon_stop` の成功時だけが呼ぶ）。
-/// 直近の結果も一緒に消す（停止済みの環境に古い自動復帰の記録・降りた理由の記録を残さない）
-pub fn clear_desired() {
-    let _ = std::fs::remove_file(desired_path());
+/// 直近の結果も一緒に消す（停止済みの環境に古い自動復帰の記録・降りた理由の記録を残さない）。
+///
+/// **記録（`desired`）を消せたかは返す**（#3112）。消せずに残ると、次の GUI の起動で自動復帰
+/// （`remote_autostart::autostart_decision`）が daemon を起こし直す = 利用者が止めたリモートが戻るので、
+/// 呼び手（[`forget_if_stopped`]）が stop の応答で断る。もともと無い（`NotFound`）は消えているのと同じで成功。
+///
+/// 直近の結果（`autostart`）と降りた理由（`exit`）はベストエフォートのまま: どちらも `desired` が無ければ
+/// 何も起こさない（起動時の自動復帰も 2 秒の起こし直し `recover_decision` も `desired` を先に見る）ので、
+/// 消せずに残っても `tako remote status` に古い記録が見えるだけで、自動復帰しない側に倒れる
+pub fn clear_desired() -> io::Result<()> {
+    let desired = remove_record(&desired_path());
     let _ = std::fs::remove_file(autostart_path());
     let _ = std::fs::remove_file(exit_path());
+    desired
+}
+
+/// 記録のファイルを消す。もともと無い（`NotFound`）は消えているのと同じなので成功（#3112）
+fn remove_record(path: &std::path::Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// #3112 の A/B の env（`1` = 修正前の形 = 「起動していた」の記録を消せなくても stop の結果をそのまま返す）
+pub const ISSUE3112_LEGACY_ENV: &str = "TAKO_3112_LEGACY";
+
+/// #3112 の A/B が立っているか（**門はここ 1 か所**。検証プロセスの外では常に false = 本番では効かない）。
+/// 要求のたびに読む（テストが `run_alone!` の子で切り替えられるよう、値を覚えない）
+fn issue3112_legacy() -> bool {
+    tako_core::paths::is_verification_process()
+        && matches!(
+            std::env::var(ISSUE3112_LEGACY_ENV).ok().as_deref(),
+            Some("1" | "true" | "on")
+        )
 }
 
 /// daemon が自分で降りた理由の記録（#3060）。daemon が待ち受けを諦めて降りるときに書き、
@@ -4078,13 +4108,45 @@ fn refuse_stop_while_starting() -> Result<(), crate::RemoteRefusal> {
 /// 撃たなかった」のときは PID ファイルを残すので記録も残る = **消す条件は「止まっていること」の 1 つ**。
 /// #2466 以前は正体を確かめられないと PID ファイルを掃除していたので、本物の daemon が
 /// 生きたまま記録まで消えていた
+///
+/// **記録を消せなければ断る**（#3112。FR-6.37）。daemon は止まっているが、残った記録で次の GUI の起動が
+/// daemon を起こし直すので、成功と答えない（CLI は非 0・MCP はエラー・設定画面は停止の失敗の表示）。
+/// stop 自体の断り（もともと止まっていた ほか）があれば先に載せる（`prior`）
 fn forget_if_stopped(
     result: Result<Value, crate::RemoteRefusal>,
 ) -> Result<Value, crate::RemoteRefusal> {
     if daemon_status()["running"].as_bool() != Some(true) {
-        clear_desired();
+        if let Err(error) = clear_desired() {
+            // A/B（`TAKO_3112_LEGACY=1`）: 修正前の形 = 消せたかを見ずに stop の結果を返す
+            if !issue3112_legacy() {
+                return Err(intent_not_cleared(result.err(), &error));
+            }
+        }
     }
     result
+}
+
+/// 「起動していた」の記録を消せなかった断り（#3112）。手で消す手順は打つ OS のもの
+fn intent_not_cleared(
+    prior: Option<crate::RemoteRefusal>,
+    error: &io::Error,
+) -> crate::RemoteRefusal {
+    let path = desired_path();
+    crate::RemoteRefusal::StopIntentNotCleared {
+        path: path.display().to_string(),
+        error: error.to_string(),
+        remove: remove_record_command(&path),
+        prior: prior.map(Box::new),
+    }
+}
+
+/// 記録のファイルを人が消す手順（打つ OS のもの。[`identity_check_commands`] の `remove` と同じ形）
+fn remove_record_command(record: &std::path::Path) -> String {
+    if cfg!(windows) {
+        format!("Remove-Item {}", record.display())
+    } else {
+        format!("rm {}", record.display())
+    }
 }
 
 /// デーモン停止後に残った serve 設定をベストエフォートで解除する。

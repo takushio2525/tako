@@ -364,8 +364,13 @@ impl SessionBackend for PsmuxBackend {
                 reason: super::InvalidSessionReason::NotOurs,
             });
         }
-        // 既に無い場合も psmux は exit 0 を返す（実測）。無害なので区別しない
-        let result = self.run(&["kill-session", "-t", self.target(session)]);
+        // 既に無い場合、古い psmux（3.3.7 の実測）は exit 0 を返し、今の psmux（master 111b051）は
+        // `psmux: can't find session: <名前>` を exit 1 で返す。どちらも無害なので成功にする。
+        // 「無い」の判定は tmux と同じ 1 実装（#3109。`kill-session: … still present after 5s` は失敗のまま）
+        let result = match self.run(&["kill-session", "-t", self.target(session)]) {
+            Err(stderr) if crate::tmux::stderr_means_gone(&stderr) => Ok(String::new()),
+            other => other,
+        };
         self.owners.release(session);
         result.map(|_| ()).map_err(BackendError::Operation)
     }
@@ -1451,6 +1456,42 @@ mod tests {
         let b = backend();
         let err = b.kill(&session("user-session")).unwrap_err();
         assert!(matches!(err, BackendError::InvalidSession { .. }), "{err}");
+    }
+
+    /// #3109: 今の psmux は無いセッションの kill を `psmux: can't find session: <名前>`（exit 1）で
+    /// 返す（master 111b051 の kill-session の腕）。それは成功（既に無い）として潰し、5 秒経っても
+    /// 消えない断り（同じ腕の `still present after 5s`）は誤りで返す。偽の psmux で両方を流す
+    #[test]
+    #[cfg(unix)]
+    fn kill_は無いを潰し消えない断りを返す() {
+        let dir = crate::test_residue::ScratchDir::new("psmux-3109");
+        for (name, stderr, gone) in [
+            ("gone", "psmux: can't find session: tako-x", true),
+            (
+                "noserver",
+                "psmux: no server running on session 'tako-x'",
+                true,
+            ),
+            (
+                "stuck",
+                "psmux: kill-session: session 'tako-x' still present after 5s",
+                false,
+            ),
+        ] {
+            let bin = dir.path().join(format!("psmux-{name}"));
+            crate::fake_exec::write_script(
+                &bin,
+                &format!("#!/bin/sh\necho \"{stderr}\" >&2\nexit 1\n"),
+            );
+            let b = PsmuxBackend::with_parts(
+                bin.display().to_string(),
+                VERIFIED_VERSION.into(),
+                "tako-unit".into(),
+                dir.path().join(format!("owners-{name}")),
+            );
+            let result = b.kill(&session("tako-x"));
+            assert_eq!(result.is_ok(), gone, "{name}: {result:?}");
+        }
     }
 
     /// **要件 6**: 検証済みバージョンだけを無条件に信じる

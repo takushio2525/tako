@@ -50,6 +50,13 @@ pub const LEGACY_ENV: &str = "TAKO_2904_LEGACY";
 /// - `<dir>/sudo`: `sudo` の代わりに起こすもの（引数は本物と同じ `-n /usr/bin/pmset -a disablesleep 0|1`）
 /// - `<dir>/SleepDisabled`: いまの値（`1` = 倒れている）。IORegistry の代わりに読む
 /// - `<dir>/sudoers`: 在れば sudoers 登録済みとみなす
+///
+/// 蓋閉じ中のディスプレイ消灯（#311 / #3142）の材料。どれも**無ければ本物を読み**、本物の
+/// `pmset displaysleepnow` だけは無くても起こさない（検証プロセスの門 = `power::iokit::display_sleep_program`）:
+///
+/// - `<dir>/AppleClamshellState`: 蓋（`1` = 閉じている）
+/// - `<dir>/external-displays`: 物理の外部ディスプレイ（`present` / `absent`・他の字 = 調べられない）
+/// - `<dir>/pmset`: `pmset` の代わりに起こすもの（引数は本物と同じ `displaysleepnow`）
 pub const FAKE_ENV: &str = "TAKO_2904_FAKE_PMSET";
 
 /// A/B（[`LEGACY_ENV`]）が立っているか
@@ -80,6 +87,32 @@ pub fn fake_sleep_disabled() -> Option<bool> {
             .map(|s| s.trim() == "1")
             .unwrap_or(false),
     )
+}
+
+/// 偽の蓋の状態（検証のときだけ）。`None` = 本物（IORegistry）を読む（#3142）
+#[cfg(target_os = "macos")]
+pub(super) fn fake_lid_closed() -> Option<bool> {
+    let text = std::fs::read_to_string(fake_dir()?.join("AppleClamshellState")).ok()?;
+    Some(text.trim() == "1")
+}
+
+/// 偽の外部ディスプレイ（検証のときだけ）。`None` = 本物を数える（#3142）
+#[cfg(target_os = "macos")]
+pub(super) fn fake_external_displays() -> Option<super::display_sleep::ExternalDisplays> {
+    use super::display_sleep::ExternalDisplays;
+    let text = std::fs::read_to_string(fake_dir()?.join("external-displays")).ok()?;
+    Some(match text.trim() {
+        "present" => ExternalDisplays::Present,
+        "absent" => ExternalDisplays::Absent,
+        _ => ExternalDisplays::Unknown,
+    })
+}
+
+/// `pmset displaysleepnow` の代わりに起こすもの（検証のときだけ）。`None` = 何も起こさない（#3142）
+#[cfg(target_os = "macos")]
+pub(in crate::platform) fn fake_display_sleep() -> Option<std::ffi::OsString> {
+    let path = fake_dir()?.join("pmset");
+    path.exists().then(|| path.into_os_string())
 }
 
 /// sudoers.d/tako-sleep-guard が登録済みか（**macOS 固有の手段**）

@@ -191,7 +191,171 @@ fn git_command(repo: &Path) -> Command {
     cmd.current_dir(repo);
     cmd.env_remove("LC_ALL").env("LC_CTYPE", "UTF-8");
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    // #3119: 非 ASCII（日本語ほか）のパスを 8 進の引用にしない。`-c` はコマンドラインの設定なので
+    // 利用者の `~/.gitconfig`・リポジトリの設定より強い。サブコマンドより前に置く（呼び手が後ろへ
+    // `args` を足す）。タブ・改行・`"`・`\` を含むパスはこれでも引用されるので、パスの読み手は
+    // [`unquote_path`] を通す
+    if !issue3119_legacy() {
+        cmd.args(["-c", "core.quotepath=off"]);
+    }
     cmd
+}
+
+// ──────────────────────── パスの引用（#3119） ────────────────────────
+//
+// git は既定（`core.quotepath=true`）で、0x80 以上のバイト（日本語ほか）・制御文字・`"`・`\` を
+// 含むパスを **C 形式の引用つき**（`"\346\227\245\346\234\254\350\252\236.txt"` / `"tab\tx.txt"`）で出す。
+// これを外さずにパスとして使っていたので、git パネルのステージが pathspec のエラーで落ち、
+// ファイルツリーの色が付かず、差分の名前が空になっていた。
+//
+// 直し方は 2 段:
+// 1. [`git_command`] が `-c core.quotepath=off` を前置する（非 ASCII は素の UTF-8 で出る。
+//    人が読む出力 = reset / pull の結果も読める名前になる）
+// 2. それでも引用される形（タブ・改行・`"`・`\` を含むパス）は、パスを読む所がすべて
+//    [`unquote_path`] の 1 実装で外す
+//
+// `-z` へ寄せない理由: `git diff` のパッチの見出し（`diff --git "a/…" "b/…"`）は `-z` を付けても
+// 引用されたまま（Apple Git 2.50.1 の実測）なので、引用を外す実装はどのみち要る。読み手ごとに
+// NUL 区切りへ組み直すより 1 実装を通す方が差分が小さく、読み手の漏れも番犬
+// （`crates/tako-control/tests/issue3119_git_quoted_path_watchdog.rs`）で名指せる
+
+/// [`issue3119_legacy`] の env（`1` = 修正前と同じく、git の出力のパスを引用つきのまま使い、
+/// `core.quotepath=off` も付けない）。検証プロセスの内側でだけ読む
+const ISSUE3119_LEGACY_ENV: &str = "TAKO_3119_LEGACY";
+
+/// #3119 の直しを使わず修正前へ戻すか（**門はここ 1 か所**）。検証プロセスでなければ常に偽
+/// （本番の GUI・daemon・CLI では env を読まない）。値は覚えない（テストが `run_alone!` の子で
+/// 切り替えられるよう、呼ぶたびに読む）
+fn issue3119_legacy() -> bool {
+    issue3119_legacy_in(crate::paths::is_verification_process())
+}
+
+/// [`issue3119_legacy`] の本体（門の答えを受ける。本番 = 偽で env を読まないことをテストが直に確かめる）
+fn issue3119_legacy_in(verification: bool) -> bool {
+    if !verification {
+        return false;
+    }
+    matches!(
+        std::env::var(ISSUE3119_LEGACY_ENV)
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// git の出力の 1 本のパスから C 形式の引用を外す（#3119）。
+///
+/// 引用は `"` で始まり `"` で終わる 1 語で、中は `\a \b \t \n \v \f \r \" \\` と 3 桁の 8 進
+/// （`\346`）。8 進で書かれたバイト列は UTF-8 として読み直す（UTF-8 でないバイトは U+FFFD。
+/// git の出力の読み = [`run_git_raw_typed`] の `from_utf8_lossy` と同じ扱い）。
+/// 引用されていないパスと、引用として読めない形（閉じの `"` が無い・知らないエスケープ・
+/// 後ろに余りがある）はそのまま返す。git は `"` を含むパスを必ず引用するので、
+/// `"` で始まる素のパスと取り違えることはない
+pub fn unquote_path(raw: &str) -> String {
+    if issue3119_legacy() {
+        return raw.to_string();
+    }
+    match parse_c_quoted(raw) {
+        Some((path, used)) if used == raw.len() => path,
+        _ => raw.to_string(),
+    }
+}
+
+/// `s` の頭の C 形式の引用 1 語を読む（#3119）。`(外したパス, 読んだバイト数)`。
+/// 頭が `"` でない・閉じの `"` が無い・知らないエスケープは `None`
+fn parse_c_quoted(s: &str) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 1;
+    while let Some(&byte) = bytes.get(i) {
+        match byte {
+            b'"' => return Some((String::from_utf8_lossy(&out).into_owned(), i + 1)),
+            b'\\' => {
+                let (decoded, used) = match *bytes.get(i + 1)? {
+                    b'a' => (0x07, 2),
+                    b'b' => (0x08, 2),
+                    b't' => (b'\t', 2),
+                    b'n' => (b'\n', 2),
+                    b'v' => (0x0b, 2),
+                    b'f' => (0x0c, 2),
+                    b'r' => (b'\r', 2),
+                    b'"' => (b'"', 2),
+                    b'\\' => (b'\\', 2),
+                    b'0'..=b'3' => {
+                        let digits = bytes.get(i + 1..i + 4)?;
+                        if !digits.iter().all(|d| (b'0'..=b'7').contains(d)) {
+                            return None;
+                        }
+                        let value = digits
+                            .iter()
+                            .fold(0u32, |acc, d| acc * 8 + u32::from(d - b'0'));
+                        (u8::try_from(value).ok()?, 4)
+                    }
+                    _ => return None,
+                };
+                out.push(decoded);
+                i += used;
+            }
+            _ => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+/// `git diff --name-only` の出力（1 行 1 パス）を読む（#3119。引用を外す）
+fn parse_name_only(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(unquote_path)
+        .collect()
+}
+
+/// `diff --git <a> <b>` の見出し（`diff --git ` の後ろ）から新しい側（b）のパスを取る（#3119）。
+///
+/// どちらかが引用つき（`"a/…" "b/…"` / `a/x "b/tab\tx"` / `"a/tab\tx" b/x`）なら引用を外す。
+/// 引用されていない側の `a/` は `"` を含まない（含めば git が引用する）ので、a 側が素なら
+/// 最初の `"` が b 側の頭。どちらも素なら従来どおり最後の ` b/` から後ろ
+fn diff_header_new_path(rest: &str) -> String {
+    if !issue3119_legacy() {
+        if let Some(path) = quoted_diff_header_new_path(rest) {
+            return path;
+        }
+    }
+    rest.rsplit_once(" b/")
+        .map(|(_, p)| p)
+        .unwrap_or("")
+        .to_string()
+}
+
+/// [`diff_header_new_path`] のうち、どちらかの側が引用つきの見出し。どちらも素なら `None`
+fn quoted_diff_header_new_path(rest: &str) -> Option<String> {
+    let b_side = if rest.starts_with('"') {
+        let (_, used) = parse_c_quoted(rest)?;
+        rest.get(used..)?.strip_prefix(' ')?
+    } else {
+        let at = rest.find('"')?;
+        if !rest[..at].ends_with(' ') {
+            return None;
+        }
+        &rest[at..]
+    };
+    let path = match parse_c_quoted(b_side) {
+        Some((path, used)) if used == b_side.len() => path,
+        Some(_) => return None,
+        None => b_side.to_string(),
+    };
+    Some(match path.strip_prefix("b/") {
+        Some(stripped) => stripped.to_string(),
+        None => path,
+    })
 }
 
 fn run_git(repo: &Path, args: &[&str]) -> Result<String, String> {
@@ -809,7 +973,8 @@ pub fn status_tree(repo: &Path) -> GitStatus {
     parse_status(&out)
 }
 
-fn parse_status(raw: &str) -> GitStatus {
+pub(crate) fn parse_status(raw: &str) -> GitStatus {
+    let legacy_3119 = issue3119_legacy();
     let mut result = GitStatus::default();
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("# branch.head ") {
@@ -825,10 +990,17 @@ fn parse_status(raw: &str) -> GitStatus {
                 let mut chars = xy_str.chars();
                 let index = chars.next().unwrap_or('.');
                 let worktree = chars.next().unwrap_or('.');
-                // パスはフィールド 9 以降（タブ区切りではなくスペース区切り）
-                let path = line.splitn(9, ' ').last().unwrap_or("").to_string();
-                // リネーム (2 ...) はタブ区切りで new\told になる
-                let path = path.split('\t').next().unwrap_or(&path).to_string();
+                // パスは `1` がフィールド 9、`2`（リネーム / コピー）は類似度の欄（`R100`）が
+                // 1 つ多くフィールド 10（#3119。9 で切ると `R100 新しい名前` をパスにしていた）
+                let fields = if line.starts_with("2 ") && !legacy_3119 {
+                    10
+                } else {
+                    9
+                };
+                let rest = line.splitn(fields, ' ').last().unwrap_or("");
+                // リネーム (2 ...) はタブ区切りで new\told になる。引用つきのパスの中のタブは
+                // `\t` の 2 文字なので、素のタブは区切りだけ
+                let path = unquote_path(rest.split('\t').next().unwrap_or(rest));
                 result.entries.push(GitStatusEntry {
                     path,
                     index,
@@ -841,7 +1013,7 @@ fn parse_status(raw: &str) -> GitStatus {
             // これを無視していたため、コンフリクト中のファイルが git パネルから
             // まるごと消え「変更はありません」と表示されていた
             if line.len() > 4 {
-                let path = line.splitn(11, ' ').last().unwrap_or("").to_string();
+                let path = unquote_path(line.splitn(11, ' ').last().unwrap_or(""));
                 if !path.is_empty() {
                     result.entries.push(GitStatusEntry {
                         path,
@@ -853,7 +1025,7 @@ fn parse_status(raw: &str) -> GitStatus {
                 }
             }
         } else if let Some(rest) = line.strip_prefix("? ") {
-            let path = rest.to_string();
+            let path = unquote_path(rest);
             result.entries.push(GitStatusEntry {
                 path,
                 index: '?',
@@ -862,7 +1034,8 @@ fn parse_status(raw: &str) -> GitStatus {
         } else if let Some(rest) = line.strip_prefix("! ") {
             // #1009: `--ignored` を付けたときだけ出る無視エントリ。
             // `status()` は `--ignored` を渡さないので既存の呼び出し側には現れない
-            let path = rest.to_string();
+            // （ディレクトリの末尾の `/` は引用の内側 = `"\347\224\237…/"`。外すと `生成物/`）
+            let path = unquote_path(rest);
             if !path.is_empty() {
                 result.entries.push(GitStatusEntry {
                     path,
@@ -946,7 +1119,7 @@ fn parse_diff(raw: &str) -> Vec<DiffFile> {
     let mut current_hunk: Option<DiffHunk> = None;
 
     for line in raw.lines() {
-        if line.starts_with("diff --git ") {
+        if let Some(header) = line.strip_prefix("diff --git ") {
             // 前のハンクを閉じる
             if let Some(hunk) = current_hunk.take() {
                 if let Some(file) = current_file.as_mut() {
@@ -957,12 +1130,8 @@ fn parse_diff(raw: &str) -> Vec<DiffFile> {
             if let Some(file) = current_file.take() {
                 files.push(file);
             }
-            // パスは `b/path` から取る（リネーム時は b 側が新パス）
-            let path = line
-                .rsplit_once(" b/")
-                .map(|(_, p)| p)
-                .unwrap_or("")
-                .to_string();
+            // パスは `b/path` から取る（リネーム時は b 側が新パス。引用つきは外す = #3119）
+            let path = diff_header_new_path(header);
             current_file = Some(DiffFile {
                 path,
                 hunks: Vec::new(),
@@ -1331,7 +1500,26 @@ pub fn show_commit_typed(repo: &Path, hash: &str) -> Result<CommitDetail, GitErr
         ]
     };
     let filter_raw = run_git(repo, &filter_args).unwrap_or_default();
+    let files = parse_commit_files(&numstat_raw, &filter_raw);
 
+    Ok(CommitDetail {
+        hash: fields[0].to_string(),
+        author_name: fields[1].to_string(),
+        author_email: fields[2].to_string(),
+        author_date: fields[3].to_string(),
+        committer_name: fields[4].to_string(),
+        committer_email: fields[5].to_string(),
+        committer_date: fields[6].to_string(),
+        subject: subject.to_string(),
+        body,
+        parents,
+        files,
+    })
+}
+
+/// コミットの変更ファイル一覧を `diff-tree --numstat` と `--name-status` の出力から組む
+/// （#495。#3119 で引用つきのパスを外す。タブ区切りの各欄は git が別々に引用する）
+fn parse_commit_files(numstat_raw: &str, filter_raw: &str) -> Vec<CommitFileChange> {
     // name-status からパス→種別のマップを作る
     let mut kind_map: std::collections::HashMap<String, (char, Option<String>)> =
         std::collections::HashMap::new();
@@ -1342,10 +1530,10 @@ pub fn show_commit_typed(repo: &Path, hash: &str) -> Result<CommitDetail, GitErr
             if k == 'R' || k == 'C' {
                 // リネーム/コピー: "R100\told\tnew" のように来る
                 if parts.len() >= 3 {
-                    kind_map.insert(parts[2].to_string(), (k, Some(parts[1].to_string())));
+                    kind_map.insert(unquote_path(parts[2]), (k, Some(unquote_path(parts[1]))));
                 }
             } else {
-                kind_map.insert(parts[1].to_string(), (k, None));
+                kind_map.insert(unquote_path(parts[1]), (k, None));
             }
         }
     }
@@ -1362,11 +1550,13 @@ pub fn show_commit_typed(repo: &Path, hash: &str) -> Result<CommitDetail, GitErr
         let deletions = parts[1].parse().unwrap_or(0);
         // リネームは "old => new" や "{prefix => suffix}" の形。最後のパスを取る
         let path = if parts.len() > 3 {
-            // タブ区切り 4 列目以降がある = パス内にタブ（極めて稀）
+            // タブ区切り 4 列目以降がある = パス内にタブ（git はタブを含むパスを引用するので、
+            // 引用を外す前に素のタブで割れることは無いはず。従来の形を残す）
             parts[2..].join("\t")
         } else {
             parts[2].to_string()
         };
+        let path = unquote_path(&path);
         let (kind, old_path) = kind_map.get(&path).cloned().unwrap_or(('M', None));
         files.push(CommitFileChange {
             path,
@@ -1376,20 +1566,7 @@ pub fn show_commit_typed(repo: &Path, hash: &str) -> Result<CommitDetail, GitErr
             old_path,
         });
     }
-
-    Ok(CommitDetail {
-        hash: fields[0].to_string(),
-        author_name: fields[1].to_string(),
-        author_email: fields[2].to_string(),
-        author_date: fields[3].to_string(),
-        committer_name: fields[4].to_string(),
-        committer_email: fields[5].to_string(),
-        committer_date: fields[6].to_string(),
-        subject: subject.to_string(),
-        body,
-        parents,
-        files,
-    })
+    files
 }
 
 // ──────────────────────── 操作系 API ────────────────────────
@@ -1794,12 +1971,9 @@ pub fn checkout_preview_typed(repo: &Path, target: &str) -> Result<CheckoutPrevi
     let dirty_files = dirty_tracked_files(&st);
 
     // 切替で内容が変わるファイル = HEAD と切替先の差分
-    let changed: Vec<String> = run_git(repo, &["diff", "--name-only", "HEAD", &resolved])
-        .unwrap_or_default()
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
+    let changed: Vec<String> = parse_name_only(
+        &run_git(repo, &["diff", "--name-only", "HEAD", &resolved]).unwrap_or_default(),
+    );
 
     // git が切替を拒否するのは「未コミット変更 かつ 切替で上書きされる」ファイルだけ。
     // それ以外の変更は切替後も残る（= 消えない）ので、両者を分けて提示する
@@ -1995,12 +2169,9 @@ pub fn merge_preview_typed(repo: &Path, target: &str) -> Result<MergePreview, Gi
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(0);
-    let changed_files: Vec<String> = run_git(repo, &["diff", "--name-only", "HEAD", target])
-        .unwrap_or_default()
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
+    let changed_files: Vec<String> = parse_name_only(
+        &run_git(repo, &["diff", "--name-only", "HEAD", target]).unwrap_or_default(),
+    );
 
     // コンフリクト予測。`git merge-tree --write-tree` は作業ツリー・index を
     // 一切変更せずにマージ結果を計算する（git 2.38+）。使えない git では予測なしと明示する
@@ -2070,13 +2241,14 @@ fn predict_merge_conflicts(repo: &Path, target: &str) -> (Vec<String>, bool) {
 }
 
 /// `git merge-tree --write-tree --name-only` の出力からコンフリクトファイルを取り出す。
-/// 形式: 1 行目 = ツリー OID / 2 ブロック目 = 衝突ファイル名 / 空行 / 以降は説明メッセージ
+/// 形式: 1 行目 = ツリー OID / 2 ブロック目 = 衝突ファイル名 / 空行 / 以降は説明メッセージ。
+/// ファイル名はタブ・改行・`"`・`\` を含むと `core.quotepath=off` でも引用される（#3119。外す）
 fn parse_merge_tree_conflicts(stdout: &str) -> Vec<String> {
     stdout
         .lines()
         .skip(1)
         .take_while(|l| !l.trim().is_empty())
-        .map(|l| l.trim().to_string())
+        .map(|l| unquote_path(l.trim()))
         .filter(|l| !l.is_empty())
         .collect()
 }
@@ -3590,5 +3762,543 @@ mod portability_tests {
             lines.iter().all(|l| !l.contains('\r')),
             "diff 行に CR が残っている: {lines:?}"
         );
+    }
+}
+
+/// #3119: git の出力の引用つきのパス（`core.quotepath` の 8 進・タブ・`"`・`\`）を外して読む。
+///
+/// 材料は Apple Git 2.50.1・`GIT_CONFIG_GLOBAL=/dev/null`（= git の既定）の実出力。
+/// 一時リポジトリの節は、製品の関数が起こす git が利用者の `~/.gitconfig` を読むので、
+/// **リポジトリの設定で `core.quotepath=true`（git の既定）を明示**して利用者の設定に左右されない形にする。
+/// A/B: `TAKO_3119_LEGACY=1 cargo test -p tako-core issue3119` は修正前の形（引用つきのまま・
+/// `core.quotepath=off` なし）へ戻り、このモジュールの節が落ちる
+#[cfg(test)]
+mod issue3119_tests {
+    use super::*;
+
+    const OID: &str = "587be6b4c3f93f93c489c0111bba5596147a26cb";
+    /// `日本語.txt`
+    const NIHONGO_Q: &str = r#""\346\227\245\346\234\254\350\252\236.txt""#;
+    /// `資料/メモ.md`
+    const MEMO_Q: &str = r#""\350\263\207\346\226\231/\343\203\241\343\203\242.md""#;
+    /// `新しい名前.txt`
+    const RENAMED_Q: &str = r#""\346\226\260\343\201\227\343\201\204\345\220\215\345\211\215.txt""#;
+    /// `未追跡.txt`
+    const UNTRACKED_Q: &str = r#""\346\234\252\350\277\275\350\267\241.txt""#;
+    /// `tab<タブ>x.txt`（タブは quotepath を切っても引用される）
+    const TAB_Q: &str = r#""tab\tx.txt""#;
+
+    /// `git status --porcelain=v2 --branch -uall` の既定の実出力（空白・タブ・日本語・
+    /// 日本語のディレクトリの中・リネーム・未追跡）
+    fn status_quoted() -> String {
+        format!(
+            "# branch.oid 93e6dab075fd2745ebc01359f3801b4819b1c9d1\n\
+             # branch.head main\n\
+             1 .M N... 100644 100644 100644 {OID} {OID} a b.txt\n\
+             1 .M N... 100644 100644 100644 {OID} {OID} {TAB_Q}\n\
+             2 RM N... 100644 100644 100644 {OID} {OID} R100 {RENAMED_Q}\t{NIHONGO_Q}\n\
+             1 .M N... 100644 100644 100644 {OID} {OID} {MEMO_Q}\n\
+             ? {UNTRACKED_Q}\n"
+        )
+    }
+
+    fn paths(status: &GitStatus) -> Vec<&str> {
+        status.entries.iter().map(|e| e.path.as_str()).collect()
+    }
+
+    #[test]
+    fn unquote_pathは8進とエスケープを外す() {
+        assert_eq!(unquote_path(NIHONGO_Q), "日本語.txt");
+        assert_eq!(unquote_path(MEMO_Q), "資料/メモ.md");
+        assert_eq!(unquote_path(TAB_Q), "tab\tx.txt");
+        assert_eq!(unquote_path(r#""q\\x\".txt""#), "q\\x\".txt");
+        assert_eq!(unquote_path(r#""a\nb""#), "a\nb");
+        assert_eq!(
+            unquote_path(r#""\a\b\t\n\v\f\r\"\\""#),
+            "\u{7}\u{8}\t\n\u{b}\u{c}\r\"\\"
+        );
+        // quotepath=off: 非 ASCII は素の UTF-8 のまま、タブだけが引用される
+        assert_eq!(unquote_path("\"資料\\tx.md\""), "資料\tx.md");
+        // UTF-8 でないバイト列（Latin-1 の名前など）は U+FFFD（出力全体の読みと同じ扱い）
+        assert_eq!(unquote_path(r#""\377.txt""#), "\u{fffd}.txt");
+    }
+
+    #[test]
+    fn unquote_pathは引用でない形をそのまま返す() {
+        for raw in [
+            "a b.txt",
+            "日本語.txt",
+            "",
+            "src/foo.rs",
+            "\"unterminated",
+            r#""bad\q""#,
+            r#""a" tail"#,
+            r#""\8""#,
+            r#""\34""#,
+            r#""\400""#,
+        ] {
+            assert_eq!(unquote_path(raw), raw, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn parse_statusは引用つきのパスを外す() {
+        let st = parse_status(&status_quoted());
+        assert_eq!(st.branch, "main");
+        assert_eq!(
+            paths(&st),
+            vec![
+                "a b.txt",
+                "tab\tx.txt",
+                "新しい名前.txt",
+                "資料/メモ.md",
+                "未追跡.txt"
+            ]
+        );
+        assert_eq!((st.entries[2].index, st.entries[2].worktree), ('R', 'M'));
+        assert!(st.entries[4].is_untracked());
+    }
+
+    #[test]
+    fn parse_statusはquotepath_offの出力も読む() {
+        let raw = format!(
+            "1 .M N... 100644 100644 100644 {OID} {OID} {TAB_Q}\n\
+             2 RM N... 100644 100644 100644 {OID} {OID} R100 新しい名前.txt\t日本語.txt\n\
+             1 .M N... 100644 100644 100644 {OID} {OID} 資料/メモ.md\n\
+             ? 未追跡.txt\n"
+        );
+        assert_eq!(
+            paths(&parse_status(&raw)),
+            vec!["tab\tx.txt", "新しい名前.txt", "資料/メモ.md", "未追跡.txt"]
+        );
+    }
+
+    /// リネームの行（`2`）は類似度の欄（`R100`）が 1 つ多い。9 欄で割ると ASCII の名前でも
+    /// `R100 new.rs` をパスにしていた（#3119 の読み直しで見つけた）
+    #[test]
+    fn parse_statusはリネームの行の類似度の欄をパスに含めない() {
+        let raw = format!(
+            "2 R. N... 100644 100644 100644 {OID} {OID} R100 new.rs\told.rs\n\
+             2 RM N... 100644 100644 100644 {OID} {OID} R087 \"n\\tb.txt\"\ta b.txt\n"
+        );
+        assert_eq!(paths(&parse_status(&raw)), vec!["new.rs", "n\tb.txt"]);
+    }
+
+    #[test]
+    fn parse_statusは未解決と無視の行の引用も外す() {
+        let raw = format!(
+            "u UU N... 100644 100644 100644 100644 {OID} {OID} {OID} {MEMO_Q}\n\
+             ! \"\\347\\224\\237\\346\\210\\220\\347\\211\\251/\"\n\
+             ? \"q\\\\x\\\".txt\"\n"
+        );
+        let st = parse_status(&raw);
+        assert_eq!(paths(&st), vec!["資料/メモ.md", "生成物/", "q\\x\".txt"]);
+        assert!(st.entries[0].is_conflicted());
+        assert!(st.entries[1].is_ignored());
+    }
+
+    #[test]
+    fn parse_diffは引用つきの見出しから名前を取る() {
+        let raw = format!(
+            "diff --git \"a/{n}\" \"b/{n}\"\n\
+             index 587be6b..d8f4a5b 100644\n\
+             --- \"a/{n}\"\n\
+             +++ \"b/{n}\"\n\
+             @@ -1 +1,2 @@\n \
+             x\n\
+             +y\n\
+             diff --git a/a b.txt \"b/n\\tb.txt\"\n\
+             similarity index 100%\n\
+             diff --git \"a/tab\\tx.txt\" b/plain.txt\n\
+             similarity index 100%\n\
+             diff --git a/資料/メモ.md b/資料/メモ.md\n\
+             @@ -1 +1 @@\n\
+             -x\n\
+             +z\n\
+             diff --git a/src/foo.rs b/src/foo.rs\n\
+             @@ -1 +1 @@\n\
+             -a\n\
+             +b\n",
+            n = &NIHONGO_Q[1..NIHONGO_Q.len() - 1]
+        );
+        let files = parse_diff(&raw);
+        let names: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "日本語.txt",
+                "n\tb.txt",
+                "plain.txt",
+                "資料/メモ.md",
+                "src/foo.rs"
+            ]
+        );
+        assert_eq!(files[0].hunks.len(), 1);
+        assert_eq!(files[0].hunks[0].lines.len(), 2);
+        assert_eq!(files[0].hunks[0].lines[1].kind, DiffLineKind::Add);
+    }
+
+    #[test]
+    fn コミットの変更ファイルの引用を外す() {
+        let numstat = format!(
+            "1\t0\ta b.txt\n1\t0\t{TAB_Q}\n2\t0\t{RENAMED_Q}\n0\t1\t{NIHONGO_Q}\n1\t0\t{MEMO_Q}\n-\t-\t{UNTRACKED_Q}\n"
+        );
+        let name_status = format!(
+            "M\ta b.txt\nM\t{TAB_Q}\nA\t{RENAMED_Q}\nD\t{NIHONGO_Q}\nM\t{MEMO_Q}\nR100\t{TAB_Q}\t{UNTRACKED_Q}\n"
+        );
+        let files = parse_commit_files(&numstat, &name_status);
+        let got: Vec<(&str, char)> = files.iter().map(|f| (f.path.as_str(), f.kind)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("a b.txt", 'M'),
+                ("tab\tx.txt", 'M'),
+                ("新しい名前.txt", 'A'),
+                ("日本語.txt", 'D'),
+                ("資料/メモ.md", 'M'),
+                ("未追跡.txt", 'R'),
+            ]
+        );
+        assert_eq!(files[5].old_path.as_deref(), Some("tab\tx.txt"));
+        assert_eq!((files[1].additions, files[3].deletions), (1, 1));
+    }
+
+    #[test]
+    fn merge_treeとname_onlyの引用を外す() {
+        let raw = format!(
+            "31f7b7c11a1fae5b2a9eaefc8ba32086a028d501\n\
+             \"n\\tb.txt\"\n\
+             plain.txt\n\
+             {MEMO_Q}\n\
+             \n\
+             Auto-merging n\tb.txt\n\
+             CONFLICT (content): Merge conflict in n\tb.txt\n"
+        );
+        assert_eq!(
+            parse_merge_tree_conflicts(&raw),
+            vec!["n\tb.txt", "plain.txt", "資料/メモ.md"]
+        );
+        assert_eq!(
+            parse_name_only(&format!("\"n\\tb.txt\"\nplain.txt\n{RENAMED_Q}\n\n")),
+            vec!["n\tb.txt", "plain.txt", "新しい名前.txt"]
+        );
+    }
+
+    #[test]
+    fn git_commandはquotepathを切る() {
+        let cmd = git_command(Path::new("."));
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["-c", "core.quotepath=off"]);
+    }
+
+    /// 門: 本番（検証プロセスでない）は env を読まない
+    #[test]
+    fn 門は検証プロセスの外でenvを読まない() {
+        assert!(!issue3119_legacy_in(false));
+    }
+
+    /// A/B の腕が修正前の形を再現すること・ASCII だけのパスは両方の腕で同じ結果になること
+    /// （env を書き換えるので `run_alone!` の子の中で）
+    #[test]
+    fn 修正前の腕は引用つきのまま読みasciiの結果は両腕で同じ() {
+        if crate::run_alone!(修正前の腕は引用つきのまま読みasciiの結果は両腕で同じ)
+        {
+            return;
+        }
+        let ascii_status = format!(
+            "# branch.head main\n\
+             1 .M N... 100644 100644 100644 {OID} {OID} src/a.rs\n\
+             1 M. N... 100644 100644 100644 {OID} {OID} a b.txt\n\
+             u UU N... 100644 100644 100644 100644 {OID} {OID} {OID} c.rs\n\
+             ? new.txt\n\
+             ! target/\n"
+        );
+        let ascii_diff = "diff --git a/src/a.rs b/src/a.rs\n@@ -1 +1 @@\n-a\n+b\n\
+                          diff --git a/a b.txt b/a b.txt\n@@ -1 +1 @@\n-a\n+b\n";
+        let ascii_numstat = "1\t0\tsrc/a.rs\n-\t-\tbin.dat\n";
+        let ascii_name_status = "M\tsrc/a.rs\nA\tbin.dat\n";
+        let ascii_tree = "f02c399\nsrc/a.rs\n\nAuto-merging src/a.rs\n";
+        let read_all = || {
+            (
+                parse_status(&ascii_status),
+                parse_diff(ascii_diff),
+                parse_commit_files(ascii_numstat, ascii_name_status),
+                parse_merge_tree_conflicts(ascii_tree),
+                parse_name_only("src/a.rs\na b.txt\n"),
+            )
+        };
+        // 親の env（`TAKO_3119_LEGACY=1` でモジュールごと走らせた A/B）を引き継いでも、ここは両腕を比べる
+        std::env::remove_var(ISSUE3119_LEGACY_ENV);
+        let fixed = read_all();
+        assert!(!issue3119_legacy());
+        std::env::set_var(ISSUE3119_LEGACY_ENV, "1");
+        assert!(issue3119_legacy(), "検証プロセス（テスト）では env が効く");
+        assert_eq!(read_all(), fixed, "ASCII だけのパスは修正前と同じ結果");
+        // 修正前の腕は引用つきのまま（= #3119 の不具合を再現する）
+        let st = parse_status(&status_quoted());
+        assert_eq!(st.entries[1].path, TAB_Q);
+        assert_eq!(st.entries[3].path, MEMO_Q);
+        assert!(
+            st.entries[2].path.starts_with("R100 "),
+            "{:?}",
+            st.entries[2].path
+        );
+        assert_eq!(unquote_path(NIHONGO_Q), NIHONGO_Q);
+        assert!(git_command(Path::new(".")).get_args().next().is_none());
+        std::env::remove_var(ISSUE3119_LEGACY_ENV);
+    }
+
+    // ──── 一時リポジトリ（git の既定の設定）────
+
+    /// 使い捨てのリポジトリ。準備の git は利用者の設定を読まない（`GIT_CONFIG_GLOBAL` /
+    /// `GIT_CONFIG_SYSTEM` を置き場の中の空のファイルへ向ける）。製品の関数が起こす git は
+    /// 利用者の設定を読むので、効く鍵はリポジトリの設定で git の既定へ固定する
+    struct Repo {
+        _scratch: crate::test_residue::ScratchDir,
+        dir: std::path::PathBuf,
+        empty_config: std::path::PathBuf,
+    }
+
+    impl Repo {
+        fn new() -> Option<Self> {
+            let scratch = crate::test_residue::ScratchDir::new("git-3119");
+            let dir = scratch.path().join("repo");
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let empty_config = scratch.path().join("empty.gitconfig");
+            std::fs::write(&empty_config, "").expect("空の設定を書ける");
+            let repo = Self {
+                _scratch: scratch,
+                dir,
+                empty_config,
+            };
+            if !repo.git_ok(&["init", "-q", "-b", "main"]) {
+                return None; // git の無い環境
+            }
+            for (key, value) in [
+                ("user.name", "testuser"),
+                ("user.email", "test@example.invalid"),
+                ("commit.gpgsign", "false"),
+                ("core.autocrlf", "false"),
+                ("core.quotepath", "true"),
+                ("diff.noprefix", "false"),
+                ("diff.mnemonicPrefix", "false"),
+                ("diff.renames", "true"),
+            ] {
+                assert!(repo.git_ok(&["config", key, value]), "git config {key}");
+            }
+            Some(repo)
+        }
+
+        fn path(&self) -> &Path {
+            &self.dir
+        }
+
+        fn git_out(&self, args: &[&str]) -> std::process::Output {
+            let mut cmd = Command::new(git_bin());
+            crate::platform::process::no_console_window(&mut cmd);
+            cmd.args(args)
+                .current_dir(&self.dir)
+                .env("GIT_CONFIG_GLOBAL", &self.empty_config)
+                .env("GIT_CONFIG_SYSTEM", &self.empty_config)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .expect("git を起こせる")
+        }
+
+        fn git_ok(&self, args: &[&str]) -> bool {
+            self.git_out(args).status.success()
+        }
+
+        fn git(&self, args: &[&str]) {
+            let out = self.git_out(args);
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        fn write(&self, rel: &str, body: &str) {
+            let path = self.dir.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("親を作れる");
+            }
+            std::fs::write(path, body).expect("書ける");
+        }
+
+        fn commit_all(&self, message: &str) {
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "-q", "-m", message]);
+        }
+    }
+
+    /// 日本語名・日本語のディレクトリの中・空白（unix ではタブ・`"`・`\` も）
+    fn names() -> Vec<&'static str> {
+        let mut names = vec!["日本語.txt", "資料/メモ.md", "a b.txt"];
+        // Windows のファイル名にはタブ・`"`・`\` を使えない
+        if cfg!(unix) {
+            names.extend(["tab\tx.txt", "q\"x.txt", "bs\\x.txt"]);
+        }
+        names
+    }
+
+    fn sorted(mut v: Vec<String>) -> Vec<String> {
+        v.sort();
+        v
+    }
+
+    fn expected(names: &[&str]) -> Vec<String> {
+        sorted(names.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn 既定の設定のリポジトリで日本語名をstatusで読みステージとアンステージができる() {
+        let Some(repo) = Repo::new() else {
+            return;
+        };
+        repo.write("base.txt", "base\n");
+        repo.commit_all("base");
+        let names = names();
+        for name in &names {
+            repo.write(name, "x\n");
+        }
+        let st = status(repo.path());
+        assert_eq!(
+            sorted(st.entries.iter().map(|e| e.path.clone()).collect()),
+            expected(&names)
+        );
+        assert!(st.entries.iter().all(GitStatusEntry::is_untracked));
+        // git パネルのボタン・`tako git stage` と同じく、status の 1 行のパスをそのまま渡す
+        for entry in &st.entries {
+            stage_typed(repo.path(), &[&entry.path])
+                .unwrap_or_else(|e| panic!("{:?} をステージできる: {e:?}", entry.path));
+        }
+        let staged = status(repo.path());
+        assert_eq!(staged.entries.len(), names.len());
+        assert!(
+            staged
+                .entries
+                .iter()
+                .all(|e| e.is_staged() && e.index == 'A'),
+            "{:?}",
+            staged.entries
+        );
+        for entry in &staged.entries {
+            unstage_typed(repo.path(), &[&entry.path])
+                .unwrap_or_else(|e| panic!("{:?} をアンステージできる: {e:?}", entry.path));
+        }
+        let back = status(repo.path());
+        assert!(back.entries.iter().all(GitStatusEntry::is_untracked));
+    }
+
+    #[test]
+    fn 既定の設定のリポジトリで日本語名の差分とコミット詳細とリネームを読む() {
+        let Some(repo) = Repo::new() else {
+            return;
+        };
+        let names = names();
+        for name in &names {
+            repo.write(name, "x\n");
+        }
+        repo.commit_all("base");
+        for name in &names {
+            repo.write(name, "x\ny\n");
+        }
+        let unstaged = diff(repo.path(), &DiffTarget::Unstaged);
+        assert_eq!(
+            sorted(unstaged.iter().map(|f| f.path.clone()).collect()),
+            expected(&names)
+        );
+        assert!(unstaged.iter().all(|f| f.hunks.len() == 1));
+        repo.commit_all("second");
+        let detail = show_commit_typed(repo.path(), "HEAD").expect("show");
+        assert_eq!(
+            sorted(detail.files.iter().map(|f| f.path.clone()).collect()),
+            expected(&names)
+        );
+        assert!(detail
+            .files
+            .iter()
+            .all(|f| f.kind == 'M' && f.additions == 1));
+
+        // リネーム（`2` の行の 2 本のパス）: 新しい名前でステージ・差分が読める
+        repo.git(&["mv", "日本語.txt", "新しい名前.txt"]);
+        let st = status(repo.path());
+        let renamed = st
+            .entries
+            .iter()
+            .find(|e| e.index == 'R')
+            .expect("リネームの行");
+        assert_eq!(renamed.path, "新しい名前.txt");
+        stage_typed(repo.path(), &[&renamed.path]).expect("リネーム先をステージできる");
+        let staged = diff(repo.path(), &DiffTarget::Staged);
+        assert_eq!(
+            staged.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            vec!["新しい名前.txt"]
+        );
+    }
+
+    #[test]
+    fn 既定の設定のリポジトリで日本語名のコンフリクトを予測し名指す() {
+        let Some(repo) = Repo::new() else {
+            return;
+        };
+        let names = names();
+        for name in &names {
+            repo.write(name, "base\n");
+        }
+        repo.commit_all("base");
+        repo.git(&["checkout", "-q", "-b", "side"]);
+        for name in &names {
+            repo.write(name, "side\n");
+        }
+        repo.commit_all("side");
+        repo.git(&["checkout", "-q", "main"]);
+        for name in &names {
+            repo.write(name, "main\n");
+        }
+        repo.commit_all("main");
+
+        let preview = merge_preview_typed(repo.path(), "side").expect("下見");
+        assert_eq!(sorted(preview.changed_files.clone()), expected(&names));
+        if preview.prediction_available {
+            assert_eq!(sorted(preview.predicted_conflicts), expected(&names));
+        }
+        let outcome = merge_typed(repo.path(), "side", false).expect("コンフリクトは結果");
+        assert!(outcome.conflicted);
+        assert_eq!(sorted(outcome.conflicts), expected(&names));
+        let state = conflict_state(repo.path());
+        assert_eq!(sorted(state.files), expected(&names));
+    }
+
+    /// ファイルツリーの色（`git_tree::scan` → `status_tree` → `merge_repo`）が日本語名の
+    /// ファイルとその親に印を付ける
+    #[test]
+    fn 既定の設定のリポジトリでファイルツリーが日本語名とその親に印を付ける() {
+        let Some(repo) = Repo::new() else {
+            return;
+        };
+        repo.write("資料/メモ.md", "x\n");
+        repo.commit_all("base");
+        repo.write("資料/メモ.md", "x\ny\n");
+        repo.write("日本語.txt", "new\n");
+        let root = repo_root(repo.path()).expect("リポジトリのルート");
+        let map = crate::git_tree::scan(std::slice::from_ref(&root));
+        let memo = map
+            .get(&from_git_path(&root, "資料/メモ.md"))
+            .expect("資料/メモ.md に印");
+        assert_eq!(memo.unstaged, Some('M'));
+        let dir = map
+            .get(&from_git_path(&root, "資料"))
+            .expect("親の 資料 に印");
+        assert!(dir.from_children);
+        let new = map
+            .get(&from_git_path(&root, "日本語.txt"))
+            .expect("日本語.txt に印");
+        assert_eq!(new.state, crate::git_tree::TreeGitState::Untracked);
     }
 }

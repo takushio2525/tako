@@ -1566,7 +1566,7 @@ tako remote setup --yes
 # 起動・停止・状態
 tako remote start
 tako remote status      # 恒久固定 URL・登録端末数（secret は含まれない）
-tako remote stop
+tako remote stop        # 「起動していた」の記録も消す（消せなければ成功と言わず終了コード 1）
 
 # ペアリング済み端末の一覧・失効（失効すると接続中の端末は即座に切断）
 tako remote devices list

@@ -608,6 +608,8 @@ impl TakoApp {
         }
         self.remote.starting = true;
         self.remote.start_error = None;
+        // #3112: 停止失敗の理由は起動パネルにも出るので、起動を押したら前の停止の話を畳む
+        self.remote.stop_error = None;
         // #1485: 自分で押した以上、この先の失敗は「自動復帰の失敗」ではない
         self.remote.autostart_failed = false;
         cx.notify();
@@ -1295,6 +1297,9 @@ impl TakoApp {
                             .child(SharedString::from(err.clone())),
                     )
             }))
+            // 停止失敗の理由（#3112）: 「起動していた」の記録を消せなかった断りは daemon が止まった後に返るので、
+            // 画面はこの起動パネルへ切り替わっている。ここで出さないと断りが見えず「止めた」ように見える
+            .children(self.render_stop_error())
             // セットアップ手順（不足があるときだけ）
             .when(checked && !blockers.is_empty(), |d| {
                 d.child(
@@ -1750,34 +1755,41 @@ impl TakoApp {
             })
             .children(self.remote_action_button(action, cx))
             // 停止失敗の理由（起動失敗と同じ扱い = 黙って失敗させない）
-            .children(self.remote.stop_error.as_ref().map(|err| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .bg(rgba_alpha(theme.red, 0.12))
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(hsla(theme.red))
-                            .child(text::stop_failed()),
-                    )
-                    .child(
-                        div()
-                            .min_w(px(0.0))
-                            .text_size(px(10.0))
-                            .line_height(px(14.0))
-                            .text_color(hsla(theme.text_muted))
-                            .child(SharedString::from(err.clone())),
-                    )
-            }));
+            .children(self.render_stop_error());
 
         // 全面クリックで閉じる背景 + インジケータ直上のポップオーバー（起動パネルと共有）
         self.remote_popover(window, cx, body)
+    }
+
+    /// 停止失敗の理由の枠（無ければ None）。稼働中のパネルと起動パネルの 1 実装（#3112）
+    fn render_stop_error(&self) -> Option<gpui::Div> {
+        use crate::ui_text::remote as text;
+        let theme = &self.theme;
+        self.remote.stop_error.as_ref().map(|err| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .bg(rgba_alpha(theme.red, 0.12))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(hsla(theme.red))
+                        .child(text::stop_failed()),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .text_size(px(10.0))
+                        .line_height(px(14.0))
+                        .text_color(hsla(theme.text_muted))
+                        .child(SharedString::from(err.clone())),
+                )
+        })
     }
 }
 

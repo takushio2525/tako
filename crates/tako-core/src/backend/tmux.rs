@@ -114,9 +114,12 @@ impl SessionBackend for TmuxBackend {
     }
 
     fn kill(&self, session: &SessionRef) -> Result<(), BackendError> {
-        // 既存の `tmux_backend::kill_session` と同じく「既に無い」は無害として潰す
-        crate::tmux_backend::kill_session(&self.socket, session.as_str());
-        Ok(())
+        // 「既に無い」は `tmux_backend::kill_session` が成功（AlreadyGone）として潰す。打ち切り・
+        // 起こせない・読めない断りは誤りで返す（#3109。修正前は常に Ok で、器のサーバーが詰まった
+        // 瞬間の kill の失敗が誰にも見えなかった）
+        crate::tmux_backend::kill_session(&self.socket, session.as_str())
+            .map(|_| ())
+            .map_err(|error| BackendError::Operation(error.diag_text()))
     }
 
     fn list(&self) -> Vec<SessionInfo> {

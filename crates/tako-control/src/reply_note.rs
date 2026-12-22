@@ -552,6 +552,8 @@ pub enum ReplyNote {
     SleepGuardLidHolder(crate::platform::lid::LidHolder),
     /// `tako sleep-guard status`: 蓋閉じ中にディスプレイを消した
     SleepGuardDisplayOff,
+    /// `tako sleep-guard status`: 蓋閉じ継続が効いているのにディスプレイを消していない理由（#3142）
+    SleepGuardDisplayKept(crate::platform::lid::DisplaySleepSkip),
     /// `tako sleep-guard set`: 変えた後の設定（値は設定の表記のまま）
     SleepGuardSettingsChanged {
         mode: String,
@@ -2538,6 +2540,28 @@ impl ReplyNote {
             }
             (Self::SleepGuardDisplayOff, Ja) => "ディスプレイ: 消灯済み（蓋閉じ中）".into(),
             (Self::SleepGuardDisplayOff, En) => "display: turned off (lid closed)".into(),
+            (Self::SleepGuardDisplayKept(skip), Ja) => {
+                use crate::platform::lid::DisplaySleepSkip;
+                let why = match skip {
+                    DisplaySleepSkip::ExternalDisplay => "外部ディスプレイを使用中",
+                    DisplaySleepSkip::DisplaysUnknown => "外部ディスプレイの有無を調べられない",
+                    DisplaySleepSkip::Verification => "検証用の起動は本物の画面を消さない",
+                };
+                format!("ディスプレイ: 蓋閉じ中も消さない（{why}）")
+            }
+            (Self::SleepGuardDisplayKept(skip), En) => {
+                use crate::platform::lid::DisplaySleepSkip;
+                let why = match skip {
+                    DisplaySleepSkip::ExternalDisplay => "an external display is in use",
+                    DisplaySleepSkip::DisplaysUnknown => {
+                        "could not tell whether an external display is connected"
+                    }
+                    DisplaySleepSkip::Verification => {
+                        "a verification run never turns off the real display"
+                    }
+                };
+                format!("display: left on with the lid closed ({why})")
+            }
             (
                 Self::SleepGuardSettingsChanged {
                     mode,

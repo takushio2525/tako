@@ -467,7 +467,7 @@ fn issue2657_走査が空振りしていない() {
         "{RECORD} の `mark_closed_by_origin(` が 1 件でない（走査の前提が変わった）"
     );
     assert!(
-        s.main.contains("\"セッション kill: pane="),
+        s.main.contains("\"セッション kill を要求: pane="),
         "{MAIN} の「セッション kill」の行が見えない"
     );
     assert_eq!(

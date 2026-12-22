@@ -660,6 +660,49 @@ impl TmuxRunError {
     pub fn into_ja(self) -> String {
         self.text_in(crate::i18n::Lang::Ja)
     }
+
+    /// 診断（persist.log）へ載せる文（日本語。ソケットの絶対パスなどパスらしいトークンを伏せる = #927）
+    pub fn diag_text(&self) -> String {
+        scrub_paths(&self.text_in(crate::i18n::Lang::Ja))
+    }
+
+    /// kill の対象が**既に無い**と tmux（または psmux）が答えた失敗か（#3109）。
+    ///
+    /// 「無い」と読めるのは tmux が答えた [`Self::Failed`] のうち [`stderr_means_gone`] が当たるものだけ。
+    /// [`Self::TimedOut`]（器のサーバーが詰まっている）と [`Self::Spawn`]（tmux を起こせない）は
+    /// 器の生死が分からないので**無いと読まない**。Spawn の理由が `No such file or directory` でも
+    /// それは tmux の実行ファイルが無いのであって、器が無いのではない
+    pub fn means_gone(&self) -> bool {
+        match self {
+            Self::Failed(stderr) => stderr_means_gone(stderr),
+            Self::TimedOut(_) | Self::Spawn(_) => false,
+        }
+    }
+}
+
+/// `kill-session -t <名前>` の stderr が「そのセッションは既に無い」を意味するか（#3109。純関数）。
+///
+/// **実物とソースで確かめた文言だけ**を当てる（推測の文言で潰すと、生きた器の kill の失敗を
+/// 「無い」と読んで捨てる = #3109 の不具合そのものへ戻る）。tmux 3.6b の隔離ソケットでの実測と
+/// tmux master（68469b6）・psmux master（111b051）のソースの出どころ:
+///
+/// | stderr | 状況 | 出どころ |
+/// |---|---|---|
+/// | `can't find session: <名前>` | サーバーはあるがセッションが無い | tmux `cmd-find.c` / psmux `main.rs` の kill-session の腕（`psmux: ` が前に付く） |
+/// | `no current target` | サーバーにセッションが 1 つも無い（`exit-empty off` の器 = #2741） | tmux `cmd-find.c` |
+/// | `no server running on <パス>` | ソケットはあるが誰も受けない（ECONNREFUSED） | tmux `client.c` / psmux `main.rs` |
+/// | `error connecting to <パス> (No such file or directory)` | ソケットが無い（ENOENT） | tmux `client.c` |
+///
+/// `error connecting to` は ENOENT のときだけ当てる。同じ書式で `(Permission denied)` も出る
+/// （実測: ソケットの権限を外すとこの文で失敗し、サーバーとセッションは生きたまま）。fd の上限に
+/// 届いた器のサーバーが返す `server exited unexpectedly`（#2367 の実測。サーバーは生きている）・
+/// psmux の `kill-session: session '<名前>' still present after 5s` も当てない
+pub fn stderr_means_gone(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("can't find session")
+        || lower.contains("no current target")
+        || lower.contains("no server running")
+        || (lower.contains("error connecting to") && lower.contains("(no such file or directory)"))
 }
 
 impl std::fmt::Display for TmuxRunError {
@@ -1848,6 +1891,40 @@ mod tests {
         // 壊れた行（pid 非数値・タブ無し）と空入力は読み飛ばす
         assert_eq!(parse_client_pids("x\ttako-abc\nno-tab\n"), vec![]);
         assert!(parse_client_pids("").is_empty());
+    }
+
+    /// #3109: kill の「既に無い」は実測とソースで確かめた文言だけを当て、生死の分からない失敗は当てない
+    #[test]
+    fn kill_の既に無いの判定() {
+        for gone in [
+            "can't find session: tako-x",
+            "psmux: can't find session: tako-x",
+            "no current target",
+            "no server running on /private/tmp/tmux-501/tako",
+            "psmux: no server running on session 'tako-x'",
+            "error connecting to /private/tmp/tmux-501/tako (No such file or directory)",
+        ] {
+            assert!(stderr_means_gone(gone), "{gone}");
+            assert!(TmuxRunError::Failed(gone.into()).means_gone(), "{gone}");
+        }
+        for alive in [
+            "error connecting to /private/tmp/tmux-501/tako (Permission denied)",
+            "server exited unexpectedly",
+            "psmux: kill-session: session 'tako-x' still present after 5s",
+            "",
+        ] {
+            assert!(!stderr_means_gone(alive), "{alive}");
+            assert!(!TmuxRunError::Failed(alive.into()).means_gone(), "{alive}");
+        }
+        assert!(!TmuxRunError::TimedOut(5).means_gone());
+        // 起こせない理由が ENOENT でも、無いのは tmux の実行ファイルであって器ではない
+        assert!(!TmuxRunError::Spawn("No such file or directory (os error 2)".into()).means_gone());
+        // 診断の文はソケットのパスを伏せる（#927）
+        let text = TmuxRunError::Failed(
+            "error connecting to /private/tmp/tmux-501/tako (Permission denied)".into(),
+        )
+        .diag_text();
+        assert!(!text.contains("/private"), "{text}");
     }
 
     /// tmux クライアント子プロセスに UTF-8 ロケールが必ず注入される

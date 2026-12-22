@@ -435,6 +435,36 @@ mod tests {
         map
     }
 
+    /// #3119: git の既定（`core.quotepath=true`）の出力 = 8 進の引用つきのパスから、日本語名の
+    /// ファイルとその親に印を付ける（引用を外さないと `"\350…` という名前の別のパスに付いていた）
+    #[test]
+    fn 引用つきの日本語名のファイルとその親に印を付ける() {
+        let oid = "587be6b4c3f93f93c489c0111bba5596147a26cb";
+        let raw = format!(
+            "# branch.head main\n\
+             1 .M N... 100644 100644 100644 {oid} {oid} \"\\350\\263\\207\\346\\226\\231/\\343\\203\\241\\343\\203\\242.md\"\n\
+             ? \"\\346\\227\\245\\346\\234\\254\\350\\252\\236.txt\"\n"
+        );
+        let mut map = TreeGitMap::default();
+        map.merge_repo(Path::new("/repo"), &git::parse_status(&raw));
+        let memo = map
+            .get(&Path::new("/repo").join("資料").join("メモ.md"))
+            .expect("資料/メモ.md に印");
+        assert_eq!(
+            (memo.state, memo.unstaged),
+            (TreeGitState::Modified, Some('M'))
+        );
+        let dir = map
+            .get(&Path::new("/repo").join("資料"))
+            .expect("親の 資料 に印");
+        assert!(dir.from_children);
+        assert_eq!(dir.changed, 1);
+        let new = map
+            .get(&Path::new("/repo").join("日本語.txt"))
+            .expect("日本語.txt に印");
+        assert_eq!(new.state, TreeGitState::Untracked);
+    }
+
     #[test]
     fn ステージ済みと未ステージを畳まずに2桁で表す() {
         let map = build(vec![

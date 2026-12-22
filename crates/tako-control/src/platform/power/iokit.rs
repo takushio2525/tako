@@ -3,11 +3,13 @@
 //! #2857 で `sleep_guard.rs` の `mod iokit` をそのまま移した（中身は移設の前後でトークン列が一致）。
 //! 電源アサーション（#173）・AC 判定（#212）・バッテリー残量（#1473）・thermal（#218）は
 //! [`super`]（`platform::power`）の macOS の腕が、蓋の開閉・`disablesleep` の現在値（#218）と
-//! ディスプレイ消灯（#311）は `platform::lid` の macOS の腕が呼ぶ。
+//! ディスプレイ消灯（#311）・つながっているディスプレイの列挙（#3142）は `platform::lid` の macOS の腕が呼ぶ。
 //! **UI スレッドから 2 秒ごとに呼ばれる**ので、読み取りはサブプロセスを起こさない（#212）
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
+
+use crate::platform::lid::display_sleep::{ExternalDisplays, OnlineDisplay};
 
 type IOPMAssertionID = u32;
 type CFStringRef = *const c_void;
@@ -34,6 +36,10 @@ extern "C" {
     fn CFArrayGetValueAtIndex(array: *const c_void, index: isize) -> *const c_void;
     fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
     fn CFNumberGetValue(number: *const c_void, the_type: i32, value: *mut c_void) -> bool;
+    // ディスプレイの属性の読み取り（#3142）
+    fn CFGetTypeID(cf: *const c_void) -> usize;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFNumberGetTypeID() -> usize;
 }
 
 /// AC 接続時の IOPSGetTimeRemainingEstimate 戻り値（kIOPSTimeRemainingUnlimited）
@@ -70,9 +76,6 @@ extern "C" {
 
 static ASSERTION_ID: AtomicU32 = AtomicU32::new(0);
 static ASSERTION_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-// #311: 蓋閉じ中にディスプレイ消灯コマンドを送信済みか
-static DISPLAY_SLEEP_SENT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 
 fn cf_string(s: &str) -> CFStringRef {
     let c_str = std::ffi::CString::new(s).unwrap_or_default();
@@ -283,27 +286,145 @@ pub fn thermal_state() -> super::ThermalState {
     }
 }
 
-/// ディスプレイだけをスリープさせる（#311）。
-/// disablesleep=1 の蓋閉じ時に呼ぶ。root 不要。蓋閉じ中はユーザー入力が
-/// ないため、一度送ればディスプレイは消灯を維持する。
-/// 蓋閉じ→蓋開け 1 サイクルにつき 1 回だけ呼ぶ（DISPLAY_SLEEP_SENT で制御）
-pub fn force_display_sleep() {
-    if DISPLAY_SLEEP_SENT.load(std::sync::atomic::Ordering::Relaxed) {
-        return;
+/// つながっているディスプレイの列挙に使う CoreGraphics / CoreDisplay の関数（#3142）
+struct DisplayApi {
+    /// `CGGetOnlineDisplayList`（眠っている面も入る。active の一覧は眠ると空になるので使わない）
+    online: unsafe extern "C" fn(u32, *mut u32, *mut u32) -> i32,
+    /// `CGDisplayIsBuiltin`
+    is_builtin: unsafe extern "C" fn(u32) -> u32,
+    /// `CoreDisplay_DisplayCreateInfoDictionary`（非公開の関数。無ければ `None` = 物理か仮想かを読めない）
+    info: Option<unsafe extern "C" fn(u32) -> *const c_void>,
+}
+
+/// [`DisplayApi`] を実行時に引く。`None` = CoreGraphics を開けない。
+///
+/// リンクしないのは 2 つの理由から: tako-control は CLI にも入り、CLI は CoreGraphics を読み込まずに
+/// 起きる（リンクすると全コマンドの起動に載る）。非公開の関数は、将来の macOS で消えたときに
+/// リンクしていると**起動そのものが失敗する**。GUI では既に読み込まれているので開き直しは起きない
+fn display_api() -> Option<&'static DisplayApi> {
+    static API: std::sync::OnceLock<Option<DisplayApi>> = std::sync::OnceLock::new();
+    API.get_or_init(|| {
+        // SAFETY: システムのフレームワークを名前で開くだけ（閉じない = プロセスの寿命まで）。
+        // 引いた番地は、その名前の関数の宣言どおりの型へ読み替える
+        unsafe {
+            let handle = libc::dlopen(
+                c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics".as_ptr(),
+                libc::RTLD_LAZY | libc::RTLD_GLOBAL,
+            );
+            if handle.is_null() {
+                return None;
+            }
+            let find = |name: &std::ffi::CStr| {
+                let at = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr());
+                (!at.is_null()).then_some(at)
+            };
+            Some(DisplayApi {
+                online: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(u32, *mut u32, *mut u32) -> i32,
+                >(find(c"CGGetOnlineDisplayList")?),
+                is_builtin: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(u32) -> u32>(
+                    find(c"CGDisplayIsBuiltin")?,
+                ),
+                info: find(c"CoreDisplay_DisplayCreateInfoDictionary").map(|at| {
+                    std::mem::transmute::<*mut c_void, unsafe extern "C" fn(u32) -> *const c_void>(
+                        at,
+                    )
+                }),
+            })
+        }
+    })
+    .as_ref()
+}
+
+/// CFBoolean / CFNumber を真偽として読む（どちらの型で入るかは公開されていない）
+unsafe fn cf_truth(value: *const c_void) -> Option<bool> {
+    if value.is_null() {
+        return None;
+    }
+    let kind = CFGetTypeID(value);
+    if kind == CFBooleanGetTypeID() {
+        Some(CFBooleanGetValue(value))
+    } else if kind == CFNumberGetTypeID() {
+        cf_number_i32(value).map(|n| n != 0)
+    } else {
+        None
+    }
+}
+
+/// 1 枚の種類。仮想かどうかは属性の辞書の `kCGDisplayIsVirtualDevice` で見る（実測 2026-12-22・
+/// macOS 26.4: HDMI の外部 2 枚は偽・仮想ディスプレイ `tako-vd` は真）
+fn display_kind(api: &DisplayApi, id: u32) -> OnlineDisplay {
+    // SAFETY: 引いた関数を宣言どおりに呼ぶ。Create が返した辞書は自分で放す（Get した値は辞書のもの）
+    unsafe {
+        if (api.is_builtin)(id) != 0 {
+            return OnlineDisplay::Builtin;
+        }
+        let Some(info) = api.info else {
+            return OnlineDisplay::Unreadable;
+        };
+        let dict = info(id);
+        if dict.is_null() {
+            return OnlineDisplay::Unreadable;
+        }
+        let key = cf_string("kCGDisplayIsVirtualDevice");
+        let is_virtual = cf_truth(CFDictionaryGetValue(dict, key));
+        CFRelease(key);
+        CFRelease(dict);
+        match is_virtual {
+            Some(true) => OnlineDisplay::Virtual,
+            Some(false) => OnlineDisplay::Physical,
+            None => OnlineDisplay::Unreadable,
+        }
+    }
+}
+
+/// いまつながっているディスプレイ（眠っている面も含む）。`None` = 一覧を取れない。
+/// 種類は取り出すときに 1 枚ずつ聞く（[`ExternalDisplays::of`] は物理が 1 枚見つかれば止まる）
+fn online_displays() -> Option<impl Iterator<Item = OnlineDisplay>> {
+    const MAX: usize = 32;
+    let api = display_api()?;
+    let mut ids = [0u32; MAX];
+    let mut count = 0u32;
+    // SAFETY: 渡した長さの配列へ書かせる
+    let err = unsafe { (api.online)(MAX as u32, ids.as_mut_ptr(), &mut count) };
+    (err == 0).then(|| {
+        ids.into_iter()
+            .take(count as usize)
+            .map(move |id| display_kind(api, id))
+    })
+}
+
+/// 物理の外部ディスプレイがつながっているか（#3142）。サブプロセスは起こさない
+/// （実測: 3 枚の構成で平均 0.3 ms。呼ぶのは蓋閉じ + `disablesleep` の間の周期だけ）
+pub fn external_displays() -> ExternalDisplays {
+    online_displays().map_or(ExternalDisplays::Unknown, ExternalDisplays::of)
+}
+
+/// `pmset displaysleepnow` に使う実行ファイル。**検証プロセスには本物を返さない**（#3142）。
+///
+/// 検証プロセス（テスト・隔離起動・セルフテスト）は起動のたびに「1 回目」になるので、本物を渡すと
+/// 蓋を閉じて使っている利用者の画面を起動のたびに消してロックする。偽の置き場に `pmset` があれば
+/// それ（呼ばれたことの記録用）、無ければ `None` = 何も起こさない
+fn display_sleep_program() -> Option<std::ffi::OsString> {
+    if tako_core::paths::is_verification_process() {
+        return crate::platform::lid::pmset::fake_display_sleep();
     }
     // GUI のスリープ防止の周期から起こすので PATH で引いた絶対パスで起こす（#2519）
-    let _ = std::process::Command::new(tako_core::platform::exe::resolve_for_spawn("pmset"))
+    Some(tako_core::platform::exe::resolve_for_spawn("pmset").into())
+}
+
+/// ディスプレイだけをスリープさせる（#311）。root 不要。打ったら `true`、検証プロセスで
+/// 起こさなかったら `false`。**いつ打つかは決めない**（`lid::display_sleep` の判定を通った
+/// `lid::sync_display_sleep` だけが呼ぶ）
+pub fn force_display_sleep() -> bool {
+    let Some(program) = display_sleep_program() else {
+        return false;
+    };
+    let _ = std::process::Command::new(program)
         .arg("displaysleepnow")
         .output();
-    DISPLAY_SLEEP_SENT.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn display_sleep_sent() -> bool {
-    DISPLAY_SLEEP_SENT.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-pub fn reset_display_sleep_sent() {
-    DISPLAY_SLEEP_SENT.store(false, std::sync::atomic::Ordering::Relaxed);
+    true
 }
 
 // 実機の FFI が落ちない・速いこと（#2857 で `sleep_guard.rs` のテストから移した。中身は同じ）
@@ -329,6 +450,34 @@ mod tests {
     #[test]
     fn thermal_state_does_not_panic() {
         let _ = thermal_state();
+    }
+
+    /// 門（`is_verification_process`）を外すと落ちる。**実行はしない**ので、落ちるときも画面は消えない
+    #[test]
+    fn 検証プロセスには本物のpmsetを渡さない() {
+        assert!(tako_core::paths::is_verification_process(), "前提");
+        assert_eq!(
+            display_sleep_program(),
+            None,
+            "検証プロセスが本物の pmset displaysleepnow を打てる = 利用者の画面が消えてロックされる（#3142）"
+        );
+    }
+
+    /// 実機の列挙が落ちず、一覧の種類と結論が食い違わない（`--nocapture` でこの機械の構成が読める）
+    #[test]
+    fn つながっているディスプレイを読める() {
+        let Some(displays) = online_displays() else {
+            assert_eq!(external_displays(), ExternalDisplays::Unknown);
+            println!("TAKO_3142: ディスプレイの一覧を取れない機械");
+            return;
+        };
+        let displays: Vec<_> = displays.collect();
+        println!(
+            "TAKO_3142: 蓋閉じ={} 一覧={displays:?} 物理の外部={:?}",
+            clamshell_closed(),
+            external_displays()
+        );
+        assert_eq!(external_displays(), ExternalDisplays::of(displays));
     }
 
     #[test]

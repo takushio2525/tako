@@ -126,6 +126,18 @@ else
   if grep -q 'エラー: .* が無い' "$SANDBOX/err"; then ok "Cargo.toml が無ければ非 0 + エラー文"; else ng "非 0 だがエラー文が無い"; fi
 fi
 
+# rust-cache の保存は main の push だけ（#3126）。PR のキャッシュは GitHub の仕様でその PR の ref からしか
+# 読めず（他の PR からは読めない）、1 本 1.7〜1.9 GB で上限 10 GB を埋めて main のキャッシュを押し出す。
+# 2026-12-08 は合計 11.6 GB で main の macOS のキャッシュが消え、PR の run がコールドのまま 90 分で打ち切られた。
+# $1 = workflow → rust-cache の本数と「main だけで保存する」行の本数が違えば「本数 保存の本数」を出す（コメント行は数えない）
+MAIN_ONLY_SAVE="save-if: \${{ github.ref == 'refs/heads/main' }}"
+save_if_gap() {
+  local u s
+  u=$(grep -c 'uses: Swatinem/rust-cache@' "$1")
+  s=$(grep -v '^[[:space:]]*#' "$1" | grep -cF "$MAIN_ONLY_SAVE")
+  [ "$u" = "$s" ] || echo "$u $s"
+}
+
 echo "== workflow の配線（rust-cache を使うすべての箇所が指紋を key に渡す）"
 for wf in "$ROOT"/.github/workflows/*.yml; do
   uses=$(grep -c 'uses: Swatinem/rust-cache@' "$wf")
@@ -144,7 +156,14 @@ for wf in "$ROOT"/.github/workflows/*.yml; do
     }
   ' "$wf")
   same "${rel}: 指紋のステップは rust-cache の直前" "" "$bad"
+  same "${rel}: rust-cache ${uses} 本がすべて main の push でだけ保存する（save-if。#3126）" "" "$(save_if_gap "$wf")"
 done
+
+echo "== 検出力: 保存の絞り込みを外した写しを名指す（#3126）"
+awk '/^[[:space:]]*save-if:/ && !done { done = 1; next } { print }' "$ROOT/.github/workflows/ci.yml" > "$SANDBOX/ci-nosave.yml"
+diff_ "（注入）save-if を 1 本消すと名指す" "" "$(save_if_gap "$SANDBOX/ci-nosave.yml")"
+sed 's/^\([[:space:]]*\)save-if: .*/\1save-if: true/' "$ROOT/.github/workflows/ci.yml" > "$SANDBOX/ci-saveall.yml"
+diff_ "（注入）PR でも保存する形（save-if: true）を名指す" "" "$(save_if_gap "$SANDBOX/ci-saveall.yml")"
 
 # GitHub のキャッシュは ref ごとに分かれ、タグの run が読めるのはそのタグと既定ブランチの
 # ものだけ（別のタグのものは読めない）。夜間リリースはタグが毎晩変わるので、タグで走る
