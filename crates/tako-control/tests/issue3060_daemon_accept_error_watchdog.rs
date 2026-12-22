@@ -29,7 +29,8 @@
 //!      待ち行列を読む（`try_recv()`）
 //!    - `fault` は張り直しを予定する（`st.pending = Some(`）。すぐ諦める（`GiveUpWhy::Legacy`）のは A/B の旧アーム
 //!      （`if self.cfg.legacy {`）の中だけ
-//!    - `watch` は受け入れのスレッドの生死を見る（`listener_alive`）
+//!    - `watch` は受け入れのスレッドの生死を見る（`accept_alive`。待ち受けの fd に触れない形の検査は
+//!      `issue3147_listener_fd_watchdog`）
 //!    - 張り直し・立ち直りの 1 行は `emit` を通し、`emit` は予備の fd を手放して書く（`with_spare_fd(`）。
 //!      張り直すのは fd 表が満杯のときなので、予備が無いと audit.log を開けず理由が消える（実測で 6 回中 4 回）。
 //!      `run_daemon` の降りた理由も同じく `with_spare_fd(|| record_serve_exit(` で書く
@@ -323,8 +324,8 @@ fn accept_offenders(raw: &str) -> Vec<String> {
                 owner: Some("AcceptSupervisor"),
                 name: "watch",
                 need: &[(
-                    "listener_alive",
-                    "受け入れのスレッドの生死（待ち受けの fd）を見ていない",
+                    "self.accept_alive(",
+                    "受け入れのスレッドの生死を見ていない",
                 )],
                 forbid: &[],
             },
@@ -815,7 +816,7 @@ fn 修正前の形の注入を名指す() {
         (
             "待ち受けの持ち手を引き当てない",
             ACCEPT,
-            "            local_endpoint::adopt_listener(endpoint)\n",
+            "            local_endpoint::adopt_listener(&server, endpoint)\n",
             "            None\n",
             false,
         ),

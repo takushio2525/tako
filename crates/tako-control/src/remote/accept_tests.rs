@@ -367,3 +367,145 @@ fn issue3060_誤りの最中に止めると止めたで返る() {
     filled.restore();
     assert_eq!(daemon.join(), ServeExit::Shutdown);
 }
+
+// --- #3147: 受け入れのスレッドが抜ける瞬間に、別のスレッドが待ち受けの fd の上で syscall の途中でも、張り直しが効く ---
+// macOS だけの形（XNU の close がソケット本体を排出中にする）。注入の説明は `test_listener_drain`
+
+/// 新しい接続で GET を 1 回送り、`limit` のうちに "ok" が返るか
+#[cfg(target_os = "macos")]
+fn asks_ok(port: u16, limit: Duration) -> bool {
+    let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    send_get(&mut s);
+    s.set_read_timeout(Some(limit)).expect("読みの期限");
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    out.starts_with("HTTP/1.1 200") && out.ends_with("ok")
+}
+
+/// 受け入れのスレッドが持つ待ち受けの fd を `toucher` が掴んでいる間に accept の誤りで抜けさせ、張り直した後を
+/// `then` で確かめる（daemon は本番と同じ口 = `AcceptConfig::current` の腕）
+#[cfg(target_os = "macos")]
+fn drained_daemon(
+    toucher: impl FnOnce(u16) -> crate::test_listener_drain::Toucher,
+    then: impl FnOnce(&crate::test_listener_drain::Side<'_>),
+) {
+    use crate::test_listener_drain as drain;
+    let mut cfg = AcceptConfig::current();
+    cfg.backoff_first = drain::BACKOFF;
+    cfg.backoff_max = drain::BACKOFF;
+    let daemon = Daemon::start(cfg);
+    let port = daemon.port;
+    assert!(get_ok(port), "注入の前に答える");
+    let fd = daemon.sup.watched_fd().expect("unix は見張る");
+    let rearms = || events_named(&daemon.events, "http_accept_rearm");
+    let ask = |limit| asks_ok(port, limit);
+    let side = drain::Side {
+        port,
+        rearms: &rearms,
+        ask: &ask,
+    };
+    drain::rearm_while_touched(&side, &[fd], toucher(port));
+    then(&side);
+    assert!(!daemon.returned(), "daemon が降りた");
+    assert_eq!(daemon.stop(), ServeExit::Shutdown);
+}
+
+/// 受け入れた接続の列挙（受信の見張り `remote_http_recv::ConnWatch` の周期）
+#[cfg(target_os = "macos")]
+fn scan_accepted(port: u16) -> crate::test_listener_drain::Toucher {
+    crate::test_listener_drain::Toucher::Scan(Box::new(move || {
+        let local = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        drop(local_endpoint::accepted_conns(local));
+    }))
+}
+
+/// 要求ごとの引き当て（`remote_http_send::arm`・`/ws` の開始・MCP の HTTP の断り）。相手は居ない名前 =
+/// 開いている fd を最後まで突き合わせる
+#[cfg(target_os = "macos")]
+fn scan_adopt(port: u16) -> crate::test_listener_drain::Toucher {
+    crate::test_listener_drain::Toucher::Scan(Box::new(move || {
+        let local = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        let nobody = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 1));
+        assert!(local_endpoint::adopt_upgraded_socket(local, nobody).is_none());
+    }))
+}
+
+/// 受け入れ条件 1（#3147・remote daemon）: 見張りは待ち受けの fd に触れず、張り直した待ち受けは暇な後の
+/// 新しい接続に毎回答える
+#[cfg(target_os = "macos")]
+#[test]
+fn issue3147_見張りは待ち受けのfdに触れず張り直した後も答える() {
+    if tako_core::run_alone!(issue3147_見張りは待ち受けのfdに触れず張り直した後も答える)
+    {
+        return;
+    }
+    drained_daemon(
+        |_| crate::test_listener_drain::Toucher::Watch { touches: false },
+        crate::test_listener_drain::assert_answers,
+    );
+}
+
+/// 受け入れ条件 1（#3147・remote daemon）: 受け入れた接続の列挙が待ち受けの fd の上で syscall の途中でも、
+/// 受け入れのスレッドは列挙が終わってから閉じ、張り直した待ち受けは答える
+#[cfg(target_os = "macos")]
+#[test]
+fn issue3147_列挙が待ち受けのfdを掴んでいる間に抜けても張り直した後に答える() {
+    if tako_core::run_alone!(issue3147_列挙が待ち受けのfdを掴んでいる間に抜けても張り直した後に答える)
+    {
+        return;
+    }
+    drained_daemon(scan_accepted, crate::test_listener_drain::assert_answers);
+}
+
+/// 受け入れ条件 1（#3147・remote daemon）: 要求ごとの引き当てでも同じ
+#[cfg(target_os = "macos")]
+#[test]
+fn issue3147_引き当てが待ち受けのfdを掴んでいる間に抜けても張り直した後に答える() {
+    if tako_core::run_alone!(issue3147_引き当てが待ち受けのfdを掴んでいる間に抜けても張り直した後に答える)
+    {
+        return;
+    }
+    drained_daemon(scan_adopt, crate::test_listener_drain::assert_answers);
+}
+
+/// A/B（#3147 の旧アーム = 修正前の形・remote daemon）: 見張りの syscall が受け入れのスレッドの閉じる瞬間と
+/// 重なると、張り直した待ち受けは暇な後の新しい接続で ECONNABORTED で抜けて答えない
+#[cfg(target_os = "macos")]
+#[test]
+fn issue3147_ab_の旧アームは見張りが重なると張り直しても答えない() {
+    if tako_core::run_alone!(issue3147_ab_の旧アームは見張りが重なると張り直しても答えない)
+    {
+        return;
+    }
+    std::env::set_var(crate::remote_accept::ISSUE3147_LEGACY_ENV, "1");
+    drained_daemon(
+        |_| crate::test_listener_drain::Toucher::Watch { touches: true },
+        crate::test_listener_drain::assert_drained,
+    );
+}
+
+/// A/B（#3147 の旧アーム）: 受け入れた接続の列挙が重なっても同じ
+#[cfg(target_os = "macos")]
+#[test]
+fn issue3147_ab_の旧アームは列挙が重なると張り直しても答えない() {
+    if tako_core::run_alone!(issue3147_ab_の旧アームは列挙が重なると張り直しても答えない)
+    {
+        return;
+    }
+    std::env::set_var(crate::remote_accept::ISSUE3147_LEGACY_ENV, "1");
+    drained_daemon(scan_accepted, crate::test_listener_drain::assert_drained);
+}
+
+/// A/B（#3147 の旧アーム）: 要求ごとの引き当てが重なっても同じ
+#[cfg(target_os = "macos")]
+#[test]
+fn issue3147_ab_の旧アームは引き当てが重なると張り直しても答えない() {
+    if tako_core::run_alone!(issue3147_ab_の旧アームは引き当てが重なると張り直しても答えない)
+    {
+        return;
+    }
+    std::env::set_var(crate::remote_accept::ISSUE3147_LEGACY_ENV, "1");
+    drained_daemon(scan_adopt, crate::test_listener_drain::assert_drained);
+}
