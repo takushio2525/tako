@@ -195,8 +195,9 @@ dump_stages() {
 # tako の代役（#3154）: todo の一覧を <dir>/todo.json に持ち、呼ばれたことを <dir>/todo-calls へ残す。
 # stub/todo_mode が down = GUI が居ない / hang = 返らない（子を持ったまま眠る）
 make_fake_todo() {
-  cat > "$1/stub/tako" <<'PY'
-#!/usr/bin/env python3
+  # 入口は sh（fake_exec_warm が空打ちの行を差し込めるように）、本体は python
+  printf '#!/bin/sh\nexec python3 "%s/stub/fake-todo.py" "$@"\n' "$1" > "$1/stub/tako"
+  cat > "$1/stub/fake-todo.py" <<'PY'
 import json, os, subprocess, sys
 stub = os.path.dirname(os.path.abspath(__file__))
 store, args = os.path.join(stub, "..", "todo.json"), sys.argv[1:]
@@ -224,7 +225,6 @@ elif args[:2] == ["todo", "done"]:
 json.dump(tasks, open(store, "w", encoding="utf-8"), ensure_ascii=False)
 print(json.dumps(out, ensure_ascii=False))
 PY
-  chmod +x "$1/stub/tako"
 }
 
 # --- モック環境の構築 ---------------------------------------------------------
@@ -253,7 +253,6 @@ STUB
 [ -f "$f" ] && exec /bin/date -j -f %Y%m%d%H%M%S "$(cat "$f")050000" "$@"
 exec /bin/date "$@"
 STUB
-  chmod +x "$dir/home/.local/bin/date"
   make_fake_todo "$dir"
 
   # 固まる claude（子を持ったまま眠る = 実物の test が子でテストを走らせる形）
@@ -357,7 +356,8 @@ STUB
   # run_step）で起こるスタブ = claude と、Test 5 で claude が exec する hang・その子の hang-child を
   # 共通の fake_exec_warm（#2222）で作った時点に空打ちし、段の時間に初回の遅さを入れない。
   # 上限の無い段のスタブ（cargo / gh / osascript / release.sh）は温めない。警告は stub/warm と stderr へ
-  fake_exec_warm "$dir/home/.local/bin/claude" "$dir/stub/hang" "$dir/stub/hang-child" 2> "$dir/stub/warm"
+  fake_exec_warm "$dir/home/.local/bin/claude" "$dir/stub/hang" "$dir/stub/hang-child" \
+    "$dir/home/.local/bin/date" "$dir/stub/tako" 2> "$dir/stub/warm"
   if [[ -s "$dir/stub/warm" ]]; then
     sed 's/^/  WARN: /' "$dir/stub/warm" >&2
   elif [[ "${TAKO_2222_LEGACY:-}" = 1 ]]; then
@@ -963,7 +963,7 @@ else:
 PY
 }
 todo_counts() { echo "$(todo "$1" count) 件・未完了 $(todo "$1" open) 件"; }
-close_todo() { "$1/stub/tako" todo "done" "$2" > /dev/null; }
+close_todo() { env -u TAKO_SOCKET -u TAKO_PANE_ID HOME="$1/home" "$1/stub/tako" todo "done" "$2" > /dev/null; }
 show_todo() { # <dir> <場面>
   [[ "${TAKO_3154_SHOW:-}" = 1 ]] || return 0
   printf '\n  ---- %s（todo %s）\n  題名: %s\n' "$2" "$(todo_counts "$1")" "$(todo "$1" -1 title)"
@@ -999,12 +999,12 @@ test_todo_streak() {
   # 1 晩目: 30 本落ちる（出力の末尾 20 行には 1 本も入らない）
   names=()
   for i in $(seq 1 30); do names+=("帯 > 落ちるテスト ${i} 番"); done
-  fail_with "$dir" "${names[@]}"
+  fail_with "$dir" ${names[@]+"${names[@]}"}
   rc=0
   out=$(night "$dir" 20261223) || rc=$?
   assert_eq "(1 晩目) 夜間リリースは exit 0" "0" "$rc"
   missing=0
-  for i in "${names[@]}"; do [[ "$out" == *"mod: 落ちた項目: test: ${i}"$'\n'* ]] || missing=$((missing + 1)); done
+  for i in ${names[@]+"${names[@]}"}; do [[ "$out" == *"mod: 落ちた項目: test: ${i}"$'\n'* ]] || missing=$((missing + 1)); done
   assert_eq "(1 晩目) 落ちた 30 本の名前が全部ログに残る（残っていない本数）" "0" "$missing"
   assert_contains "(1 晩目) 記録にも残る" "$(state_of "$dir")" "failed_item=test: 帯 > 落ちるテスト 1 番"
   assert_eq "(1 晩目) todo は 1 件" "1 件・未完了 1 件" "$(todo_counts "$dir")"
