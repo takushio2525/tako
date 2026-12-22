@@ -20,62 +20,61 @@
 
 ---
 
-## 2026-12-06（#3023・PR #3035: `tako update apply` / `apply-zip` / `repair` を `OffloadJob::UpdateApply` の background で答え（Windows の apply だけ UI の着地）、zip の取得に接続 30 秒 / 無通信 60 秒（`IdleCap`）の上限）
-- A/B `TAKO_3023_LEGACY=1`・番犬 #3018 の #3023 の節。修正前 `tako list` 3.0 秒・専有 3003〜8047ms → 修正後 0.1 秒（PASS 65）。起票 #3033
+## 2026-12-08（#3106・PR #3117: スマホの操作セッションの区切りと接続の通知の猶予・貼り付けの確認の免除をスリープをまたいで測り、朝の入力で通知と session_start を出す）
+- A/B `TAKO_3106_LEGACY=1`・番犬 `issue3106_session_clock_watchdog`・受け口のテスト `remote::session_clock_tests`（修正後 session_start 2 行・通知あり / A/B 1 行・通知なし）
 
-## 2026-12-06（#3025・PR #3037: 引数なしの `tako update` を `status` と同じ要求・出力に（MCP の action の省略と同じ）。案内と docs の CLI リファレンスを素の `tako update` へ）
-- 単体 + 結合（偽の GUI で要求・出力・終了コードの一致）を修正前に落ち・修正後に通る A/B で確かめた
+## 2026-12-08（#3084・PR #3097: CLI も MCP も相対パスを素通ししていた欄を呼び出し元の cwd で解き、remote shortcuts の remove は相対を断る）
+- A/B `TAKO_3084_LEGACY=1`・番犬は #3076 の表・実経路 `scripts/test-relative-path-3084.sh`（58 PASS）・カタログ +278 B
 
-## 2026-12-06（#3017・PR #3030: `orchestrator self` を写す段 `self_seed`（UI・メモリだけ）と組む段 `SelfSeed::finish`（background = workers.yaml・transcript・引き継ぎ）に分けた）
-- A/B `TAKO_3017_LEGACY=1`・番犬 #2646 の 5 節。隔離 GUI で修正前は self 1 回 約 180〜210ms 専有 → 修正後 専有 0 行
+## 2026-12-08（#3071・PR #3102: テストのプロセス共有の accounts.yaml へ書く 9 本を run_alone! の子へ移し、親からの書き込みを書く前に名指す）
+- 注入の A/B で #2663 × #2413 と master_account × #761 が修正前 3/3 → 修正後 0/3。別件 #3099（profiles/）・#3100（CLAUDE_CONFIG_DIR）を起票
 
-## 2026-12-06（#3036・PR #3040: 検証プロセスの `tako update apply` / `apply-zip` / `repair` を門 `update_checker::machine_gate` へ通し、差し替え先・brew の実体が一時 dir の外なら取得の前に日英で断る）
-- A/B `TAKO_3036_LEGACY=1`・番犬 `issue3036_verification_update_gate_watchdog`・実経路 PASS 33（本物の .app / Caskroom 不変）
+## 2026-12-08（#3112・PR #3118: tako remote stop が「起動していた」の記録を消せなければ成功と言わず断る）
+- A/B `TAKO_3112_LEGACY=1`・番犬と挙動 `issue3112_remote_stop_intent`・実経路 `issue3112_remote_stop_intent_cli` / `scripts/test-remote-stop-intent-3112.sh`（PASS 33）。修正前は終了コード 0 + `stopped: true` で記録が残った
 
-## 2026-12-06（#3015・PR #3021: 起動待ち / 順番待ちの swap の判定を、使用の量ではなく「警戒線以上かつ直近 120 秒に 256 MB 以上増えた」で止める形へ（理由 `swap_growth`））
-- A/B `TAKO_3015_LEGACY=1`・番犬 `issue3015_swap_growth_watchdog`・実経路 PASS 20。本番の `swap_guard_gb=24` の回避策は受け入れ後に戻す
+## 2026-12-08（#3119・PR #3124: git の出力のパスを core.quotepath の 8 進の引用のまま使わず、日本語名のファイルをステージ・色付け・差分で正しく扱う）
+- A/B `TAKO_3119_LEGACY=1`・番犬 `issue3119_git_quoted_path_watchdog`
 
-## 2026-12-06（#3026・PR #3038: SSH 先のプレビューの保存（MCP / CLI・`tako run` の保存前・再生ボタン）を準備 → 転送（background）→ 着地に分け、同じファイルの書き戻しは順番札で 1 本ずつ）
-- A/B `TAKO_3026_LEGACY=1`・番犬 `issue3026_remote_preview_save_offload_watchdog`。返らない sftp の最中の `tako list` が 25 秒 → 0.1 秒（PASS 99）
+## 2026-12-08（#3109・PR #3114: ペインを閉じたときの器の kill の失敗を「既に無い」と区別し、結果の記録・1 回の再試行・閉じたのに残っている器の印を残して次の起動で回収する）
+- A/B `TAKO_3109_LEGACY=1`・`tako tmux list` の `left_after_close`・実経路 `scripts/test-close-kill-3109.sh`
 
-## 2026-12-06（#3027・PR #3039: 器のペインへの `tako scroll` / MCP `tako_scroll_pane` を準備 → 問い合わせ（background）→ 着地（受付順）に分け、`pane_facts` の `list-panes` も上限つきに）
-- A/B `TAKO_3027_LEGACY=1`・番犬 `issue3027_scroll_offload_watchdog`。修正前 `tako list` 5.1 秒・`dispatch:Scroll` 約 5 秒 → 修正後 0.1 秒（PASS 57）
+## 2026-12-08（#3099・PR #3137: テストのプロセス共有の profiles/ へ書く 34 本を run_alone! の子へ移し、親からの書き込みを型の書き口の番と番犬で名指す）
+- 注入の A/B で diagnostics × #1453 / #1140 / 種まきが修正前 3/3 → 修正後 0/3。#3028 の間欠も #3102 前の木で同じ型と確認（3/3 → 0/3）
 
-## 2026-12-06（#3028・PR #3041: MCP の orchestrator projects / profiles / accounts を `OffloadJob::OrchestratorConfig` の background へ・設定画面のプロファイルのタブの読み直しも background + 着地（世代で古い答えを捨てる））
-- A/B `TAKO_3028_LEGACY=1`・番犬 #2646 の 6 節。修正前 575〜694ms 待ち → 修正後 18〜38ms・応答と書き込みはバイト一致（PASS 47）
+## 2026-12-22（#3125・PR #3136: 立て直した直後に溜まった接続を一度に受け入れても要求を積み残さないよう、tiny_http の写しの TaskPool::spawn へ上流 PR #291 の差分を当てる）
+- テストの記録の口（ファイルと配列を同じ錠で）と #3098 の下ごしらえ（止めた後の待ち行列の残りを閉じる）も直した。番犬 `issue3125_tiny_http_task_pool_watchdog`
 
-## 2026-12-07（#3033・PR #3043: インストーラーと言語サーバの取得を共有モジュール `tako_control::download_limits` の「接続 + 無通信 60 秒」へ寄せ、届き続ける取得を応答の頭から 30 秒で切らない）
-- A/B `TAKO_3033_LEGACY=1`・番犬 `issue3033_download_body_timeout_watchdog`。35 秒かけて届く pyright が修正後は入り、修正前は 30.1 秒で切れた（PASS 17）
+## 2026-12-22（#3142・PR #3143: 蓋を閉じて外部ディスプレイで使っている間は画面を消さず、検証プロセスは本物の pmset displaysleepnow を打たない）
+- A/B `TAKO_3142_LEGACY=1`・番犬 `issue3142_lid_display_sleep`・FR-4.10.9。`sleep-guard status` に `display_sleep_skip`
 
-## 2026-12-07（#3032・PR #3044: MCP `tako_remote_messages` を `OffloadJob::RemoteMessages` の background で答える（`run_reply` と同期の腕が同じ `remote_messages_reply` を通す））
-- A/B `TAKO_3032_LEGACY=1`・番犬 `issue3032_remote_messages_offload_watchdog`。100 MB の架空の会話で専有 2.4〜2.8 秒 → 0（応答 34 件がバイト一致）
+## 2026-12-22（#3126・PR #3128: CI の macOS ジョブを build + test と lint + スクリプトの検査の 2 本に分けて並走させ、rust-cache は main の push でだけ保存する）
+- 分ける前 79〜87 分（3 本が上限 90 分で打ち切り）→ 分けた後 `macos` 31.4 分・`macos-checks` 51.8 分（コールド）。テスト名は前の集合をすべて含む。起票 #3129〜#3134・#3140
 
-## 2026-12-07（#3029・PR #3049: MCP `tako_test_residue` / `tako_migrate` と `tako logs list` / `show` を `OffloadJob::TestResidue` / `Migrate` / `LogsScan` の background で答え、UI スレッドでディスクを走査・削除しない）
-- A/B `TAKO_3029_LEGACY=1`・番犬は #2956 の番犬の `DISK_TARGETS`。残骸 15,000 ファイルの apply 中の `tako list` 628ms → 16ms（PASS 85）
+## 2026-12-22（#3139・PR #3141: 利用者の git 設定で差分・ログ・ブランチを読み違えないよう、出力の形を固定して起こす）
+- A/B `TAKO_3139_LEGACY=1`・番犬 `issue3139_git_output_config_watchdog`・実経路 `scripts/test-git-output-config-3139.sh` 20 PASS。LANG は再現せず（shortstat は英語のまま）
 
-## 2026-12-07（#3047・PR #3052: remote の /ws の購読キューに上限（16 通・溢れたら次は init）・書き込みの期限 30 秒・受信の Close / Ping（unix）・同じ端末 + タブのつなぎ直しで前の購読を外す）
-- A/B `TAKO_3047_LEGACY=1`・番犬 `issue3047_ws_feed_bound_watchdog`・旧アームで 9 本落ち新しい腕で通る。macOS は待ち受けの SO_SNDTIMEO を受け継がない（実測）
+## 2026-12-22（#3110・PR #3127: remote daemon と GUI 内蔵の MCP HTTP の入口で Transfer-Encoding 付きの要求を断る）
+- A/B `TAKO_3110_LEGACY=1`・番犬 `issue3110_transfer_encoding_watchdog`。実経路で修正前は読み残しの要求にも答え、修正後は 411 の 1 本だけ。別 Issue #3123（audit の要求元）
 
-## 2026-12-07（#3045・PR #3053: 事前信頼と Bypass の事前承認の書き込みを `config_io::update_agent_config`（固有の tmp 名・sync_all・mode の引き継ぎ・パスごとの錠・置き換える直前の読み直し）へ寄せ、並べた spawn で claude / codex / agy の設定ファイルを壊さない）
-- A/B `TAKO_3045_LEGACY=1`・番犬 `issue3045_agent_config_write_watchdog`。単体と隔離 GUI の 2 本並べた spawn で修正前は壊れ、修正後は壊れない
+## 2026-12-23（#3140・PR #3146: #3098 のテストの下ごしらえが、止まりかけの受け入れのスレッドが閉じる fd へ見張りを当ててソケットを排出中にしないようにする）
+- 旧い止め方は注入ありで 755 行・843 行の型が決まって落ち、直した後は通る。`drain_queue`（#3136）は外し、待ち行列が空なことの検査に替えた
 
-## 2026-12-07（#3055・PR #3057: スマホの添付 `POST /api/upload` を CLI / MCP と同じ `tako_core::uploads::stage_bytes` へ寄せ、同じ名前は `名前-2.拡張子` へずらし、置き場に `.gitignore` を置く）
-- A/B `TAKO_3055_LEGACY=1`・番犬 `issue3055_upload_single_writer_watchdog`・実経路 `scripts/test-remote-upload-3055.sh`
+## 2026-12-23（#3120 / #3121 / #3122・PR #3135: スマホ（PWA）の送信の失敗で入力を戻し、ペインの閉鎖・端末の削除でつなぎ直しを止め、遡り中の init で最下段へ飛ばない）
+- e2e `send-failure-3120` / `pane-gone-3121` / `init-scroll-3122` が修正前に落ち修正後に通る。`/api/me` に `lang`・`/api/v2/panes` に `app_connected`。FR-6.39〜6.41
 
-## 2026-12-07（#3042・PR #3051: 会話ログの末尾の読み（MCP / スマホ / CLI / チャット）を 1 実装 `transcript_tail::read_tail` へ寄せ、全行の読みとバイト一致する応答を末尾の窓だけの解析で返す）
-- 100 MB・末尾 30 件で release 410ms → 51ms・MCP 2483ms → 78ms。A/B `TAKO_3042_LEGACY=1`・番犬 `issue3042_transcript_tail_read_watchdog`
+## 2026-12-23（#3148・PR #3152: claude が信頼の鍵を 2 本書く版でも、短い形の作業 dir の実走検査が製品の鍵との重なりで判定するようにする）
 
-## 2026-12-07（#3046・PR #3062: settings.json / layout.json / recent.json / remote/shortcuts.json の書き手を `config_io::write_data_file`（固有の tmp 名 + sync_all）と `lock_data_file`（上限 2 秒の flock）へ、settings の呼び手 60 か所を `settings::mutate` / `try_mutate` へ）
-- A/B `TAKO_3046_LEGACY=1`・番犬 `issue3046_data_file_writer_watchdog`。CLI 2 本の同時変更で修正前は片方が消え修正後は両方残る・保存 1 回 0.3ms → 4.2ms（fsync）
+## 2026-12-23（#3151・PR #3153: Claude Code 2.1.323 以降の帯で tako の行を他の mod の行の下へ戻し、mod のテストと validate --strict を通す）
+- 帯の並びは 2.1.294〜2.1.353 の実画面で確認。元の 2 本は注入で落ちる
 
-## 2026-12-07（#3061・PR #3063: MCP の登録が claude / codex の設定ファイルを書く 3 か所（codex の env_vars・claude の直書き・旧 settings.json の掃除）を共通の書き手（入口 `update_mcp_config_with`）へ寄せ、symlink は辿った先を書く）
-- 掃除の失敗は `legacy_clean_error` で返す・番犬を `fs::write` / `File::create` / `OpenOptions` へ広げた・A/B `TAKO_3061_LEGACY=1`
+## 2026-12-23（#3144・PR #3150: 引き継ぎの閾値を自動圧縮の窓に対する割合を含む値で比べ、窓が約 40 万のセッションでも圧縮の前に知らせる）
+- A/B `TAKO_3144_LEGACY=1`・番犬 `issue1880_mod_primary_watchdog`・実経路 `ONLY=compact scripts/test-mod-primary-1880.sh`。窓 40 万の 347,304 トークンで修正前 35%（知らせなし）→ 修正後 87%（知らせあり）
 
-## 2026-12-07（#3048・PR #3054: 境界 B8 が待たずに起こす子（`open` / `osascript` / `explorer.exe` / `xdg-open`）を `os_integration::spawn_reaped` → 刈り取り係 `probe::reap_in_background` へ寄せ、ゾンビを残さない）
-- A/B `TAKO_3048_LEGACY=1`・番犬 `issue3048_spawn_reap_watchdog`・実経路 `scripts/test-open-reap-3048.sh` で修正後 0 → 0 → 0・A/B 0 → 1 → 2
+## 2026-12-23（#3100・PR #3138: テストのビルドの tako mod の置く先へ走らせた人の CLAUDE_CONFIG_DIR を足さず、ほかの検証プロセスは一時 dir の中だけにする）
+- A/B `TAKO_3100_LEGACY=1`・番犬 `issue3100_mod_runner_config_dir_watchdog`。走らせた人の一時 dir の外の設定 dir は、修正前は status が中まで読み、修正後は対象に出ない
 
-## 2026-12-07（#3056・PR #3059: remote daemon の `/ws` 以外の HTTP 応答にも送信の期限 30 秒を当て、見切った接続を畳む（`remote_http_send`・応答の書き手 7 か所を送り口へ・`StallGuard`））
-- A/B `TAKO_3056_LEGACY=1`・番犬 `issue3056_http_send_stall_watchdog`・FR-6.31。修正後は 12〜14 秒で health が答え、修正前は 40 秒答えない
+## 2026-12-23（#3149・PR #3157: 取得の上限（#3033）のテストを、遅いランナーでも受け手と配る側の遅れで落ちないようにする）
+- 原因は ureq が期限後に始めた読みを 1 秒待ち直すこと。0.3 秒の遅れ 1 回の注入で直す前は `4000` で落ち、直した後は通る
 
-## 2026-12-07（#3050・PR #3066: 会話ログの読みを 1 実装 `transcript_lines` へ寄せ、UTF-8 でない行で打ち切らない（読み手 12 か所）。#3042 の窓より前の UTF-8 の検査を外した）
-- A/B `TAKO_3050_LEGACY=1`・番犬 `issue3050_transcript_line_read_watchdog`。修正後だけが壊れた行の後ろを出す（CLI / MCP）・release 345 MB で 159ms → 13ms
+## 2026-12-23（#3154・PR #3156: 夜間の tako mod の検査の不合格を tako todo の 1 件へ載せ、続く晩は同じ 1 件を書き換える）
+- 閉じた後は 7 晩目か新しい項目で載せ直す。落ちた項目の名前と通知の成否もログへ。載せる処理は `scripts/lib/nightly_todo.py`（footprint の見張りと共通）
