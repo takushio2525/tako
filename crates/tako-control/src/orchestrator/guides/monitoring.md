@@ -49,10 +49,11 @@ signal — they augment it:
 - `event: model_switched from=<model> to=<model>` — the worker's model was
   automatically downgraded (e.g. sol limit → sonnet). The worker continues but
   at lower capability. Consider `tako_task_checkpoint` + handoff to a better model.
-- `event: context_high percent=<N>` — context usage exceeds 60% of the model's
-  window or of the auto-compact window, whichever is closer to full. The worker
+- `event: context_high percent=<N>` — context usage exceeds 60%. The worker
   risks hitting the context limit. Consider asking the worker to commit progress
   and checkpoint, or prepare a handoff.
+  The percentage is `ctx_judged_percent`: usage of the model's window or of the
+  auto-compact window, whichever is closer to full.
 
 ### When you receive WORKER_IDLE
 
