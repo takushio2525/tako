@@ -198,7 +198,112 @@ fn git_command(repo: &Path) -> Command {
     if !issue3119_legacy() {
         cmd.args(["-c", "core.quotepath=off"]);
     }
+    // #3139: 出力の形を変える利用者の設定を git の既定へ固定する（`core.quotepath` と同じ口）
+    if !issue3139_legacy() {
+        for pin in PINNED_OUTPUT_CONFIG {
+            cmd.args(["-c", pin]);
+        }
+    }
     cmd
+}
+
+/// git を起こす口（#3139）。[`git_command`] の固定の `-c` に、サブコマンドの固定
+/// （[`pin_subcommand`]）を通した引数を付ける。**git.rs の製品の git の起動はすべてここを通る**
+/// （番犬 `crates/tako-control/tests/issue3139_git_output_config_watchdog.rs` が `git_command(` の
+/// 呼び手をここだけに限る）
+fn git_invocation(repo: &Path, args: &[&str]) -> Command {
+    let mut cmd = git_command(repo);
+    cmd.args(pin_subcommand(args));
+    cmd
+}
+
+// ──────────────────────── 出力の形の固定（#3139） ────────────────────────
+//
+// tako は git の出力を「git の既定の形」と決めて読む（差分の見出しの `a/` `b/`・無色・1 行 1 ブランチ・
+// `log --format` の行だけ・UTF-8）。利用者の `~/.gitconfig`（とリポジトリの設定）には、その形を
+// 変える設定があり、#3119 で固定したのは `core.quotepath` だけだった。ここで固定するのは、
+// 砂場（`GIT_CONFIG_GLOBAL` を一時のファイルへ向けた一時のリポジトリ・Apple Git 2.50.1 と
+// git 2.56.1）で tako の読み手が読み違えると確かめたものだけ。
+//
+// 固定しないもの（形が変わらない・表示だけ・tty でないので起きない）と、表示言語（LANG）で
+// 読み違えない理由は Issue #3139 の表にある。`--shortstat` の要約行は git が意図的に英語のまま
+// 出す（訳つきの git 2.56.1 で de / fr / zh_CN / ko を実測）。
+
+/// 出力の形を git の既定へ固定する `-c`（#3139）。
+///
+/// `-c` はコマンドラインの設定なので、利用者・リポジトリの設定より強い。各行は「利用者の値で何が
+/// 起きるか」と「ほかの固定で代えが利かない理由」。足すときも同じ形で書く（番犬が 1 本ずつ名指す）
+const PINNED_OUTPUT_CONFIG: &[&str] = &[
+    // 差分の見出しの接頭辞（`a/` `b/`）。`noprefix=true` は `diff --git f f`、`mnemonicPrefix=true` は
+    // `i/` `w/`（作業ツリー）・`c/` `i/`（`--cached`）、`srcPrefix` / `dstPrefix`（git 2.45〜）は任意の
+    // 接頭辞になり、`diff_header_new_path` が ` b/` を見つけられず名前が空になる。3 つは互いに代えが
+    // 利かない（`-c diff.srcPrefix=a/` は `noprefix=true` / `mnemonicPrefix=true` に負け、
+    // `-c diff.noprefix=false` は `srcPrefix` を戻さない）。2.45 より前の git は知らない鍵を黙って無視する
+    "diff.noprefix=false",
+    "diff.mnemonicPrefix=false",
+    "diff.srcPrefix=a/",
+    "diff.dstPrefix=b/",
+    // 色。`color.diff=always`（旧名 `diff.color`）は差分の全行に ESC を付け、`parse_diff` が見出しを
+    // 見つけられない（0 ファイル）。`color.diff` は `color.ui` より強いので両方を固定する。
+    // `color.ui=never` は push の拒否文の `remote: error`（`color.remote` が `color.ui` を継ぐ）ほか、
+    // CLI / MCP へそのまま返す git の文から ESC を外す
+    "color.ui=never",
+    "color.diff=never",
+    // `git branch --format` の行を段組みで 1 行に詰める（`parse_branches` が 2 本目以降を失う）。
+    // `column.branch=always` は後から読む `-c column.ui=never` に負ける（実測）ので ui だけでよい
+    "column.ui=never",
+    // 署名つきのコミットで、署名の検証結果の行が `log --format` の stdout の頭に入る
+    // （`show_commit` の hash の欄へ混ざる）
+    "log.showSignature=false",
+    // コミットの件名・作者名を指定の文字コード（`SHIFT_JIS` ほか）で出す。読み手は UTF-8 で読む
+    "i18n.logOutputEncoding=UTF-8",
+];
+
+/// `--no-ext-diff` を付けるサブコマンド（#3139）。#3119 の番犬はパスを出す引数の字面（`"diff"`）を
+/// 持つ関数に読み手を求めるので、引数を並べ直すだけの [`pin_subcommand`] は字面を持たずここを引く
+const EXT_DIFF_SUBCOMMAND: &str = "diff";
+
+/// サブコマンドに付ける固定（#3139）。`git diff` は利用者の `diff.external`（と属性の diff ドライバの
+/// `command`）を起こさない（`--no-ext-diff`）。起こすとパッチ全体が外部コマンドの出力に置き換わり、
+/// `parse_diff` が 0 ファイルになる。`-c diff.external=` では消せない（git が空の名前を起こそうとして
+/// `cannot run` で落ちる。Apple Git 2.50.1 の実測）のでオプションで切る。`diff-tree` ほかの配管の
+/// コマンドは元から外部 diff を起こさない
+fn pin_subcommand<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    match args.split_first() {
+        Some((&first, rest)) if first == EXT_DIFF_SUBCOMMAND && !issue3139_legacy() => {
+            let mut pinned = Vec::with_capacity(args.len() + 1);
+            pinned.push(first);
+            pinned.push("--no-ext-diff");
+            pinned.extend_from_slice(rest);
+            pinned
+        }
+        _ => args.to_vec(),
+    }
+}
+
+/// [`issue3139_legacy`] の env（`1` = 修正前と同じく、出力の形の固定も `--no-ext-diff` も付けない）。
+/// 検証プロセスの内側でだけ読む
+const ISSUE3139_LEGACY_ENV: &str = "TAKO_3139_LEGACY";
+
+/// #3139 の直しを使わず修正前へ戻すか（**門はここ 1 か所**）。検証プロセスでなければ常に偽
+/// （本番の GUI・daemon・CLI では env を読まない）。値は覚えない（テストが `run_alone!` の子で
+/// 切り替えられるよう、呼ぶたびに読む）
+fn issue3139_legacy() -> bool {
+    issue3139_legacy_in(crate::paths::is_verification_process())
+}
+
+/// [`issue3139_legacy`] の本体（門の答えを受ける。本番 = 偽で env を読まないことをテストが直に確かめる）
+fn issue3139_legacy_in(verification: bool) -> bool {
+    if !verification {
+        return false;
+    }
+    matches!(
+        std::env::var(ISSUE3139_LEGACY_ENV)
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "on")
+    )
 }
 
 // ──────────────────────── パスの引用（#3119） ────────────────────────
@@ -506,8 +611,7 @@ fn run_git_raw(repo: &Path, args: &[&str]) -> Result<GitOutput, String> {
 
 /// [`run_git_raw`] の型の口（#2365）
 fn run_git_raw_typed(repo: &Path, args: &[&str]) -> Result<GitOutput, GitError> {
-    let output = git_command(repo)
-        .args(args)
+    let output = git_invocation(repo, args)
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| GitError::Spawn(e.to_string()))?;
@@ -611,8 +715,7 @@ fn legacy_normalize_repo_root(raw: &str) -> std::path::PathBuf {
 /// ファイルパスが渡された場合は親ディレクトリで解決する。リポ外なら None。
 pub fn repo_root(path: &Path) -> Option<std::path::PathBuf> {
     let dir = if path.is_file() { path.parent()? } else { path };
-    let output = git_command(dir)
-        .args(["rev-parse", "--show-toplevel"])
+    let output = git_invocation(dir, &["rev-parse", "--show-toplevel"])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
@@ -822,8 +925,7 @@ fn bounded_git(
     step: &str,
     budget: Duration,
 ) -> Option<Option<std::process::Output>> {
-    let mut cmd = git_command(dir);
-    cmd.args(args);
+    let mut cmd = git_invocation(dir, args);
     match crate::probe::command_output_with_timeout(&mut cmd, &format!("git {step}"), budget) {
         crate::probe::Outcome::TimedOut { .. } => None,
         outcome => Some(outcome.into_output().filter(|o| o.status.success())),
@@ -3991,7 +4093,8 @@ mod issue3119_tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(args, vec!["-c", "core.quotepath=off"]);
+        // 先頭が #3119 の固定。後ろに #3139 の出力の形の固定が続く（`issue3139_tests` が見る）
+        assert_eq!(args[..2], ["-c", "core.quotepath=off"], "{args:?}");
     }
 
     /// 門: 本番（検証プロセスでない）は env を読まない
@@ -4047,7 +4150,9 @@ mod issue3119_tests {
             st.entries[2].path
         );
         assert_eq!(unquote_path(NIHONGO_Q), NIHONGO_Q);
-        assert!(git_command(Path::new(".")).get_args().next().is_none());
+        assert!(!git_command(Path::new("."))
+            .get_args()
+            .any(|a| a == "core.quotepath=off"));
         std::env::remove_var(ISSUE3119_LEGACY_ENV);
     }
 
@@ -4300,5 +4405,500 @@ mod issue3119_tests {
             .get(&from_git_path(&root, "日本語.txt"))
             .expect("日本語.txt に印");
         assert_eq!(new.state, crate::git_tree::TreeGitState::Untracked);
+    }
+}
+
+/// #3139: 利用者の git の設定（`diff.noprefix` ほか）で形が変わる出力を、git の既定の形と同じに読む。
+///
+/// 利用者の設定は `GIT_CONFIG_GLOBAL`（一時のファイル）で与える = 製品の関数が起こす git が読む
+/// 「利用者のグローバルな設定」そのもの（本物の `~/.gitconfig` とシステムの設定は読まない）。
+/// env を書き換えるので `run_alone!` の子の中で走らせる。設定 1 件ごとに、修正後の腕は既定の設定と
+/// 同じ読み（[`Reading`]）になり、修正前の腕（`TAKO_3139_LEGACY=1`）はその設定ならではの読み違えを
+/// 再現する（= この節が修正前で落ちる A/B）
+#[cfg(test)]
+mod issue3139_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// 署名つきに作り直すコミットの件名（日本語 = 文字コードの読み違えも見る）
+    const SIGNED_SUBJECT: &str = "二つ目のコミット";
+
+    /// 使い捨てのリポジトリと利用者の設定のファイル。準備の git は利用者の設定を読まない
+    /// （`GIT_CONFIG_GLOBAL` を空のファイルへ・`GIT_CONFIG_NOSYSTEM=1`）
+    struct Fixture {
+        /// 置き場（Drop で消す。持っているだけ）
+        _scratch: crate::test_residue::ScratchDir,
+        repo: PathBuf,
+        empty: PathBuf,
+        user_config: PathBuf,
+        head: String,
+    }
+
+    impl Fixture {
+        /// main（署名つきの HEAD）と side のブランチ・未ステージの変更・ステージ済みの追加。
+        /// git の無い環境は `None`
+        fn new() -> Option<Self> {
+            let scratch = crate::test_residue::ScratchDir::new("git-3139");
+            let repo = scratch.path().join("repo");
+            std::fs::create_dir_all(&repo).expect("mkdir");
+            let empty = scratch.path().join("empty.gitconfig");
+            std::fs::write(&empty, "").expect("空の設定を書ける");
+            let user_config = scratch.path().join("user.gitconfig");
+            std::fs::write(&user_config, "").expect("利用者の設定を書ける");
+            let mut fx = Self {
+                _scratch: scratch,
+                repo,
+                empty,
+                user_config,
+                head: String::new(),
+            };
+            if !fx.git_out(&["init", "-q", "-b", "main"]).status.success() {
+                return None;
+            }
+            for (key, value) in [
+                ("user.name", "testuser"),
+                ("user.email", "test@example.invalid"),
+                ("commit.gpgsign", "false"),
+                ("core.autocrlf", "false"),
+            ] {
+                fx.git(&["config", key, value]);
+            }
+            fx.write("f.txt", "a\nb\nc\n");
+            fx.commit("最初のコミット");
+            fx.git(&["checkout", "-q", "-b", "side"]);
+            fx.write("side.txt", "s\n");
+            fx.commit("サイドのコミット");
+            fx.git(&["checkout", "-q", "main"]);
+            fx.write("f.txt", "a\nb\nc\nz\n");
+            fx.commit(SIGNED_SUBJECT);
+            // HEAD を同じツリー・同じ親の署名つきのコミットへ作り直す（署名の中身は偽物。検証は
+            // 利用者の設定の `gpg.program` = 偽の gpg が「通った」と答える）
+            let tree = fx.git(&["rev-parse", "HEAD^{tree}"]);
+            let parent = fx.git(&["rev-parse", "HEAD^"]);
+            let object = format!(
+                "tree {tree}\nparent {parent}\n\
+                 author testuser <test@example.invalid> 1700000000 +0900\n\
+                 committer testuser <test@example.invalid> 1700000000 +0900\n\
+                 gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEzBAABCAAdFiEE\n -----END PGP SIGNATURE-----\n\
+                 \n{SIGNED_SUBJECT}\n"
+            );
+            let signed = fx.git_stdin(&["hash-object", "-t", "commit", "-w", "--stdin"], &object);
+            fx.git(&["update-ref", "refs/heads/main", &signed]);
+            fx.head = signed;
+            fx.write("f.txt", "a\nB\nc\nz\nd\n");
+            fx.write("staged.txt", "new\n");
+            fx.git(&["add", "staged.txt"]);
+            Some(fx)
+        }
+
+        fn setup_command(&self, args: &[&str]) -> Command {
+            let mut cmd = Command::new(git_bin());
+            crate::platform::process::no_console_window(&mut cmd);
+            cmd.args(args)
+                .current_dir(&self.repo)
+                .env("GIT_CONFIG_GLOBAL", &self.empty)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_TERMINAL_PROMPT", "0");
+            cmd
+        }
+
+        fn git_out(&self, args: &[&str]) -> std::process::Output {
+            self.setup_command(args)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .expect("git を起こせる")
+        }
+
+        /// 成功を確かめて stdout（末尾の改行を落とす）
+        fn git(&self, args: &[&str]) -> String {
+            let out = self.git_out(args);
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+        }
+
+        fn git_stdin(&self, args: &[&str], input: &str) -> String {
+            use std::io::Write as _;
+            let mut child = self
+                .setup_command(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("git を起こせる");
+            child
+                .stdin
+                .take()
+                .expect("stdin")
+                .write_all(input.as_bytes())
+                .expect("stdin へ書ける");
+            let out = child.wait_with_output().expect("git を待てる");
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+
+        fn write(&self, rel: &str, body: &str) {
+            std::fs::write(self.repo.join(rel), body).expect("書ける");
+        }
+
+        fn commit(&self, message: &str) {
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "-q", "-m", message]);
+        }
+
+        /// 利用者の設定のファイルを `pairs` だけにする（`git config -f` で書く = 値の引用は git に任せる）
+        fn set_user_config(&self, pairs: &[(&str, String)]) {
+            std::fs::write(&self.user_config, "").expect("空にできる");
+            let file = self.user_config.to_string_lossy().into_owned();
+            for (key, value) in pairs {
+                self.git(&["config", "-f", &file, key, value.as_str()]);
+            }
+        }
+
+        /// 利用者の設定の値で、素の git の出力（tako の固定なし）が既定と違う形になるか。
+        /// git の版や iconv の有無で効かない設定（`diff.srcPrefix` は 2.45〜）の修正前の腕を飛ばす判定
+        fn raw_with_user_config(&self, args: &[&str]) -> Vec<u8> {
+            let mut cmd = self.setup_command(args);
+            cmd.env("GIT_CONFIG_GLOBAL", &self.user_config);
+            cmd.stdin(std::process::Stdio::null())
+                .output()
+                .expect("git を起こせる")
+                .stdout
+        }
+
+        /// 検証の結果だけを返す偽の gpg（unix だけ。Windows の git が台本を `gpg.program` として
+        /// 起こせるかは確かめていない）
+        #[cfg(unix)]
+        fn fake_gpg(&self) -> String {
+            use std::os::unix::fs::PermissionsExt as _;
+            let path = self.empty.with_file_name("fake-gpg");
+            std::fs::write(
+                &path,
+                "#!/bin/sh\necho '[GNUPG:] GOODSIG 0123456789ABCDEF testuser'\n\
+                 echo 'gpg: 偽の検証の結果' >&2\nexit 0\n",
+            )
+            .expect("偽の gpg を書ける");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("実行できる");
+            path.to_string_lossy().into_owned()
+        }
+    }
+
+    /// 製品の関数の読み（git パネル・`tako git diff` / `log` / `show` と同じ口）
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Reading {
+        /// (パス, ハンク数)
+        unstaged: Vec<(String, usize)>,
+        staged: Vec<(String, usize)>,
+        commit: Vec<(String, usize)>,
+        /// `tako git show --file` の差分のハンク数
+        commit_file_hunks: usize,
+        /// (名前, 件名)
+        branches: Vec<(String, String)>,
+        /// 件名（並べ替え済み）
+        subjects: Vec<String>,
+        /// `tako git show HEAD` の (hash, 件名)
+        show: (String, String),
+    }
+
+    fn files(list: Vec<DiffFile>) -> Vec<(String, usize)> {
+        list.into_iter().map(|f| (f.path, f.hunks.len())).collect()
+    }
+
+    fn read(fx: &Fixture) -> Reading {
+        let repo = fx.repo.as_path();
+        let mut branches: Vec<(String, String)> = list_branches(repo)
+            .into_iter()
+            .map(|b| (b.name, b.subject))
+            .collect();
+        branches.sort();
+        let mut subjects: Vec<String> = log_commits(repo, 10)
+            .into_iter()
+            .map(|c| c.subject)
+            .collect();
+        subjects.sort();
+        let detail = show_commit_typed(repo, "HEAD").expect("show");
+        Reading {
+            unstaged: files(diff(repo, &DiffTarget::Unstaged)),
+            staged: files(diff(repo, &DiffTarget::Staged)),
+            commit: files(diff(repo, &DiffTarget::Commit(fx.head.clone()))),
+            commit_file_hunks: diff_file_commit(repo, &fx.head, "f.txt").len(),
+            branches,
+            subjects,
+            show: (detail.hash, detail.subject),
+        }
+    }
+
+    /// 腕を切り替える（`true` = 修正前）。子の外では panic する
+    fn arm(legacy: bool) {
+        crate::test_child::assert_alone("issue3139_tests::arm");
+        if legacy {
+            std::env::set_var(ISSUE3139_LEGACY_ENV, "1");
+        } else {
+            std::env::remove_var(ISSUE3139_LEGACY_ENV);
+        }
+        assert_eq!(
+            issue3139_legacy(),
+            legacy,
+            "検証プロセス（テスト）では env が効く"
+        );
+    }
+
+    /// 利用者の設定 1 件と、修正前の腕に出る読み違え
+    struct Case {
+        name: &'static str,
+        config: Vec<(&'static str, String)>,
+        /// 素の git の出力がこの設定で形を変えるか（版・iconv で効かない設定の修正前の腕を飛ばす）
+        applies: fn(&Fixture) -> bool,
+        /// 修正前の読み（`legacy`）が、既定の読み（`base`）から期待どおりに崩れているか
+        misread: fn(&Reading, &Reading) -> bool,
+    }
+
+    fn always(_: &Fixture) -> bool {
+        true
+    }
+
+    fn empty_name(list: &[(String, usize)]) -> bool {
+        list.len() == 1 && list[0].0.is_empty() && list[0].1 == 1
+    }
+
+    /// 署名の検証結果の行（unix だけ = 偽の gpg を台本で起こす）
+    #[cfg(unix)]
+    fn signature_case(fx: &Fixture) -> Option<Case> {
+        Some(Case {
+            name: "log.showSignature=true（署名つきの HEAD）",
+            config: vec![
+                ("log.showSignature", "true".into()),
+                ("gpg.program", fx.fake_gpg()),
+            ],
+            applies: always,
+            misread: |l, b| {
+                l.show.0 != b.show.0 && l.show.0.contains("gpg: ") && l.show.0.ends_with(&b.show.0)
+            },
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn signature_case(_: &Fixture) -> Option<Case> {
+        None
+    }
+
+    fn cases(fx: &Fixture) -> Vec<Case> {
+        let mut cases = vec![
+            Case {
+                name: "diff.noprefix=true",
+                config: vec![("diff.noprefix", "true".into())],
+                applies: always,
+                misread: |l, _| {
+                    empty_name(&l.unstaged) && empty_name(&l.staged) && empty_name(&l.commit)
+                },
+            },
+            Case {
+                name: "diff.mnemonicPrefix=true",
+                config: vec![("diff.mnemonicPrefix", "true".into())],
+                applies: always,
+                // 作業ツリー（`i/` `w/`）と `--cached`（`c/` `i/`）。コミットどうしは `a/` `b/` のまま
+                misread: |l, b| {
+                    empty_name(&l.unstaged) && empty_name(&l.staged) && l.commit == b.commit
+                },
+            },
+            Case {
+                name: "diff.srcPrefix=S/ + diff.dstPrefix=D/",
+                config: vec![
+                    ("diff.srcPrefix", "S/".into()),
+                    ("diff.dstPrefix", "D/".into()),
+                ],
+                applies: |fx| {
+                    fx.raw_with_user_config(&["diff"])
+                        .starts_with(b"diff --git S/")
+                },
+                misread: |l, _| {
+                    empty_name(&l.unstaged) && empty_name(&l.staged) && empty_name(&l.commit)
+                },
+            },
+            Case {
+                name: "color.diff=always",
+                config: vec![("color.diff", "always".into())],
+                applies: always,
+                misread: |l, _| {
+                    l.unstaged.is_empty()
+                        && l.staged.is_empty()
+                        && l.commit.is_empty()
+                        && l.commit_file_hunks == 0
+                },
+            },
+            Case {
+                name: "color.ui=always",
+                config: vec![("color.ui", "always".into())],
+                applies: always,
+                misread: |l, _| l.unstaged.is_empty() && l.staged.is_empty() && l.commit.is_empty(),
+            },
+            Case {
+                name: "diff.external=echo EXTERNAL-DIFF",
+                config: vec![("diff.external", "echo EXTERNAL-DIFF".into())],
+                applies: always,
+                misread: |l, _| {
+                    l.unstaged.is_empty()
+                        && l.staged.is_empty()
+                        && l.commit.is_empty()
+                        && l.commit_file_hunks == 0
+                },
+            },
+            Case {
+                name: "column.ui=always",
+                config: vec![("column.ui", "always".into())],
+                applies: always,
+                misread: |l, b| {
+                    b.branches.len() == 2 && l.branches.len() == 1 && l.branches[0] != b.branches[0]
+                },
+            },
+            Case {
+                name: "i18n.logOutputEncoding=SHIFT_JIS",
+                config: vec![("i18n.logOutputEncoding", "SHIFT_JIS".into())],
+                applies: |fx| {
+                    std::str::from_utf8(&fx.raw_with_user_config(&["log", "-1", "--format=%s"]))
+                        .is_err()
+                },
+                misread: |l, _| {
+                    l.subjects.iter().all(|s| s.contains('\u{FFFD}'))
+                        && l.show.1.contains('\u{FFFD}')
+                },
+            },
+        ];
+        cases.extend(signature_case(fx));
+        cases
+    }
+
+    /// 本番（検証プロセスでない）は env を読まない
+    #[test]
+    fn 門は検証プロセスの外でenvを読まない() {
+        assert!(!issue3139_legacy_in(false));
+    }
+
+    #[test]
+    fn 利用者の設定で形が変わる出力を修正後は既定と同じに読み修正前は読み違える() {
+        if crate::run_alone!(利用者の設定で形が変わる出力を修正後は既定と同じに読み修正前は読み違える) {
+            return;
+        }
+        let Some(fx) = Fixture::new() else {
+            return;
+        };
+        // 利用者のグローバルな設定 = 一時のファイル（本物の ~/.gitconfig・システムの設定は読まない）
+        std::env::set_var("GIT_CONFIG_GLOBAL", &fx.user_config);
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+        // `column.ui=always` の段組みは全項目の最大幅で決まり、tty でない git は COLUMNS（無ければ 80）を
+        // 使う。材料の件名（日本語・長い）は 80 では 1 段に 2 本収まらないので 200 に決める（手元の端末にも
+        // 左右させない）。80 でも件名が短いリポジトリなら詰まる（件名がすべて `fix` の 7 本が 4 行 = 砂場の実測）
+        std::env::set_var("COLUMNS", "200");
+
+        arm(false);
+        let base = read(&fx);
+        assert_eq!(base.unstaged, vec![("f.txt".to_string(), 1)]);
+        assert_eq!(base.staged, vec![("staged.txt".to_string(), 1)]);
+        assert_eq!(base.commit, vec![("f.txt".to_string(), 1)]);
+        assert_eq!(base.commit_file_hunks, 1);
+        assert_eq!(
+            base.branches,
+            vec![
+                ("main".to_string(), SIGNED_SUBJECT.to_string()),
+                ("side".to_string(), "サイドのコミット".to_string()),
+            ]
+        );
+        assert_eq!(
+            base.subjects,
+            ["サイドのコミット", "二つ目のコミット", "最初のコミット"]
+        );
+        assert_eq!(base.show, (fx.head.clone(), SIGNED_SUBJECT.to_string()));
+        arm(true);
+        assert_eq!(read(&fx), base, "既定の設定では修正前も同じ読み");
+
+        let mut skipped = Vec::new();
+        for case in cases(&fx) {
+            fx.set_user_config(&case.config);
+            arm(false);
+            assert_eq!(
+                read(&fx),
+                base,
+                "{}: 修正後は既定の設定と同じに読む",
+                case.name
+            );
+            if !(case.applies)(&fx) {
+                skipped.push(case.name);
+                continue;
+            }
+            arm(true);
+            let legacy = read(&fx);
+            assert!(
+                (case.misread)(&legacy, &base),
+                "{}: 修正前の腕が読み違えを再現しない（A/B が効いていない）: {legacy:#?}",
+                case.name
+            );
+            // A/B の証拠（`--nocapture` で読む）: 修正後は既定と同じ・修正前の読みの崩れ方
+            eprintln!(
+                "#3139 {}: 修正後 = 既定と同じ / 修正前 = 差分 {:?} ステージ {:?} コミット {:?} \
+                 show --file のハンク {} / ブランチ {} 本 / 件名 {:?} / show の hash {:?}",
+                case.name,
+                legacy.unstaged,
+                legacy.staged,
+                legacy.commit,
+                legacy.commit_file_hunks,
+                legacy.branches.len(),
+                legacy.subjects,
+                legacy.show.0
+            );
+        }
+        eprintln!("#3139: この git では修正前の腕を飛ばした設定 = {skipped:?}");
+        arm(false);
+    }
+
+    /// 固定の `-c` は `git_command` の全部の起動に付き、`--no-ext-diff` は `diff` にだけ付く。
+    /// 修正前の腕はどちらも付けない
+    #[test]
+    fn 固定はgit_commandとdiffにだけ付き修正前の腕は付けない() {
+        if crate::run_alone!(固定はgit_commandとdiffにだけ付き修正前の腕は付けない)
+        {
+            return;
+        }
+        let args = |cmd: Command| -> Vec<String> {
+            cmd.get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        arm(false);
+        let fixed = args(git_command(Path::new(".")));
+        for pin in PINNED_OUTPUT_CONFIG {
+            assert!(
+                fixed.windows(2).any(|w| w[0] == "-c" && w[1] == *pin),
+                "{pin} が付いていない: {fixed:?}"
+            );
+        }
+        assert_eq!(
+            pin_subcommand(&["diff", "--cached"]),
+            ["diff", "--no-ext-diff", "--cached"]
+        );
+        assert_eq!(
+            pin_subcommand(&["diff-tree", "-p", "x"]),
+            ["diff-tree", "-p", "x"]
+        );
+        assert_eq!(pin_subcommand(&["log", "diff"]), ["log", "diff"]);
+        assert!(pin_subcommand(&[]).is_empty());
+        let invocation = args(git_invocation(Path::new("."), &["diff", "--cached"]));
+        assert_eq!(
+            invocation[invocation.len() - 3..],
+            ["diff", "--no-ext-diff", "--cached"]
+        );
+
+        arm(true);
+        let legacy = args(git_command(Path::new(".")));
+        assert!(
+            PINNED_OUTPUT_CONFIG
+                .iter()
+                .all(|pin| !legacy.contains(&pin.to_string())),
+            "{legacy:?}"
+        );
+        assert_eq!(pin_subcommand(&["diff", "--cached"]), ["diff", "--cached"]);
+        arm(false);
     }
 }
