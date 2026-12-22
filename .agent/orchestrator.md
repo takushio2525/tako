@@ -829,7 +829,9 @@ MCP は `tako_orchestrator_layout` が同名パラメータで 1:1。
    （`claude_tui::claude_project_key`。#1886。`\` 区切りの鍵は信頼済みと読まれず、確認が通るまで tako mod も読まれない）。
    claude は鍵を自分のプロセスの作業 dir の形で引き、8.3 の短い形を正規化しない（ペインの PowerShell は位置を
    長い形にするのでシェル経由の起動は長い形、直起動・cmd.exe は渡した形）。作業 dir が短い形なら長い形
-   （境界 B34 `platform::long_path`）の鍵と渡された形の鍵の両方を書く（`claude_project_keys`。#2843。A/B `TAKO_2843_LEGACY=1`）
+   （境界 B34 `platform::long_path`）の鍵と渡された形の鍵の両方を書く（`claude_project_keys`。#2843。A/B `TAKO_2843_LEGACY=1`）。
+   claude 2.1.346 以降は同じ鍵のドライブ文字を小文字にした形（`c:/…`）でも信頼を書くが、今までの形の鍵だけで確認は
+   出ないので、tako はその形を書かない（#3148。読む形が変われば `issue2843_windows_claude_trusts_short_cwd` が落ちる）
 2. **貼り付けと送信の分離**: プロンプト本体は bracketed paste で入力欄へ貼り、送信の
    Enter は分離した単独キーとして遅延送信する（マルチラインもそのまま渡る。
    改行の 2 スペース平坦化は廃止）

@@ -7,15 +7,25 @@
 //!   製品の事前信頼（`claude_tui::ensure_trusted_in`）が短い形の cwd を受けて両方を書くこと。
 //!   `issue2843_戻せないパスは従来の答えのまま` は、戻せないパス（存在しない・`~` が長い名前の一部・空白と日本語を
 //!   含む長い形・8.3 の名前が作られない別のボリューム）が #1886 の答えの 1 本のままであること。
+//!   `issue3148_*` は、下の 1 の判定と待ち方を偽の鍵の並びで確かめる（claude を起こさない）。
 //! - `issue2843_windows_claude_trusts_short_cwd`（`#[ignore]`・**本物の claude を起こす**）:
 //!   `scripts/windows/test-claude-mod-1886.ps1` が砂場へ claude を入れ偽の Messages API を立ててから名指しで回す
 //!   （`agent_install` の門の中。#1886 / #2842 と同じ導入）。短い形の cwd の ConPTY のペインから claude を
 //!   直起動 / ペインの PowerShell 5.1 から打つ形（worker の起動と同じくシェルへ起動コマンドを打つ）の両方で起こして、
 //!   次の 3 つを見る:
-//!   1. 信頼の確認を通したときに claude が自分で書く鍵（= claude が引く鍵）の形。claude は正規化せず自分の
-//!      プロセスの作業 dir の形で引く（直起動は渡した短い形・PowerShell は位置を長い形にするので長い形）
+//!   1. 信頼の確認を通したときに claude が自分で書く鍵の形。claude は正規化せず自分のプロセスの作業 dir の形で書く
+//!      （直起動は渡した短い形・PowerShell は位置を長い形にするので長い形）。何本書いてもよいが、製品の事前信頼が
+//!      書く鍵の組と重なるものが 1 本以上あること（#3148）
 //!   2. 製品の事前信頼（短い形の cwd を渡す）を書いた設定 dir では、どちらの起こし方でも確認が出ないこと
 //!   3. 片方の鍵だけ（修正前 = 短い形だけ・長い形だけ）では、もう片方の起こし方で確認が出ること（2 の検出力）
+//!
+//! ## ドライブ文字が小文字の鍵（#3148）
+//!
+//! 2.1.346 / 2.1.353 / 2.1.355 の実走では、claude は 1 の鍵に加えて、同じ鍵のドライブ文字だけを小文字にした形
+//! （`c:/Users/…`）でも信頼を書く。製品の事前信頼はこの形を**書かない**: 2 の段（製品の鍵 = 大文字のドライブの 2 本だけ）で、
+//! この 3 つの版のどれも、どちらの起こし方でも確認を出さずに入力欄まで来た = claude は今までの形を読んでいる。
+//! 小文字の形だけを読む版が出たら 2 の段が確認の画面で落ちるので、そのとき製品の鍵の組へ足す。
+//! 小文字の形だけの設定 dir で確認が出るかは、3 の記録だけの腕（`*_lower_drive_only_*`）に残す。
 //!
 //! 結果は `TAKO2843_*` の行で CI のログへ残す（パスは `<scratch>` / `<scratch~>` に置き換える）。
 
@@ -26,7 +36,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tako_control::claude_tui::{
-    claude_project_key, claude_project_key_in, claude_project_keys, ensure_trusted_in,
+    claude_project_key, claude_project_key_in, claude_project_keys, claude_project_keys_in,
+    ensure_trusted_in,
 };
 use tako_core::terminal::{SessionNotice, SpawnCommand, SpawnOptions, TerminalSession};
 use tako_core::test_residue::ScratchDir;
@@ -113,13 +124,18 @@ impl Dirs {
     /// CI のログへ出す前に砂場の根を伏せる（`\` と `/` の両方の綴り）
     fn mask(&self, text: &str) -> String {
         let mut out = text.to_string();
+        let mut pairs = Vec::new();
+        for (root, name, lower_name) in [
+            (&self.long_root, "<scratch>", "<scratch:lower-drive>"),
+            (&self.short_root, "<scratch~>", "<scratch~:lower-drive>"),
+        ] {
+            for spelled in [root.clone(), root.replace('\\', "/")] {
+                // ドライブ文字が小文字の綴り（#3148）も伏せる。違いが読めるよう名前を分ける
+                pairs.push((lower_drive(&spelled), lower_name));
+                pairs.push((spelled, name));
+            }
+        }
         // 長いほうから置き換える（短い形が長い形の頭と同じになることがある）
-        let mut pairs = vec![
-            (self.long_root.clone(), "<scratch>"),
-            (self.long_root.replace('\\', "/"), "<scratch>"),
-            (self.short_root.clone(), "<scratch~>"),
-            (self.short_root.replace('\\', "/"), "<scratch~>"),
-        ];
         pairs.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
         for (from, to) in pairs {
             if !from.is_empty() {
@@ -139,14 +155,65 @@ impl Dirs {
     }
 
     fn form_of(&self, key: &str) -> &'static str {
-        if key == self.long_key() {
-            "long"
-        } else if key == self.short_key() {
-            "short"
-        } else {
-            "other"
-        }
+        key_form(key, &self.long_key(), &self.short_key())
     }
+
+    fn forms_of(&self, keys: &[String]) -> Vec<&'static str> {
+        keys.iter().map(|k| self.form_of(k)).collect()
+    }
+}
+
+// --- claude が書いた鍵の判定（純関数。#3148） -----------------------------------------
+
+/// ドライブ文字だけを小文字にした形（`C:/…` → `c:/…`）。ドライブ文字で始まらなければそのまま
+fn lower_drive(path: &str) -> String {
+    match path.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => {
+            format!("{}{}", drive.to_ascii_lowercase() as char, &path[1..])
+        }
+        _ => path.to_string(),
+    }
+}
+
+/// CI のログへ出す鍵の形の名前（`long_key` / `short_key` は製品の事前信頼が書く 2 本）
+fn key_form(key: &str, long_key: &str, short_key: &str) -> &'static str {
+    if key == long_key {
+        "long"
+    } else if key == short_key {
+        "short"
+    } else if key == lower_drive(long_key) {
+        "long-lower-drive"
+    } else if key == lower_drive(short_key) {
+        "short-lower-drive"
+    } else {
+        "other"
+    }
+}
+
+/// claude が書いた鍵に、製品の事前信頼が書く鍵の組と重なるものがあるか
+fn shares_product_key(written: &[String], product: &[String]) -> bool {
+    written.iter().any(|k| product.contains(k))
+}
+
+/// claude が書いた鍵の判定。本数は問わず、製品の鍵の組と重なるものが 1 本も無ければ落とす
+/// （重ならない鍵だけなら、何本書いていても製品の事前信頼が claude の形から外れている）
+fn judge_own_keys(written: &[String], product: &[String]) -> Result<(), String> {
+    if written.is_empty() {
+        return Err("確認を通しても claude が信頼の鍵を書かない".into());
+    }
+    if !shares_product_key(written, product) {
+        return Err(format!(
+            "claude が書いた信頼の鍵 {} 本のどれも、製品の事前信頼が書く鍵の組に無い",
+            written.len()
+        ));
+    }
+    Ok(())
+}
+
+/// 鍵を読む輪を抜けてよいか。claude は鍵を 2 本書くので「1 本でもあれば抜ける」と、間に読んだ回だけ判定や記録が
+/// 変わりうる。製品と重なる鍵が見え、確認を通した claude が入力欄まで来た（= 信頼の確認の処理を終えた）ところで抜ける
+fn own_keys_settled(written: &[String], product: &[String], at_input: bool) -> bool {
+    at_input && shares_product_key(written, product)
 }
 
 // --- 常設（claude を起こさない） -------------------------------------------------
@@ -258,6 +325,119 @@ fn issue2843_戻せないパスは従来の答えのまま() {
         }
         assert_eq!(claude_project_keys(&short), want);
         assert_eq!(claude_project_keys(&long), vec![long_key]);
+    }
+}
+
+/// 偽の鍵の並び（長い形・短い形・製品の事前信頼が書く組）。製品の組は製品の純関数で作る
+fn fake_keys() -> (String, String, Vec<String>) {
+    let (long, short) = (r"C:\work\long folder\proj", r"C:\work\LONGFO~1\proj");
+    (
+        claude_project_key_in(long, true, false),
+        claude_project_key_in(short, true, false),
+        claude_project_keys_in(short, long, true),
+    )
+}
+
+/// #3148 より前の判定（鍵がちょうど 1 本で、製品の組に入っていること）。対照
+fn single_key_judgement(written: &[String], product: &[String]) -> bool {
+    written.len() == 1 && product.contains(&written[0])
+}
+
+#[test]
+fn issue3148_claudeが書いた鍵は製品の鍵の組との重なりで判定する() {
+    let (long, short, product) = fake_keys();
+    let (lower_long, lower_short) = (lower_drive(&long), lower_drive(&short));
+    assert_eq!(lower_short, "c:/work/LONGFO~1/proj");
+    // (場面, claude が書いた鍵, 今の判定, #3148 より前の判定)
+    let cases = [
+        ("直起動・1 本", vec![&short], true, true),
+        ("シェル経由・1 本", vec![&long], true, true),
+        ("直起動・2 本", vec![&short, &lower_short], true, false),
+        ("シェル経由・2 本", vec![&long, &lower_long], true, false),
+        ("並びが逆", vec![&lower_long, &long], true, false),
+        // 製品と重ならない鍵だけなら、1 本でも 2 本でも落ちる
+        ("小文字だけ 1 本", vec![&lower_short], false, false),
+        (
+            "小文字だけ 2 本",
+            vec![&lower_short, &lower_long],
+            false,
+            false,
+        ),
+        ("1 本も無い", vec![], false, false),
+    ];
+    for (label, written, want, want_before) in cases {
+        let written: Vec<String> = written.into_iter().cloned().collect();
+        let got = judge_own_keys(&written, &product);
+        assert_eq!(got.is_ok(), want, "[#3148 {label}] {written:?} → {got:?}");
+        assert_eq!(
+            single_key_judgement(&written, &product),
+            want_before,
+            "[#3148 {label}] 修正前の判定（対照）"
+        );
+    }
+    // 製品の組から 1 本減らすと、減らした形で書いた claude の回が落ちる
+    let written = vec![short.clone(), lower_short.clone()];
+    assert!(judge_own_keys(&written, std::slice::from_ref(&short)).is_ok());
+    assert!(judge_own_keys(&written, std::slice::from_ref(&long)).is_err());
+    // `\` 区切り（#1886 より前の製品の鍵）も重なりとは読まない
+    assert!(judge_own_keys(&written, &[short.replace('/', r"\")]).is_err());
+    let forms: Vec<_> = [&long, &short, &lower_long, &lower_short]
+        .into_iter()
+        .map(|k| key_form(k, &long, &short))
+        .collect();
+    assert_eq!(
+        forms,
+        ["long", "short", "long-lower-drive", "short-lower-drive"]
+    );
+    assert_eq!(key_form("C:/work/else", &long, &short), "other");
+}
+
+#[test]
+fn issue3148_鍵を読む輪は製品の鍵が見えて入力欄へ来るまで抜けない() {
+    let (_, short, product) = fake_keys();
+    let lower = lower_drive(&short);
+    for (label, written, at_input, want) in [
+        ("まだ書いていない", vec![], false, false),
+        ("書かずに入力欄へ来た", vec![], true, false),
+        // 小文字の鍵が先に見えた回。ここで抜けると、後から来る製品の形の鍵を見ずに落とす
+        ("小文字が先", vec![&lower], false, false),
+        ("小文字だけで入力欄", vec![&lower], true, false),
+        // 製品の形の鍵が先に見えた回。ここで抜けると、後から来る小文字の鍵が記録に残らない
+        ("製品の形が先", vec![&short], false, false),
+        ("2 本とも・入力欄の前", vec![&short, &lower], false, false),
+        ("2 本とも・入力欄", vec![&short, &lower], true, true),
+        ("1 本だけの版・入力欄", vec![&short], true, true),
+    ] {
+        let written: Vec<String> = written.into_iter().cloned().collect();
+        assert_eq!(
+            own_keys_settled(&written, &product, at_input),
+            want,
+            "[#3148 {label}]"
+        );
+    }
+}
+
+#[test]
+fn issue3148_小文字のドライブの鍵も砂場の根を伏せて形を名指す() {
+    let dirs = Dirs::new();
+    for (key, form) in [
+        (dirs.long_key(), "long-lower-drive"),
+        (dirs.short_key(), "short-lower-drive"),
+    ] {
+        let lower = lower_drive(&key);
+        if lower == key {
+            println!("TAKO2843_SKIP 砂場のドライブ文字が元から小文字");
+            continue;
+        }
+        let masked = dirs.mask(&lower);
+        // 根が丸ごと置き換わる（頭が伏せた名前になる）。落ちてもパスは出さない
+        assert!(
+            masked.starts_with("<scratch") && masked.contains(":lower-drive>/"),
+            "[#3148] 小文字のドライブの鍵（{form}）の根を伏せていない"
+        );
+        if dirs.has_short() {
+            assert_eq!(dirs.form_of(&lower), form);
+        }
     }
 }
 
@@ -551,7 +731,6 @@ fn accept_trust(pane: &mut Pane, dirs: &Dirs, label: &str) -> bool {
             .to_lowercase();
         if cursor.contains("yes") {
             pane.session.write(b"\r".to_vec());
-            pane.wait(Duration::from_millis(800));
             return true;
         }
         pane.session.write(b"\x1b[B".to_vec());
@@ -561,12 +740,14 @@ fn accept_trust(pane: &mut Pane, dirs: &Dirs, label: &str) -> bool {
     false
 }
 
-/// 1. claude が引く鍵の実測: 信頼を書いていない設定 dir で起こし、確認を通したときに claude が書く鍵
-fn claude_own_key(
+/// 1. claude が書く鍵の実測: 信頼を書いていない設定 dir で起こし、確認を通したときに claude が書く鍵の全部
+/// （判定は [`judge_own_keys`]）とシェルの位置
+fn claude_own_keys(
     given: &Given,
     dirs: &Dirs,
+    product: &[String],
     launch: Launch,
-) -> Result<(String, Option<String>), String> {
+) -> Result<(Vec<String>, Option<String>), String> {
     let label = format!("own-{launch:?}").to_lowercase();
     let cfg = fresh_config(dirs, &label);
     let (mut pane, seen, pwd) = launch_and_observe(given, dirs, &label, &cfg, launch);
@@ -585,19 +766,35 @@ fn claude_own_key(
     if !accept_trust(&mut pane, dirs, &label) {
         return Err("信頼の確認で Yes の行を選べない".into());
     }
-    let deadline = Instant::now() + STATE_WAIT;
-    let keys = loop {
-        pane.pump();
-        let keys = trusted_keys(&cfg);
-        if !keys.is_empty() {
-            break keys;
+    let accepted = Instant::now();
+    let mut keys = Vec::new();
+    let settled = loop {
+        // 入力欄を見てから鍵を読む（逆だと、読んだ後に書かれた鍵を落としたまま抜けうる）
+        let at_input = is_input(&pane.pump());
+        let now = trusted_keys(&cfg);
+        // 書いている途中のファイルは読めず空になるので、読めた並びだけを控える
+        if !now.is_empty() && now != keys {
+            println!(
+                "TAKO2843_KEY_SEEN launch={launch:?} ms={} at_input={at_input} forms={:?}",
+                accepted.elapsed().as_millis(),
+                dirs.forms_of(&now)
+            );
+            keys = now;
         }
-        if Instant::now() >= deadline || pane.exited {
+        if own_keys_settled(&keys, product, at_input) {
+            break true;
+        }
+        if accepted.elapsed() >= STATE_WAIT || pane.exited {
             pane.dump(&label, dirs);
-            return Err("確認を通しても claude が信頼の鍵を書かない".into());
+            break false;
         }
         std::thread::sleep(Duration::from_millis(100));
     };
+    println!(
+        "TAKO2843_KEY_DONE launch={launch:?} ms={} settled={settled} keys={}",
+        accepted.elapsed().as_millis(),
+        keys.len()
+    );
     drop(pane);
     for k in &keys {
         println!(
@@ -606,10 +803,7 @@ fn claude_own_key(
             dirs.mask(k)
         );
     }
-    if keys.len() != 1 {
-        return Err(format!("claude が信頼の鍵を {} 本書いた", keys.len()));
-    }
-    Ok((keys[0].clone(), pwd))
+    Ok((keys, pwd))
 }
 
 /// 2 / 3. 事前信頼を書いた設定 dir で起こし、確認が出るかを見る
@@ -646,10 +840,10 @@ fn issue2843_windows_claude_trusts_short_cwd() {
     let mut verdict = Vec::new();
     let product_keys = claude_project_keys(&dirs.short_work);
 
-    // 1. claude が引く鍵（直起動とシェル経由）。製品の事前信頼が書く鍵の組に入っていること
+    // 1. claude が書く鍵（直起動とシェル経由）。製品の事前信頼が書く鍵の組と重なるものが 1 本以上あること
     for launch in [Launch::Direct, Launch::ViaShell] {
-        match claude_own_key(&given, &dirs, launch) {
-            Ok((key, pwd)) => {
+        match claude_own_keys(&given, &dirs, &product_keys, launch) {
+            Ok((keys, pwd)) => {
                 if let Some(pwd) = pwd {
                     let mut lines = pwd.lines();
                     let ps = lines.next().unwrap_or_default();
@@ -662,12 +856,12 @@ fn issue2843_windows_claude_trusts_short_cwd() {
                         dirs.form_of(&claude_project_key_in(cd, true, false))
                     );
                 }
-                let form = dirs.form_of(&key);
-                verdict.push(format!("claude_key_{launch:?}={form}").to_lowercase());
-                if !product_keys.contains(&key) {
+                let forms = dirs.forms_of(&keys);
+                verdict.push(format!("claude_key_{launch:?}={}", forms.join("+")).to_lowercase());
+                if let Err(why) = judge_own_keys(&keys, &product_keys) {
                     failures.push(format!(
-                        "[#2843 own-{launch:?}] 短い形の cwd から起こした claude が引く鍵（form={form}）が、製品の事前信頼が書く鍵の組 {:?} に無い",
-                        product_keys.iter().map(|k| dirs.form_of(k)).collect::<Vec<_>>()
+                        "[#2843 own-{launch:?}] 短い形の cwd から起こした claude: {why}（書いた鍵の形 {forms:?}・製品の鍵の形 {:?}）",
+                        dirs.forms_of(&product_keys)
                     ));
                 }
             }
@@ -700,12 +894,26 @@ fn issue2843_windows_claude_trusts_short_cwd() {
 
     // 3. 片方の鍵だけでは、もう片方の起こし方で確認が出る = 2 に検出力がある（両方の鍵が要る）。
     //    short-only = 修正前（#2843 より前）の答え、long-only = 長い形へ戻すだけで渡された形を書かない答え。
-    //    残りの 2 つの組（short-only の直起動・long-only のシェル経由）は確認が出ない側として記録だけする
+    //    残りの 2 つの組（short-only の直起動・long-only のシェル経由）は確認が出ない側として記録だけする。
+    //    *-lower-drive-only は claude が自分で書く小文字のドライブの鍵だけにした回（#3148）で、claude がその形も
+    //    読むかの記録（製品はこの形を書かないので、どちらの答えでも落とさない）
     let arms = [
         ("short-only", dirs.short_key(), Launch::ViaShell, true),
         ("long-only", dirs.long_key(), Launch::Direct, true),
         ("short-only", dirs.short_key(), Launch::Direct, false),
         ("long-only", dirs.long_key(), Launch::ViaShell, false),
+        (
+            "short-lower-drive-only",
+            lower_drive(&dirs.short_key()),
+            Launch::Direct,
+            false,
+        ),
+        (
+            "long-lower-drive-only",
+            lower_drive(&dirs.long_key()),
+            Launch::ViaShell,
+            false,
+        ),
     ];
     for (name, key, launch, must_show) in arms {
         let label = format!("{name}-{launch:?}").to_lowercase();
