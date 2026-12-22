@@ -401,7 +401,7 @@ git -C "$B/repo" config commit.gpgsign false
 git -C "$B/repo" remote add origin "$B/origin.git"
 mkdir -p "$B/repo/scripts/lib" "$B/repo/target/release"
 cp "$REPO_ROOT/scripts/nightly-footprint-watch.sh" "$B/repo/scripts/"
-cp "$REPO_ROOT/scripts/lib/footprint-watch.py" "$REPO_ROOT/scripts/lib/queue.sh" "$B/repo/scripts/lib/"
+cp "$REPO_ROOT/scripts/lib/footprint-watch.py" "$REPO_ROOT/scripts/lib/nightly_todo.py" "$REPO_ROOT/scripts/lib/queue.sh" "$B/repo/scripts/lib/"
 # build-pwa.sh の代役（呼ばれた引数を残す。cargo より先に呼ばれることを B1 で見る）
 printf '#!/bin/sh\necho "build-pwa $*" >> "$FAKE_LOG"\n' > "$B/repo/scripts/build-pwa.sh"
 printf '/target\n' > "$B/repo/.gitignore"

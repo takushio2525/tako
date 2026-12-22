@@ -29,6 +29,11 @@
 # 1 段 1 秒前後）で打ち切り、プロセスグループごと止める（test は子プロセスでテストを走らせる）。
 # 前の段で打ち切ったら後ろの段は走らせない。
 #
+# 落ちた項目（#3154）: 不合格なら `落ちた項目: <名前>` を 1 件 1 行で全部出す（テストは 1 本ずつ名前まで）。
+# 段の出力は末尾 20 行しか出さないので、前の方で落ちたテストの名前はここにだけ残る。夜間リリースは
+# この行を読んで tako todo（人がやること）へ載せるので、名前に版・コミット・時間を混ぜない
+# （混ぜると毎晩「新しい項目が落ちた」に見える）。
+#
 # 文言一致の自己検査（#1903）: validate / test は終了コード 0 のまま問題を注記に出すことがあるので、
 # 注記の文言でも落とす（`.catch` 抜け・テスト 0 本）。文言が Claude Code の更新で変わると
 # 否定形の一致は黙って外れるので、**肯定形の行が出ていること**（validate の
@@ -36,7 +41,8 @@
 # 要求し、出ていなければ「文言が変わった」で落とす（追加の claude の呼び出しは要らない）。
 #
 # 記録（--record）: ~/.claude-orchestrator/state/tako-mod-check（夜間リリースの予約と同じ置き場）。
-# 検査した claude の版・mod の出どころと、最後に合格した claude の版・mod の木を持つ。
+# 検査した claude の版・mod の出どころ・落ちた項目（failed_item= を 1 件 1 行）と、最後に合格した
+# claude の版・mod の木を持つ。
 # 不合格のときは前回の合格と比べて「Claude Code の更新で壊れた」「mod の変更で壊れた」を出し分ける。
 # 記録が読めない（権限・種類）ときは前回と比べずに判定して書き直し、書けないときは結果の行に
 # 理由を足す（どちらも結果の行は必ず出す。#1969）。
@@ -187,6 +193,9 @@ MOD_TREE=""
 VALIDATE="skipped"
 TEST="skipped"
 SKILLS_DIR="skipped"
+FAILED=""
+FAILED_ITEMS="$WORK/failed-items"
+: > "$FAILED_ITEMS"
 PREV_PASS_VERSION="$(state_get last_pass_claude_version)"
 PREV_PASS_TREE="$(state_get last_pass_mod_tree)"
 PREV_PASS_AT="$(state_get last_pass_at)"
@@ -236,6 +245,7 @@ write_state() {
     echo "validate=${VALIDATE}"
     echo "test=${TEST}"
     echo "skills_dir=${SKILLS_DIR}"
+    sed 's/^/failed_item=/' "$FAILED_ITEMS"
     echo "summary=${summary}"
     echo "last_pass_at=${pass_at}"
     echo "last_pass_claude_version=${pass_ver}"
@@ -246,9 +256,19 @@ write_state() {
   fi
 }
 
-# finish <result: pass|fail|unmeasured> <結果の本文>
+# failed_stage <段の名前> [落ちた項目 …]: 落ちた段を控える。段の名前は結果の行（FAILED）へ、
+# 落ちた項目は 1 行 1 件で FAILED_ITEMS へ（省けば段の名前がそのまま項目）
+failed_stage() {
+  FAILED="${FAILED:+${FAILED}・}$1"
+  if [ $# -gt 1 ]; then shift; fi
+  printf '%s\n' "$@" >> "$FAILED_ITEMS"
+}
+
+# finish <result: pass|fail|unmeasured> <結果の本文> [落ちた項目]
 finish() {
-  local result="$1" summary="$2" record_failed=0
+  local result="$1" summary="$2" record_failed=0 item
+  if [ -n "${3:-}" ]; then printf '%s\n' "$3" >> "$FAILED_ITEMS"; fi
+  while IFS= read -r item; do echo "落ちた項目: ${item}"; done < "$FAILED_ITEMS"
   if [ -n "$STATE_NOTE" ]; then
     summary="${summary}。${STATE_NOTE}"
   fi
@@ -265,6 +285,12 @@ finish() {
     unmeasured) exit 3 ;;
     *) exit 1 ;;
   esac
+}
+
+# test の出力から落ちたテストの名前を 1 行 1 本で取り出す（`(fail) 名前 [13.33ms]` の時間は落とす。
+# 時間は毎晩変わるので、残すと同じテストが別の項目に見える）
+failed_tests() {
+  mask < "$1" | sed -n 's/^ *(fail) //p' | sed -E 's/ \[[0-9.]+ *[a-z]+\]$//' | awk 'NF && !seen[$0]++ { print "test: " $0 }'
 }
 
 # 失敗した段の出力の末尾を字下げして出す
@@ -287,13 +313,13 @@ case "$MODE" in
     if ! git -C "$REPO_ROOT" rev-parse --verify --quiet "${SOURCE_ARG}^{commit}" > /dev/null; then
       MOD_SOURCE="$SOURCE_ARG"
       echo "tako mod の検査: ${SOURCE_ARG} が解決できない"
-      finish fail "不合格 — ${SOURCE_ARG} が解決できない（mod を取り出せない）"
+      finish fail "不合格 — ${SOURCE_ARG} が解決できない（mod を取り出せない）" "mod の取り出し"
     fi
     MOD_SOURCE="${SOURCE_ARG}@$(git -C "$REPO_ROOT" rev-parse --short "${SOURCE_ARG}^{commit}")"
     if ! MOD_TREE="$(git -C "$REPO_ROOT" rev-parse --verify --quiet "${SOURCE_ARG}:${MOD_PATH}")"; then
       MOD_TREE=""
       echo "tako mod の検査: ${MOD_SOURCE} に ${MOD_PATH} が無い"
-      finish fail "不合格 — ${MOD_SOURCE} に ${MOD_PATH} が無い（置き場が変わったならこのスクリプトの MOD_PATH を直す）"
+      finish fail "不合格 — ${MOD_SOURCE} に ${MOD_PATH} が無い（置き場が変わったならこのスクリプトの MOD_PATH を直す）" "mod の取り出し"
     fi
     mkdir -p "$WORK/mod"
     # git archive と tar はパイプで繋がず、ファイルを挟む（#1933）。tar（bsdtar）は終端の印（ゼロの
@@ -304,7 +330,7 @@ case "$MODE" in
     if [ "${TAKO_1933_LEGACY:-}" = 1 ]; then
       if ! git -C "$REPO_ROOT" archive --format=tar "$MOD_TREE" | tar -x -C "$WORK/mod"; then
         echo "tako mod の検査: ${MOD_SOURCE} の mod を取り出せない（git archive / tar が失敗）"
-        finish fail "不合格 — ${MOD_SOURCE} の mod を取り出せない"
+        finish fail "不合格 — ${MOD_SOURCE} の mod を取り出せない" "mod の取り出し"
       fi
     else
       rc=0
@@ -312,13 +338,13 @@ case "$MODE" in
       if [ "$rc" -ne 0 ]; then
         echo "tako mod の検査: ${MOD_SOURCE} の mod を取り出せない（git archive が exit ${rc}）"
         show_tail "$WORK/archive.err" 5
-        finish fail "不合格 — ${MOD_SOURCE} の mod を取り出せない（git archive が exit ${rc}）"
+        finish fail "不合格 — ${MOD_SOURCE} の mod を取り出せない（git archive が exit ${rc}）" "mod の取り出し"
       fi
       tar -x -C "$WORK/mod" -f "$WORK/mod.tar" 2> "$WORK/tar.err" || rc=$?
       if [ "$rc" -ne 0 ]; then
         echo "tako mod の検査: ${MOD_SOURCE} の mod を取り出せない（tar が exit ${rc}）"
         show_tail "$WORK/tar.err" 5
-        finish fail "不合格 — ${MOD_SOURCE} の mod を取り出せない（tar が exit ${rc}）"
+        finish fail "不合格 — ${MOD_SOURCE} の mod を取り出せない（tar が exit ${rc}）" "mod の取り出し"
       fi
     fi
     ;;
@@ -330,7 +356,7 @@ case "$MODE" in
     MOD_SOURCE="作業ツリー（HEAD $(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo '?')）"
     if [ ! -d "$REPO_ROOT/$MOD_PATH" ]; then
       echo "tako mod の検査: ${REPO_ROOT}/${MOD_PATH} が無い" | mask
-      finish fail "不合格 — 作業ツリーに ${MOD_PATH} が無い"
+      finish fail "不合格 — 作業ツリーに ${MOD_PATH} が無い" "mod の取り出し"
     fi
     cp -R "$REPO_ROOT/$MOD_PATH" "$WORK/mod"
     ;;
@@ -349,7 +375,7 @@ if [ "$rc" -eq 124 ]; then
   CLAUDE_VERSION="不明"
   echo "tako mod の検査: mod = ${MOD_SOURCE}"
   echo "  claude --version: ${TIMEOUT} 秒で返らないので打ち切った（validate / test は飛ばした）"
-  finish fail "不合格 — claude --version が ${TIMEOUT} 秒で返らない（打ち切り）"
+  finish fail "不合格 — claude --version が ${TIMEOUT} 秒で返らない（打ち切り）" "claude の起動"
 fi
 CLAUDE_VERSION="$(grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' "$WORK/version.out" | head -1 || true)"
 if [ "$rc" -ne 0 ] || [ -z "$CLAUDE_VERSION" ]; then
@@ -357,7 +383,7 @@ if [ "$rc" -ne 0 ] || [ -z "$CLAUDE_VERSION" ]; then
   echo "tako mod の検査: mod = ${MOD_SOURCE}"
   echo "  claude --version: 失敗（exit ${rc}）"
   show_tail "$WORK/version.out" 5
-  finish fail "不合格 — claude --version が失敗した（exit ${rc}。claude 自体が壊れている）"
+  finish fail "不合格 — claude --version が失敗した（exit ${rc}。claude 自体が壊れている）" "claude の起動"
 fi
 echo "tako mod の検査: claude ${CLAUDE_VERSION}（$(printf '%s' "$CLAUDE" | mask)）/ mod = ${MOD_SOURCE}"
 
@@ -365,28 +391,27 @@ echo "tako mod の検査: claude ${CLAUDE_VERSION}（$(printf '%s' "$CLAUDE" | m
 # --strict は警告も落とす（Claude Code が非推奨にした書き方を、読まれなくなる前に拾う）。
 # ゲートになるフックの .catch 抜け（validate は注記に出すだけで合格させる）は設計書 §5 の
 # 規約違反（mod が壊れると tool call と権限ダイアログを止める）なので不合格にする
-FAILED=""
 rc=0
 run_step "$TIMEOUT" "$WORK/validate.out" isolated_claude plugin validate --strict "$WORK/mod" || rc=$?
 if [ "$rc" -eq 124 ]; then
   VALIDATE="timeout"
   echo "  validate --strict: ${TIMEOUT} 秒で返らないので打ち切った（test は飛ばした）"
-  finish fail "不合格 — claude ${CLAUDE_VERSION} の validate が ${TIMEOUT} 秒で返らない（打ち切り）"
+  finish fail "不合格 — claude ${CLAUDE_VERSION} の validate が ${TIMEOUT} 秒で返らない（打ち切り）" "validate（打ち切り）"
 elif [ "$rc" -ne 0 ]; then
   VALIDATE="fail"
-  FAILED="validate"
+  failed_stage "validate"
   echo "  validate --strict: 不合格（exit ${rc}）"
   show_tail "$WORK/validate.out"
 elif grep -q 'gating hook without .catch' "$WORK/validate.out"; then
   VALIDATE="fail"
-  FAILED="validate"
+  failed_stage "validate"
   echo "  validate --strict: 不合格（ゲートになるフックに .catch の無いものがある = 設計書 §5）"
   grep 'gating hook without .catch' "$WORK/validate.out" | mask | sed 's/^/    /'
 elif ! grep -q 'gating hook with .catch: ' "$WORK/validate.out"; then
   # この mod にはゲートになるフック（tool.call 等）が必ずあるので、肯定形の行が 1 つも無いのは
   # 文言が変わった（= 上の .catch 抜けの一致が黙って外れている）しるし
   VALIDATE="fail"
-  FAILED="validate（注記の文言が変わった）"
+  failed_stage "validate（注記の文言が変わった）"
   echo "  validate --strict: 不合格（注記に『gating hook with .catch:』の行が無い = Claude Code の出力の"
   echo "    文言が変わり、.catch 抜けの検出が効いていない可能性。scripts/check-claude-mod.sh の文言一致を直す）"
   grep -i 'gating\|catch' "$WORK/validate.out" | mask | sed 's/^/    /' || true
@@ -403,22 +428,28 @@ COUNTS="$(grep -Eo '^ *[0-9]+ (pass|fail)' "$WORK/test.out" | tr -s ' ' | sed 's
 RAN="$(grep -Eo '^Ran [0-9]+ test' "$WORK/test.out" | grep -Eo '[0-9]+' | head -1 || true)"
 if [ "$rc" -eq 124 ]; then
   TEST="timeout"
-  FAILED="${FAILED:+${FAILED}・}test（${TIMEOUT} 秒で打ち切り）"
+  failed_stage "test（${TIMEOUT} 秒で打ち切り）" "test（打ち切り）"
+  failed_tests "$WORK/test.out" >> "$FAILED_ITEMS"
   echo "  test: ${TIMEOUT} 秒で返らないので打ち切った"
 elif [ "$rc" -ne 0 ]; then
   TEST="fail"
-  FAILED="${FAILED:+${FAILED}・}test"
+  failed_tests "$WORK/test.out" > "$WORK/failed-tests"
+  if [ -s "$WORK/failed-tests" ]; then
+    failed_stage "test" "$(cat "$WORK/failed-tests")"
+  else
+    failed_stage "test" "test（落ちたテストの名前を読めない）"
+  fi
   echo "  test: 不合格（exit ${rc}${COUNTS:+・${COUNTS}}）"
   show_tail "$WORK/test.out"
 elif [ -z "$RAN" ]; then
   TEST="fail"
-  FAILED="${FAILED:+${FAILED}・}test（要約行の文言が変わった）"
+  failed_stage "test（要約行の文言が変わった）"
   echo "  test: 不合格（要約行『Ran N tests』が読めない = Claude Code の出力の文言が変わり、"
   echo "    0 本の検出が効いていない可能性。scripts/check-claude-mod.sh の文言一致を直す）"
   show_tail "$WORK/test.out" 5
 elif [ "$RAN" -eq 0 ]; then
   TEST="fail"
-  FAILED="${FAILED:+${FAILED}・}test（1 本も走らなかった）"
+  failed_stage "test（1 本も走らなかった）"
   echo "  test: 不合格（テストが 1 本も走らなかった）"
 else
   TEST="pass"
@@ -442,23 +473,23 @@ run_step "$TIMEOUT" "$WORK/skills.out" isolated_claude plugin list --json || rc=
 SKILLS_ENTRY="$(tr -d ' \n\r\t' < "$WORK/skills.out" | grep -o '{"id":"tako@skills-dir"[^}]*' | head -1 || true)"
 if [ "$rc" -eq 124 ]; then
   SKILLS_DIR="timeout"
-  FAILED="${FAILED:+${FAILED}・}skills-dir（${TIMEOUT} 秒で打ち切り）"
+  failed_stage "skills-dir（${TIMEOUT} 秒で打ち切り）"
   echo "  skills-dir: plugin list が ${TIMEOUT} 秒で返らないので打ち切った"
 elif [ "$rc" -ne 0 ]; then
   SKILLS_DIR="fail"
-  FAILED="${FAILED:+${FAILED}・}skills-dir（plugin list が失敗）"
+  failed_stage "skills-dir（plugin list が失敗）"
   echo "  skills-dir: 不合格（plugin list が exit ${rc}）"
   show_tail "$WORK/skills.out" 5
 elif [ -z "$SKILLS_ENTRY" ]; then
   SKILLS_DIR="fail"
-  FAILED="${FAILED:+${FAILED}・}skills-dir（読まれない）"
+  failed_stage "skills-dir（読まれない）"
   echo "  skills-dir: 不合格（skills/tako に置いた写しが plugin list に tako@skills-dir として出ない ="
   echo "    tako setup で入れた mod が効かない。置き場の仕様が変わった可能性。設計書 §9.4）"
   show_tail "$WORK/skills.out" 10
 elif ! grep -q '"enabled":true' <<<"$SKILLS_ENTRY" \
   || grep -q '"errors"' <<<"$SKILLS_ENTRY"; then
   SKILLS_DIR="fail"
-  FAILED="${FAILED:+${FAILED}・}skills-dir（読み込みに失敗）"
+  failed_stage "skills-dir（読み込みに失敗）"
   echo "  skills-dir: 不合格（tako@skills-dir は見えるが enabled ではないか errors がある）"
   show_tail "$WORK/skills.out" 10
 else

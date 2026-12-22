@@ -9,6 +9,7 @@
   judge      最後の行を判定し、result（key=value）と、悪化なら起票の title.txt / body.md を書く
   measured   そのコミットを「描画ありで」測り済みなら終了コード 0
   find-open  `tako todo list --json`（stdin）から、この見張りが載せた未完了の 1 件の id を出す
+             （選び方は起票の共通実装 nightly_todo.py。見張りは起票ごと nightly_todo.py put を呼ぶ）
   status     直近の結果・基準・載せた悪化を人が読む形で出す（読むだけ）
   queue-busy `tako queue --json`（stdin）から「順番待ちの実行中の本数 load1」を出す（#2652。読めなければ -）
   row-busy   計測の行の「起動の区間に重なった本数 load1 起動時間」を出す（#2652。見張りが測り直すかを決める）
@@ -22,7 +23,8 @@ import statistics
 import sys
 import tempfile
 
-# 起票の title の頭。**同じ悪化を重ねて積まない**ための目印でもある（find-open がこれで探す）
+# 起票の title の頭。**同じ悪化を重ねて積まない**ための目印でもある（nightly_todo.py がこれで探す。
+# 見張りへは judge の result の title_prefix で渡す）
 PREFIX = "[footprint 回帰]"
 # 履歴の先頭の列（計測スクリプトの列はこの後ろに和集合で並ぶ）
 LEAD = ["date", "sha", "version", "ref", "status", "reason", "elapsed_s"]
@@ -369,6 +371,7 @@ def cmd_judge(a):
         "since": state.get("since", ""),
         "baseline_n": len(res["baseline"]),
         "prev_sha": prev_measured_sha(rows),
+        "title_prefix": PREFIX,
         "summary": res["summary"],
     }
     write_kv(os.path.join(a.out_dir, "result"), kv)
@@ -399,13 +402,12 @@ def cmd_find_open(a):
         data = json.load(sys.stdin)
     except ValueError:
         return 1
-    tasks = [t for t in (data.get("tasks") or []) if t.get("status") == "open"
-             and str(t.get("title", "")).startswith(PREFIX)]
-    pick = next((t for t in tasks if a.prefer and t.get("id") == a.prefer), None) or (tasks[0] if tasks else None)
-    if pick:
-        print(pick.get("id", ""))
-        return 0
-    return 1
+    sys.dont_write_bytecode = True  # scripts/lib に __pycache__ を作らない
+    import nightly_todo
+    tid = nightly_todo.find_open(data, PREFIX, a.prefer)
+    if tid:
+        print(tid)
+    return 0 if tid else 1
 
 
 def cmd_status(a):

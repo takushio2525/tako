@@ -25,7 +25,8 @@
 #      戻した夜だけ（誰も pull しない常駐機でも夜間・検査の手順の修正が届くようにする）
 #   1.5 tako mod の検査（#1892）: origin/main の mod を `claude plugin validate --strict` /
 #      `claude plugin test` にかけ、落ちたら通知する。**リリースの有無に依らず毎晩**回し、
-#      **結果でリリースを止めない**（理由は run_mod_check の注記。claude が無ければ未実測）
+#      **結果でリリースを止めない**（理由は run_mod_check の注記。claude が無ければ未実測）。
+#      不合格は tako todo（人がやること）の 1 件にも載せる（#3154。通知は見逃せば終わりなので）
 #   1.6 この PC の役が「検査だけ」（--role check。#2252）ならここで抜ける。2〜7 のリリースの段は
 #      飛ばし、8 の footprint の見張りだけが EXIT trap から回る（役の注記は「夜間の役」の節）
 #   2. worktree が clean か確認（dirty = 人間の作業中 → スキップ）
@@ -118,8 +119,21 @@ log() {
   echo "$(date '+%Y-%m-%d %H:%M:%S') $*" | tee -a "$LOG_FILE"
 }
 
+# OS の通知を出し、出したこと・出せなかったことをログに残す（#3154。旧版は osascript の失敗を捨て、
+# 呼んだことも書かなかったので、39 晩ぶんの通知が届いていたかを後から確かめられなかった）。
+# osascript が成功しても画面に出たとは限らない（集中モードでは後回しになる）。**見逃されて困る知らせは
+# 通知だけに頼らない**（mod の検査は tako todo へも載せる = mod_check_todo）。
+# ログに書くのは見出し（「: 」の前）だけ。中身は呼び出し元が直前の行に書いている。全文を書くと
+# 「完了: v0.8.41」のような結果の行が 2 本になり、ログを grep で読む側が数え違える
 notify() {
-  osascript -e "display notification \"$1\" with title \"tako 夜間リリース\"" 2>/dev/null || true
+  local head="${1%%: *}" err="" rc=0
+  err=$(osascript -e "display notification \"$1\" with title \"tako 夜間リリース\"" 2>&1) || rc=$?
+  if [[ $rc -eq 0 ]]; then
+    log "通知を出した（集中モード等で画面に出ないことがある）: ${head}"
+  else
+    log "WARN: 通知を出せない（osascript が exit ${rc}: ${err%%$'\n'*}）: ${head}"
+  fi
+  return 0
 }
 
 # 次回バージョン予約の正本（#1005。読み書き・検証・版種判定）と、set -e と EXIT trap の
@@ -679,8 +693,43 @@ HEAD_REF_AT_START=$(git -C "$REPO_ROOT" symbolic-ref --quiet --short HEAD 2>/dev
 #   - mod が読まれなくても tako は画面の読み取りへ落ちるだけで壊れない（設計書 §6）
 #   - 更新を tako が制御できない外部の CLI の揺れで、夜間リリースが止まる形にしない
 # 遅らせるのは実測 1〜2 秒。claude が固まっても各段の上限（既定 60 秒）で打ち切る
+
+# 検査の結果を tako todo（人がやること）の 1 件へ反映する（#3154。39 晩続けて不合格だったのに、
+# 知らせる道が朝 5 時の通知だけで誰も気づけなかった）。載せる・書き換える・閉じられた後の扱いは
+# scripts/lib/nightly_mod_todo.py が持つ。**どう転んでも夜間リリースは続ける**: 別プロセスで回し、
+# tako の 1 回ごとに上限がある。結果のひとこと（「2 晩目・tako todo の u-12」）は MOD_TODO_NOTE へ
+MOD_TODO_NOTE=""
+mod_check_todo() { # <検査の終了コード> <検査の出力> <検査の前の記録の中身>
+  local script="$REPO_ROOT/scripts/lib/nightly_mod_todo.py" state_dir="$HOME/.claude-orchestrator/state"
+  local out line rc=0
+  if [[ $DRY_RUN -eq 1 ]]; then
+    log "DRY-RUN: mod の検査の結果を tako todo へ反映しない（晩数も数えない）"
+    return 0
+  fi
+  if [[ ! -f "$script" ]]; then
+    log "WARN: scripts/lib/nightly_mod_todo.py が無いので、mod の検査の結果を tako todo へ反映できない"
+    return 0
+  fi
+  out=$(python3 "$script" --date "$(date '+%Y-%m-%d')" --rc "$1" --prev-record="$3" \
+    --record "$state_dir/tako-mod-check" --state "$state_dir/tako-mod-check-todo" \
+    --tako "${TAKO_NIGHTLY_TODO_TAKO:-}" <<< "$2" 2>&1) || rc=$?
+  while IFS= read -r line; do
+    case "$line" in
+      "") ;;
+      notice=*) MOD_TODO_NOTE="${line#notice=}" ;;
+      *) log "  mod: ${line}" ;;
+    esac
+  done <<< "$out"
+  if [[ $rc -ne 0 ]]; then
+    log "ERROR: mod の検査の結果を tako todo へ反映できなかった（exit ${rc}）。夜間リリースは続ける"
+    MOD_TODO_NOTE="${MOD_TODO_NOTE:-tako todo へ載せられなかった}"
+  fi
+  return 0
+}
+
 run_mod_check() {
-  local script="$REPO_ROOT/scripts/check-claude-mod.sh" out rc=0 line summary
+  local script="$REPO_ROOT/scripts/check-claude-mod.sh" out rc=0 line summary prev_record
+  local record="$HOME/.claude-orchestrator/state/tako-mod-check"
   if [[ ! -f "$script" ]]; then
     log "WARN: scripts/check-claude-mod.sh が無いので mod の検査を飛ばす（${REPO_ROOT}）"
     return 0
@@ -688,6 +737,7 @@ run_mod_check() {
   # 検査するのは origin/main（次に出る版）。取れなくても手元の origin/main で続ける
   git -C "$REPO_ROOT" fetch origin --quiet 2>/dev/null \
     || log "WARN: git fetch に失敗。手元の origin/main の mod で検査する"
+  prev_record=$(cat "$record" 2>/dev/null) || prev_record=""
   out=$(/bin/bash "$script" --ref origin/main --record 2>&1) || rc=$?
   while IFS= read -r line; do
     if [[ -n "$line" ]]; then log "  mod: ${line}"; fi
@@ -695,21 +745,24 @@ run_mod_check() {
   summary=$(printf '%s\n' "$out" | sed -n 's/^結果: //p' | tail -1)
   # 通知の本文は AppleScript の文字列へ入るので " を落とす
   case "$rc" in
-    0) ;;
+    0) mod_check_todo "$rc" "$out" "$prev_record" ;;
     3) log "mod の検査は未実測（claude が無い）。夜間リリースは続ける" ;;
     4)
-      log "WARN: mod の検査は合格したが、記録（${HOME}/.claude-orchestrator/state/tako-mod-check）を書けない（exit 4）。夜間リリースは続ける"
+      log "WARN: mod の検査は合格したが、記録（${record}）を書けない（exit 4）。夜間リリースは続ける"
+      mod_check_todo "$rc" "$out" "$prev_record"
       notify "mod の検査: ${summary//\"/}"
       ;;
     *)
       if [[ -n "$summary" ]]; then
-        log "ERROR: mod の検査が不合格（exit ${rc}）。夜間リリースは止めずに続ける（記録: ${HOME}/.claude-orchestrator/state/tako-mod-check）"
+        log "ERROR: mod の検査が不合格（exit ${rc}）。夜間リリースは止めずに続ける（記録: ${record}）"
       else
         # 結果の行が無い = 検査が途中で止まった（#1969。旧版は本文が空の通知「mod の検査: 」を出していた）
         summary="途中で止まった（exit ${rc}。結果の行が無い = 夜間のログの mod: の行を見る）"
         log "ERROR: mod の検査が${summary}。夜間リリースは止めずに続ける"
       fi
-      notify "mod の検査: ${summary//\"/}"
+      mod_check_todo "$rc" "$out" "$prev_record"
+      # 何晩目かは頭に置く（通知の本文は後ろから切られる）
+      notify "${MOD_TODO_NOTE:+（${MOD_TODO_NOTE}）}mod の検査: ${summary//\"/}"
       ;;
   esac
   return 0

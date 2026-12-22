@@ -395,10 +395,11 @@ jobs:
       - name: 夜間リリースのモックテスト
         run: bash scripts/test-nightly-reserve.sh
       # 夜間リリースの前段の tako mod の検査（`claude plugin validate --strict` / `test`）の
-      # モックテスト。claude・osascript・release.sh はスタブ、HOME も隔離するので本番の
-      # 設定・記録・タグには触らない（実物の claude が無いランナーでは実物の段を「未実測」で飛ばす）。
+      # モックテスト。claude・osascript・release.sh・tako はスタブ、HOME も隔離するので本番の
+      # 設定・記録・タグ・tako todo には触らない（実物の claude が無いランナーでは実物の段を「未実測」で飛ばす）。
       # **壊れた登録で通知が出ない・検査の失敗で夜間リリースが止まる・固まった claude を
-      # 打ち切らない・利用者の設定 dir を使う形へ戻ったらここで落ちる**（#1892）
+      # 打ち切らない・利用者の設定 dir を使う形へ戻ったらここで落ちる**（#1892）。
+      # **不合格を tako todo へ載せない・毎晩積む・閉じた後に黙り続ける形へ戻っても落ちる**（#3154）
       - name: 夜間の tako mod の検査のモックテスト
         run: bash scripts/test-nightly-mod-check-1892.sh
       # 夜間の footprint の回帰の見張り（measure-footprint-2011.sh std を基準と比べて tako todo へ）の

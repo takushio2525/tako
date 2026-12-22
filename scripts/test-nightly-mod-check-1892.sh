@@ -8,6 +8,8 @@
 #   - claude はスタブ（hooks/hooks.json が名指すモジュールが無ければ落ちる = 実物の
 #     `claude plugin validate` / `test` の path-not-found と同じ判定。版・固まる・落ちるを切り替える）
 #   - release.sh / gh / cargo はスタブ、osascript は通知の本文を記録するだけ
+#   - tako は一覧を一時 dir のファイルに持つ代役（TAKO_NIGHTLY_TODO_TAKO で渡す）。渡し忘れても本物の
+#     tako todo へ書かないよう TAKO_ISOLATED=1 も渡す（本物の CLI は置き場の指定が無い隔離を断る）
 #   - push 先は一時ディレクトリの bare リポ（ネットワークに出ない）
 #
 # 見るもの（Issue #1892 の受け入れ条件）:
@@ -27,6 +29,12 @@
 #   Test 11 文言一致の自己検査（#1903）: validate / test の注記の文言が変わったら落ちる
 #   Test 12 skills-dir（#1959）: setup が置く skills/tako が tako@skills-dir として読まれなくなったら落ちる
 #   Test 13 記録が読めない / 書けない・検査が途中で止まる（#1969）: 結果の行に理由が出て、通知の本文が空にならない
+#   Test 14 不合格が tako todo の 1 件になる（#3154）: 続く晩は同じ 1 件の晩数が進む・顔ぶれの変化が載る・
+#           合格で「合格に戻った」へ書き換えて状態を消す・また落ちたら 1 晩目として載る・名前は全部ログに残る
+#   Test 15 人が閉じた後も落ち続ける（#3154）: 7 晩目か、新しい項目が落ちた晩にだけ載せ直す
+#   Test 16 tako todo へ載せられない晩（#3154）: 夜間リリースは止まらず、次の晩に正しい晩数で載る
+#   Test 17 状態が無い・空・壊れている・古い形（#3154）: 夜間リリースは止まらず 1 件だけ載る
+#   Test 18 通知（#3154）: 出したことと osascript の失敗がログに残る
 #
 # 失敗時の手掛かり（#1933）: assert が落ちたら、その環境でまだ出していない段（夜間リリース /
 # 検査スクリプトの 1 回の実行）の出力と終了コード、記録ファイル、通知のスタブの記録、claude の
@@ -43,6 +51,7 @@
 #   作りたてのスタブの初回起動の遅さ（#1933 / #2222）は scripts/lib/fake-exec.sh の fake_exec_warm で
 #   make_env が温める。注入は TAKO_2222_INJECT_FIRST_EXEC_MS=3000、温めない A/B は TAKO_2222_LEGACY=1
 #   （Test 5 の上限 2 秒で --version が打ち切られて落ちる）
+#   TAKO_3154_SHOW=1 を付けると、Test 14〜17 で載った題名と本文をそのまま出す（人が読む文を目で見る用）
 set -uo pipefail
 
 cd "$(dirname "$0")/.."
@@ -172,6 +181,8 @@ dump_stages() {
   done
   if [[ -d "$dir" ]]; then
     dump_file "記録ファイル（home/.claude-orchestrator/state/tako-mod-check）" "$dir/home/.claude-orchestrator/state/tako-mod-check"
+    dump_file "続けて落ちた晩数の記録（home/.claude-orchestrator/state/tako-mod-check-todo）" "$dir/home/.claude-orchestrator/state/tako-mod-check-todo"
+    dump_file "tako の代役の一覧（todo.json）" "$dir/todo.json"
     dump_file "通知のスタブの記録（notify.log）" "$dir/notify.log"
     dump_file "claude のスタブの呼び出し（stub/calls = cwd|設定 dir|自動更新の停止|引数）" "$dir/stub/calls"
     dump_file "スタブの温め（make_env の fake_exec_warm）" "$dir/stub/warm"
@@ -179,6 +190,41 @@ dump_stages() {
   fi
   echo "    ==== 手掛かりここまで ===="
   DUMPED=$last
+}
+
+# tako の代役（#3154）: todo の一覧を <dir>/todo.json に持ち、呼ばれたことを <dir>/todo-calls へ残す。
+# stub/todo_mode が down = GUI が居ない / hang = 返らない（子を持ったまま眠る）
+make_fake_todo() {
+  # 入口は sh（fake_exec_warm が空打ちの行を差し込めるように）、本体は python
+  printf '#!/bin/sh\nexec python3 "%s/stub/fake-todo.py" "$@"\n' "$1" > "$1/stub/tako"
+  cat > "$1/stub/fake-todo.py" <<'PY'
+import json, os, subprocess, sys
+stub = os.path.dirname(os.path.abspath(__file__))
+store, args = os.path.join(stub, "..", "todo.json"), sys.argv[1:]
+with open(os.path.join(stub, "..", "todo-calls"), "a", encoding="utf-8") as f:
+    f.write(" ".join(args[:2]) + "\n")
+mode_f = os.path.join(stub, "todo_mode")
+mode = open(mode_f).read().strip() if os.path.exists(mode_f) else ""
+if mode == "down":
+    sys.exit("tako の GUI へ繋がらない")
+if mode == "hang":
+    subprocess.call([os.path.join(stub, "hang")])
+tasks = json.load(open(store, encoding="utf-8")) if os.path.exists(store) else []
+opt = lambda name: args[args.index(name) + 1] if name in args else None
+out = {"tasks": [t for t in tasks if t["status"] == "open"]}
+if args[:2] == ["todo", "add"]:
+    out = {"id": "u-%d" % (len(tasks) + 1), "title": args[2], "body": opt("--body"), "kind": opt("--kind"),
+           "project": opt("--project"), "status": "open"}
+    tasks.append(out)
+elif args[:2] == ["todo", "update"]:
+    out = next(t for t in tasks if t["id"] == args[2])
+    out["title"], out["body"] = opt("--title"), opt("--body")
+elif args[:2] == ["todo", "done"]:
+    out = next(t for t in tasks if t["id"] == args[2])
+    out["status"] = "done"
+json.dump(tasks, open(store, "w", encoding="utf-8"), ensure_ascii=False)
+print(json.dumps(out, ensure_ascii=False))
+PY
 }
 
 # --- モック環境の構築 ---------------------------------------------------------
@@ -192,9 +238,22 @@ make_env() {
     printf '#!/bin/sh\nexit 0\n' > "$dir/home/.local/bin/$stub"
     chmod +x "$dir/home/.local/bin/$stub"
   done
-  # 通知は本文を記録するだけ（テスト中に画面へ出さない）
-  printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/notify.log"\nexit 0\n' "$dir" > "$dir/home/.local/bin/osascript"
+  # 通知は本文を記録するだけ（テスト中に画面へ出さない）。stub/osascript_fail があれば失敗する
+  printf '#!/bin/sh\nD="%s"\n' "$dir" > "$dir/home/.local/bin/osascript"
+  cat >> "$dir/home/.local/bin/osascript" <<'STUB'
+printf "%s\n" "$*" >> "$D/notify.log"
+[ -f "$D/stub/osascript_fail" ] || exit 0
+echo "execution error: 通知を出せない (-1)" >&2
+exit 1
+STUB
   chmod +x "$dir/home/.local/bin/osascript"
+  # 晩を進める date（stub/today = YYYYMMDD があればその日の 5:00。無ければ本物の今）
+  printf '#!/bin/sh\nf="%s/stub/today"\n' "$dir" > "$dir/home/.local/bin/date"
+  cat >> "$dir/home/.local/bin/date" <<'STUB'
+[ -f "$f" ] && exec /bin/date -j -f %Y%m%d%H%M%S "$(cat "$f")050000" "$@"
+exec /bin/date "$@"
+STUB
+  make_fake_todo "$dir"
 
   # 固まる claude（子を持ったまま眠る = 実物の test が子でテストを走らせる形）
   printf '#!/bin/sh\n"%s/stub/hang-child" &\nwhile :; do /bin/sleep 1; done\n' "$dir" > "$dir/stub/hang"
@@ -248,6 +307,19 @@ case "$(mode_of "$sub")" in
   nocatch) printf '  ❯ ./register.ts gating hook with .catch: classic.Stop\n  ❯ ./register.ts gating hook without .catch: tool.call\n✔ Validation passed\n'; exit 0 ;;
   zero) printf ' 0 pass\n 0 fail\nRan 0 tests across 0 files.\n'; exit 0 ;;
   one) printf ' 1 pass\n 0 fail\nRan 1 test across 1 file.\n'; exit 0 ;;
+  # stub/failing の名前のテストが落ちる（時間は毎回変わる）。後ろに通ったテストを 40 行並べて、
+  # 落ちた名前を出力の末尾 20 行の外へ押し出す（#3151 で 1 本目の名前が残らなかった形）
+  names)
+    n=0
+    while IFS= read -r t; do
+      n=$((n + 1))
+      printf '(fail) %s [%s.%02dms]\n  AssertionError: expect(received).toBe()\n' "$t" "$$" "$n"
+    done < "$S/failing"
+    i=0
+    while [ "$i" -lt 40 ]; do i=$((i + 1)); echo "(pass) 通ったテスト ${i} [1.00ms]"; done
+    printf ' 40 pass\n %s fail\nRan %s tests across 1 file. [0.47s]\n' "$n" "$((n + 40))"
+    exit 1
+    ;;
   # Claude Code の更新で注記の文言が変わった（#1903 の自己検査の相手。.catch 抜けも 0 本も含む）
   reworded)
     if [ "$sub" = validate ]; then
@@ -284,7 +356,8 @@ STUB
   # run_step）で起こるスタブ = claude と、Test 5 で claude が exec する hang・その子の hang-child を
   # 共通の fake_exec_warm（#2222）で作った時点に空打ちし、段の時間に初回の遅さを入れない。
   # 上限の無い段のスタブ（cargo / gh / osascript / release.sh）は温めない。警告は stub/warm と stderr へ
-  fake_exec_warm "$dir/home/.local/bin/claude" "$dir/stub/hang" "$dir/stub/hang-child" 2> "$dir/stub/warm"
+  fake_exec_warm "$dir/home/.local/bin/claude" "$dir/stub/hang" "$dir/stub/hang-child" \
+    "$dir/home/.local/bin/date" "$dir/stub/tako" 2> "$dir/stub/warm"
   if [[ -s "$dir/stub/warm" ]]; then
     sed 's/^/  WARN: /' "$dir/stub/warm" >&2
   elif [[ "${TAKO_2222_LEGACY:-}" = 1 ]]; then
@@ -308,7 +381,8 @@ STUB
   git -C "$dir/repo" remote add origin "$dir/origin.git"
 
   cp "$REPO_ROOT/scripts/nightly-release.sh" "$REPO_ROOT/scripts/check-claude-mod.sh" "$dir/repo/scripts/"
-  cp "$REPO_ROOT/scripts/lib/nightly-reserve.sh" "$REPO_ROOT/scripts/lib/exit-guard.sh" "$REPO_ROOT/scripts/lib/changelog.sh" "$dir/repo/scripts/lib/"
+  cp "$REPO_ROOT/scripts/lib/nightly-reserve.sh" "$REPO_ROOT/scripts/lib/exit-guard.sh" "$REPO_ROOT/scripts/lib/changelog.sh" \
+    "$REPO_ROOT/scripts/lib/nightly_todo.py" "$REPO_ROOT/scripts/lib/nightly_mod_todo.py" "$dir/repo/scripts/lib/"
   printf '#!/bin/sh\necho "STUB release.sh $*"\nexit 0\n' > "$dir/repo/scripts/release.sh"
   chmod +x "$dir/repo/scripts/release.sh"
 
@@ -341,7 +415,7 @@ run_nightly() {
   local dir="$1"
   shift
   # shellcheck disable=SC2086 # NIGHTLY_ENV / AB_ENV は VAR=値 を空白で並べたもの（空白を含む値は使わない）
-  stage "$dir" env -i HOME="$dir/home" ${AB_ENV} ${NIGHTLY_ENV:-} /bin/bash "$dir/repo/scripts/nightly-release.sh" "$@"
+  stage "$dir" env -i HOME="$dir/home" TAKO_ISOLATED=1 TAKO_NIGHTLY_TODO_TAKO="$dir/stub/tako" ${AB_ENV} ${NIGHTLY_ENV:-} /bin/bash "$dir/repo/scripts/nightly-release.sh" "$@"
 }
 
 # check-claude-mod.sh 単体を launchd と同じ形（/bin/bash + HOME と PATH だけ）で段として走らせる
@@ -871,6 +945,294 @@ test_record_unusable() {
   assert_contains "(途中で止まる) リリースの判定へ進む" "$out" "DRY-RUN: ここで終了"
 }
 
+# --- #3154: 不合格を tako todo の 1 件へ --------------------------------------------
+todo_state() { echo "$1/home/.claude-orchestrator/state/tako-mod-check-todo"; }
+# todo <dir> count | open | <番号（最後は -1）> <欄>
+todo() {
+  python3 - "$@" <<'PY'
+import json, os, sys
+f = os.path.join(sys.argv[1], "todo.json")
+tasks = json.load(open(f, encoding="utf-8")) if os.path.exists(f) else []
+if sys.argv[2] == "count":
+    print(len(tasks))
+elif sys.argv[2] == "open":
+    print(sum(t["status"] == "open" for t in tasks))
+else:
+    i = int(sys.argv[2])
+    print(tasks[i][sys.argv[3]] if -len(tasks) <= i < len(tasks) else "（%d 番目の todo は無い）" % i)
+PY
+}
+todo_counts() { echo "$(todo "$1" count) 件・未完了 $(todo "$1" open) 件"; }
+close_todo() { env -u TAKO_SOCKET -u TAKO_PANE_ID HOME="$1/home" "$1/stub/tako" todo "done" "$2" > /dev/null; }
+show_todo() { # <dir> <場面>
+  [[ "${TAKO_3154_SHOW:-}" = 1 ]] || return 0
+  printf '\n  ---- %s（todo %s）\n  題名: %s\n' "$2" "$(todo_counts "$1")" "$(todo "$1" -1 title)"
+  todo "$1" -1 body | sed 's/^/  | /'
+  echo
+}
+# night <dir> <YYYYMMDD>: その日の 5:00 の夜間を 1 回（変更なしの夜 = リリースの段には入らない）
+night() {
+  echo "$2" > "$1/stub/today"
+  run_nightly "$1"
+}
+# fail_with <dir> <落ちるテストの名前 …>
+fail_with() {
+  local dir="$1"
+  shift
+  echo names > "$dir/stub/test_mode"
+  printf '%s\n' "$@" > "$dir/stub/failing"
+}
+pass_all() { rm -f "${1:?}/stub/test_mode"; }
+exists() { if [[ -e "$1" ]]; then echo yes; else echo no; fi; }
+
+# --- Test 14: 1 晩目 → 2 晩目 → 顔ぶれが変わる → 合格 → また落ちる ----------------------
+test_todo_streak() {
+  echo ""
+  echo "Test 14: 不合格が tako todo の 1 件になる → 続く晩は同じ 1 件が進む → 合格で書き換え → また落ちたら 1 晩目（#3154）"
+  local dir out rc names i missing
+  dir=$(make_env t14 1)
+  out=$(night "$dir" 20261222)
+  assert_contains "(合格) 合格の晩" "$out" "mod: 結果: 合格"
+  assert_eq "(合格) 合格が続く晩は tako を呼ばない" "no" "$(exists "$dir/todo-calls")"
+  assert_eq "(合格) 状態を作らない" "no" "$(exists "$(todo_state "$dir")")"
+
+  # 1 晩目: 30 本落ちる（出力の末尾 20 行には 1 本も入らない）
+  names=()
+  for i in $(seq 1 30); do names+=("帯 > 落ちるテスト ${i} 番"); done
+  fail_with "$dir" ${names[@]+"${names[@]}"}
+  rc=0
+  out=$(night "$dir" 20261223) || rc=$?
+  assert_eq "(1 晩目) 夜間リリースは exit 0" "0" "$rc"
+  missing=0
+  for i in ${names[@]+"${names[@]}"}; do [[ "$out" == *"mod: 落ちた項目: test: ${i}"$'\n'* ]] || missing=$((missing + 1)); done
+  assert_eq "(1 晩目) 落ちた 30 本の名前が全部ログに残る（残っていない本数）" "0" "$missing"
+  assert_contains "(1 晩目) 記録にも残る" "$(state_of "$dir")" "failed_item=test: 帯 > 落ちるテスト 1 番"
+  assert_eq "(1 晩目) todo は 1 件" "1 件・未完了 1 件" "$(todo_counts "$dir")"
+  assert_contains "(1 晩目) ログに載せた id" "$out" "mod: tako todo へ載せた（u-1・1 晩目）"
+  assert_eq "(1 晩目) 題名" "[tako mod の検査] 12/23 に不合格になりました（Claude Code 2.1.294）" "$(todo "$dir" 0 title)"
+  assert_contains "(1 晩目) 本文に最後に合格した日" "$(todo "$dir" 0 body)" "最後に合格した日: 2026-12-22（Claude Code 2.1.294）"
+  assert_contains "(1 晩目) 通知に何晩目かと todo" "$(notices_of "$dir")" "（1 晩目・tako todo の u-1）mod の検査: 不合格"
+
+  # 2 晩目: 同じ 1 件の晩数が進む。同じ日にもう一度回しても進まない
+  fail_with "$dir" "帯 > 1 行で足す" "ボタン > 押せる"
+  night "$dir" 20261224 > /dev/null
+  night "$dir" 20261224 > /dev/null
+  assert_eq "(2 晩目) todo は 1 件のまま" "1 件・未完了 1 件" "$(todo_counts "$dir")"
+  assert_eq "(2 晩目) 題名の晩数が進む（同じ日の 2 回目は数えない）" "[tako mod の検査] 12/23 から 2 晩続けて不合格です（Claude Code 2.1.294）" "$(todo "$dir" 0 title)"
+  assert_contains "(2 晩目) 途中から落ちた項目に、いつからか" "$(todo "$dir" 0 body)" "- \`test: 帯 > 1 行で足す\`（12/24 から）"
+  assert_not_contains "(2 晩目) 落ちなくなった項目は消える" "$(todo "$dir" 0 body)" "落ちるテスト"
+  show_todo "$dir" "2 晩目"
+
+  # 3 晩目: 本数は同じ 2 本のまま、1 本が別のテストへ入れ替わる。Claude Code の版も変わる
+  echo 2.1.300 > "$dir/stub/version"
+  fail_with "$dir" "帯 > 1 行で足す" "吹き出し > 右に寄せる"
+  out=$(night "$dir" 20261225)
+  assert_contains "(顔ぶれ) ログで分かる" "$out" "mod: 前の晩まで落ちていなかった項目が 1 件落ちた"
+  assert_contains "(顔ぶれ) 本文に入れ替わった 1 本" "$(todo "$dir" 0 body)" "- \`test: 吹き出し > 右に寄せる\`（12/25 から）"
+  assert_not_contains "(顔ぶれ) 本文から外れた 1 本" "$(todo "$dir" 0 body)" "ボタン > 押せる"
+  assert_eq "(顔ぶれ) 晩数と版も新しくなる" "[tako mod の検査] 12/23 から 3 晩続けて不合格です（Claude Code 2.1.300）" "$(todo "$dir" 0 title)"
+  assert_contains "(顔ぶれ) 原因の見立ても変わる" "$(todo "$dir" 0 body)" "Claude Code が新しくなっているので、その更新が原因かもしれません"
+  assert_eq "(顔ぶれ) todo は 1 件のまま" "1 件・未完了 1 件" "$(todo_counts "$dir")"
+  show_todo "$dir" "顔ぶれが変わった晩（3 晩目）"
+
+  # 未実測の晩は数えない・触らない
+  cp "$dir/todo.json" "$dir/todo.before"
+  NIGHTLY_ENV="TAKO_CLAUDE_BIN=$dir/stub/no-such-claude" night "$dir" 20261226 > /dev/null
+  assert_eq "(未実測) todo を触らない" "same" "$(cmp -s "$dir/todo.before" "$dir/todo.json" && echo same || echo changed)"
+
+  pass_all "$dir"
+  out=$(night "$dir" 20261227)
+  assert_contains "(合格に戻る) ログ" "$out" "mod: 合格に戻ったので tako todo の u-1 を書き換えた"
+  assert_eq "(合格に戻る) 題名" "[tako mod の検査] 12/27 の検査で合格に戻りました。閉じてください" "$(todo "$dir" 0 title)"
+  assert_eq "(合格に戻る) 閉じるのは人（未完了のまま）" "1 件・未完了 1 件" "$(todo_counts "$dir")"
+  assert_eq "(合格に戻る) 状態を消す" "no" "$(exists "$(todo_state "$dir")")"
+  show_todo "$dir" "合格の晩"
+
+  # 人が閉じないうちにまた落ちる: 同じ 1 件が新しい不合格（1 晩目）になる
+  fail_with "$dir" "帯 > 1 行で足す"
+  night "$dir" 20261228 > /dev/null
+  assert_eq "(また落ちる) 閉じる前なら同じ 1 件" "1 件・未完了 1 件" "$(todo_counts "$dir")"
+  assert_eq "(また落ちる) 1 晩目から数え直す" "[tako mod の検査] 12/28 に不合格になりました（Claude Code 2.1.300）" "$(todo "$dir" 0 title)"
+  pass_all "$dir"
+  night "$dir" 20261229 > /dev/null
+  close_todo "$dir" u-1
+  fail_with "$dir" "帯 > 1 行で足す"
+  night "$dir" 20261230 > /dev/null
+  assert_eq "(また落ちる) 閉じた後なら新しい 1 件" "2 件・未完了 1 件" "$(todo_counts "$dir")"
+  assert_eq "(また落ちる) 新しい 1 件も 1 晩目" "[tako mod の検査] 12/30 に不合格になりました（Claude Code 2.1.300）" "$(todo "$dir" 1 title)"
+  show_todo "$dir" "再び落ちた晩（前の 1 件は人が閉じた）= 1 晩目の形"
+
+  # 合格に戻った晩に tako へ届かない: 次の合格の晩に書き換える。先にまた落ちたら 1 晩目から
+  pass_all "$dir"
+  echo down > "$dir/stub/todo_mode"
+  out=$(night "$dir" 20261231)
+  assert_contains "(合格なのに届かない) 次の晩に書き換えると書く" "$out" "mod: WARN: 合格に戻ったが、載せてある 1 件を書き換えられない"
+  rm -f "${dir:?}/stub/todo_mode"
+  cp "$(todo_state "$dir")" "$dir/state.passed"
+  night "$dir" 20270101 > /dev/null
+  assert_eq "(合格なのに届かない) 次の合格の晩に書き換わる" "[tako mod の検査] 1/1 の検査で合格に戻りました。閉じてください" "$(todo "$dir" 1 title)"
+  assert_eq "(合格なのに届かない) 書き換えたら状態を消す" "no" "$(exists "$(todo_state "$dir")")"
+  cp "$dir/state.passed" "$(todo_state "$dir")"
+  fail_with "$dir" "帯 > 1 行で足す"
+  night "$dir" 20270102 > /dev/null
+  assert_eq "(合格なのに届かない) 先にまた落ちたら 1 晩目から" "[tako mod の検査] 1/2 に不合格になりました（Claude Code 2.1.300）" "$(todo "$dir" 1 title)"
+}
+
+# --- Test 15: 人が閉じた後も落ち続ける --------------------------------------------------
+test_todo_closed() {
+  echo ""
+  echo "Test 15: 人が閉じた後も落ち続ける → 7 晩目か、新しい項目が落ちた晩にだけ載せ直す（#3154）"
+  local dir out d
+  dir=$(make_env t15 1)
+  fail_with "$dir" "帯 > 1 行で足す"
+  night "$dir" 20261201 > /dev/null
+  close_todo "$dir" u-1
+  for d in 02 03 04 05 06 07; do out=$(night "$dir" "202612$d"); done
+  assert_eq "閉じてから 6 晩は載せ直さない（毎晩増えない）" "1 件・未完了 0 件" "$(todo_counts "$dir")"
+  assert_contains "黙っている理由と、いつ載せ直すかをログに書く" "$out" "mod: u-1 は閉じられているので載せ直さない（閉じてから 6 晩目。7 晩目か、新しい項目が落ちた晩に載せ直す）"
+  night "$dir" 20261208 > /dev/null
+  assert_eq "7 晩目に載せ直す（黙り続けない）" "2 件・未完了 1 件" "$(todo_counts "$dir")"
+  assert_contains "載せ直した 1 件は晩数を引き継ぐ" "$(todo "$dir" 1 title)" "12/1 から 8 晩続けて不合格です"
+  assert_contains "載せ直した理由を本文の頭に書く" "$(todo "$dir" 1 body)" "前に閉じたタスク（u-1）の後も落ち続けているので、もう一度載せました。"
+  show_todo "$dir" "閉じてから 7 晩目に載せ直した 1 件"
+  night "$dir" 20261209 > /dev/null
+  assert_eq "次の晩は載せ直した 1 件を書き換える" "2 件・未完了 1 件" "$(todo_counts "$dir")"
+
+  close_todo "$dir" u-2
+  night "$dir" 20261210 > /dev/null
+  fail_with "$dir" "帯 > 1 行で足す" "吹き出し > 右に寄せる"
+  echo down > "$dir/stub/todo_mode"
+  night "$dir" 20261211 > /dev/null
+  assert_eq "新しい項目が落ちたが載せられない晩" "2 件・未完了 0 件" "$(todo_counts "$dir")"
+  rm -f "${dir:?}/stub/todo_mode"
+  night "$dir" 20261212 > /dev/null
+  assert_eq "新しい項目が落ちたら 7 晩を待たずに載せ直す（載せられなかった晩の次の晩でも）" "3 件・未完了 1 件" "$(todo_counts "$dir")"
+  assert_contains "新しい項目が落ちたからだと書く" "$(todo "$dir" 2 body)" "前に閉じたタスク（u-2）には無かった項目が落ちたので、新しく載せました。"
+  close_todo "$dir" u-3
+  fail_with "$dir" "帯 > 1 行で足す"
+  night "$dir" 20261213 > /dev/null
+  fail_with "$dir" "帯 > 1 行で足す" "吹き出し > 右に寄せる"
+  night "$dir" 20261214 > /dev/null
+  assert_eq "落ちたり通ったりする項目を、毎回新しいとは数えない" "3 件・未完了 0 件" "$(todo_counts "$dir")"
+}
+
+# --- Test 16: 載せられない晩 ------------------------------------------------------------
+test_todo_unreachable() {
+  echo ""
+  echo "Test 16: tako todo へ載せられない晩 → 夜間リリースは止まらず、次の晩に正しい晩数で載る（#3154）"
+  local dir out rc start took
+  dir=$(make_env t16 1)
+  fail_with "$dir" "帯 > 1 行で足す"
+  echo down > "$dir/stub/todo_mode"
+  rc=0
+  out=$(night "$dir" 20261201) || rc=$?
+  assert_eq "(GUI が居ない) 夜間リリースは exit 0" "0" "$rc"
+  assert_contains "(GUI が居ない) リリースの判定へ進む" "$out" "SKIP: 変更なし"
+  assert_contains "(GUI が居ない) 理由と、次の晩に載せることをログに書く" "$out" "mod: ERROR: tako todo へ載せられない（GUI が居ない等）: tako の GUI へ繋がらない。次の晩にもう一度載せる"
+  assert_contains "(GUI が居ない) 通知でも分かる" "$(notices_of "$dir")" "（1 晩目・tako todo へ載せられなかった）mod の検査: 不合格"
+  assert_eq "(GUI が居ない) todo は無い" "0 件・未完了 0 件" "$(todo_counts "$dir")"
+
+  echo hang > "$dir/stub/todo_mode"
+  start=$SECONDS
+  rc=0
+  out=$(NIGHTLY_ENV="TAKO_NIGHTLY_TODO_TIMEOUT=2" night "$dir" 20261202) || rc=$?
+  took=$((SECONDS - start))
+  assert_eq "(返らない) 夜間リリースは exit 0" "0" "$rc"
+  assert_contains "(返らない) 打ち切ったと書く" "$out" "tako todo list が 2 秒で返らない"
+  assert_eq "(返らない) 夜間リリースを待たせない（60 秒以内）" "yes" "$(if [[ "$took" -le 60 ]]; then echo yes; else echo "${took} 秒"; fi)"
+  assert_eq "(返らない) 固まった tako とその子を残さない" "" "$(sandbox_pids "$dir/stub/hang")"
+
+  rm -f "${dir:?}/stub/todo_mode"
+  night "$dir" 20261203 > /dev/null
+  assert_eq "(届く晩) 1 件だけ載る" "1 件・未完了 1 件" "$(todo_counts "$dir")"
+  assert_contains "(届く晩) 載せられなかった 2 晩も数えている" "$(todo "$dir" 0 title)" "12/1 から 3 晩続けて不合格です"
+  show_todo "$dir" "載せられない晩が 2 回続いた後の 1 件"
+
+  # 検査が結果を出さずに止まる晩も、同じ 1 件に載る
+  NIGHTLY_ENV="TAKO_MOD_CHECK_TIMEOUT=x" night "$dir" 20261204 > /dev/null
+  assert_contains "(途中で止まる) 題名" "$(todo "$dir" 0 title)" "12/1 から 4 晩続けて合格していません（今回は検査が途中で止まりました）"
+  assert_contains "(途中で止まる) 項目" "$(todo "$dir" 0 body)" "検査が途中で止まった（終了コード 2）"
+  show_todo "$dir" "検査が途中で止まった晩"
+
+  # dry-run と、反映の段が丸ごと無い（共有ツリーが古い）晩
+  cp "$dir/todo.json" "$dir/todo.before"
+  out=$(run_nightly "$dir" --dry-run)
+  assert_contains "(dry-run) 触らないと書く" "$out" "DRY-RUN: mod の検査の結果を tako todo へ反映しない"
+  rm -f "${dir:?}/repo/scripts/lib/nightly_mod_todo.py"
+  rc=0
+  out=$(night "$dir" 20261205) || rc=$?
+  assert_eq "(段が無い) 夜間リリースは exit 0" "0" "$rc"
+  assert_contains "(段が無い) WARN を書く" "$out" "WARN: scripts/lib/nightly_mod_todo.py が無い"
+  assert_eq "(dry-run / 段が無い) todo は変わらない" "same" "$(cmp -s "$dir/todo.before" "$dir/todo.json" && echo same || echo changed)"
+}
+
+# --- Test 17: 状態が無い・空・壊れている・古い形 ----------------------------------------------
+test_todo_state_forms() {
+  echo ""
+  echo "Test 17: 状態が無い・空・壊れている・古い形 → 夜間リリースは止まらず 1 件だけ載る（#3154）"
+  local dir out rc form state record
+  dir=$(make_env t17 1)
+  state=$(todo_state "$dir")
+  record="$dir/home/.claude-orchestrator/state/tako-mod-check"
+  fail_with "$dir" "帯 > 1 行で足す"
+  mkdir -p "$(dirname "$state")"
+  for form in 無い 空 壊れている 読めない 古い形; do
+    rm -f "${dir:?}/todo.json" "${state:?}" "${record:?}"
+    case "$form" in
+      無い) ;;
+      空) : > "$state"; : > "$record" ;;
+      壊れている)
+        printf 'since=きのう\nnights=-3\nlast=2026-99-99\nitem=\n\377\376=\001\n' > "$state"
+        printf -- '--rc 0 \377\376\001壊れた記録\nresult\nchecked_at=???\n' > "$record"
+        ;;
+      読めない) echo x > "$state"; echo x > "$record"; chmod 000 "$state" "$record" ;;
+      # この仕組みが入る前の版が書いた記録（11/14 から落ち続けているときの実物の形。failed_item= が無い）
+      古い形)
+        printf '%s\n' '# tako mod の検査（scripts/check-claude-mod.sh --record。Issue #1892）の直近の結果。手で書き換えない' \
+          checked_at=2026-12-22T05:00:06+0900 result=fail claude_version=2.1.353 'claude_path=~/.local/bin/claude' \
+          mod_source=origin/main@347bb2e mod_tree=a575af10 validate=fail test=fail skills_dir=pass \
+          'summary=不合格 — claude 2.1.353 で validate・test が落ちた' last_pass_at=2026-11-13T05:00:09+0900 \
+          last_pass_claude_version=2.1.322 last_pass_mod_tree=a575af10 > "$record"
+        ;;
+    esac
+    rc=0
+    out=$(night "$dir" 20261223) || rc=$?
+    assert_eq "(${form}) 夜間リリースは exit 0" "0" "$rc"
+    assert_contains "(${form}) リリースの判定へ進む" "$out" "SKIP: 変更なし"
+    if [[ "$form" = 古い形 ]]; then
+      assert_eq "(${form}) 前の晩から落ちていたことを題名に出す" "[tako mod の検査] 12/22 以前から 2 晩以上続けて不合格です（Claude Code 2.1.294）" "$(todo "$dir" 0 title)"
+      assert_contains "(${form}) 最後に合格した日を引き継ぐ" "$(todo "$dir" 0 body)" "最後に合格した日: 2026-11-13（Claude Code 2.1.322）"
+      show_todo "$dir" "この仕組みが入る前から落ちていたとき"
+    else
+      assert_eq "(${form}) 1 晩目として載る" "[tako mod の検査] 12/23 に不合格になりました（Claude Code 2.1.294）" "$(todo "$dir" 0 title)"
+    fi
+    night "$dir" 20261224 > /dev/null
+    assert_eq "(${form}) 次の晩も 1 件のまま" "1 件・未完了 1 件" "$(todo_counts "$dir")"
+  done
+
+  # 続いている途中で状態だけを失う: 未完了の 1 件を題名の頭で見つけて書き換える（重ねない）
+  echo "これは状態ではない" > "$state"
+  out=$(night "$dir" 20261225)
+  assert_contains "(途中で失う) 数え直すと書く" "$out" "WARN: 続けて落ちた晩数の記録を読めないので数え直す"
+  assert_eq "(途中で失う) todo は 1 件のまま" "1 件・未完了 1 件" "$(todo_counts "$dir")"
+}
+
+# --- Test 18: 通知の記録 -----------------------------------------------------------------
+test_notify_logged() {
+  echo ""
+  echo "Test 18: 通知を出したことと osascript の失敗がログに残る（#3154）"
+  local dir rc=0 log_file
+  dir=$(make_env t18 1)
+  log_file="$dir/home/.claude-orchestrator/logs/tako-nightly-release.log"
+  fail_with "$dir" "帯 > 1 行で足す"
+  night "$dir" 20261201 > /dev/null
+  assert_contains "出したことをログに書く" "$(cat "$log_file")" "通知を出した（集中モード等で画面に出ないことがある）: （1 晩目・tako todo の u-1）mod の検査"
+  : > "$dir/stub/osascript_fail"
+  night "$dir" 20261202 > /dev/null || rc=$?
+  assert_eq "通知を出せなくても夜間リリースは exit 0" "0" "$rc"
+  assert_contains "失敗の理由をログに書く" "$(cat "$log_file")" "WARN: 通知を出せない（osascript が exit 1: execution error: 通知を出せない (-1)）: （2 晩目"
+}
+
 test_assert_helpers
 test_pass
 test_broken_registration
@@ -883,6 +1245,11 @@ test_standalone
 test_reworded
 test_skills_dir
 test_record_unusable
+test_todo_streak
+test_todo_closed
+test_todo_unreachable
+test_todo_state_forms
+test_notify_logged
 test_real_claude
 
 echo ""

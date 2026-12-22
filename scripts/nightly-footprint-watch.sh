@@ -65,6 +65,8 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$ROOT/scripts/lib/tmux-socket.sh"
 PY="$ROOT/scripts/lib/footprint-watch.py"
+# 起票は mod の検査（#3154）と共通の 1 実装
+TODO_PY="$ROOT/scripts/lib/nightly_todo.py"
 DIR="${TAKO_FOOTPRINT_WATCH_DIR:-$HOME/.claude-orchestrator/state/tako-footprint}"
 HISTORY="$DIR/history.tsv"
 STATE="$DIR/state"
@@ -92,10 +94,12 @@ done
 mask() { sed -e "s#${HOME}#~#g"; }
 say() { echo "$*" | mask; }
 
-if [ ! -f "$PY" ]; then
-  say "ERROR: ${PY} が無い（リポジトリが不完全）"
-  exit 1
-fi
+for f in "$PY" "$TODO_PY"; do
+  if [ ! -f "$f" ]; then
+    say "ERROR: ${f} が無い（リポジトリが不完全）"
+    exit 1
+  fi
+done
 
 if [ "$STATUS_ONLY" = 1 ]; then
   python3 "$PY" status --history "$HISTORY" --state "$STATE" --window "$WINDOW" --min "$MIN_N" \
@@ -185,14 +189,7 @@ record() { # <status> <理由> <経過秒> [計測の TSV]
 
 # 起票に使う tako。**ビルドの順番待ちもこの tako の置き場で通す**: 夜間リリースの PATH は先頭が
 # ~/.cargo/bin で、そこに古い tako（順番待ちを知らない）が居ると run_heavy が並ばずに走らせてしまう
-TAKO_CLI="${TAKO_FOOTPRINT_WATCH_TAKO:-}"
-if [ -z "$TAKO_CLI" ]; then
-  if [ -x /Applications/tako.app/Contents/MacOS/tako ]; then
-    TAKO_CLI=/Applications/tako.app/Contents/MacOS/tako
-  else
-    TAKO_CLI="$(command -v tako 2>/dev/null || true)"
-  fi
-fi
+TAKO_CLI="${TAKO_FOOTPRINT_WATCH_TAKO:-$(python3 "$TODO_PY" which)}"
 BUILD_PATH="$PATH"
 [ -n "$TAKO_CLI" ] && BUILD_PATH="$(dirname "$TAKO_CLI"):$PATH"
 
@@ -396,39 +393,25 @@ if [ -n "$PREV_SHA" ]; then
 fi
 TITLE="$(head -1 "$WORK/judge/title.txt")"
 
-notify_fail() {
-  osascript -e "display notification \"footprint の悪化を tako todo へ載せられなかった（ログを見る）\" with title \"tako 夜間リリース\"" >/dev/null 2>&1 || true
-}
-if [ -z "$TAKO_CLI" ]; then
-  say "ERROR: tako が見つからないので悪化を載せられない: ${TITLE}"
-  notify_fail
-  exit 1
-fi
-
-existing=""
-if list="$("$TAKO_CLI" todo list --json 2>/dev/null)"; then
-  existing="$(printf '%s' "$list" | python3 "$PY" find-open --prefer "$(kv todo)" 2>/dev/null || true)"
-fi
-if [ -n "$existing" ]; then
-  if out="$("$TAKO_CLI" todo update "$existing" --title "$TITLE" --body "$(cat "$BODY")" --attach "$HISTORY" --json 2>&1)"; then
-    TODO_ID="$existing"
-    say "未完了の ${existing} を書き換えた（新しく悪化した項目: $(kv new_metrics)）: ${TITLE}"
-  else
-    say "ERROR: ${existing} を書き換えられない: $(printf '%s' "$out" | head -1)"
-    notify_fail
-    exit 1
-  fi
-else
-  if out="$("$TAKO_CLI" todo add "$TITLE" --body "$(cat "$BODY")" --kind review --project tako --attach "$HISTORY" --json 2>&1)"; then
-    TODO_ID="$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))' 2>/dev/null || true)"
-    say "tako todo へ載せた（${TODO_ID:-id 不明}）: ${TITLE}"
-  else
+out="$(python3 "$TODO_PY" put --tako "$TAKO_CLI" --prefix "$(kv title_prefix)" --prefer "$(kv todo)" \
+  --title "$TITLE" --body-file "$BODY" --kind review --project tako --attach "$HISTORY" 2>&1)"
+put_kv() { printf '%s\n' "$out" | sed -n "s/^$1=//p" | tail -1; }
+TODO_ID="$(put_kv id)"
+case "$(put_kv result)" in
+  updated) say "未完了の ${TODO_ID} を書き換えた（新しく悪化した項目: $(kv new_metrics)）: ${TITLE}" ;;
+  added) say "tako todo へ載せた（${TODO_ID:-id 不明}）: ${TITLE}" ;;
+  *)
     # 状態は動かさない = 次の夜にもう一度載せようとする
-    say "ERROR: tako todo へ載せられない（GUI が居ない等）: $(printf '%s' "$out" | head -1)"
-    notify_fail
+    err="$(put_kv error)"
+    say "ERROR: ${err:-$(printf '%s\n' "$out" | tail -1)}: ${TITLE}"
+    if err="$(osascript -e "display notification \"footprint の悪化を tako todo へ載せられなかった（ログを見る）\" with title \"tako 夜間リリース\"" 2>&1)"; then
+      say "通知を出した（集中モード等で画面に出ないことがある）"
+    else
+      say "WARN: 通知を出せない（osascript: ${err%%$'\n'*}）"
+    fi
     exit 1
-  fi
-fi
+    ;;
+esac
 since="$(kv since)"
 printf 'open_metrics=%s\ntodo=%s\nsince=%s\nsha=%s\n' "$(kv open_metrics)" "${TODO_ID:-}" "${since:-$RUN_DATE}" "$SHA" > "$STATE"
 exit 0
