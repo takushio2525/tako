@@ -7,6 +7,8 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 
 type Sent = { argv: readonly string[]; report: Record<string, unknown> }
 type Reply = { exitCode: number; view?: unknown }
+// テストの本体が受け取る `$`（test の 2 番目の引数は本体かオプション）
+type TestEngine = Parameters<Extract<Parameters<typeof test>[1], (...args: never) => unknown>>[0]
 type World = {
   sent: Sent[]
   runs: string[][]
@@ -140,7 +142,7 @@ function band(bodyColumns: number) {
   return {
     plugin: 'tako',
     component: 'AbovePrompt' as const,
-    props: { hasSurvey: false, isWorking: false, maxRows: 1, bodyColumns, scroll: { offset: 0, bodyRows: 1 }, view: {} },
+    props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 1, bodyColumns, scroll: { offset: 0, bodyRows: 1 }, view: {} },
   }
 }
 
@@ -174,7 +176,7 @@ function mcpOutput(id: number): unknown {
   return [{ type: 'text', text: JSON.stringify({ card: { id, pane: 7, commands: [LONG, MULTI], count: 2, runs: [null, null] }, pane_cards: 2 }) }]
 }
 
-async function started(on: On, $: Parameters<Parameters<typeof test>[1]>[0], reply: Reply, copy: 'ok' | 'refused' = 'ok', inner: string | null = null) {
+async function started(on: On, $: TestEngine, reply: Reply, copy: 'ok' | 'refused' = 'ok', inner: string | null = null) {
   const w = world(on, reply, copy, inner)
   const clock = mock.clock(on, { now: 1791470000000 })
   mock.env(on, IN_TAKO)

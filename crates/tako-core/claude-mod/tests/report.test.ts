@@ -17,14 +17,14 @@ const BODY_KEYS = ['text', 'answer', 'prompt', 'message', 'messages', 'content',
 
 // エンジンの下の世界を用意する。exitCode を変えると「tako が落ちている」を作れる。
 // usage を渡すと $.session.usage() の答えを途中で変えられる（使用制限の観測時刻の検査。#1903）
-function world(on: On, sent: Sent[], exitCode = 0, usage: () => unknown = () => USAGE): void {
+function world(on: On, sent: Sent[], exitCode = 0, usage: (e: { breakdown?: unknown }) => unknown = () => USAGE): void {
   // `$` の呼び出しは { value } で答える
   on('process.run', ($, e) => {
     sent.push({ argv: e.argv, report: JSON.parse(e.init?.stdin ?? '{}') as Record<string, unknown> })
     const stderr = exitCode === 0 ? '' : 'tako の外'
     return { value: { exitCode, stdout: '{}', stderr, isStdoutTruncated: false, isStderrTruncated: false } }
   })
-  on('session.usage', () => ({ value: usage() }))
+  on('session.usage', ($, e) => ({ value: usage(e) as never }))
   on('session.model', () => ({ value: 'claude-haiku-5-5' }))
   on('session.id', () => ({ value: 'session-1' }))
   on('session.version', () => ({ value: { version: '2.1.294' } }))
