@@ -415,11 +415,18 @@ fn ciのmacosジョブはtmuxを入れて必須のenvでテストし件数を出
         macos[report].trim()
     );
 
-    let windows = job_block(&yml, "windows");
-    assert!(
-        !windows.contains(REQUIRE_ENV),
-        "Windows ジョブが {REQUIRE_ENV} を立てている（本物の tmux が無いので実 tmux のテストが全部落ちる）"
-    );
+    // 全数のテストは windows-tests で回る（#3134）
+    for job in ["windows", "windows-tests"] {
+        let block = job_block(&yml, job);
+        assert!(
+            block.contains("run: cargo test "),
+            "{job} ジョブを読めていない（job の id が変わったらここも直す）"
+        );
+        assert!(
+            !block.contains(REQUIRE_ENV),
+            "{job} ジョブが {REQUIRE_ENV} を立てている（本物の tmux が無いので実 tmux のテストが全部落ちる）"
+        );
+    }
 }
 
 #[test]
