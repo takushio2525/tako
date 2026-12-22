@@ -114,6 +114,11 @@ pub struct CleanupReport {
     pub socket: String,
     pub killed: Vec<String>,
     pub skipped: Option<CleanupSkip>,
+    /// kill に失敗した器（名前・診断の文 = パスは伏せてある）。#3109 より前は失敗も `killed` へ
+    /// 数えていた（結果を見ていなかった）
+    pub failed: Vec<(String, String)>,
+    /// 「閉じたのに残っている器」の印の片付け（#3109。persist.log へ 1 行ずつ）
+    pub closed_notes: Vec<String>,
 }
 
 impl CleanupReport {
@@ -122,6 +127,8 @@ impl CleanupReport {
             socket: socket.into(),
             killed,
             skipped: None,
+            failed: Vec::new(),
+            closed_notes: Vec::new(),
         }
     }
 
@@ -130,7 +137,20 @@ impl CleanupReport {
             socket: socket.into(),
             killed: Vec::new(),
             skipped: Some(skip),
+            failed: Vec::new(),
+            closed_notes: Vec::new(),
         }
+    }
+
+    /// 回収 1 回の結末から作る（#3109。失敗は `killed` へ数えない）
+    pub fn from_sweep(socket: impl Into<String>, sweep: &crate::tmux_backend::OrphanSweep) -> Self {
+        let mut report = Self::killed(socket, sweep.killed.clone());
+        report.failed = sweep
+            .failed
+            .iter()
+            .map(|(name, error)| (name.clone(), error.diag_text()))
+            .collect();
+        report
     }
 
     /// persist.log / 診断に残す 1 行。**見送りと実行のどちらも記録する**
@@ -147,12 +167,27 @@ impl CleanupReport {
                 skip.code(),
                 skip.detail()
             )),
-            None if !self.killed.is_empty() => Some(format!(
-                "tmux cleanup: {origin}・socket={} で {} 件 kill: {}",
-                self.socket,
-                self.killed.len(),
-                self.killed.join(", ")
-            )),
+            None if !self.killed.is_empty() || !self.failed.is_empty() => {
+                let mut line = format!(
+                    "tmux cleanup: {origin}・socket={} で {} 件 kill: {}",
+                    self.socket,
+                    self.killed.len(),
+                    self.killed.join(", ")
+                );
+                if !self.failed.is_empty() {
+                    let failed: Vec<String> = self
+                        .failed
+                        .iter()
+                        .map(|(name, why)| format!("{name}（{why}）"))
+                        .collect();
+                    line.push_str(&format!(
+                        " / {} 件 kill に失敗: {}",
+                        self.failed.len(),
+                        failed.join(", ")
+                    ));
+                }
+                Some(line)
+            }
             // 対象ゼロで見送りも無いときは書かない（起動毎にログを埋めない）
             None => None,
         }
@@ -197,6 +232,23 @@ pub fn blocker(
         return Some(CleanupSkip::PeerSocketUnknown { pids: unknown });
     }
     None
+}
+
+/// 起動時の回収が見送られたとき、「閉じたのに残っている器」（#3109 の印）だけは回収してよいか（純関数）。
+///
+/// 起動時の回収は別の tako-app が 1 つでも生きていれば見送る（#113: layout.json の巻き戻りで protected から
+/// 漏れた**使用中**の器を巻き込まないため）。印の器は利用者が明示 close した器なので、その心配は無い。
+/// 残る心配は「同じサーバーを使う別のインスタンスがその器を使っている」ことだけなので、明示の回収と
+/// 同じ規則（対象のサーバーを共有する相手がいる・相手のサーバーが分からないときだけ見送る）で決める。
+/// 隔離 GUI（別のサーバー）が動いているだけで印の器が残り続けないため
+pub fn closed_only_when_blocked(
+    scope: CleanupScope,
+    target_socket: &str,
+    peers: &[CleanupPeer],
+) -> bool {
+    scope == CleanupScope::Startup
+        && blocker(CleanupScope::Startup, target_socket, peers).is_some()
+        && blocker(CleanupScope::Explicit, target_socket, peers).is_none()
 }
 
 /// #1187 の A/B。`TAKO_1187_LEGACY=1` で**修正前の挙動**を再現する:
@@ -1389,6 +1441,46 @@ mod tests {
         let skip = blocker(CleanupScope::Startup, "tako", &peers).expect("見送るはず");
         assert_eq!(skip.code(), "other_tako_running");
         assert!(skip.detail().contains("4242"));
+    }
+
+    /// #3109: 起動時の見送りでも、このサーバーを共有する相手が居なければ印の器だけは回収してよい。
+    /// 共有する相手・サーバーの分からない相手が居れば印の器も見送る。明示の回収・相手なしは当てはまらない
+    #[test]
+    fn 印の器だけの回収は共有する相手が居ないときだけ() {
+        let isolated = [peer(4242, Some("tako-iso-4242"))];
+        assert!(closed_only_when_blocked(
+            CleanupScope::Startup,
+            "tako",
+            &isolated
+        ));
+        let sharing = [peer(4242, Some("tako"))];
+        assert!(!closed_only_when_blocked(
+            CleanupScope::Startup,
+            "tako",
+            &sharing
+        ));
+        let unknown = [peer(4242, None)];
+        assert!(!closed_only_when_blocked(
+            CleanupScope::Startup,
+            "tako",
+            &unknown
+        ));
+        let mixed = [peer(1, Some("tako-iso-1")), peer(2, Some("tako"))];
+        assert!(!closed_only_when_blocked(
+            CleanupScope::Startup,
+            "tako",
+            &mixed
+        ));
+        assert!(!closed_only_when_blocked(
+            CleanupScope::Startup,
+            "tako",
+            &[]
+        ));
+        assert!(!closed_only_when_blocked(
+            CleanupScope::Explicit,
+            "tako",
+            &isolated
+        ));
     }
 
     #[test]

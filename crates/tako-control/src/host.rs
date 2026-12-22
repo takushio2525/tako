@@ -1988,17 +1988,39 @@ pub struct OrphanCleanupPlan {
     pub protected: std::collections::HashSet<String>,
     /// これより最近に動いたセッションは対象外（起動時の猶予。明示の回収は `None`）
     pub min_idle_secs: Option<u64>,
+    /// 「閉じたのに残っている器」の印の置き場（#3109。自分の backend のサーバーを回収するときだけ。
+    /// A/B の旧腕・セカンダリは `None`）。印の器には猶予を当てず、回収の後で印を片付ける。
+    /// 置き場を読むのは [`Self::run`]（background）で、計画（UI スレッド）では読まない
+    pub closed_kills: Option<crate::close_kill::PendingKills>,
+    /// 印の器だけを回収する（#3109）。起動時の回収が別の tako-app の存在で見送られたが、対象のサーバーを
+    /// 共有する相手はいないとき（`tako_core::tmux_cleanup::closed_only_when_blocked`）に、見送りの理由を
+    /// 持って `Some`。報告の `skipped` にもこの理由が残る（印の無い器は見送ったまま）
+    pub closed_only: Option<tako_core::tmux_cleanup::CleanupSkip>,
 }
 
 impl OrphanCleanupPlan {
     /// 回収の本体（器への問い合わせと kill）。**UI スレッドで呼ばないこと**
     pub fn run(self) -> tako_core::tmux_cleanup::CleanupReport {
-        let killed = tako_core::tmux_backend::cleanup_orphans(
+        let closed = self
+            .closed_kills
+            .as_ref()
+            .map(|store| store.names_for(&self.target))
+            .unwrap_or_default();
+        let sweep = tako_core::tmux_backend::cleanup_orphans_with(
             &self.target,
             &self.protected,
             self.min_idle_secs,
+            &closed,
+            self.closed_only.is_some(),
+            tako_core::tmux_cleanup::legacy_1188(),
         );
-        tako_core::tmux_cleanup::CleanupReport::killed(self.target, killed)
+        let mut report = tako_core::tmux_cleanup::CleanupReport::from_sweep(&self.target, &sweep);
+        report.skipped = self.closed_only;
+        if let Some(store) = &self.closed_kills {
+            report.closed_notes =
+                crate::close_kill::reconcile(store, &self.target, &self.protected, &sweep);
+        }
+        report
     }
 }
 

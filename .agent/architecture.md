@@ -822,6 +822,19 @@ tako mod / MCP tako_mod ──▶ ModHub を読んで行に組む（報告が無
   全滅時も layout.json を保持する（Issue #30。2026-07-03 実機: サーバー死で全タブ道連れ）。外部 tmux に attach しただけの
   ペインは何も kill しない（kill 対象は `backend_sessions` 登録分のみ）。詳細は
   `requirements.md` FR-5 の close 整合節
+- **明示 close の kill の失敗を捨てない**（#3109。2026-12-08）: `tmux_backend::kill_session` は
+  「既に無い」（`TmuxRunError::means_gone` = 実測とソースで確かめた 4 文言だけ）を成功の
+  `KillOutcome::AlreadyGone` として潰し、打ち切り・起こせない・読めない断りは `Err` で返す
+  （`Backend::kill` も同じ。psmux は今の `psmux: can't find session` も成功に寄せる）。GUI の kill の
+  スレッドは `tako_control::close_kill::CloseKill` の 1 実装を通る: kill の**前**に印
+  `<data_dir>/backend-kill-pending/<セッション>.json` を書き（GUI が途中で終わっても残る）→ kill →
+  persist.log へ「結果」の行（「要求」の行とは別）→ 失敗なら 2 秒置いて 1 回だけ再試行 → kill できた /
+  既に無かったら印を外し、再試行も失敗なら理由を書き足して残す。次の起動は orphan 自動復帰が印の器を
+  「復帰」タブへ戻さず、回収（`OrphanCleanupPlan::run` → `cleanup_orphans_with` の `closed`）が印の器に
+  だけ猶予を当てずに kill し、`close_kill::reconcile` が印を片付ける（使用中へ戻った器 = protected・
+  attach 中・取り込み表示のグループの仲間がいる、は kill せず印を外す）。起動時の回収が別の tako-app で
+  見送られても、同じソケットを共有する相手が居なければ印の器だけは回収する（`closed_only`）。`tako tmux list` の
+  `left_after_close` が印の器を示す。A/B は `TAKO_3109_LEGACY=1`（検証プロセスの中だけ）。要件は FR-2.16.18
 - **attach クライアントの死とセッションの死を分ける**（#1857。2026-09-30）: PTY の子は
   tmux の **attach クライアント**なので、`SessionNotice::Exited` はセッションの死とは限らない
   （BSD pkill の引数順の罠で attach クライアント 24 本だけが SIGTERM され、生きていたセッションの
@@ -4899,6 +4912,16 @@ tako の規約へ書き換えない。差分・理由・外す条件・配布物
 振る舞い）と `remote::huge_body_tests`（daemon の本物の `handle_request_v2`）。daemon の送り口は `into_writer` で
 要求を捨ててから書くので、本文を送らない相手への断りは捨て読みが終わってから返る（相手が送信側を閉じる = すぐ /
 送らずに待つ = 受信の期限）。振る舞いの全体は FR-6.36。
+
+**同じ写しへ #3125 で `TaskPool::spawn` の差分（上流 PR tiny-http/tiny-http#291 と同じ）も当てた**: 接続ごとの
+スレッドの溜まりは、待っているスレッドが 1 本でも居れば仕事を列へ積んでスレッドを 1 本起こすだけだったが、
+待っている数は起こされたスレッドが列の錠を取り直すまで減らない。待ち行列に溜まった接続を一度に受け入れる場面
+（張り直し・立て直しの直後 = #3060 / #3067 / #3079）では同じ待ち手を 2 回あてにし、取り手の居ない仕事が列に残る。
+先に取られた仕事が繋いだままの相手（keep-alive・何も送らない）だと、後ろの要求は別の接続が終わるまで誰も読まない
+（GUI 内蔵の MCP HTTP で、諦めている間に来た要求に立て直した後も答えなかった = CI の macOS の間欠）。列に積むのは
+待っている数が列に残っている仕事の数より多いときだけにした（残りはスレッドを足す）。tako 側の受け入れの監督
+（`remote_accept`）では直せない（待ち行列の接続を一度に受け入れるのは tiny_http の受け入れのスレッドで、受け入れた
+接続を外から渡す口も無い）。番犬は `tests/issue3125_tiny_http_task_pool_watchdog.rs`（差分の形・素の tiny_http の振る舞い）。
 
 ### remote の秘密のファイルの置き場（境界 B32。#1632 / #2581）
 

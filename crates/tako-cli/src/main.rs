@@ -9831,6 +9831,10 @@ fn sleep_guard_local(sub: &SleepGuardCommand) -> Result<(), String> {
             if state.display_sleep_forced {
                 line(ReplyNote::SleepGuardDisplayOff);
             }
+            // #3142: 消していないなら理由（GUI から見た判断。旧い GUI の応答には無い = 出さない）
+            if let Some(skip) = state.display_sleep_skip {
+                line(ReplyNote::SleepGuardDisplayKept(skip));
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&state.to_json()).unwrap()

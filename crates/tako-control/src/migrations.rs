@@ -996,6 +996,9 @@ impl MigrationIo for ConfigIo {
     }
 
     fn write(&self, path: &Path, text: &str) -> std::io::Result<()> {
+        // テストの親が共有の profiles/ を移行で書き換えると、ロックを取らない読み手の答えが変わる（#3099）
+        #[cfg(test)]
+        crate::orchestrator::assert_shared_profiles_write_alone(path);
         // 書き手の断りは日英の対で tako-core へ渡す（記録の理由が表示言語で載る。#2365）
         crate::config_io::atomic_write_typed(path, text)
             .map_err(|e| OutcomeReason::of(|lang| e.text_in(lang)).into_io_error())
