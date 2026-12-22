@@ -972,7 +972,7 @@ mod tests {
 
     /// #3033 の偽の配布元（#3023 の配布物の偽物と同じ形）。頭を返して `body` を `chunks` 個に分け `gap` おきに
     /// 送る。`stall_after` 個を送ったら黙る（無通信）。`head_stall` なら要求を読んだだけで頭も返さずに黙る。
-    /// 黙ったまま持つのは戻り値の送り手を落とすまで
+    /// 黙ったまま持つのは戻り値の送り手を落とすまで（長くても [`HOLD_LIMIT`]。過ぎたら接続を畳む）
     fn trickle_server(
         body: Vec<u8>,
         chunks: usize,
@@ -990,7 +990,7 @@ mod tests {
             let mut req = [0u8; 4096];
             let _ = stream.read(&mut req);
             if head_stall {
-                let _ = held.recv();
+                let _ = held.recv_timeout(HOLD_LIMIT);
                 return;
             }
             let _ = write!(
@@ -1002,7 +1002,7 @@ mod tests {
             let step = body.len().div_ceil(chunks.max(1)).max(1);
             for (i, part) in body.chunks(step).enumerate() {
                 if stall_after == Some(i) {
-                    let _ = held.recv();
+                    let _ = held.recv_timeout(HOLD_LIMIT);
                     return;
                 }
                 if stream
@@ -1021,11 +1021,18 @@ mod tests {
         )
     }
 
-    /// #3033 の注入の量: 上限は 1 秒（`TAKO_3033_DOWNLOAD_TIMEOUT_SECS`）、届く本文は 8 個を 0.4 秒おき
-    /// = 全体で約 3.2 秒（上限の 3 倍）。どの待ちも 1 秒に届かない
-    const TRICKLE_LIMIT_SECS: &str = "1";
-    const TRICKLE_CHUNKS: usize = 8;
-    const TRICKLE_GAP_MS: u64 = 400;
+    /// #3033 の注入の量: 上限は 4 秒（`TAKO_3033_DOWNLOAD_TIMEOUT_SECS`）、届く本文は 4 個を 1.5 秒おき
+    /// = 最後の 1 個は頭から 4.5 秒。どの待ちも上限より 2.5 秒短く、配る側が 2 秒遅れても今の形は切れない
+    /// （#3149: 0.4 秒おき・上限 1 秒では 0.6 秒の遅れで切れた）。間隔が 1 秒より長いのは、期限を過ぎてから
+    /// 始めた読みを ureq が 1 秒待ち直すため（配る側が期限より遅れても、修正前の形はそこで切れる）
+    const TRICKLE_LIMIT_SECS: &str = "4";
+    const TRICKLE_CHUNKS: usize = 4;
+    const TRICKLE_GAP_MS: u64 = 1500;
+    /// 黙った取得の上限の注入（無通信で切るのを待つだけなので短くてよい）
+    const STALL_LIMIT_SECS: &str = "1";
+    /// 配る側が黙ったまま接続を持つ上限（#3149）。受け手が自分の上限で切らなければここで畳むので、
+    /// 上限が効かない形でもテストは返り、理由は打ち切りではなく切断になる
+    const HOLD_LIMIT: Duration = Duration::from_secs(10);
 
     fn trickle_expected<'a>(url: &'a str, body: &[u8], digest: &'a str) -> Expected<'a> {
         Expected {
@@ -1036,7 +1043,7 @@ mod tests {
         }
     }
 
-    /// #3033: 届き続けている取得は、応答の頭から上限（注入で 1 秒）を超えても切らない。
+    /// #3033: 届き続けている取得は、応答の頭から上限（注入で 4 秒）を超えても切らない。
     /// A/B: `TAKO_3033_LEGACY=1` を付けて走らせると修正前の形（応答の頭の上限が本文も頭から切る）で落ちる
     #[test]
     fn issue3033_届き続ける取得は応答の頭から切らない() {
@@ -1055,16 +1062,21 @@ mod tests {
         let started = std::time::Instant::now();
         let prepared = download(&trickle_expected(&url, &body, &digest), &tmp.0, "tako-test")
             .expect(
-                "届き続ける取得が切られた（TAKO_3033_LEGACY=1 なら修正前の形で頭から 1 秒で切る）",
+                "届き続ける取得が切られた（TAKO_3033_LEGACY=1 なら修正前の形で頭から 4 秒で切る）",
             );
         let took = started.elapsed();
-        let slowest = gap * 5;
-        assert!(took >= slowest, "配る側が遅らせていない: {took:?}");
+        let limit = Duration::from_secs(TRICKLE_LIMIT_SECS.parse().unwrap());
+        assert!(took > limit, "配る側が上限より長く配っていない: {took:?}");
         assert_eq!(std::fs::read(&prepared.path).unwrap(), body);
         assert!(!tmp.0.join(format!("{ASSET}.part")).exists());
     }
 
-    /// #3033: 修正前の形（A/B の腕）は、同じ届き続ける取得を応答の頭から上限で切っていた（直した理由の固定）
+    /// #3033: 修正前の形（A/B の腕）は、同じ届き続ける取得を応答の頭から上限で切っていた（直した理由の固定）。
+    ///
+    /// #3149: 切れるのは期限をまたいで待っている読みだけで、期限を過ぎてから始めた読みは 1 秒待ち直す。
+    /// 遅い受け手は期限の瞬間に読みの外に居て、届き続ける本文を最後まで受け取ることがある。そこで最後の
+    /// 1 個は送らずに持ち、どれだけ遅れても「届かない読み」に当たる形にする。切った理由が応答の頭の期限か
+    /// まで見る（無通信で切る今の形なら「本文」になる）
     #[test]
     fn issue3033_修正前の形は届き続ける取得を頭から切っていた() {
         if tako_core::run_alone!(issue3033_修正前の形は届き続ける取得を頭から切っていた)
@@ -1080,12 +1092,15 @@ mod tests {
         let body = fake_installer(4000);
         let digest = format!("sha256:{}", sha256_hex(&body));
         let gap = Duration::from_millis(TRICKLE_GAP_MS);
-        let (url, _hold) = trickle_server(body.clone(), TRICKLE_CHUNKS, gap, None, false);
+        let last = Some(TRICKLE_CHUNKS - 1);
+        let (url, _hold) = trickle_server(body.clone(), TRICKLE_CHUNKS, gap, last, false);
         let err = download(&trickle_expected(&url, &body, &digest), &tmp.0, "tako-test")
-            .expect_err("修正前の形なら応答の頭から 1 秒で切られる");
+            .expect_err("最後の 1 個を送っていないのに受け取り切った");
+        let cut = ureq::Error::Timeout(ureq::Timeout::RecvResponse).to_string();
         assert!(
-            matches!(&err, InstallerError::Network(detail) if detail.contains("timeout")),
-            "{err:?}"
+            matches!(&err, InstallerError::Network(detail) if *detail == cut),
+            "修正前の形なら応答の頭からの上限で切られる（{cut}）。切られなければ配る側が {HOLD_LIMIT:?} で\
+             接続を畳む: {err:?}"
         );
         assert!(!tmp.0.join(ASSET).exists());
         assert!(!tmp.0.join(format!("{ASSET}.part")).exists());
@@ -1102,13 +1117,13 @@ mod tests {
         std::env::remove_var(tako_control::download_limits::LEGACY_ENV);
         std::env::set_var(
             tako_control::download_limits::TIMEOUT_OVERRIDE_ENV,
-            TRICKLE_LIMIT_SECS,
+            STALL_LIMIT_SECS,
         );
         let tmp = Scratch::new("stall-3033");
         let body = fake_installer(4000);
         let digest = format!("sha256:{}", sha256_hex(&body));
-        // 上限 1 秒に対し、黙った取得を待つのは 4 倍まで（修正前の形なら 30 秒・上限なしなら返らない）
-        let budget = Duration::from_millis(TRICKLE_GAP_MS) * 10;
+        // 自分の上限で返ったことは理由で見る（所要は測らない。#3149）: 上限が HOLD_LIMIT より長い・効かない形なら
+        // 配る側が先に畳み、Stalled ではなく切断で返る
         for (label, stall_after, head_stall) in
             [("本文の途中", Some(2), false), ("応答の頭の前", None, true)]
         {
@@ -1119,12 +1134,9 @@ mod tests {
                 stall_after,
                 head_stall,
             );
-            let started = std::time::Instant::now();
             let err = download(&trickle_expected(&url, &body, &digest), &tmp.0, "tako-test")
                 .expect_err(label);
-            let waited = started.elapsed();
             assert_eq!(err, InstallerError::Stalled { waited_secs: 1 }, "{label}");
-            assert!(waited < budget, "{label}: 上限で返っていない: {waited:?}");
             assert!(!tmp.0.join(ASSET).exists(), "{label}");
             assert!(!tmp.0.join(format!("{ASSET}.part")).exists(), "{label}");
             drop(hold);
