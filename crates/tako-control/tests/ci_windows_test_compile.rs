@@ -33,7 +33,8 @@
 //!    `cargo build --workspace` と `cargo test --workspace --no-run` の両方を通す blocking ステップ。
 //!    Windows の cfg の内側だけで出る警告は macOS の clippy（`-D warnings`）からは見えず、
 //!    ゲートが無いあいだに 36 件まで積み上がった。1 の「コンパイル検査」の数には入れない
-//! 5. clippy の指摘 0 件のゲート（#2850）= 同じ `scripts/warning-gate.sh` に、macOS ジョブの clippy と
+//! 5. clippy の指摘 0 件のゲート（#2850）= 同じ `scripts/warning-gate.sh` に、macOS の lint のジョブ
+//!    （`macos-checks`。#3126 でテストの列の `macos` ジョブから分けた）の clippy と
 //!    **同じ feature 宇宙**の `cargo clippy` を全部通す blocking ステップ。Windows の cfg の内側は
 //!    macOS の clippy から見えず、Windows の clippy は着手時まで一度も回っていなかった（13 件）。
 //!    **windows ジョブの段ではなく、並走する別ジョブ `windows-clippy`** に置く（clippy は build の成果物を
@@ -103,6 +104,12 @@ fn job_body(ci: &str, id: &str) -> String {
 
 /// Windows の clippy のゲートを持つ job（#2850。windows ジョブと並走する）
 const CLIPPY_JOB: &str = "windows-clippy";
+
+/// macOS の fmt + clippy の 3 宇宙を持つ job（#3126。テストの列の `macos` ジョブから分けて並走させる）
+const MAC_LINT_JOB: &str = "macos-checks";
+
+/// macOS のビルド + 全テストの job（#3126 で lint とスクリプトの検査を外した。最長の列）
+const MAC_TEST_JOB: &str = "macos";
 
 /// コメント行（`#` 始まり）を落とす。説明文の中の文字列に当たって誤検知しないため
 fn without_comments(source: &str) -> String {
@@ -310,15 +317,17 @@ fn windowsジョブがコンパイラの警告を0件に保つ() {
 /// - **windows ジョブの段ではなく、並走する別ジョブ [`CLIPPY_JOB`] に置く**: clippy は check の単位で組むので
 ///   windows ジョブのビルドの成果物を使い回せず、段にすると windows ジョブが約 13 分伸びる（PR #2862 の実測で
 ///   81.5 分 = 上限 90 分の手前）。windows ジョブへ戻したらここで落ちる
-/// - macOS ジョブの clippy と**同じ feature 宇宙を全部**回す（片側だけ宇宙を足し引きしたらここで落ちる。
-///   着手時の 13 件のうち 1 件は visual-test の宇宙にしか出なかった）
+/// - macOS の lint のジョブ（[`MAC_LINT_JOB`]）の clippy と**同じ feature 宇宙を全部**回す
+///   （片側だけ宇宙を足し引きしたらここで落ちる。着手時の 13 件のうち 1 件は visual-test の宇宙にしか出なかった）
 /// - `-- -D warnings` を付けない: 最初に指摘の出たクレートで止まり、依存するクレートが検査されない。
 ///   件数と位置はゲート（[`WARNING_GATE`]）が数えて名指す（CI の注釈にも出る）
-/// - Windows のランナーで回し、走らせる判定（`if:`）は macOS ジョブの lint と同じ行にする
+/// - Windows のランナーで回し、走らせる判定（`if:`）は macOS の lint のジョブと同じ行にする
 ///   （docs だけなら skip = #2084・定期実行では走らない）
 /// - ツールチェーンに clippy を入れ（dtolnay の既定は minimal で clippy が無い）、版は windows ジョブと揃える
 /// - キャッシュを持たない（臨界経路に乗らないのに、約 1.4 GiB で Actions のキャッシュの上限をあふれさせる）
 /// - 手元の `scripts/check-windows.sh` も `cargo xwin clippy` で同じ宇宙を回す
+/// - macOS の clippy はテストの列（[`MAC_TEST_JOB`]）に戻さない（#3126。1 本に直列だった頃は 79〜87 分で
+///   上限 90 分に 3 本が打ち切られた。clippy は build の成果物を使い回せないので、戻すとその分だけ最長の列が伸びる）
 #[test]
 fn windowsのclippyの指摘を並走するジョブで0件に保つ() {
     let ci = ci_yaml();
@@ -329,9 +338,15 @@ fn windowsのclippyの指摘を並走するジョブで0件に保つ() {
          約 13 分伸びて上限 90 分の手前まで来る。並走する {CLIPPY_JOB} ジョブに置く）\n{windows}"
     );
     let job = without_comments(&job_body(&ci, CLIPPY_JOB));
-    let mac = without_comments(&job_body(&ci, "macos"));
+    let mac = without_comments(&job_body(&ci, MAC_LINT_JOB));
+    let mac_test = without_comments(&job_body(&ci, MAC_TEST_JOB));
+    assert!(
+        !mac_test.contains("cargo clippy"),
+        "{MAC_TEST_JOB} ジョブ（ビルド + 全テストの列）に clippy の段がある（#3126。clippy は build の成果物を\
+         使い回せず、戻すと最長の列が伸びて上限 90 分の手前まで来る。並走する {MAC_LINT_JOB} ジョブに置く）\n{mac_test}"
+    );
 
-    // ジョブの見出し: Windows のランナー・変更範囲の判定を待つ・走らせる判定は macOS の lint と同じ行
+    // ジョブの見出し: Windows のランナー・変更範囲の判定を待つ・走らせる判定は macOS の lint のジョブと同じ行
     let header = |body: &str, key: &str| -> Option<String> {
         body.lines()
             .find(|line| line.starts_with(&format!("    {key}:")))
@@ -347,11 +362,12 @@ fn windowsのclippyの指摘を並走するジョブで0件に保つ() {
         Some("    needs: changes"),
         "{CLIPPY_JOB} ジョブが変更範囲の判定（#2084）を待っていない\n{job}"
     );
-    let mac_if = header(&mac, "if").expect("macOS ジョブに走らせる判定（if:）がある（#2084）");
+    let mac_if = header(&mac, "if")
+        .unwrap_or_else(|| panic!("{MAC_LINT_JOB} ジョブに走らせる判定（if:）がある（#2084）"));
     assert_eq!(
         header(&job, "if"),
         Some(mac_if.clone()),
-        "{CLIPPY_JOB} ジョブの走らせる判定が macOS ジョブの lint と違う（#2850。docs だけなら skip = #2084・\
+        "{CLIPPY_JOB} ジョブの走らせる判定が {MAC_LINT_JOB} ジョブ（macOS の lint）と違う（#2850。docs だけなら skip = #2084・\
          定期実行では走らない、に揃える）\n{job}"
     );
 
@@ -368,7 +384,7 @@ fn windowsのclippyの指摘を並走するジョブで0件に保つ() {
     );
     let gate = gate[0];
 
-    // macOS ジョブの clippy の宇宙（`run: cargo clippy … -- -D warnings`）をすべて Windows でも回す
+    // macOS の lint のジョブの clippy の宇宙（`run: cargo clippy … -- -D warnings`）をすべて Windows でも回す
     let universes: Vec<String> = mac
         .lines()
         .filter_map(|line| line.trim().strip_prefix("run: "))
@@ -377,7 +393,7 @@ fn windowsのclippyの指摘を並走するジョブで0件に保つ() {
         .collect();
     assert!(
         universes.len() >= 3,
-        "macOS ジョブの clippy の宇宙を読み取れない（この番犬の読み取りが壊れている）: {universes:?}"
+        "{MAC_LINT_JOB} ジョブの clippy の宇宙を読み取れない（この番犬の読み取りが壊れている）: {universes:?}"
     );
     for universe in &universes {
         assert!(
