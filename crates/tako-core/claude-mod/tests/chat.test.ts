@@ -2,11 +2,13 @@
 // 確かめる。tako 本体は呼ばない: `process.run` をテストの hook で受け、応答（tako 側の材料 = view。チャットは
 // view.chat）を返す。`ui.copy` もテストの hook で受ける（本物のクリップボードへ書かない）。
 // テストの `ui.render` の hook は「tako より内側の他の mod / エンジン」の代役。描画は terminal と desktop の両 surface
-import type { On } from 'claude-code'
+import type { On, PromptOrigin } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
 
 type Sent = { argv: readonly string[]; report: Record<string, unknown> }
 type Reply = { exitCode: number; view?: unknown }
+// テストの本体が受け取る `$`（test の 2 番目の引数は本体かオプション）
+type TestEngine = Parameters<Extract<Parameters<typeof test>[1], (...args: never) => unknown>>[0]
 type World = {
   sent: Sent[]
   copies: { text: string; surface?: string }[]
@@ -118,17 +120,17 @@ function band(bodyColumns: number) {
   return {
     plugin: 'tako',
     component: 'AbovePrompt' as const,
-    props: { hasSurvey: false, isWorking: false, maxRows: 1, bodyColumns, scroll: { offset: 0, bodyRows: 1 }, view: {} },
+    props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 1, bodyColumns, scroll: { offset: 0, bodyRows: 1 }, view: {} },
   }
 }
 
-function userMessage(text: string, kind = 'composer') {
+function userMessage(text: string, origin: PromptOrigin = { kind: 'composer' }) {
   return {
     plugin: 'tako',
     component: 'UserMessage' as const,
     requestId: 'msg-u1',
     viewport: { columns: 100, rows: 40 },
-    props: { text, origin: { kind }, isExpanded: true },
+    props: { text, origin, isExpanded: true },
   }
 }
 
@@ -161,7 +163,7 @@ function toolGroup(calls: { tool: string; input: unknown }[]) {
   }
 }
 
-async function started(on: On, $: Parameters<Parameters<typeof test>[1]>[0], reply: Reply, copy: 'ok' | 'refused' = 'ok', inner: string | null = null) {
+async function started(on: On, $: TestEngine, reply: Reply, copy: 'ok' | 'refused' = 'ok', inner: string | null = null) {
   const w = world(on, reply, copy, inner)
   const clock = mock.clock(on, { now: 1791470000000 })
   mock.env(on, IN_TAKO)
@@ -193,11 +195,12 @@ describe('吹き出し（#1964）', () => {
 
   test('Remote Control の発話も吹き出し・通知や他のエージェントの行はエンジンのまま', async ($, on) => {
     await started(on, $, { exitCode: 0, view: view() })
-    let ui = await $.ui.mount({ ...userMessage('スマホから', 'bridge'), surface: 'terminal' })
+    let ui = await $.ui.mount({ ...userMessage('スマホから', { kind: 'bridge' }), surface: 'terminal' })
     expect(await ui.find({ type: 'Box', props: { borderStyle: 'round' } } as never)).toBeDefined()
     await ui.unmount()
-    for (const kind of ['task-notification', 'peer', 'plugin']) {
-      ui = await $.ui.mount({ ...userMessage('通知', kind), surface: 'terminal' })
+    const notComposed: PromptOrigin[] = [{ kind: 'task-notification' }, { kind: 'peer' }, { kind: 'plugin', name: 'other-mod' }]
+    for (const origin of notComposed) {
+      ui = await $.ui.mount({ ...userMessage('通知', origin), surface: 'terminal' })
       expect(((await ui.drawn()) as { type: string }).type).toBe('engine')
       await ui.unmount()
     }
@@ -330,11 +333,11 @@ describe('コードのコピー（#1964）', () => {
 describe('ツールの要約（#1964）', () => {
   test('ToolGroup を展開し、呼び出しを名前・中身・状態・「詳細」の 1 行に描く（両 surface）', async ($, on) => {
     const { w } = await started(on, $, { exitCode: 0, view: view() })
-    let ui = await $.ui.mount({ ...toolGroup([{ tool: 'Bash', input: { command: 'ls' } }]), surface: 'terminal' })
+    const group = await $.ui.mount({ ...toolGroup([{ tool: 'Bash', input: { command: 'ls' } }]), surface: 'terminal' })
     expect(w.groups.at(-1)).toBe(true)
-    await ui.unmount()
+    await group.unmount()
     for (const surface of SURFACES) {
-      ui = await $.ui.mount({ ...toolUse('Bash', { command: 'touch a.txt && echo made\nsecond line' }), surface })
+      const ui = await $.ui.mount({ ...toolUse('Bash', { command: 'touch a.txt && echo made\nsecond line' }), surface })
       expect(await ui.find({ type: 'Text', text: 'Bash' })).toBeDefined()
       expect(await ui.find({ type: 'Text', text: 'touch a.txt && echo made' })).toBeDefined()
       expect(await ui.find({ type: 'Text', text: '完了' })).toBeDefined()
@@ -388,9 +391,9 @@ describe('ツールの要約（#1964）', () => {
     await ui.unmount()
     reply.view = view({ chat: TERMINAL_CHAT })
     await clock.advance(15_000)
-    ui = await $.ui.mount({ ...toolGroup([{ tool: 'Bash', input: { command: 'ls' } }]), surface: 'terminal' })
+    const group = await $.ui.mount({ ...toolGroup([{ tool: 'Bash', input: { command: 'ls' } }]), surface: 'terminal' })
     expect(w.groups.at(-1)).toBe(false)
-    await ui.unmount()
+    await group.unmount()
     ui = await $.ui.mount({ ...toolUse('Bash', { command: 'ls' }), surface: 'terminal' })
     expect(await ui.find({ type: 'Text', text: 'other-mod tool row' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: 'Bash' })).toBeUndefined()

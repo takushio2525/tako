@@ -1026,7 +1026,10 @@ function bandRow(
 }
 
 // 他の mod の行（next(e) の答え）を上に、tako の行を下に並べる（#1962 / 設計書 §9.5）。下に誰も
-// 居なければ答えはエンジン自身の描画（{ type: 'engine' }。調査票の無い帯は空）なので tako の行だけ
+// 居なければ答えはエンジン自身の描画（{ type: 'engine' }。調査票の無い帯は空）なので tako の行だけ。
+// Claude Code 2.1.323 からは帯の行を mod ごとに聞いてエンジンが積むので、他の mod が居ても答えは普段
+// エンジンのまま = 並びは下の AbovePromptList が決める（#3151）。ここで並べるのは 2.1.322 までと、
+// 全 mod の行を名指しで描く mod（plugin: '*'）が内側に居るとき
 function stackBand($: EngineInterface, e: RenderInput<'AbovePrompt'>, below: RenderElement, row: RenderElement): RenderElement {
   if (below.type === 'engine') return row
   const { Box } = $.ui.resolve(e)
@@ -1690,6 +1693,17 @@ export const register: Register = on => {
     const cursor = (await $.state.get(CARD_CURSOR)).value ?? null
     const codes = view.chat?.code_copy === true ? ((await $.state.get(CHAT_CODES)).value ?? []) : []
     return stackBand($, e, below, bandRow($, e, view, columns, bar, cursor, codes))
+  }).catch(($, e, next) => next(e))
+
+  // 帯の並び（#3151）。Claude Code 2.1.323 からはエンジンが mod ごとの行を外側から順に積む。tako は env で
+  // 読まれて外側に居るので、そのままだと tako の行が一番上に来る → 最後へ回して「他の mod の行が上・tako の
+  // 行が下」（FR-2.42.34）を保つ。動かすのは tako の行だけで、他の mod の行は順番も中身も変えない。
+  // 2.1.322 まではこの描画が無い = 呼ばれない（stackBand が並べる）
+  on('ui.render', { component: 'AbovePromptList' }, async ($, e, next) => {
+    const own = e.props.rows.filter(row => row.plugin === 'tako')
+    if (own.length === 0) return next(e)
+    const others = e.props.rows.filter(row => row.plugin !== 'tako')
+    return next({ ...e, props: { ...e.props, rows: [...others, ...own] } })
   }).catch(($, e, next) => next(e))
 
   // 会話の行（#1963）: tako_show_command の呼び出しを含むグループ（「Called tako」の 1 行）を展開する

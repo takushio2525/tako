@@ -24,7 +24,7 @@ function world(on: On, sent: Sent[], exitCode = 0, usage: () => unknown = () => 
     const stderr = exitCode === 0 ? '' : 'tako の外'
     return { value: { exitCode, stdout: '{}', stderr, isStdoutTruncated: false, isStderrTruncated: false } }
   })
-  on('session.usage', () => ({ value: usage() }))
+  on('session.usage', () => ({ value: usage() as never }))
   on('session.model', () => ({ value: 'claude-haiku-5-5' }))
   on('session.id', () => ({ value: 'session-1' }))
   on('session.version', () => ({ value: { version: '2.1.294' } }))

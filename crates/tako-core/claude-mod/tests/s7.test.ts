@@ -7,12 +7,15 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 
 type Sent = { argv: readonly string[]; report: Record<string, unknown> }
 type Reply = { exitCode: number; view?: unknown }
+// テストの本体が受け取る `$`（test の 2 番目の引数は本体かオプション）
+type TestEngine = Parameters<Extract<Parameters<typeof test>[1], (...args: never) => unknown>>[0]
 type World = {
   sent: Sent[]
   runs: string[][]
   commands: string[]
   fills: { text: string; mode?: string }[]
   tails: (string | undefined)[]
+  stacks: string[][]
 }
 
 const SURFACES = ['terminal', 'desktop'] as const
@@ -77,7 +80,7 @@ function view(extra: Record<string, unknown> = {}): Record<string, unknown> {
 
 // エンジンの下の世界。reply.view で tako の応答を差し替える。inner = 内側の他の mod が帯に描く行（無ければエンジンだけ）
 function world(on: On, reply: Reply, inner: string | null = 'other-mod line'): World {
-  const w: World = { sent: [], runs: [], commands: [], fills: [], tails: [] }
+  const w: World = { sent: [], runs: [], commands: [], fills: [], tails: [], stacks: [] }
   on('process.run', ($, e) => {
     if (e.argv[1] === 'mod' && e.argv[2] === 'report') {
       w.sent.push({ argv: e.argv, report: JSON.parse(e.init?.stdin ?? '{}') as Record<string, unknown> })
@@ -122,6 +125,12 @@ function world(on: On, reply: Reply, inner: string | null = 'other-mod line'): W
     if (e.component === 'AbovePrompt') return inner === null ? ENGINE : Text({ children: inner })
     return Box({ key: 'engine-own' })
   })
+  // エンジンが積む帯の行の並び（2.1.323 から。#3151）。tako より内側なので tako が並べ替えた後を控える。
+  // それより前の Claude Code にはこの描画が無い = 控えは空のまま
+  on('ui.render', { component: 'AbovePromptList' }, ($, e, next) => {
+    w.stacks.push(e.props.rows.map(row => row.plugin))
+    return next(e)
+  })
   return w
 }
 
@@ -134,7 +143,7 @@ function band(bodyColumns: number) {
   return {
     plugin: 'tako',
     component: 'AbovePrompt' as const,
-    props: { hasSurvey: false, isWorking: false, maxRows: 1, bodyColumns, scroll: { offset: 0, bodyRows: 1 }, view: {} },
+    props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 1, bodyColumns, scroll: { offset: 0, bodyRows: 1 }, view: {} },
   }
 }
 
@@ -165,14 +174,20 @@ function cells(text: string): number {
   return width
 }
 
-type Drawn = { type: string; props?: Record<string, unknown>; children?: Drawn[] | string[] }
+type Drawn = { type: string; props?: Record<string, unknown>; children?: Drawn[] | string[]; part?: { plugin: string } }
+
+// 帯の木から tako の mod が答えた木を取り出す。Claude Code 2.1.323 からはエンジンが mod ごとの行を縦に積む
+// （行ごとに part.plugin が付く。#3151）。それより前は一番外側の mod（tako）の答えが帯の木そのもの
+function ownRow(tree: Drawn): Drawn {
+  return ((tree.children ?? []) as Drawn[]).find(row => row.part?.plugin === 'tako') ?? tree
+}
 
 // tako の行（Text + Button の横並び）の桁: Text の文字 + ボタンごとに間の 1 桁と `[ ` ` ]`
 async function rowCells(found: { text?: string } | undefined, buttons: { props: Record<string, unknown> }[]): Promise<number> {
   return cells(found?.text ?? '') + buttons.reduce((sum, b) => sum + 1 + 4 + cells(String(b.props.label)), 0)
 }
 
-async function started(on: On, $: Parameters<Parameters<typeof test>[1]>[0], reply: Reply, inner: string | null = 'other-mod line') {
+async function started(on: On, $: TestEngine, reply: Reply, inner: string | null = 'other-mod line') {
   const w = world(on, reply, inner)
   const clock = mock.clock(on, { now: 1791470000000 })
   mock.env(on, IN_TAKO)
@@ -193,7 +208,8 @@ describe('tako mod の帯（S7-3: next を包む 1 行）', () => {
       expect(tree.props?.flexDirection).toBe('column')
       const rows = tree.children as Drawn[]
       expect(rows.length).toBe(2)
-      // 2 行目 = tako の行（Text + ボタンの横並び）
+      // 1 行目 = 他の mod の行、2 行目 = tako の行（Text + ボタンの横並び）
+      expect(rows[0]?.children).toEqual(['other-mod line'])
       expect(rows[1]?.props?.flexDirection).toBe('row')
       expect(await ui.find({ type: 'Text', text: /^tako \| / })).toBeDefined()
       expect(await ui.find({ type: 'Button', key: 'tako-button-compact' })).toBeDefined()
@@ -202,6 +218,29 @@ describe('tako mod の帯（S7-3: next を包む 1 行）', () => {
     await clock.advance(1_000)
     const renders = w.sent.at(-1)?.report.renders as Record<string, unknown>
     expect(renders).toEqual(expect.objectContaining({ band: true, buttons: 1, band_hook: true }))
+  })
+
+  test('全 mod の行を名指しで描く mod が内側に居ても、その描画を捨てずに tako の行の上へ残す（両 surface）', async ($, on) => {
+    // 2.1.323 からも next の答えがエンジンでない場面 = stackBand が並べる。2.1.322 までは名指し（plugin）が
+    // 無く、world の描く行がいつもこの形で届く
+    const w = world(on, { exitCode: 0, view: view() }, 'every-row line')
+    on('ui.render', { component: 'AbovePrompt', plugin: '*' }, ($, e) => $.ui.resolve(e).Text({ children: 'every-row line' }))
+    const clock = mock.clock(on, { now: 1791470000000 })
+    mock.env(on, IN_TAKO)
+    mock.store(on)
+    await $.session.start(START)
+    await clock.advance(1_000)
+    for (const surface of SURFACES) {
+      const ui = await $.ui.mount({ ...band(139), surface })
+      const own = ownRow((await ui.drawn()) as Drawn)
+      expect(own.props?.flexDirection).toBe('column')
+      const rows = own.children as Drawn[]
+      expect(rows.length).toBe(2)
+      expect(rows[0]?.children).toEqual(['every-row line'])
+      expect(rows[1]?.props?.flexDirection).toBe('row')
+      await ui.unmount()
+    }
+    expect(w.sent.length).toBeGreaterThan(0)
   })
 
   test('下に他の mod が居なければ（エンジンだけ）tako の行だけを返す', async ($, on) => {
@@ -367,12 +406,12 @@ describe('tako mod の使用制限・ctx のバー（S7-3）', () => {
   test('desktop は tail を描かないので描かない・値が 1 つも無ければ描かない', async ($, on) => {
     const reply: Reply = { exitCode: 0, view: view() }
     const { w, clock } = await started(on, $, reply)
-    let ui = await $.ui.mount({ ...hint(), surface: 'desktop' })
+    const desktop = await $.ui.mount({ ...hint(), surface: 'desktop' })
     expect(w.tails.at(-1)).toBeUndefined()
-    await ui.unmount()
+    await desktop.unmount()
     reply.view = view({ ctx: undefined, rate_limits: [] })
     await clock.advance(15_000)
-    ui = await $.ui.mount({ ...hint(), surface: 'terminal' })
+    const ui = await $.ui.mount({ ...hint(), surface: 'terminal' })
     expect(w.tails.at(-1)).toBeUndefined()
     await ui.unmount()
     await clock.advance(1_000)
@@ -415,8 +454,14 @@ describe('A/B（TAKO_1877_S7_LEGACY = band_style s3）', () => {
     for (const surface of SURFACES) {
       const ui = await $.ui.mount({ ...band(295), surface })
       const tree = (await ui.drawn()) as Drawn
-      expect(tree.type).toBe('Text')
-      expect(await ui.find({ type: 'Text', text: 'other-mod line' })).toBeUndefined()
+      const own = ownRow(tree)
+      expect(own.type).toBe('Text')
+      expect(JSON.stringify(own)).toContain('worker 3')
+      expect(JSON.stringify(own)).not.toContain('other-mod line')
+      // エンジンが行を積む版では S3 でも他の mod の行が上に残る。積まない版の S3 は他の mod の行を消す
+      const others = await ui.findAll({ type: 'Text', text: 'other-mod line' })
+      expect(others).toHaveLength(w.stacks.length === 0 ? 0 : 1)
+      if (w.stacks.length > 0) expect(w.stacks.at(-1)).toEqual(['test', 'tako'])
       expect(await ui.findAll({ type: 'Button' })).toHaveLength(0)
       await ui.unmount()
     }

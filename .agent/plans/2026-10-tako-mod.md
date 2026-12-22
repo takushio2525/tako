@@ -840,6 +840,12 @@ tako | <ペイン名> | タブ <タブ名>                                      
   「answered ui.render without next(); nothing beneath it ran」）。**いまの S3 の帯は描くときに自分の行だけを返す
   ので、利用者が `skills/` や marketplace で入れた他の mod の帯を tako のペインで消している**（tako が env = 外側の
   ため。実測で確認）。`next(e)` の答えは、下に誰も居なければ `{type: "engine"}`、居ればその描画
+- **Claude Code 2.1.323 から帯の積み方が変わった**（#3151。2.1.294 / 2.1.322 / 2.1.323 / 2.1.346 / 2.1.353 で実測）:
+  エンジンが `AbovePrompt` を mod ごとに聞き（`e.plugin`）、答えを外側から順に積む（`AbovePromptList` の `rows`）。
+  他の mod が居ても `next(e)` は `{type: "engine"}` で、外側の mod が `next()` を呼ばなくても内側の行は消えない。
+  tako は env = 外側なので、そのままだと tako の行が一番上に来る → `AbovePromptList` のフックで tako の行を最後へ
+  回す。2.1.322 まではこの名前の描画が無く、デバッグログに「so it never runs」と出て呼ばれないだけ（`stackBand` が
+  並べる）。旧版の `validate --strict` はこの登録を警告にするので、検査は最新の Claude Code でかける
 - **規則**: tako の mod は `ui.render` の全フックで**必ず `next(e)` の答えを包む**（帯は「他の mod の行 + tako の行」を
   縦に並べる・`AssistantMessage` 等はエンジンの描画の下に足す）。他の mod が tako を隠すのは防げないので、帯の
   フックが呼ばれていない（報告の `renders.hint_hook` が真で `band_hook` が偽）ことを `tako mod` の `band.state` =

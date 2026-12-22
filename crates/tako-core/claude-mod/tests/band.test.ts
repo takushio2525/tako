@@ -78,12 +78,18 @@ function world(on: On, sent: Sent[], reply: Reply, registered: string[] = []): v
 const START = { cwd: '/tmp', surface: 'terminal', isInteractive: true } as const
 const IN_TAKO = { TAKO_PANE_ID: '7', TAKO_CLI: '/opt/tako/tako' }
 
+// 人が入力欄で打った `/tako <args>`
+function slash(args = '') {
+  return { command: 'tako', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 144 } } as const
+}
+
 function band(bodyColumns: number, hasSurvey = false) {
   return {
     plugin: 'tako',
     component: 'AbovePrompt' as const,
     props: {
       hasSurvey,
+      isCollapsed: false,
       isWorking: false,
       maxRows: 10,
       bodyColumns,
@@ -314,7 +320,7 @@ describe('tako mod のトグルとサイドバー', () => {
     mock.store(on)
     await $.session.start(START)
     await clock.advance(1_000)
-    const off = await $.command.run({ command: 'tako', args: 'band off' })
+    const off = await $.command.run(slash('band off'))
     expect(off.text).toContain('帯を隠した')
     for (const surface of SURFACES) {
       const ui = await $.ui.mount({ ...band(139), surface })
@@ -323,7 +329,7 @@ describe('tako mod のトグルとサイドバー', () => {
     }
     await clock.advance(1_000)
     expect(sent.at(-1)?.report.band).toEqual(expect.objectContaining({ hidden: true, toggled_at: 6_000 }))
-    const back = await $.command.run({ command: 'tako', args: 'band on' })
+    const back = await $.command.run(slash('band on'))
     expect(back.text).toContain('帯を出した')
     const ui = await $.ui.mount({ ...band(139), surface: 'terminal' })
     expect(await ui.find({ type: 'Text', text: /^tako \| / })).toBeDefined()
@@ -381,7 +387,7 @@ describe('tako mod のトグルとサイドバー', () => {
     mock.store(on)
     await $.session.start(START)
     await clock.advance(1_000)
-    const run = await $.command.run({ command: 'tako' })
+    const run = await $.command.run(slash())
     expect(run.text).toBeUndefined()
     expect(opened).toEqual(['tako'])
     for (const surface of SURFACES) {
@@ -413,10 +419,10 @@ describe('tako mod のトグルとサイドバー', () => {
     mock.store(on)
     await $.session.start(START)
     await clock.advance(1_000)
-    expect((await $.command.run({ command: 'tako' })).text).toContain('narrow')
-    expect((await $.command.run({ command: 'tako', args: 'what' })).text).toContain('usage')
+    expect((await $.command.run(slash())).text).toContain('narrow')
+    expect((await $.command.run(slash('what'))).text).toContain('usage')
     // 知らない値（on / off 以外）でトグルを動かさない
-    expect((await $.command.run({ command: 'tako', args: 'band maybe' })).text).toContain('usage')
+    expect((await $.command.run(slash('band maybe'))).text).toContain('usage')
     await clock.advance(1_000)
     expect(sent.at(-1)?.report.band).toEqual(expect.objectContaining({ hidden: false }))
   })
