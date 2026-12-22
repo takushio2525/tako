@@ -463,3 +463,11 @@ included) is in `tako_orchestrator_workers` (`resident.memory_mb` / `agent_mb` /
   (`await_prompt` too; the error names the command and `command_window`). A
   send queued before such a window opened waits with the delivery reason
   `command_window` and goes out once the window is closed.
+
+<!-- #3144: 閾値と比べる値は自動圧縮の窓に対する割合を含む。handoff の閾値の説明と monitoring の context_high へ追加 -->
+   The value compared with the threshold is `ctx_judged_percent`. When Claude
+   Code auto-compacts at a window smaller than the model's
+   (`ctx_compact_window`), it is higher than `ctx_percent`, so go by
+   `ctx_over_threshold` rather than by `ctx_percent`.
+  The percentage is `ctx_judged_percent`: usage of the model's window or of the
+  auto-compact window, whichever is closer to full.

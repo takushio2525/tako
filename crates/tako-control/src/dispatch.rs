@@ -21218,7 +21218,9 @@ impl SelfSeed {
             "ctx_percent": ctx_percent,
             "ctx_threshold": ctx_threshold,
             "ctx_threshold_source": threshold.source.as_str(),
-            "ctx_over_threshold": ctx_percent.map(|c| c >= ctx_threshold),
+            // #3144: 比べるのは `ctx_percent` ではなく `ctx_judged_percent`（自動圧縮の窓に対する割合を
+            // 含む。下の `compact_fields`）
+            "ctx_over_threshold": ctx.over_threshold(ctx_threshold),
             // #1021: ctx% の取得元（screen / transcript / none）。null のときは
             // `ctx_reason` に理由が入る。`ctx_model` / `ctx_window` も同じ解決から
             "ctx_source": ctx.source.as_str(),
@@ -21251,6 +21253,11 @@ impl SelfSeed {
             // #915: 旧形式からの自動移行の実施（可視化。migrated=false なら何もしていない）
             "handoff_migration": migration,
         });
+        // #3144: 自動圧縮の窓と、閾値と比べた値（worker_status と同じキー）
+        crate::claude_ctx::merge_fields(
+            &mut result,
+            crate::claude_ctx::compact_fields(Some(&ctx), ctx_percent, &Value::Null),
+        );
         // 運用メモが膨らんでいたら肥大の再発なので警告する（#915 要件 3）
         let mut warnings: Vec<String> =
             migration.warnings.iter().map(ToString::to_string).collect();
@@ -24780,11 +24787,16 @@ fn apply_worker_status_corrections(resolved: ResolvedWorkerStatus) -> Result<Val
 
     // #243: events 配列（question / model_switched / context_high / permission_dialog）
     // ダイアログの判定は上の `choice_dialog` と同じ材料（画面全体。#1847）
+    // #3144: context_high は自動圧縮の窓に対する割合を含む値で比べる（`orchestrator self` と同じ）
+    let compact_fields = crate::claude_ctx::compact_fields(ctx.as_ref(), ctx_percent, &mod_reason);
+    let judged_percent = compact_fields["ctx_judged_percent"]
+        .as_u64()
+        .and_then(|p| u32::try_from(p).ok());
     let mut events: Vec<Value> = crate::orchestrator::wait::collect_worker_events_on(
         &status,
         recent_output.as_deref(),
         whole_screen.as_deref(),
-        ctx_percent,
+        judged_percent,
     )
     .iter()
     .map(|e| e.to_json())
@@ -24898,7 +24910,7 @@ fn apply_worker_status_corrections(resolved: ResolvedWorkerStatus) -> Result<Val
         })
         .map(|p| json!({ "lines": p.history, "bytes": p.bytes }));
 
-    Ok(json!({
+    let mut out = json!({
         "status": status,
         "ctx_percent": ctx_percent,
         // #1021: ctx% の取得元（screen / transcript / none）。claude 経路で解決した
@@ -24969,7 +24981,9 @@ fn apply_worker_status_corrections(resolved: ResolvedWorkerStatus) -> Result<Val
         "resume_command": registry_resume_command,
         // #813: 利用上限後の自動復帰（enabled = ペインのオプトイン / state = 実行状態）
         "limit_resume": limit_resume,
-    }))
+    });
+    crate::claude_ctx::merge_fields(&mut out, compact_fields);
+    Ok(out)
 }
 
 /// 選択肢ダイアログへの構造化応答（#319 permission → #748 で全種別に一般化）。
@@ -46709,6 +46723,128 @@ mod tests {
             Value::Null,
             "報告に使用制限が無ければ null"
         );
+    }
+
+    /// #3144 の報告（Claude Code 2.1.353 の実測の形）。`compact` は自動圧縮の窓
+    fn mod_snapshot_3144(
+        tokens: u64,
+        percent: u32,
+        compact: Value,
+    ) -> crate::claude_mod::ModSnapshot {
+        let report = tako_core::claude_mod::parse_report(json!({
+            "schema": 1, "mod_version": "t", "at": 1, "turn": "busy",
+            "model": "claude-opus-5-6", "classic_events": true,
+            "context": {"tokens": tokens, "window": 1000000, "percent": percent, "compact": compact},
+            "rate_limits": [],
+        }))
+        .unwrap();
+        crate::claude_mod::ModSnapshot::with_report(
+            tako_core::claude_mod::StoredReport {
+                report,
+                received: std::time::Instant::now(),
+                count: 1,
+                prev_received: None,
+            },
+            Vec::new(),
+        )
+    }
+
+    /// #3144: `context_high` は自動圧縮の窓に対する割合で比べ、窓と比べた値を応答に出す
+    #[test]
+    fn issue3144_worker_statusは圧縮の窓で比べて窓と比べた値を返す() {
+        let status = |snapshot| {
+            finish_worker_status(mod_ctx_1880("done\n❯ ", snapshot), None, None).unwrap()
+        };
+        let high = |v: &Value| {
+            v["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["kind"] == "context_high")
+                .map(|e| e["percent"].clone())
+        };
+        let v = status(mod_snapshot_3144(
+            347_304,
+            35,
+            json!({"enabled": true, "window": 400000, "at": 367000, "source": "settings"}),
+        ));
+        assert_eq!(v["ctx_percent"], 35, "ctx_percent の意味は変えない");
+        assert_eq!(v["ctx_window"], 1_000_000);
+        assert_eq!(v["ctx_compact_window"], 400_000);
+        assert_eq!(v["ctx_compact_at"], 367_000);
+        assert_eq!(v["ctx_compact_percent"], 87);
+        assert_eq!(v["ctx_compact_reason"], Value::Null);
+        assert_eq!(v["ctx_judged_percent"], 87);
+        assert_eq!(v["ctx_judged_by"], "compact_window");
+        assert_eq!(high(&v), Some(json!(87)), "{v}");
+        // 窓が 100 万のセッションは今までどおり
+        let v = status(mod_snapshot_3144(
+            182_038,
+            18,
+            json!({"enabled": true, "window": 1000000, "at": 967000, "source": "model-default"}),
+        ));
+        assert_eq!(v["ctx_judged_percent"], 18);
+        assert_eq!(v["ctx_judged_by"], "ctx_percent");
+        assert_eq!(high(&v), None, "{v}");
+        // 窓を答えない版: null と理由・判定は ctx_percent
+        let v = status(mod_snapshot_3144(347_304, 35, Value::Null));
+        assert_eq!(v["ctx_compact_window"], Value::Null);
+        assert_eq!(v["ctx_compact_percent"], Value::Null);
+        assert_eq!(v["ctx_compact_reason"], "mod_no_compact_window");
+        assert_eq!(v["ctx_judged_percent"], 35);
+        assert_eq!(high(&v), None, "{v}");
+    }
+
+    /// #3144: `orchestrator self`（CLI も MCP もこの dispatch を通る）の閾値の判定が、自動圧縮の前に
+    /// true になる。同じ会話の窓が変わったら、次の報告から新しい窓で比べる
+    #[test]
+    fn issue3144_selfの閾値の判定は圧縮の窓で比べ報告のたびに窓が替わる() {
+        let profile = "_tako_3144_self_";
+        with_handoff_file(profile, "## 知識（マシン非依存）\n- x\n", || {
+            let (mut host, pane) = master_host(&format!("orchestrator-master:{profile}"));
+            let mut ask = |context: Value| {
+                let report = tako_core::claude_mod::parse_report(json!({
+                    "schema": 1, "mod_version": "t", "at": 1, "turn": "idle",
+                    "session_id": SID_2017, "context": context, "rate_limits": [],
+                }))
+                .unwrap();
+                host.claude_mod
+                    .accept(pane, report, std::time::Instant::now());
+                let request = Request::OrchestratorSelf {
+                    pane: Some(pane),
+                    caller_role: Some(format!("master:{profile}")),
+                    caller_pid: None,
+                };
+                let cli = dispatch(&mut host, request.clone(), PaneOrigin::Cli).unwrap();
+                let mcp = issue3017_staged(&mut host, &request).unwrap();
+                assert_eq!(
+                    issue3017_norm(cli.clone()),
+                    issue3017_norm(mcp),
+                    "CLI の口と MCP の口の答えが違う"
+                );
+                cli
+            };
+            let narrow = json!({"enabled": true, "window": 400000, "at": 367000});
+            let wide = json!({"enabled": true, "window": 1000000, "at": 967000});
+            let filled = |compact: &Value| json!({"tokens": 347304, "window": 1000000, "percent": 35, "compact": compact});
+            let v = ask(filled(&narrow));
+            assert_eq!(v["ctx_threshold"], 60);
+            assert_eq!(v["ctx_percent"], 35);
+            assert_eq!(v["ctx_compact_percent"], 87);
+            assert_eq!(v["ctx_over_threshold"], true, "{v}");
+            // /autocompact で広げた・モデルを替えた: 次の報告の窓で比べる
+            let v = ask(filled(&wide));
+            assert_eq!(v["ctx_compact_window"], 1_000_000);
+            assert_eq!(v["ctx_over_threshold"], false, "{v}");
+            // 狭めたら戻る
+            assert_eq!(ask(filled(&narrow))["ctx_over_threshold"], true);
+            // 圧縮の直後: 次の応答まで分子が無い = 前の 87% を残さない
+            let v = ask(json!({"window": 1000000, "compact": narrow}));
+            assert_eq!(v["ctx_compact_window"], 400_000);
+            assert_eq!(v["ctx_compact_percent"], Value::Null);
+            assert_eq!(v["ctx_compact_reason"], "mod_no_usage");
+            assert_ne!(v["ctx_over_threshold"], true, "{v}");
+        });
     }
 
     /// #1880: 器なしの直接ペインは子プロセスを数えられない（has_children が常に false）。

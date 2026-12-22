@@ -62,6 +62,7 @@ import type {
   RenderElement,
   RenderInput,
   SessionRateLimit,
+  SessionUsage,
   Timer,
   UiPressArgument,
 } from 'claude-code'
@@ -73,6 +74,7 @@ import type {
   TakoCardCommand,
   TakoChat,
   TakoChatRenders,
+  TakoCompact,
   TakoLimitsSeen,
   TakoModReport,
   TakoPress,
@@ -315,10 +317,29 @@ async function goDormant($: EngineInterface, reason: 'user_disabled'): Promise<v
   await setView($, null)
 }
 
+// 使用量を読む（#3144）。breakdown を頼むと自動圧縮の窓（statusLine の % の分母）も答える。summary は
+// 手元の見積もりだけで API へは問い合わせない（2.1.353・約 110 万字の会話で約 3 ms）。引数を断る版の
+// Claude Code では素の呼び方へ落ちる = 窓が欠けるだけで報告は止めない
+async function readUsage($: EngineInterface): Promise<SessionUsage> {
+  try {
+    return await $.session.usage({ breakdown: 'summary' })
+  } catch (err) {
+    $.ui.log(`tako mod: usage breakdown unavailable: ${String(err).slice(0, 200)}`, { to: 'debug' })
+    return await $.session.usage()
+  }
+}
+
+// 自動圧縮の窓（#3144）。/autocompact やモデルの切替で変わるので控えず、報告のたびに今の答えを写す
+function compactOf(context: SessionUsage['context']): TakoCompact | undefined {
+  const b = context.breakdown
+  if (b === undefined || typeof b.rawMaxTokens !== 'number') return undefined
+  return { enabled: b.isAutoCompactEnabled, window: b.rawMaxTokens, at: b.autoCompactThreshold, source: b.autocompactSource }
+}
+
 // 報告を組む。欠けた値（最初の API 応答の前の ctx% など）は undefined のまま = JSON から落ちる
 async function buildReport($: EngineInterface, ended: boolean, dormant?: 'user_disabled'): Promise<TakoModReport> {
   const at = await $.clock.now()
-  const usage = await $.session.usage()
+  const usage = await readUsage($)
   const version = await $.session.version()
   return {
     schema: 1,
@@ -328,7 +349,12 @@ async function buildReport($: EngineInterface, ended: boolean, dormant?: 'user_d
     at,
     model: await $.session.model(),
     effort,
-    context: { tokens: usage.context.tokens, window: usage.context.window, percent: usage.context.percent },
+    context: {
+      tokens: usage.context.tokens,
+      window: usage.context.window,
+      percent: usage.context.percent,
+      compact: compactOf(usage.context),
+    },
     rate_limits: await stampLimits($, usage.rateLimits, at),
     cost_usd: usage.cost?.usd,
     turn,

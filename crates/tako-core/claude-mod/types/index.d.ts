@@ -14,8 +14,25 @@ export type TakoTurn = 'idle' | 'busy' | 'permission' | 'question'
 export type TakoContext = {
   /** 最初の API 応答までは欠ける（0 埋めしない = 未観測） */
   tokens?: number
+  /** モデルの窓（自動圧縮の窓ではない） */
   window: number
+  /** tokens の window に対する割合 */
   percent?: number
+  /** 自動圧縮の窓（#3144）。breakdown を答えない版の Claude Code では欠ける */
+  compact?: TakoCompact
+}
+
+/**
+ * 自動圧縮の窓（#3144。$.session.usage({ breakdown: 'summary' }) の rawMaxTokens /
+ * autoCompactThreshold / autocompactSource / isAutoCompactEnabled）。大きさはセッションごとに違い、
+ * /autocompact・モデルの切替で変わるので、報告のたびに読み直す（控えない）
+ */
+export type TakoCompact = {
+  enabled: boolean
+  window: number
+  /** 自動圧縮が走るトークン数。切られていれば欠ける */
+  at?: number
+  source?: string
 }
 
 export type TakoRateLimit = {

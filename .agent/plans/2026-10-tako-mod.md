@@ -62,6 +62,13 @@
 - **`window` を claude 自身が答える**。#1021 で「`context_window_size` はどこにもファイルとして
   残っていない」ので `declared_context_window` が実測できた族しか返せなかった問題が、
   mod 経由なら原理的に消える（haiku 5.5 で 1,000,000 を実測）
+- **この `window` は自動圧縮の窓ではない**（#3144。2.1.353 で実測）。`/autocompact 400k` の後も 1,000,000 のままで、
+  Stop フックの `context_window.context_window_size` も同じ値。自動圧縮の窓は
+  `$.session.usage({ breakdown: 'summary' })` の `context.breakdown` が答える:
+  `rawMaxTokens` 400,000 / `autoCompactThreshold` 367,000 / `autocompactSource` `settings` / `isAutoCompactEnabled`
+  （型定義は「`window` より狭いことがある」と書く）。mod はこれを報告の `context.compact`
+  （`{ enabled, window, at?, source? }`）で送る。`summary` は手元の見積もりで API を呼ばない（約 3 ms。`full` は呼ぶ）。
+  2 つの窓の使い分けは `.agent/architecture.md`「窓は 2 つある」
 - `cost.usd` は CLI では常にある（master の要約にあった「cost 欄があるか」は**ある**で確定）
 
 ### 1.3 ターン・権限待ち・質問待ち

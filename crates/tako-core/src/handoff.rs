@@ -15,6 +15,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::ctx_usage::{CtxJudged, CtxJudgedBy};
 use crate::i18n::{lang, Lang};
 
 /// ユーザーが設定できる ctx 閾値の下限（%）
@@ -331,7 +332,7 @@ pub const NUDGE_MAX: u32 = 3;
 pub struct NudgeInput {
     /// プロファイルの `auto_handoff`（false なら一切送らない）
     pub auto_handoff: bool,
-    /// 画面から読んだ ctx 使用率（%）。取れないときは None
+    /// 閾値と比べる ctx 使用率（%。#3144 の `ctx_usage::CtxResolution::judged`）。取れないときは None
     pub ctx_percent: Option<u32>,
     /// 解決済みの閾値（%）
     pub threshold: u32,
@@ -1155,24 +1156,34 @@ pub fn profile_memo_oversized(content: &str) -> Option<usize> {
 /// 閾値超過で master へ送るナッジ文面（Issue #749 要件 2）。
 ///
 /// 短さを優先する: これ自体が master の文脈を食うため、手順は 2 行に畳んでいる。
-/// `handoff_path` は書き込み先の絶対パス（不明なら None）
-pub fn nudge_prompt(ctx_percent: u32, threshold: u32, handoff_path: Option<&str>) -> String {
-    nudge_prompt_in(lang(), ctx_percent, threshold, handoff_path)
+/// `handoff_path` は書き込み先の絶対パス（不明なら None）。
+/// `ctx` は閾値と比べた値と出どころ（#3144。圧縮の窓に対する割合なら、そう書く =
+/// `ctx_percent` を読み返した master が「35% なのに」と取り違えない）
+pub fn nudge_prompt(ctx: CtxJudged, threshold: u32, handoff_path: Option<&str>) -> String {
+    nudge_prompt_in(lang(), ctx, threshold, handoff_path)
 }
 
 /// 言語を明示してのナッジ文面（#608: テストは言語グローバルに触らない）
 pub fn nudge_prompt_in(
     lang: Lang,
-    ctx_percent: u32,
+    ctx: CtxJudged,
     threshold: u32,
     handoff_path: Option<&str>,
 ) -> String {
-    let head = match lang {
-        Lang::Ja => format!(
-            "【tako 自動通知】コンテキスト使用率が {ctx_percent}%（閾値 {threshold}%）に達しました。"
+    let percent = ctx.percent;
+    let head = match (lang, ctx.by) {
+        (Lang::Ja, CtxJudgedBy::CompactWindow) => format!(
+            "【tako 自動通知】コンテキスト使用率が自動圧縮の窓の {percent}%（閾値 {threshold}%）に達しました。"
         ),
-        Lang::En => format!(
-            "[tako auto-notice] Context usage has reached {ctx_percent}% (threshold {threshold}%)."
+        (Lang::Ja, _) => format!(
+            "【tako 自動通知】コンテキスト使用率が {percent}%（閾値 {threshold}%）に達しました。"
+        ),
+        (Lang::En, CtxJudgedBy::CompactWindow) => format!(
+            "[tako auto-notice] Context usage has reached {percent}% of the auto-compact window \
+             (threshold {threshold}%)."
+        ),
+        (Lang::En, _) => format!(
+            "[tako auto-notice] Context usage has reached {percent}% (threshold {threshold}%)."
         ),
     };
     format!("{head}\n{}", handoff_steps_in(lang, handoff_path))
@@ -1603,6 +1614,13 @@ mod tests {
         }
     }
 
+    fn by_percent(percent: u32) -> CtxJudged {
+        CtxJudged {
+            percent,
+            by: CtxJudgedBy::CtxPercent,
+        }
+    }
+
     fn base() -> NudgeInput {
         NudgeInput {
             auto_handoff: true,
@@ -1761,11 +1779,30 @@ mod tests {
 
     #[test]
     fn ナッジ文面に実数値と手順が入る() {
-        let s = nudge_prompt(72, 55, Some("/tmp/handoff/default.md"));
+        let s = nudge_prompt(by_percent(72), 55, Some("/tmp/handoff/default.md"));
         assert!(s.contains("72"), "{s}");
         assert!(s.contains("55"), "{s}");
         assert!(s.contains("/tmp/handoff/default.md"), "{s}");
         assert!(s.contains("tako_orchestrator_handoff"), "{s}");
+    }
+
+    /// #3144: 圧縮の窓に対する割合なら、そう書く（`ctx_percent` を読み返した master が取り違えない）
+    #[test]
+    fn issue3144_ナッジ文面は圧縮の窓の割合だと言う() {
+        let compact = CtxJudged {
+            percent: 87,
+            by: CtxJudgedBy::CompactWindow,
+        };
+        let ja = nudge_prompt_in(Lang::Ja, compact, 60, None);
+        assert!(ja.contains("自動圧縮の窓の 87%（閾値 60%）"), "{ja}");
+        let en = nudge_prompt_in(Lang::En, compact, 60, None);
+        assert!(
+            en.contains("87% of the auto-compact window (threshold 60%)"),
+            "{en}"
+        );
+        // 今までの値で比べたときの文面は変わらない
+        let ja = nudge_prompt_in(Lang::Ja, by_percent(65), 60, None);
+        assert!(ja.contains("コンテキスト使用率が 65%（閾値 60%）"), "{ja}");
     }
 
     #[test]
@@ -2006,10 +2043,10 @@ mod tests {
 
     #[test]
     fn ナッジ文面が新書式の見出しを案内する() {
-        let ja = nudge_prompt_in(Lang::Ja, 65, 60, None);
+        let ja = nudge_prompt_in(Lang::Ja, by_percent(65), 60, None);
         assert!(ja.contains(KNOWLEDGE_HEADING_JA), "{ja}");
         assert!(ja.contains(RUNTIME_HEADING_JA), "{ja}");
-        let en = nudge_prompt_in(Lang::En, 65, 60, None);
+        let en = nudge_prompt_in(Lang::En, by_percent(65), 60, None);
         assert!(en.contains(KNOWLEDGE_HEADING_EN), "{en}");
         assert!(en.contains(RUNTIME_HEADING_EN), "{en}");
     }
@@ -2021,7 +2058,7 @@ mod tests {
         for lang in [Lang::Ja, Lang::En] {
             let path = "/tmp/handoff/default.md";
             let restart = restart_prompt_in(lang, Some(path));
-            let nudge = nudge_prompt_in(lang, 65, 60, Some(path));
+            let nudge = nudge_prompt_in(lang, by_percent(65), 60, Some(path));
             let steps = handoff_steps_in(lang, Some(path));
             assert!(
                 restart.contains(&steps),

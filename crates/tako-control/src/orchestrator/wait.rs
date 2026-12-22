@@ -2685,7 +2685,8 @@ pub fn detect_model_switched(output: &str) -> Option<(String, String)> {
 /// context_high の閾値（%）
 pub const CONTEXT_HIGH_THRESHOLD: u32 = 60;
 
-/// worker_status の応答から events 配列を構築する（#243）。
+/// worker_status の応答から events 配列を構築する（#243）。`ctx_percent` には閾値と比べる値
+/// （#3144 の `ctx_usage::CtxResolution::judged`。モデルの窓ではなく圧縮の窓に対する割合を含む）を渡す。
 /// 画面の末尾（`recent_output`）だけでダイアログも判定する形（テスト・単体の呼び出し用）
 pub fn collect_worker_events(
     status: &str,
