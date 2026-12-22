@@ -12,8 +12,10 @@
 #   エッジ: 画面と mod の ctx の食い違い（warnings）/ `tako mod off` の理由 / 版の下限未満の理由 /
 #          tako の再起動をまたいで届く報告
 #
-# 段は 2 種類:
+# 段は 3 種類:
 #   fake   — 報告を `tako mod report` で直に送る（claude 不要・決定的）。1 / 3 / 4 / 5 / 6 / エッジ
+#   compact — 自動圧縮の窓（#3144）。疑似の報告で CLI / MCP の self・worker_status・#749 の tick と
+#            実際の知らせ（supervisor.log）が窓 40 万で超え、100 万で超えないこと。A/B は `TAKO_3144_LEGACY=1`
 #   claude — 実 claude（haiku）を statusLine なしで動かす。1 / 2 / 3（claude を SIGSTOP して止める）
 #
 # **本番の tako / 本番の claude 設定には触らない**: data / discovery / tmux は mktemp 配下と専用ソケット、
@@ -21,7 +23,7 @@
 # 設定 dir を**読むだけ**で使う（認証が要るため）。statusLine は `--settings` でこのセッションだけ外す
 # （設定ファイルは書かない）。窓は常設の仮想ディスプレイ（tako-vd）へ出る（#1141）。
 #
-# 選んで回す: ONLY=fake|claude（既定は両方）。**CI には登録しない**（実 GUI と実 claude の認証が要る）。
+# 選んで回す: ONLY=fake|compact|claude（既定は全部）。**CI には登録しない**（実 GUI と実 claude の認証が要る）。
 # CI 側の担保は単体テストと番犬（`crates/tako-control/tests/issue1880_mod_primary_watchdog.rs`）。
 #
 # 使い方: bash scripts/test-mod-primary-1880.sh
@@ -29,7 +31,7 @@ set -uo pipefail
 
 # **本番 GUI を指す env を最初に落とす**（#1449 / #1450 で本番にペインが漏れた実例が 2 件）
 unset TAKO_SOCKET TAKO_TOKEN TAKO_PANE_ID TAKO_TAB_ID TAKO_ORCHESTRATOR_ROLE TAKO_MCP_URL \
-  CLAUDE_CODE_PLUGIN_DIRS TAKO_CLI TAKO_1877_NO_MOD TAKO_1877_S2_LEGACY
+  CLAUDE_CODE_PLUGIN_DIRS TAKO_CLI TAKO_1877_NO_MOD TAKO_1877_S2_LEGACY TAKO_3144_LEGACY
 unset CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_SESSION_ID CLAUDECODE
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -537,7 +539,85 @@ phase_claude() {
   stop_app
 }
 
+# --- compact: 自動圧縮の窓で比べる段（#3144） --------------------------------------
+# 報告の本体（トークン / ctx% / 圧縮の窓の JSON。モデルの窓は 100 万のまま = 2.1.353 の実測の形）
+compact_json() {
+  printf '{"schema":1,"mod_version":"t3144","claude_version":"2.1.353","session_id":"s-3144","at":1,"model":"claude-opus-5-6","context":{"tokens":%s,"window":1000000,"percent":%s,"compact":%s},"rate_limits":[],"turn":"idle","classic_events":true,"config_dir":"/cfg-3144","ended":false}' \
+    "$1" "$2" "$3"
+}
+W400='{"enabled":true,"window":400000,"at":367000,"source":"settings"}'
+W1M='{"enabled":true,"window":1000000,"at":967000,"source":"model-default"}'
+# self の応答から判定の欄だけを 1 行にする（CLI と MCP を同じ形で比べる）
+COMPACT_KEYS='ctx_percent ctx_window ctx_compact_window ctx_compact_at ctx_compact_percent ctx_compact_reason ctx_judged_percent ctx_judged_by ctx_threshold ctx_over_threshold'
+judge_line() {
+  python3 -I -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("absent"); sys.exit()
+print(" ".join("%s=%s" % (k, json.dumps(d.get(k, "absent"))) for k in sys.argv[1].split()))' "$COMPACT_KEYS"
+}
+cli_judge() { "$TAKO_BIN" orchestrator self --pane "$1" 2>/dev/null | judge_line; }
+mcp_judge() { mcp_call tako_orchestrator_self "{\"pane\":$1}" | judge_line; }
+nudges() {
+  local log="$TAKO_DATA_DIR/supervisor.log"
+  if [ -f "$log" ]; then grep -c ctx_handoff_nudge "$log" || true; else echo 0; fi
+}
+compact_case() {
+  local label="$1" pane="$2" body="$3" compact_pct="$4" over="$5" cli
+  send_report "$pane" "$body"
+  cli="$(cli_judge "$pane")"
+  echo "    $label: $cli"
+  check_eq "$label: CLI と MCP の self が同じ値" "$cli" "$(mcp_judge "$pane")"
+  check_eq "$label: ctx_compact_percent" "$compact_pct" "$(self_f "$pane" ctx_compact_percent)"
+  check_eq "$label: ctx_over_threshold" "$over" "$(self_f "$pane" ctx_over_threshold)"
+}
+phase_compact() {
+  echo "== compact: 自動圧縮の窓（TAKO_PERSIST=0・claude は起こさない）"
+  mkdir -p "$TMP/cfg"
+  start_app compact TAKO_PERSIST=0 CLAUDE_CONFIG_DIR="$TMP/cfg"
+  local p i a e
+  a="$(compact_json 347304 35 "$W400")"
+  e="$(compact_json 182038 18 "$W1M")"
+  p="$(root_pane)"
+  "$TAKO_BIN" title --pane "$p" --role "orchestrator-master:t3144" >/dev/null 2>&1
+  start_display "$p" "$IDLE_SCREEN"
+  compact_case "窓 100 万（表の E）" "$p" "$e" 18 false
+  compact_case "窓 40 万（表の A）" "$p" "$a" 87 true
+  check_eq "窓 40 万: worker_status に context_high" "true" "$(contains "$(status_f "$p" events)" context_high)"
+  compact_case "窓を広げた直後" "$p" "$(compact_json 347304 35 "$W1M")" 35 false
+  compact_case "窓を答えない版" "$p" "$(compact_json 347304 35 null)" null false
+  check_eq "窓を答えない版: 理由" "mod_no_compact_window" "$(self_f "$p" ctx_compact_reason)"
+  # 圧縮の直後: 次の応答まで tokens / percent が欠ける
+  send_report "$p" "$(printf '{"schema":1,"mod_version":"t3144","session_id":"s-3144","at":1,"context":{"window":1000000,"compact":%s},"rate_limits":[],"turn":"idle","classic_events":true,"ended":false}' "$W400")"
+  check_eq "圧縮の直後: 前の割合を残さない" "null" "$(self_f "$p" ctx_compact_percent)"
+  check_eq "圧縮の直後: 超えたと言わない" "true" "$([ "$(self_f "$p" ctx_over_threshold)" != true ] && echo true || echo false)"
+
+  # 実際の知らせ: 窓 100 万の間は出ず、40 万で出る（起動直後 60 秒は送らない = NUDGE_GRACE）
+  for i in 1 2 3 4 5 6 7; do send_report "$p" "$e"; sleep 10; done
+  check_eq "知らせ: 窓 100 万の 18% では出ない" "0" "$(nudges)"
+  send_report "$p" "$a"
+  for i in 1 2 3 4 5 6 7 8 9 10; do [ "$(nudges)" != 0 ] && break; sleep 1; done
+  check_eq "知らせ: 窓 40 万の 87% で出る" "1" "$(nudges)"
+  grep ctx_handoff_nudge "$TAKO_DATA_DIR/supervisor.log" 2>/dev/null | sed 's/^/    /' | mask
+  check_eq "tick が比べた値" "87" "$(self_f "$p" auto_handoff_tick.ctx_judged_percent)"
+  stop_app
+
+  echo "== compact: A/B（TAKO_3144_LEGACY=1）"
+  /bin/rm -f "${TAKO_DATA_DIR:?}/supervisor.log"
+  start_app compact-ab TAKO_PERSIST=0 CLAUDE_CONFIG_DIR="$TMP/cfg" TAKO_3144_LEGACY=1
+  p="$(root_pane)"
+  "$TAKO_BIN" title --pane "$p" --role "orchestrator-master:t3144" >/dev/null 2>&1
+  start_display "$p" "$IDLE_SCREEN"
+  compact_case "修正前の判定・窓 40 万（表の A）" "$p" "$a" 87 false
+  for i in 1 2 3 4 5 6 7; do send_report "$p" "$a"; sleep 10; done
+  check_eq "修正前の判定: 知らせは出ない" "0" "$(nudges)"
+  stop_app
+}
+
 want fake && phase_fake
+want compact && phase_compact
 want claude && phase_claude
 
 echo

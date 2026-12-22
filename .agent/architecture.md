@@ -4619,6 +4619,27 @@ statusLine を外した実 claude で「フッターに ctx 表記が 1 つも�
 （#1011 の「自己検証つきの内部レイアウト利用」と同じ型）。窓は**画面からの逆算**を
 先に試すので、宣言表が古くても画面が出ている環境では実態へ追従する。
 
+### 窓は 2 つある: 閾値と比べるのは `judged`（#3144。2026-12-22 実測）
+
+Claude Code の「窓」は 2 つあり、同じセッションで値が違いうる（2.1.353 を偽 Messages API + 一時の設定 dir で実測。
+347,304 トークン・`/autocompact 400k`）:
+
+| 読む口 | 分母 | 値 |
+|---|---|---|
+| `$.session.usage()` の `context.window` / `percent`、フックの stdin の `context_window.context_window_size` | **モデルの窓** | 1,000,000 / 35% |
+| `$.session.usage({ breakdown: 'summary' })` の `breakdown.rawMaxTokens`、statusLine の `used_percentage`、`/context` | **自動圧縮の窓** | 400,000 / 87% |
+| `breakdown.autoCompactThreshold` | 自動圧縮が走るトークン数 | 367,000（窓 − 33,000） |
+
+- 窓は**モデルごと**で、`/autocompact`・`/model` ですぐ変わる（haiku へ替えて 1,000,000 → 726,098 に変わるのも見た）。
+  だから固定値にも控えにもせず、mod が報告のたびに読む（`summary` は手元の見積もりで API を呼ばない。約 3 ms）
+- `/compact` の直後は次の応答まで `tokens` / `percent` が欠け、窓だけが残る。transcript には圧縮前の usage が残るので
+  **圧縮の窓の分子は mod のトークン数だけ**（transcript で割ると 90% 台になり、圧縮した直後に引き継ぎの知らせが出る）
+- 自動圧縮を切ると `isAutoCompactEnabled: false`（`auto_compact_off`）= モデルの窓で比べる
+
+`ctx_percent` は今までの意味（モデルの窓）のまま残し、閾値と比べる値を `CtxResolution::judged`
+（`ctx_usage::judge` = `ctx_percent` と圧縮の窓に対する割合の大きいほう。窓が分からないときだけ画面も候補）に分けた。
+**閾値と比べる所を足すときは `percent` でなく `judged` を使う**（番犬 `issue1880_mod_primary_watchdog.rs`）。
+
 ### 4 経路が同じ 1 実装を通る
 
 `tako-control::claude_ctx::resolve` が材料の集め方を持ち、判断は

@@ -1,7 +1,10 @@
 8. **Hand off before your context runs out — automatically, without asking**:
    your handoff threshold is **{CTX_THRESHOLD}% context usage**. Periodically
    call `tako_orchestrator_self` to check where you are: the response carries
-   `ctx_percent`, `ctx_threshold`, and `ctx_over_threshold`.
+   `ctx_percent`, `ctx_threshold`, and `ctx_over_threshold`. The value compared
+   with the threshold is `ctx_judged_percent`: when Claude Code auto-compacts at
+   a window smaller than the model's (`ctx_compact_window`), it is higher than
+   `ctx_percent`. Trust `ctx_over_threshold`, not `ctx_percent` alone.
 
    tako also watches this for you: once you cross the threshold it injects a
    message starting with `【tako 自動通知】` / `[tako auto-notice]` into your

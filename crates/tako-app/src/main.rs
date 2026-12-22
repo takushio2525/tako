@@ -701,6 +701,8 @@ struct HandoffNudgeTracker {
 #[derive(Debug, Clone)]
 struct HandoffTickCtx {
     percent: Option<u32>,
+    /// 閾値と比べた値（#3144）
+    judged: Option<tako_core::ctx_usage::CtxJudged>,
     source: tako_core::ctx_usage::CtxSource,
     mod_reason: Option<&'static str>,
     at: std::time::Instant,
@@ -20312,14 +20314,24 @@ impl TakoApp {
                     model: m.model,
                 });
             let resolved = tako_core::ctx_usage::resolve_full(&mod_ctx, screen.as_ref(), None);
-            let (ctx_percent, ctx_source) = match resolved.percent {
-                Some(pct) => (Some(pct), resolved.source),
+            // #3144: 閾値と比べるのは `judged`（自動圧縮の窓に対する割合を含む）。transcript で補った値は
+            // 圧縮の窓で割らない（圧縮の直後は圧縮前の分子が残っている = `ctx_usage` の with_compact）
+            let (ctx_percent, ctx_source, judged) = match resolved.percent {
+                Some(pct) => (Some(pct), resolved.source, resolved.judged),
                 None => {
                     needs_transcript.push(pane_id);
-                    match self.transcript_ctx.get(&pane_id).copied() {
-                        Some(pct) => (Some(pct), tako_core::ctx_usage::CtxSource::Transcript),
-                        None => (None, tako_core::ctx_usage::CtxSource::None),
-                    }
+                    let pct = self.transcript_ctx.get(&pane_id).copied();
+                    let source = match pct {
+                        Some(_) => tako_core::ctx_usage::CtxSource::Transcript,
+                        None => tako_core::ctx_usage::CtxSource::None,
+                    };
+                    let judged = tako_core::ctx_usage::judge(
+                        pct,
+                        resolved.compact_percent,
+                        None,
+                        tako_core::ctx_usage::issue3144_legacy(),
+                    );
+                    (pct, source, judged)
                 }
             };
             let tracker = self
@@ -20328,6 +20340,7 @@ impl TakoApp {
                 .or_insert_with(|| HandoffNudgeTracker::new(now));
             tracker.last_ctx = Some(HandoffTickCtx {
                 percent: ctx_percent,
+                judged,
                 source: ctx_source,
                 mod_reason: resolved.mod_reason,
                 at: now,
@@ -20339,7 +20352,8 @@ impl TakoApp {
             // 設定ファイルを読むのは「発動しうる ctx%」のときだけ。閾値の下限を下回って
             // いれば、どんな設定でも超過にはならないので I/O ごと省く（通常運転では
             // ここで抜けるので 2 秒 tick に yaml 読みがぶら下がらない。NFR-8）
-            let Some(pct) = ctx_percent else { continue };
+            let Some(judged) = judged else { continue };
+            let pct = judged.percent;
             if pct < handoff::CTX_THRESHOLD_MIN {
                 continue;
             }
@@ -20358,7 +20372,7 @@ impl TakoApp {
             }
             let handoff_path =
                 tako_control::orchestrator::handoff_path(&profile).map(|p| p.display().to_string());
-            let prompt = handoff::nudge_prompt(pct, threshold, handoff_path.as_deref());
+            let prompt = handoff::nudge_prompt(judged, threshold, handoff_path.as_deref());
             self.queue_prompt_flow(pane_id, prompt);
             if let Some(tracker) = self.handoff_nudges.get_mut(&pane_id) {
                 tracker.last_sent = Some(now);
@@ -20370,8 +20384,9 @@ impl TakoApp {
                 pane_id.as_u64(),
                 "ctx_handoff_nudge",
                 &format!(
-                    "ctx={pct}% source={} threshold={threshold}% count={}",
+                    "ctx={pct}% source={} by={} threshold={threshold}% count={}",
                     ctx_source.as_str(),
+                    judged.by.as_str(),
                     sent_count + 1
                 ),
             );
@@ -30313,6 +30328,9 @@ impl SystemHost for TakoApp {
         };
         serde_json::json!({
             "ctx_percent": c.percent,
+            // #3144: tick が閾値と比べた値
+            "ctx_judged_percent": c.judged.map(|j| j.percent),
+            "ctx_judged_by": c.judged.map(|j| j.by.as_str()),
             "ctx_source": c.source.as_str(),
             "ctx_mod_reason": c.mod_reason,
             "age_ms": c.at.elapsed().as_millis() as u64,
@@ -30327,6 +30345,7 @@ impl SystemHost for TakoApp {
                     pane.as_u64().to_string(),
                     serde_json::json!({
                         "ctx_percent": state.ctx_percent,
+                        "ctx_judged_percent": state.ctx_judged,
                         "ctx_source": state.ctx_source,
                         "ctx_mod_reason": state.ctx_mod_reason,
                         "model": state.model,

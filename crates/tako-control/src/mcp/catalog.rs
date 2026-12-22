@@ -2039,7 +2039,7 @@ pub fn tools() -> Vec<Value> {
                 prompt_delivery=undelivered は spawn プロンプト未達 → tako_send_input で再送、\
                 unverified は届いた可能性があるので画面を見てから（二重指示になる。\
                 prompt_delivery_failure は tako_orchestrator_workers の説明）。\
-                events: question / model_switched / context_high / \
+                events: question / model_switched / context_high（ctx_judged_percent が 60 以上）/ \
                 queued_messages_pending（tako が送り出すまで閉じない）/ prompt_undelivered / \
                 prompt_delivery_unverified / choice_dialog（dialog_kind つき）/ \
                 agent_dead（突然死。resume_command をシェルへ送れば復旧）。背景シェルが生きていても\
@@ -2091,7 +2091,9 @@ pub fn tools() -> Vec<Value> {
             "description": "master / solo が自分の pane・tab・ctx%・session_id を得る。\
                 ctx_percent = コンテキスト使用率（0〜100）、ctx_threshold = 引き継ぎ閾値\
                 （プロファイル → config.yaml → 60。出どころは ctx_threshold_source）、\
-                ctx_over_threshold = 閾値超え。ctx_source = mod（tako mod の報告）/ screen / \
+                ctx_over_threshold = 閾値超え。比べるのは ctx_judged_percent = ctx_percent（モデルの窓）と \
+                ctx_compact_percent（自動圧縮の窓 ctx_compact_window。圧縮は ctx_compact_at トークンで走る。\
+                不明なら null + ctx_compact_reason）の大きいほう。ctx_source = mod（tako mod の報告）/ screen / \
                 transcript / none、mod を使えなかった理由は ctx_mod_reason（mod_absent / mod_stale 等）。\
                 mod_turn はターン状態（idle / busy / permission / question）、rate_limits は \
                 5h / 7d の used_percent と解除時刻（アカウント単位）。\

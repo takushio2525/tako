@@ -981,7 +981,7 @@ master（または任意の claude エージェント）から使える MCP ツ�
 | `tako_orchestrator_projects` | プロジェクト管理（list / add / remove。**add は専用プロファイルも作る** = #1453） |
 | `tako_orchestrator_adopt` | 走っている master を専用プロファイルへその場で寄せる（立て直さない。#1453） |
 | `tako_orchestrator_profiles` | プロファイル管理（list / show / set。モデル・effort・worker_agent / agent_* の設定と解除、ctx_threshold / auto_handoff（#749）） |
-| `tako_orchestrator_self` | 自分の pane / tab / ctx% / 引き継ぎ閾値の取得（`ctx_over_threshold` が true なら引き継ぎ時） |
+| `tako_orchestrator_self` | 自分の pane / tab / ctx% / 引き継ぎ閾値の取得（`ctx_over_threshold` が true なら引き継ぎ時。比べる値は `ctx_judged_percent` = `ctx_percent` と自動圧縮の窓に対する `ctx_compact_percent` の大きいほう。#3144） |
 | `tako_orchestrator_handoff` | 後任 master への引き継ぎ（管轄プロジェクトの引き継ぎを読んで spawn。前任ペインは後任が閉じる） |
 | `tako_orchestrator_handoffs` | 引き継ぎファイルの管理（list / show / write / migrate。#915） |
 | `tako_orchestrator_spawn` | worker の spawn（agent パラメータで claude / codex / agy を選択） |

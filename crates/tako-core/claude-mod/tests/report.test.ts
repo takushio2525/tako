@@ -17,14 +17,14 @@ const BODY_KEYS = ['text', 'answer', 'prompt', 'message', 'messages', 'content',
 
 // エンジンの下の世界を用意する。exitCode を変えると「tako が落ちている」を作れる。
 // usage を渡すと $.session.usage() の答えを途中で変えられる（使用制限の観測時刻の検査。#1903）
-function world(on: On, sent: Sent[], exitCode = 0, usage: () => unknown = () => USAGE): void {
+function world(on: On, sent: Sent[], exitCode = 0, usage: (e: { breakdown?: unknown }) => unknown = () => USAGE): void {
   // `$` の呼び出しは { value } で答える
   on('process.run', ($, e) => {
     sent.push({ argv: e.argv, report: JSON.parse(e.init?.stdin ?? '{}') as Record<string, unknown> })
     const stderr = exitCode === 0 ? '' : 'tako の外'
     return { value: { exitCode, stdout: '{}', stderr, isStdoutTruncated: false, isStderrTruncated: false } }
   })
-  on('session.usage', () => ({ value: usage() }))
+  on('session.usage', ($, e) => ({ value: usage(e) }))
   on('session.model', () => ({ value: 'claude-haiku-5-5' }))
   on('session.id', () => ({ value: 'session-1' }))
   on('session.version', () => ({ value: { version: '2.1.294' } }))
@@ -115,6 +115,60 @@ describe('tako mod の報告', () => {
       for (const key of BODY_KEYS) expect(Object.keys(report)).not.toContain(key)
       expect(JSON.stringify(report)).not.toContain('secret')
     }
+  })
+
+  // #3144: 自動圧縮の窓は報告のたびに読み直す。値は Claude Code 2.1.353 の実測（モデルの窓は 100 万の
+  // まま、/autocompact 400k で圧縮の窓だけ 40 万・発火は 36.7 万）
+  test('自動圧縮の窓を載せ、/autocompact・モデルの切替・圧縮の後は次の報告で今の値になる（#3144）', async ($, on) => {
+    const sent: Sent[] = []
+    const asked: unknown[] = []
+    const answer = (context: object, compact: object): object => ({ ...USAGE, context: { ...context, breakdown: compact } })
+    const filled = { tokens: 347304, window: 1000000, percent: 35 }
+    const wide = { rawMaxTokens: 1000000, autoCompactThreshold: 967000, autocompactSource: 'model-default', isAutoCompactEnabled: true }
+    const narrow = { rawMaxTokens: 400000, autoCompactThreshold: 367000, autocompactSource: 'settings', isAutoCompactEnabled: true }
+    // 載せない欄（モデル名・メモリファイルのパスなど）が混ざっていても写さない
+    const extra = { memoryFiles: [{ path: '/secret/CLAUDE.md', tokens: 1 }], model: 'secret' }
+    let now = answer(filled, { ...wide, ...extra })
+    world(on, sent, 0, e => {
+      asked.push(e.breakdown)
+      return now
+    })
+    const clock = mock.clock(on)
+    mock.env(on, { TAKO_PANE_ID: '7', TAKO_CLI: '/opt/tako/tako' })
+    const context = (): unknown => sent.at(-1)?.report.context
+    await $.session.start(START)
+    await clock.advance(1_000)
+    expect(context()).toEqual({ ...filled, compact: { enabled: true, window: 1000000, at: 967000, source: 'model-default' } })
+    // summary だけを頼む（full は API へ数えに行く）
+    expect(new Set(asked)).toEqual(new Set(['summary']))
+    expect(JSON.stringify(sent)).not.toContain('secret')
+
+    now = answer(filled, narrow)
+    await clock.advance(15_000)
+    expect(context()).toEqual({ ...filled, compact: { enabled: true, window: 400000, at: 367000, source: 'settings' } })
+
+    // 圧縮の直後: 次の応答まで分子が欠ける（前の分子を残さない）
+    now = answer({ window: 1000000 }, narrow)
+    await clock.advance(15_000)
+    expect(context()).toEqual({ window: 1000000, compact: { enabled: true, window: 400000, at: 367000, source: 'settings' } })
+
+    // 自動圧縮を切ると発火の位置が無い
+    now = answer(filled, { rawMaxTokens: 1000000, autocompactSource: 'auto', isAutoCompactEnabled: false })
+    await clock.advance(15_000)
+    expect(context()).toEqual({ ...filled, compact: { enabled: false, window: 1000000, source: 'auto' } })
+  })
+
+  test('breakdown を断る版の Claude Code でも報告は止まらず、圧縮の窓だけ欠ける（#3144）', async ($, on) => {
+    const sent: Sent[] = []
+    world(on, sent, 0, e => {
+      if (e.breakdown !== undefined) throw new Error('$.session.usage takes nothing')
+      return USAGE
+    })
+    const clock = mock.clock(on)
+    mock.env(on, { TAKO_PANE_ID: '7', TAKO_CLI: '/opt/tako/tako' })
+    await $.session.start(START)
+    await clock.advance(1_000)
+    expect(sent.at(-1)?.report.context).toEqual({ tokens: 59426, window: 1000000, percent: 6 })
   })
 
   test('変化が無ければ 15 秒に 1 回の heartbeat だけ送る', async ($, on) => {

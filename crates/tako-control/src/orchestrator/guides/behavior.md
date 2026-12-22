@@ -35,7 +35,8 @@
 8. **Hand off before your context runs out — automatically, without asking**:
    your handoff threshold is **{CTX_THRESHOLD}% context usage**. Periodically
    call `tako_orchestrator_self` to check where you are: the response carries
-   `ctx_percent`, `ctx_threshold`, and `ctx_over_threshold`.
+   `ctx_percent`, `ctx_threshold`, and `ctx_over_threshold` (compared on
+   `ctx_judged_percent`, which also counts the auto-compact window).
 
    tako also watches this for you: once you cross the threshold it injects a
    message starting with `【tako 自動通知】` / `[tako auto-notice]` into your

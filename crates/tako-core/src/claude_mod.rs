@@ -806,8 +806,62 @@ pub struct ModContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<u64>,
     pub window: u64,
+    /// `tokens` の `window` に対する割合。**閾値とは比べない**（[`Self::judged_percent`]）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub percent: Option<u32>,
+    /// 自動圧縮の窓（#3144）。答えない版の Claude Code・#3144 前の mod では欠ける
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact: Option<ModCompact>,
+}
+
+/// 自動圧縮の窓の報告（#3144。`$.session.usage({ breakdown: 'summary' })` から）。
+///
+/// どの欄も欠けうる形で読む（Claude Code の版で欄が消えても、報告の全体を捨てない）
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModCompact {
+    /// 自動圧縮が効いているか（欠けたら効いているとみなす = 窓を捨てない）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// 窓の大きさ（トークン）。statusLine の `used_percentage` と `/context` の分母
+    #[serde(default)]
+    pub window: u64,
+    /// 自動圧縮が走るトークン数
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    /// 窓を決めたもの（Claude Code の語彙のまま: `settings` / `env` / `model-default` ほか）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+impl ModContext {
+    /// ctx% の材料（モデル名は報告の側が足す）
+    fn material(&self) -> crate::ctx_usage::ModCtx {
+        use crate::ctx_usage::{CompactReport, CompactWindow};
+        crate::ctx_usage::ModCtx {
+            percent: self.percent,
+            tokens: self.tokens,
+            // 0 は「窓が分からない」と同じ（0 除算を作らない）
+            window: Some(self.window).filter(|w| *w > 0),
+            model: None,
+            compact: match &self.compact {
+                None => CompactReport::NotReported,
+                Some(c) if c.enabled == Some(false) => CompactReport::Off,
+                Some(c) if c.window == 0 => CompactReport::NotReported,
+                Some(c) => CompactReport::On(CompactWindow {
+                    window: c.window,
+                    at: c.at,
+                }),
+            },
+        }
+    }
+
+    /// 帯の閾値と比べる値（#3144。引き継ぎの判定と同じ [`crate::ctx_usage::judge`] の 1 実装）
+    pub fn judged_percent(&self) -> Option<u32> {
+        let input = crate::ctx_usage::ModCtxInput::Fresh(self.material());
+        crate::ctx_usage::resolve_full(&input, None, None)
+            .judged
+            .map(|j| j.percent)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -986,11 +1040,12 @@ impl ModReport {
     /// ctx% の材料（`ctx_usage::resolve_full` の mod の段）
     pub fn ctx(&self) -> crate::ctx_usage::ModCtx {
         crate::ctx_usage::ModCtx {
-            percent: self.context.as_ref().and_then(|c| c.percent),
-            tokens: self.context.as_ref().and_then(|c| c.tokens),
-            // 0 は「窓が分からない」と同じ（0 除算を作らない）
-            window: self.context.as_ref().map(|c| c.window).filter(|w| *w > 0),
             model: self.model.clone(),
+            ..self
+                .context
+                .as_ref()
+                .map(ModContext::material)
+                .unwrap_or_default()
         }
     }
 }
@@ -1030,6 +1085,14 @@ pub fn parse_report(value: serde_json::Value) -> Result<ModReport, String> {
         clip(text);
     }
     clip(&mut report.mod_version);
+    if let Some(source) = report
+        .context
+        .as_mut()
+        .and_then(|c| c.compact.as_mut())
+        .and_then(|c| c.source.as_mut())
+    {
+        clip(source);
+    }
     report.rate_limits.truncate(MAX_RATE_LIMITS);
     for limit in &mut report.rate_limits {
         clip(&mut limit.kind);
@@ -2136,7 +2199,8 @@ pub fn band_view(input: BandInput) -> BandView {
     // 要注意を先に、あとはペイン番号順（毎回同じ並び = 再描画で行が踊らない）
     workers.sort_by_key(|w| (w.attention.is_none(), w.pane));
     workers.truncate(BAND_MAX_WORKERS);
-    let ctx_percent = input.ctx.as_ref().and_then(|c| c.percent);
+    // #3144: 帯の警告も引き継ぎの判定と同じ値で比べる（自動圧縮の窓に対する割合を含む）
+    let ctx_percent = input.ctx.as_ref().and_then(ModContext::judged_percent);
     let (usage_bar, button_args, band_style) = if input.s7_legacy {
         (None, None, Some("s3"))
     } else {
@@ -3413,9 +3477,84 @@ mod tests {
             tokens: None,
             window: 0,
             percent: None,
+            compact: None,
         });
         let ctx = r.ctx();
         assert_eq!((ctx.percent, ctx.window), (None, None), "窓 0 は不明と同じ");
+    }
+
+    /// #3144: 圧縮の窓の報告を読む。欄が欠けても・知らない形でも、報告の残りは捨てない
+    #[test]
+    fn issue3144_圧縮の窓の報告を読み欄が欠けても報告を捨てない() {
+        use crate::ctx_usage::{CompactReport, CompactWindow};
+        let read = |compact: serde_json::Value| {
+            let mut v = report_json();
+            v["context"]["compact"] = compact;
+            let r = parse_report(v).unwrap();
+            assert_eq!(r.ctx().percent, Some(6));
+            (
+                r.ctx().compact,
+                r.context.as_ref().unwrap().judged_percent(),
+            )
+        };
+        let on = |at| {
+            CompactReport::On(CompactWindow {
+                window: 400_000,
+                at,
+            })
+        };
+        // 59,426 トークン = 100 万の 6%・40 万の 15%
+        assert_eq!(
+            read(
+                serde_json::json!({"enabled": true, "window": 400000, "at": 367000, "source": "settings"})
+            ),
+            (on(Some(367_000)), Some(15))
+        );
+        assert_eq!(
+            read(serde_json::json!({"window": 400000})),
+            (on(None), Some(15)),
+            "enabled が欠けたら効いているとみなす"
+        );
+        assert_eq!(
+            read(serde_json::json!({"enabled": false, "window": 1000000})),
+            (CompactReport::Off, Some(6))
+        );
+        for unknown in [
+            serde_json::json!({"enabled": true}),
+            serde_json::Value::Null,
+        ] {
+            assert_eq!(read(unknown), (CompactReport::NotReported, Some(6)));
+        }
+        // #3144 前の mod（欄そのものが無い）
+        let old = parse_report(report_json()).unwrap();
+        assert_eq!(old.ctx().compact, CompactReport::NotReported);
+    }
+
+    /// #3144: 帯の警告も圧縮の窓で比べる（描く ctx の値は変えない）
+    #[test]
+    fn issue3144_帯の警告は圧縮の窓で比べる() {
+        let warned = |compact: Option<ModCompact>| {
+            let view = band_view(BandInput {
+                ctx: Some(ModContext {
+                    tokens: Some(347_304),
+                    window: 1_000_000,
+                    percent: Some(35),
+                    compact,
+                }),
+                thresholds: BandThresholds::default(),
+                s7_legacy: true,
+                ..BandInput::default()
+            });
+            assert_eq!(view.ctx.as_ref().and_then(|c| c.percent), Some(35));
+            view.warnings.iter().any(|w| w.kind == "ctx")
+        };
+        assert!(warned(Some(ModCompact {
+            enabled: Some(true),
+            window: 400_000,
+            at: Some(367_000),
+            source: None,
+        })));
+        assert!(!warned(None));
     }
 
     #[test]
@@ -3796,6 +3935,7 @@ mod tests {
                 tokens: Some(850),
                 window: 1000,
                 percent: Some(85),
+                compact: None,
             }),
             rate_limits: vec![limit("five_hour", 3.0, "2026-10-08T19:30:00Z", 1)],
             thresholds: BandThresholds::default(),
@@ -4053,6 +4193,7 @@ mod tests {
                 tokens: Some(850),
                 window: 1000,
                 percent: Some(85),
+                compact: None,
             }),
             rate_limits: vec![limit("five_hour", 92.0, "2026-10-08T19:30:00Z", 1)],
             cwd: Some("/w".into()),

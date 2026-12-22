@@ -19,6 +19,9 @@
 //! 3. A/B の env の名前を文字列で読むのは `tako_core::claude_mod` の 1 か所だけ
 //! 4. 上限での停止は画面でしか判定しない: `detect_limit_stop_with` は画面の判定
 //!    （`detect_limit_stop_from_screen(…)?`）を先に通し、mod / codex の手がかりは時刻にだけ効く
+//! 5. 閾値と比べるのは `judged`（#3144。自動圧縮の窓に対する割合を含む値）: 比べる 5 か所
+//!    （[`JUDGED`]）がそれを使う。1 か所だけ `ctx_percent` へ戻っても、窓が 100 万のセッションでは
+//!    同じ答えになるので、窓の狭いセッションが圧縮されるまで気づけない
 //!
 //! # 見逃す側へ倒れないための作り
 //!
@@ -147,6 +150,45 @@ const ROUTES: &[Route] = &[
         lookup: &["mod_ctx"],
         resolve: &["ctx_usage::resolve_full("],
     },
+];
+
+/// 閾値と比べる所（ファイル・名前・窓の始まり・終わり・窓にあるべき字面。#3144）
+const JUDGED: &[(&str, &str, &str, &str, &str)] = &[
+    (
+        DISPATCH,
+        "orchestrator self の ctx_over_threshold",
+        "impl SelfSeed {",
+        "}",
+        "\"ctx_over_threshold\": ctx.over_threshold(",
+    ),
+    (
+        DISPATCH,
+        "worker_status の context_high",
+        "fn apply_worker_status_corrections(",
+        "}",
+        "        judged_percent,",
+    ),
+    (
+        MAIN,
+        "#749 の知らせ",
+        "    fn drive_handoff_nudge(",
+        "    }",
+        "let pct = judged.percent;",
+    ),
+    (
+        CHAT_VIEW,
+        "チャットヘッダの警告",
+        "    pub(crate) fn ctx_gauge(",
+        "    }",
+        "judged >= CTX_WARN_PERCENT",
+    ),
+    (
+        CORE_MOD,
+        "mod の帯の警告",
+        "pub fn band_view(",
+        "}",
+        "ModContext::judged_percent",
+    ),
 ];
 
 struct Sources {
@@ -323,8 +365,33 @@ fn scan_limit_stop(s: &Sources) -> Vec<String> {
     }
 }
 
+fn scan_judged(s: &Sources) -> Vec<String> {
+    let mut out = Vec::new();
+    for (file, name, open, close, needle) in JUDGED {
+        match window(s.get(file), open, close) {
+            None => out.push(report(
+                file,
+                0,
+                &format!("{name} の関数（{open}）が見つからない"),
+            )),
+            Some((_, body)) if body.contains(needle) => {}
+            Some((line, _)) => out.push(report(
+                file,
+                line,
+                &format!(
+                    "{name} が閾値と比べる値に `judged` を使っていない（`{}` が無い）。\
+                     自動圧縮の窓が狭いセッションは閾値に届く前に圧縮される（#3144）",
+                    needle.trim()
+                ),
+            )),
+        }
+    }
+    out
+}
+
 fn all(s: &Sources) -> Vec<String> {
     let mut out = scan_routes(s);
+    out.extend(scan_judged(s));
     out.extend(scan_tree(s));
     out.extend(scan_limit_stop(s));
     out
@@ -444,6 +511,15 @@ fn 逆戻りを名指しできる() {
         );
     });
     assert_named(&found, LIMIT_STOP, "#813");
+    // 5. 閾値と比べる 5 か所を 1 つずつ `ctx_percent` へ戻す
+    for (file, name, open, close, needle) in JUDGED {
+        let found = mutate(&|s| {
+            let src = s.get_mut(file);
+            let (_, body) = window(src, open, close).expect("比べる所の窓が採れる");
+            *src = src.replacen(&body, &body.replace(needle, "ctx_percent"), 1);
+        });
+        assert_named(&found, file, name);
+    }
     // 注入の前の状態は綺麗（上の名指しは注入が原因）
     assert!(all(&base).is_empty());
 }

@@ -98,9 +98,44 @@ pub fn response_fields(r: &CtxResolution) -> Value {
     })
 }
 
+/// 自動圧縮の窓と、閾値と比べた値（#3144。`orchestrator self` / `worker_status` が同じキーを出す）。
+///
+/// - `ctx_compact_window` / `ctx_compact_at` / `ctx_compact_percent`: 圧縮の窓・発火するトークン数・
+///   窓に対する使用率。分からなければ `null` で、理由は `ctx_compact_reason`
+/// - `ctx_judged_percent` / `ctx_judged_by`: `ctx_over_threshold` / `context_high` が比べた値と、その出どころ
+///
+/// `r` が `None` なのは claude の経路で解決しなかったとき（codex は rollout の実数）。`percent` をそのまま
+/// 比べた値とし、圧縮の窓を答える mod の報告が無い理由（`mod_reason`）を返す
+pub fn compact_fields(
+    r: Option<&CtxResolution>,
+    percent: Option<u32>,
+    mod_reason: &Value,
+) -> Value {
+    let judged = match r {
+        Some(r) => r.judged,
+        None => ctx_usage::judge(percent, None, None, false),
+    };
+    json!({
+        "ctx_compact_window": r.and_then(|r| r.compact).map(|c| c.window),
+        "ctx_compact_at": r.and_then(|r| r.compact).and_then(|c| c.at),
+        "ctx_compact_percent": r.and_then(|r| r.compact_percent),
+        "ctx_compact_reason": match r {
+            Some(r) => json!(r.compact_reason),
+            None => mod_reason.clone(),
+        },
+        "ctx_judged_percent": judged.map(|j| j.percent),
+        "ctx_judged_by": judged.map(|j| j.by.as_str()),
+    })
+}
+
 /// 応答 JSON へ ctx 系のキーを混ぜ込む（オブジェクトでなければ何もしない）
 pub fn merge_response_fields(target: &mut Value, r: &CtxResolution) {
-    let Some(fields) = response_fields(r).as_object().cloned() else {
+    merge_fields(target, response_fields(r));
+}
+
+/// 応答 JSON へキーを足す（どちらかがオブジェクトでなければ何もしない）
+pub fn merge_fields(target: &mut Value, fields: Value) {
+    let Value::Object(fields) = fields else {
         return;
     };
     if let Some(obj) = target.as_object_mut() {
@@ -220,6 +255,7 @@ mod tests {
             tokens: Some(59_426),
             window: Some(1_000_000),
             model: Some("claude-haiku-5-5".into()),
+            ..ModCtx::default()
         });
         // 存在しない session_id を渡しても transcript を引きに行かない（mod が答えた）
         let r = resolve_with(Some("no-such-session"), None, &fresh, false);
@@ -249,6 +285,63 @@ mod tests {
         assert_eq!(v["ctx_mod_reason"], json!("disabled"));
     }
 
+    /// #3144: 応答の欄は self / worker_status で同じ 1 実装。claude の経路で解決しない（codex）ときは
+    /// ctx_percent をそのまま比べ、窓は null と理由
+    #[test]
+    fn issue3144_圧縮の窓の欄は値か理由のどちらかを必ず返す() {
+        use tako_core::ctx_usage::{CompactReport, CompactWindow};
+        let fresh = |compact| {
+            ModCtxInput::Fresh(ModCtx {
+                percent: Some(35),
+                tokens: Some(347_304),
+                window: Some(1_000_000),
+                model: None,
+                compact,
+            })
+        };
+        let known = resolve(
+            None,
+            None,
+            &fresh(CompactReport::On(CompactWindow {
+                window: 400_000,
+                at: Some(367_000),
+            })),
+        );
+        assert_eq!(
+            compact_fields(Some(&known), known.percent, &Value::Null),
+            json!({
+                "ctx_compact_window": 400_000,
+                "ctx_compact_at": 367_000,
+                "ctx_compact_percent": 87,
+                "ctx_compact_reason": null,
+                "ctx_judged_percent": 87,
+                "ctx_judged_by": "compact_window",
+            })
+        );
+        let unknown = resolve(None, None, &fresh(CompactReport::NotReported));
+        assert_eq!(
+            compact_fields(Some(&unknown), unknown.percent, &Value::Null),
+            json!({
+                "ctx_compact_window": null,
+                "ctx_compact_at": null,
+                "ctx_compact_percent": null,
+                "ctx_compact_reason": "mod_no_compact_window",
+                "ctx_judged_percent": 35,
+                "ctx_judged_by": "ctx_percent",
+            })
+        );
+        // codex: 今までどおり rollout の値で比べる
+        let codex = compact_fields(None, Some(61), &json!("mod_absent"));
+        assert_eq!(codex["ctx_judged_percent"], json!(61));
+        assert_eq!(codex["ctx_judged_by"], json!("ctx_percent"));
+        assert_eq!(codex["ctx_compact_window"], Value::Null);
+        assert_eq!(codex["ctx_compact_reason"], json!("mod_absent"));
+        // 何も分からなければ比べる値も無い
+        let none = compact_fields(None, None, &json!("mod_absent"));
+        assert_eq!(none["ctx_judged_percent"], Value::Null);
+        assert_eq!(none["ctx_judged_by"], Value::Null);
+    }
+
     #[test]
     fn issue1880_画面とmodのずれは警告文になる() {
         let screen = ScreenCtx {
@@ -260,6 +353,7 @@ mod tests {
             tokens: None,
             window: Some(1_000_000),
             model: None,
+            ..ModCtx::default()
         });
         let r = resolve(None, Some(&screen), &fresh);
         let w = window_warning(&r)

@@ -171,6 +171,9 @@ pub(crate) struct ChatPaneState {
     pub messages: Vec<ChatMessage>,
     pub model: Option<String>,
     pub ctx_percent: Option<f64>,
+    /// 警告と `/compact` のヒントが閾値と比べる値（#3144。自動圧縮の窓に対する割合を含む =
+    /// 引き継ぎの判定と同じ `ctx_usage` の `judged`）。無ければ `ctx_percent` で比べる
+    pub ctx_judged: Option<f64>,
     /// `ctx_percent` の取得元（`agents` / `mod` / `screen` / `transcript` / `none`。#1880）。
     /// `tako ui-mode` の `chat_header` に載る（残量バーの値がどこから来たかを外から読める）
     pub ctx_source: &'static str,
@@ -202,7 +205,8 @@ impl ChatPaneState {
     /// コンテキスト残量バーの (残量 0.0〜1.0, 警告か)。ctx% が取れないときは None
     pub(crate) fn ctx_gauge(&self) -> Option<(f32, bool)> {
         let used = self.ctx_percent?.clamp(0.0, 100.0);
-        Some((((100.0 - used) / 100.0) as f32, used >= CTX_WARN_PERCENT))
+        let judged = self.ctx_judged.map_or(used, |j| j.max(used));
+        Some((((100.0 - used) / 100.0) as f32, judged >= CTX_WARN_PERCENT))
     }
 
     /// 残量が少ないときの `/compact` ヒントを出すか（#739 / §2.3）。
@@ -4126,6 +4130,7 @@ impl TakoApp {
                 },
                 ctx_mod_reason: data.ctx.mod_reason,
                 ctx_percent: data.ctx_percent.or(data.ctx.percent.map(f64::from)),
+                ctx_judged: data.ctx.judged.map(|j| f64::from(j.percent)),
                 busy,
                 queued: data.queued,
                 read_only: data.read_only,
@@ -4686,6 +4691,24 @@ mod tests {
         // 範囲外の値でもバーは 0〜1 に収まる
         let (left, _) = state(Some(140.0)).ctx_gauge().expect("値がある");
         assert_eq!(left, 0.0);
+    }
+
+    /// #3144: 警告とヒントは圧縮の窓に対する割合で出す。バーの長さ（ctx_percent）は変えない
+    #[test]
+    fn issue3144_残量の警告は圧縮の窓で比べる() {
+        let state = |judged: Option<f64>| ChatPaneState {
+            ctx_percent: Some(35.0),
+            ctx_judged: judged,
+            ..Default::default()
+        };
+        let (left, warn) = state(Some(87.0)).ctx_gauge().expect("値がある");
+        assert!((left - 0.65).abs() < 1e-6);
+        assert!(warn);
+        assert!(state(Some(87.0)).ctx_hint());
+        for judged in [None, Some(35.0)] {
+            assert_eq!(state(judged).ctx_gauge().map(|g| g.1), Some(false));
+            assert!(!state(judged).ctx_hint());
+        }
     }
 
     /// #739: `/compact` ヒントは警告色と同じ境界（80% 使用）で出る。
