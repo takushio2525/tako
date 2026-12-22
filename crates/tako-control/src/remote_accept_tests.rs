@@ -590,68 +590,63 @@ const RETURN_BOUND: Duration = Duration::from_secs(3);
 /// 受け入れのスレッドを `watches` の本数だけ止める（どれも同じソケットで accept している）。fd 表を 0 本空きに
 /// して相手を 1 本ずつ繋ぎ、accept に EMFILE を返させる（XNU は取り出した接続を捨てる）。1 本止まるごとに、
 /// 止まったスレッドが閉じた fd を埋め直す（空きが 2 本あると accept と tiny_http の try_clone が通って止まらない）。
-/// 止め終えたら待ち行列に残った相手を閉じて空にして返す（[`drain_queue`]。#3125: tiny_http の受け入れのスレッドは
-/// accept の誤りなら何でも抜け、XNU の accept はまれに ECONNABORTED を返す。そのスレッドの数だけ相手が消費されずに
-/// 待ち行列へ残り（実測: 32 本中 2 本が ECONNABORTED で抜け、待ち行列に 2 本残った）、2 本以上残ると backlog 1 に
-/// 縮めた時点で満杯になって [`fill_queue`] が 1 本も入れられなかった）
+///
+/// 止まったことは fd を埋め直せたことで知り、**全部止まるまで待ち受けの fd へ syscall を当てない**（見張り
+/// `listener_alive` も当てない。#3140）。XNU の close は、閉じる fd で別のスレッドが syscall の途中だと、複製の fd が
+/// 共有するソケット本体を「排出中」（`SS_DRAINING`）にし、二度と戻さない。以後そのソケットで眠る accept は、
+/// 相手を待ち行列に残したまま ECONNABORTED で抜ける。残った相手で backlog 1 が先に埋まって [`fill_queue`] が
+/// 1 本も入れられず、張り直した受け入れのスレッドも最初の相手で抜けて答えなくなっていた
 #[cfg(unix)]
 fn stop_accept_threads(port: u16, watches: &[&ListenerWatch]) {
     let pre: Vec<fill::PreSocket> = watches.iter().map(|_| fill::PreSocket::new()).collect();
     let mut filled = fill::fill();
     let mut refill: Vec<std::fs::File> = Vec::new();
-    let dead = || {
-        watches
-            .iter()
-            .filter(|w| local_endpoint::listener_alive(w) == Some(false))
-            .count()
-    };
     let mut held = Vec::new();
     for (round, socket) in pre.into_iter().enumerate() {
         held.push(socket.connect(port).expect("待ち行列へ繋がる"));
-        // fd 表が満杯の間はファイルを開けないので、見張り（fd を新しく使わない）で待つ
+        // 空きは 0 本なので、開けるのは止まったスレッドが待ち受けの fd を閉じた後だけ
         assert!(
-            wait_until(|| dead() > round, BUDGET),
+            wait_until(
+                || {
+                    while let Ok(f) = std::fs::File::open("/dev/null") {
+                        refill.push(f);
+                    }
+                    refill.len() > round
+                },
+                BUDGET
+            ),
             "{} 本目の受け入れのスレッドが止まらない",
             round + 1
         );
-        while let Ok(f) = std::fs::File::open("/dev/null") {
-            refill.push(f);
-        }
     }
+    // もう閉じるスレッドは居ないので、ここからは待ち受けの fd を見てよい
+    let alive = watches
+        .iter()
+        .filter(|w| local_endpoint::listener_alive(w) != Some(false))
+        .count();
+    assert_eq!(alive, 0, "止めたはずの受け入れのスレッドが残っている");
     drop(refill);
     filled.restore();
+    assert!(
+        !queue_has_peer(port),
+        "止めた後の待ち行列に相手が残っている（受け入れのスレッドが相手を取り出さずに抜けた = 閉じる途中の fd を\
+         別のスレッドが掴んでソケットが排出中になった。#3140）"
+    );
     drop(held);
-    let left = drain_queue(port);
-    if left > 0 {
-        eprintln!("#3125: 受け入れのスレッドを止めた後の待ち行列に残った相手 {left} 本を閉じた");
-    }
 }
 
-/// 受け入れのスレッドが 1 本も居ない待ち受け（127.0.0.1:`port`）の待ち行列に残った相手を、同じソケットで
-/// 受け入れて閉じ、空にする。閉じた本数を返す（取り手は他に居ないので、読めると言われた accept は待たない）
+/// 待ち受け（127.0.0.1:`port`）の待ち行列に、まだ受け入れていない相手が居るか（待たずに見るだけ）
 #[cfg(unix)]
-fn drain_queue(port: u16) -> usize {
-    let fd = listening_fd(port);
-    let mut drained = 0;
-    loop {
-        let mut ready = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: 自分のプロセスの fd を 1 つ渡し、待たずに読めるかだけを見る
-        if unsafe { libc::poll(&mut ready, 1, 0) } <= 0 {
-            return drained;
-        }
-        // SAFETY: 相手の名前は要らない（null）。取り出した接続が既に切れていれば誤りが返る（待ち行列からは消える）
-        let conn = unsafe { libc::accept(fd, std::ptr::null_mut(), std::ptr::null_mut()) };
-        if conn >= 0 {
-            // SAFETY: 今受け入れた自分の fd を閉じるだけ
-            unsafe { libc::close(conn) };
-        }
-        drained += 1;
-        assert!(drained <= 256, "待ち行列が空にならない");
-    }
+fn queue_has_peer(port: u16) -> bool {
+    let mut ready = libc::pollfd {
+        fd: listening_fd(port),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: 自分のプロセスの fd を 1 つ渡し、待たずに読めるかだけを見る
+    let n = unsafe { libc::poll(&mut ready, 1, 0) };
+    assert!(n >= 0, "poll: {}", io::Error::last_os_error());
+    n > 0
 }
 
 /// 待ち受け（127.0.0.1:`port`）の backlog を縮める。持ち手と複製は同じソケットなので、どの fd から呼んでも効く
