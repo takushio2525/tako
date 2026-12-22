@@ -5207,7 +5207,7 @@ CI 完了前に merge され（merge 04:24:10 / Windows 完了 04:48:24）、過
 
 ## CI の Windows ジョブの契約（Issue #1278 / #583 / #1264）
 
-**Windows ジョブの `cargo test --workspace --no-fail-fast` は blocking**。
+**Windows の `cargo test --workspace --no-fail-fast`（`windows-tests` ジョブ）は blocking**。
 壊れたら CI は赤になる。ここを `continue-on-error` へ倒し戻してはいけない
 （番犬 `crates/tako-control/tests/ci_windows_test_compile.rs`）。
 
@@ -5218,16 +5218,19 @@ CI 完了前に merge され（merge 04:24:10 / Windows 完了 04:48:24）、過
 - **`--no-fail-fast` は必須**。既定の cargo は最初に失敗したテストバイナリで打ち切るので、
   その先のクレートが 1 件も走らない（実測 2026-09-22 の main: tako-app の 1 件で止まり
   tako-control / tako-core は 0 件実行）。全数が採れないと 1 回の CI で 1 件しか直せない
-- ステップの順は「コンパイル検査（`--no-run`）→ 名指しの実行検査（Win32 FFI = #1282 /
-  psmux = #1314）→ **全数** → 警告ゲート」。名指しを**手前**に置くのは、全数が赤いと以降のステップが
-  skip されて「FFI は通ったのか」が読めなくなるため。名指しのステップに
-  `--workspace` を付けてはいけない（全数を 1 本に保ち、ログで責任を分ける）
+- 名指しの実行検査と全数は**並走する別のジョブ**に置く（#3134）。`windows` は「ビルド → setup とインストーラーの
+  一巡 → 名指しの実行検査（Win32 FFI = #1282 / psmux = #1314 ほか）→ 外部から取る実走 → `cargo build` の警告ゲート →
+  winget の実走」、`windows-tests` は「コンパイル検査（`--no-run`）→ **全数** → `cargo test --no-run` の警告ゲート」。
+  名指しの段を全数と別に持つのは、全数が赤くても「FFI は通ったのか」を段の名前で読むため。名指しのステップに
+  `--workspace` を付けてはいけない（全数を 1 本に保ち、ログで責任を分ける）。**Windows でだけ動く検査の段は
+  `windows` に足す**（`windows-tests` は最長の列なので、準備・コンパイル・全数・ゲート以外を足さない）
 - **コンパイラの警告も 0 件に保つ**（#1537 / #1827）。Windows の cfg の内側だけで出る警告は
   macOS の clippy（`-D warnings`）からは見えず、ゲートが無いあいだに 36 件まで積み上がった。
   段「Windows のコンパイラの警告 0 件のゲート」が `scripts/warning-gate.sh` に
-  `cargo build --workspace` と `cargo test --workspace --no-run` の両方を通す（済んだ単位の警告を
-  再生させて数えるので数秒。build も数えるのは、統合テストの無い tako-app の非テストの bin が
-  `--no-run` では作られないため）。テストのコンパイル（`id: test-build`）が通っていれば全数が赤でも走る。
+  `cargo build --workspace`（`windows`）と `cargo test --workspace --no-run`（`windows-tests`）を通す（済んだ単位の
+  警告を再生させて数えるので数秒。数える単位を組んだジョブに 1 本ずつ置く。build も数えるのは、統合テストの無い
+  tako-app の非テストの bin が `--no-run` では作られないため）。組む段（`id: build` / `id: test-build`）が通っていれば、
+  途中の検査や全数が赤でも走る。
   **`RUSTFLAGS=-D warnings` で代えない**（`.cargo/config.toml` の `+crt-static` = #587 を上書きする）。
   手元は `scripts/check-windows.sh` が同じ 1 実装を通す。直し方の順（消す / 使う側の cfg へ寄せる /
   理由つきの `#[cfg_attr(windows, allow(dead_code))]`）は `.agent/commands.md` の同名の行。
@@ -5237,7 +5240,7 @@ CI 完了前に merge され（merge 04:24:10 / Windows 完了 04:48:24）、過
   **windows ジョブと並走する別ジョブ `windows-clippy`**（「Windows（clippy の指摘 0 件のゲート。#2850）」）が
   macOS の lint のジョブ（`macos-checks`。#3126）の clippy と**同じ 3 つの feature 宇宙**を同じ `scripts/warning-gate.sh` に通す
   （`-- -D warnings` は付けない = 最初に指摘の出たクレートで止まり依存先が検査されない）。
-  **windows ジョブの段にしない**: clippy は check の単位でビルドの成果物を使い回せず約 13 分かかるので、段にすると
+  **windows / windows-tests ジョブの段にしない**: clippy は check の単位でビルドの成果物を使い回せず約 13 分かかるので、段にすると
   windows ジョブがそのぶん伸びる（段だった PR #2862 の run で 81.5 分 = 上限 90 分の手前）。別ジョブは約 15 分で
   windows ジョブより先に終わる。**キャッシュは持たない**（licenses ジョブと同じ。速くしても CI の待ちは縮まず、
   clippy の単位の rust-cache 約 1.4 GiB が Actions のキャッシュの上限 10 GiB をあふれさせる）。
@@ -5282,8 +5285,10 @@ rust-cache（`Swatinem/rust-cache@v2`）を使う箇所（`ci.yml` の macOS / W
 **直前のステップで `scripts/lib/cargo-root-manifest-key.sh` の
 指紋を作り、rust-cache の `key` へ渡す**。rust-cache を新しく足すときもこの 2 ステップの組にする
 （テスト `scripts/test-cargo-root-manifest-key-1915.sh` が CI の `macos-checks` ジョブで数と並びを見る）。
-**保存は main の push だけ**（`save-if: ${{ github.ref == 'refs/heads/main' }}`。#3126）。同じテストが
-rust-cache の本数とこの行の本数の一致を見る（理由は下の「CI の macOS は 2 本を並走させる」節）。
+**保存は main の push だけ**（`save-if: ${{ github.ref == 'refs/heads/main' }}`。#3126。理由は下の
+「CI の macOS は 2 本を並走させる」節）。例外は、ほかのジョブが main で保存するキャッシュを**読むだけ**の箇所
+（`save-if: false`。#3134 の `windows-tests` が `windows` のものを読む）で、両方に同じ `shared-key` を書く。
+同じテストが、どの箇所もこの 2 つのどちらかで、読むだけの鍵を保存する箇所がちょうど 1 つあることを見る。
 
 **タグで起動する workflow（`release-windows.yml`）には rust-cache を置かない（#1921）**。
 GitHub のキャッシュは ref ごとに分かれ、タグの run が復元できるのは「そのタグ」と
@@ -5363,9 +5368,42 @@ cancelled で赤になり、回し直しにまた 90 分。PR #3102 の run 4797
   終了コード 6（base にだけある job = `macos-checks`。#2883）を返す。古い head の 1 本のジョブ
   「macOS（build + lint + test）」は lint とスクリプトも回しているので、`TAKO_WAIT_PR_CHECKS_SET=head` で
   判定してよい（main を取り込んで回し直してもよい）
-- Windows ジョブ（上限 90 分）はランナーの速さが 3 段あり、テストの実行が 19 / 28 / 34 分と一律にずれる。
-  遅い段ではキャッシュが当たっても 74〜77 分、外れると 83〜87 分（同じ 18 run）。`save-if` で消えるのは外れの
-  ビルド +6 分と保存 2〜4 分で、遅い段の当たりの 77 分は残る（テストの列の分け方は #3134）
+- Windows も同じ理由でテストの列を分けた（次の節）
+
+## CI の Windows は全数のテストを別ジョブで並走させる（Issue #3134）
+
+`ci.yml` の Windows は、**`windows`「Windows（build + setup + 名指しの実行検査）」**と
+**`windows-tests`「Windows（全数のテスト。#3134）」**（と #2850 の `windows-clippy`）が並走する。段の分担は
+上の「CI の Windows ジョブの契約」節。以前は前の 2 つが 1 本で直列に回り、Windows のランナーの速さが 3 段に
+分かれるので、遅い段では rust-cache が当たっても上限 90 分の 82〜92% に来ていた。
+
+分ける前の内訳（分。2026-12-08〜23 の run のうち全数のテストまで走った 45 本。キャッシュは全部当たり）:
+
+| 速さの段 | 本数 | 全体 | ビルド | setup・インストーラー | テストのコンパイル | 名指しの実行検査 | 外部から取る実走 | 全数のテスト | Spectre libs |
+|---|---|---|---|---|---|---|---|---|---|
+| 速い | 9 | 48.4〜62.2 | 3.6〜4.7 | 1.5〜2.0 | 11.2〜13.8 | 7.5〜9.1 | 0〜3.8 | 19.9〜23.2 | 2.6〜9.0 |
+| 中 | 15 | 63.3〜77.7 | 4.7〜5.8 | 1.8〜2.4 | 13.3〜16.8 | 9.0〜10.9 | 0〜6.8 | 26.1〜31.0 | 3.8〜6.4 |
+| 遅い | 21 | 74.3〜83.2 | 5.4〜6.3 | 2.1〜2.4 | 16.0〜17.6 | 10.8〜11.7 | 0〜4.7 | 32.4〜35.6 | 3.5〜5.5 |
+
+- **互いを待たせない**（`needs` は `changes` だけ・`if:` は同じ行）。片方が赤でももう片方の結果が残る。1 本だった頃は
+  手前の段が 1 つ赤いと全数が 1 件も走らず、12/14〜12/23 に 9 本あった（どれも #1886 の実走の段）
+- **`windows-tests` で `cargo build --workspace` を回さない**。テストが使う exe（`CARGO_BIN_EXE_*`）は
+  `cargo test --workspace` が自分で組み、`target/debug` の tako-app.exe を見るテストは無い。逆に `windows` で
+  `cargo test --workspace --no-run` を回さない（遅い段で 16〜18 分。名指しの段は `-p` で組むので features が変わり、
+  もともと `--workspace` で組んだ物をほとんど使えていなかった）
+- **キャッシュは `windows` が保存し、`windows-tests` は同じ `shared-key` で読むだけ**。1 本約 1.9 GB あり、合計は
+  12/23 に 10.09 GB = 上限の 10 GB に届いている。中身は足りる: キャッシュ無しの run 47978533436 で
+  `cargo build --workspace` の後の `--no-run` が組んだ外部クレートは 0 個。`-p` の段だけが組む外部クレートが
+  115 個あるので、保存するのは逆ではなく `windows` の側にする
+- **比べた案**: 名指しの段を 1 本の `cargo test` にまとめる案は、段を全部消せても最長の run の 83.2 分が 72.1 分にしか
+  ならない。上限を上げる案は待ちが延びるだけ。全数の側を `--test` の glob で 2 本へ割る案は、両方でライブラリの
+  コンパイルと準備が重なるので、`windows-tests` が再び上限の 75%（67.5 分）に近づくまで採らない
+- 番犬は `ci_windows_test_compile.rs`（段の分担・並び・`needs`・`if`・ゲート・版。崩した写しを名指しで落とす自己検査つき）、
+  キャッシュの組は `scripts/test-cargo-root-manifest-key-1915.sh`、判定とチェック名は
+  `scripts/test-ci-change-scope-2084.sh`、待ちの上限は `issue2501_wait_timeout_docs_watchdog.rs`
+- **切り替えの日の注意**: 分ける前の main から分かれた PR は、`wait-pr-checks.sh` / `merge-pr.sh` が終了コード 6
+  （base にだけある job。#2883）を返す。古い head の 1 本のジョブ「Windows（build + test スモーク）」は全数も
+  回しているので、`TAKO_WAIT_PR_CHECKS_SET=head` で判定してよい（main を取り込んで回し直してもよい）
 
 ## docs だけの変更で Rust の重いジョブを skip する（Issue #2084）
 
@@ -5417,7 +5455,8 @@ Windows（約 30 分）を回した。macOS のランナーは同時に数本し
 - ライセンス一覧の検査（`licenses` ジョブ・ubuntu。#1851）は macOS / Windows と同じく判定で skip する。
   依存（`Cargo.*`）も `THIRD-PARTY-LICENSES.md` も docs/ と .agent/ の外なので、触れば必ず走る。
   仕組みは `.agent/release.md`「配布物に同梱するライセンス」
-- Windows の clippy のゲート（`windows-clippy` ジョブ。#2850）も同じ判定で skip し、macOS ジョブの lint と同じく
+- Windows の全数のテスト（`windows-tests` ジョブ。#3134）は `windows` と同じ行の `if:` で skip する（定期実行では
+  両方走る）。Windows の clippy のゲート（`windows-clippy` ジョブ。#2850）も同じ判定で skip し、macOS ジョブの lint と同じく
   定期実行でも走らない（`if:` は macOS ジョブと同じ行。番犬 `ci_windows_test_compile.rs` が突き合わせる）。
   待ちの期待するチェック名は `wait-pr-checks.sh` が ci.yml の job 名から導くので、job を足し引きしても手で
   揃える箇所は無い（本数と名前を本物の ci.yml で突き合わせるのは `scripts/test-ci-change-scope-2084.sh` の E 節）
@@ -5434,8 +5473,8 @@ Windows（約 30 分）を回した。macOS のランナーは同時に数本し
   #2790 の段は外部に依らないので毎回走る。条件なしへ戻すと番犬 `issue2791_windows_agent_install_watchdog`
   と `scripts/test-ci-change-scope-2084.sh` の F 節が落ちる。任意依存の winget の実走（#2433。
   `scripts/windows/test-deps-install-2433.ps1 -Mode real`。psmux を入れ、Git を外して入れ直す）も同じ
-  `agent_install` に乗る（`setup_deps.rs` とその検査を `AGENT_INSTALL` に足した）。Git を外すので、PATH の git を
-  使う全数のテストの**後ろ**に置く。偽の winget で断りを見る `-Mode fake` は毎回走る（番犬 `issue2433_dep_privilege_watchdog`）
+  `agent_install` に乗る（`setup_deps.rs` とその検査を `AGENT_INSTALL` に足した）。Git を外すので、`windows`
+  ジョブの**最後**に置く（全数のテストは別のランナーの `windows-tests` で回る）。偽の winget で断りを見る `-Mode fake` は毎回走る（番犬 `issue2433_dep_privilege_watchdog`）
 - 検証は `bash scripts/test-ci-change-scope-2084.sh`（`changes` ジョブの最初のステップ。
   パスの境界・本物の git で作った merge コミット / 浅い clone / push の before・番犬の拾い方・
   ci.yml の配線・待ち側が本物の ci.yml から導く期待名・導入代行の実走の判定と配線（F 節）。

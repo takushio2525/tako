@@ -13,10 +13,13 @@
 //!    A/B の旧アームのように理由があって残すものは、同じ行か直前の行の `tako:ps-file-ok <理由>` で通す
 //! 2. インストーラを起こす `Command` は `InstallRecipe::installer_command` の 1 実装だけが組む
 //!    （`setup_bootstrap` が引数を自前で組み直す形へ戻らない）
-//! 3. Windows の CI がポリシーを強制した状態の実行検査を、全数より手前に名指しで回している
+//! 3. Windows の CI がポリシーを強制した状態の実行検査を、名指しの段で回している
 //!    （ステップ・スクリプト・テストの 3 点が揃い、スクリプトは置いたポリシーを `finally` で戻す）
 
 use std::path::{Path, PathBuf};
+
+#[path = "common/ci_windows.rs"]
+mod ci_windows;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -223,16 +226,11 @@ fn issue2790_windowsのciがポリシーを強制した状態の実行検査を�
         "ポリシーの実行検査が非ブロッキングに倒されている（#2790）:\n{}",
         steps[policy]
     );
-    let full = steps
-        .iter()
-        .position(|s| s.contains("cargo test --workspace --no-fail-fast"))
-        .expect("windows ジョブに全数のテストのステップが無い");
+    // 全数は別のランナーで並走する（#3134）ので、名指しの段が置いたポリシーは全数に届かない
+    let full = ci_windows::parallel_full_run(&read(".github/workflows/ci.yml"))
+        .unwrap_or_else(|e| panic!("{e}"));
     assert!(
-        policy < full,
-        "ポリシーの実行検査は全数より手前に置く（#1282 と同じ理由。#2790）"
-    );
-    assert!(
-        !steps[full].contains("TAKO_2790_POLICY"),
+        !full.contains("TAKO_2790_POLICY"),
         "全数のテストにポリシーの印を付けない（ポリシーは名指しのステップの中だけで置く）"
     );
 

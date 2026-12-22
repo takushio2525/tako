@@ -14,7 +14,7 @@
 //! （#2822 の検査と同じ）。修正前の形は同じバイナリの `TAKO_2827_LEGACY=1` で並べて取る = A/B。env を書くので
 //! `run_alone!` の子の中で走らせる（#2400）。`.ps1` はテストごとの置き場へ書く（#2659）。
 //!
-//! CI は `.github/workflows/ci.yml` の windows ジョブが全数より手前に名指しで回す。結果の行（`TAKO2827_*`）を
+//! CI は `.github/workflows/ci.yml` の windows ジョブが名指しの段で回す。結果の行（`TAKO2827_*`）を
 //! `--nocapture` でログへ残す。
 //!
 //! テストの冒頭で `FreeConsole` して出荷構成（コンソールを持たない GUI プロセス）に合わせる（`encoding_conpty.rs` と同じ）。

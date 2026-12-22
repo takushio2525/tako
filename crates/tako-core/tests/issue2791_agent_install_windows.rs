@@ -18,7 +18,7 @@
 //! 旧形（子スコープ）は `powershell_script_text_command_in(script, true)` で組み、同じ偽物で
 //! 「片付けが飛ぶ」ことを示す（偽物が壊れているのではなく、スコープのせいだと分かる）。
 //!
-//! CI の `scripts/windows/test-agent-install-2791.ps1` は、ふだんの全数より手前でこのテストを
+//! CI の `scripts/windows/test-agent-install-2791.ps1` は、ふだんの全数とは別の段でこのテストを
 //! ポリシーなし・HKCU Restricted・HKLM AllSigned の 3 通りで走らせる（`TAKO_2791_POLICY=<スコープ>:<値>`。
 //! 値は結果の行へ写すだけ。ポリシーが効いていることの確かめは #2790 の検査が持つ）。
 //!

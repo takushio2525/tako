@@ -12,7 +12,7 @@
 //! 5.1 の回は `ProgramFiles` を pwsh 7 の無い置き場へ向けて倒す（#2812 の検査と同じ）。修正前の形は同じバイナリの
 //! `TAKO_2822_LEGACY=1` で並べて取る = A/B。env を書くので `run_alone!` の子の中で走らせる（#2400）。
 //!
-//! CI は `.github/workflows/ci.yml` の windows ジョブが全数より手前に名指しで回す。結果の行（`TAKO2822_PANE*`）を
+//! CI は `.github/workflows/ci.yml` の windows ジョブが名指しの段で回す。結果の行（`TAKO2822_PANE*`）を
 //! `--nocapture` でログへ残す。
 //!
 //! テストの冒頭で `FreeConsole` して出荷構成（コンソールを持たない GUI プロセス）に合わせる（`encoding_conpty.rs` と同じ）。

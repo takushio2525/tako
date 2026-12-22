@@ -13,7 +13,7 @@
 //!    受け入れゲートの包み（#2812）は共有の片 `powershell_exit_code_script` のまま（字面を変えない）
 //! 3. 断りの文を組むのは `setup_bootstrap::run_installer` の 1 実装（CLI と MCP がどちらも通る）で、捕捉した
 //!    stderr は共有の平文化（`powershell_stderr_text`）を通す。色の符号を自前で除く 2 つ目の実装を書かない
-//! 4. Windows の CI が実物の 5.1 / pwsh 7 で導入代行と実行ペインを失敗させる検査を、全数より手前に名指しで回す
+//! 4. Windows の CI が実物の 5.1 / pwsh 7 で導入代行と実行ペインを失敗させる検査を、名指しの段で回す
 //! 5. 仕様（`.agent/requirements.md` の FR-2.33.1 / FR-3.18.1）が #2822 の形を書いている
 
 use std::path::{Path, PathBuf};
@@ -282,10 +282,6 @@ fn windows_steps() -> Vec<String> {
 #[test]
 fn issue2822_windowsのciが実物の51とpwsh7で導入代行と実行ペインを失敗させる検査を名指しで回す() {
     let steps = windows_steps();
-    let full = steps
-        .iter()
-        .position(|s| s.contains("cargo test --workspace --no-fail-fast"))
-        .expect("windows ジョブに全数のテストのステップが無い");
     for (test, krate, needles) in [
         (
             INSTALL_TEST,
@@ -331,10 +327,6 @@ fn issue2822_windowsのciが実物の51とpwsh7で導入代行と実行ペイン
         assert!(
             !step.contains("continue-on-error") && !step.contains("if:"),
             "#2822 の {test} のステップが非ブロッキング・条件つきに倒されている（外部に依らないので毎回走らせる）:\n{step}"
-        );
-        assert!(
-            at < full,
-            "#2822 の {test} のステップは全数より手前に置く（#1282 と同じ理由）"
         );
         let body = read(&format!(
             "crates/{}/tests/{test}.rs",

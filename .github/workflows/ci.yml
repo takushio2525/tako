@@ -2,6 +2,7 @@
 #
 # Windows ジョブは Phase 0 残タスク「windows ランナーでの PoC 相当ビルド・スモーク」を兼ねる
 # （実機が無いため CI が唯一の Windows 検証手段。.agent/roadmap.md Phase 1）。
+# windows（ビルド + setup + 名指しの実行検査）・windows-tests（全数のテスト。#3134）・windows-clippy（#2850）の 3 本が並走する。
 # gpui の Windows ビルド前提（Spectre-mitigated libs 等）は .agent/architecture.md を参照。
 #
 # docs だけの変更（docs/ と .agent/ の md）では macOS / Windows の Rust ジョブを skip する（#2084）。
@@ -566,8 +567,19 @@ jobs:
         working-directory: web/tako-remote
         run: npm run e2e -- --workers=2
 
+  # Windows は 3 本のジョブを並走させる（全数のテストを分けたのは #3134）。以前は windows の 1 本で、ビルド・setup と
+  # インストーラーの一巡・テストのコンパイル・名指しの実行検査・全数のテストを直列に回し、ランナーが遅い段の run では
+  # rust-cache が当たっても 74〜83 分（上限 90 分の 82〜92%）かかっていた。
+  #   - windows（この job）: ビルド + setup とインストーラーの一巡 + 名指しの実行検査 + 外部から取る実走 +
+  #     `cargo build` の警告ゲート
+  #   - windows-tests: テストのコンパイル（--no-run）+ 全数のテスト + `cargo test --no-run` の警告ゲート。最長の列
+  #   - windows-clippy: clippy の 3 宇宙（#2850）
+  # 2 本は互いを待たない（どちらも needs は changes だけ）。片方が赤でも、もう片方の結果は最後まで出る。
+  # 分ける前は手前の段が 1 つ赤いと全数が 1 件も走らなかった（12/14〜12/23 に 9 本。どれも #1886 の実走の段）。
+  # このジョブに `cargo test --workspace` を戻さない（番犬 crates/tako-control/tests/ci_windows_test_compile.rs）。
+  # 所要の実測と比べた案の全文は .agent/conventions.md「CI の Windows は全数のテストを別ジョブで並走させる（#3134）」
   windows:
-    name: Windows（build + test スモーク）
+    name: Windows（build + setup + 名指しの実行検査）
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
@@ -620,18 +632,20 @@ jobs:
         run: key=$(bash scripts/lib/cargo-root-manifest-key.sh) && echo "key=$key" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@v2
         with:
-          key: manifest-${{ steps.cargo-root.outputs.key }}
+          # windows-tests が同じ鍵で読むので、job 名の入らない shared-key で名前を固定する（#3134）
+          shared-key: manifest-${{ steps.cargo-root.outputs.key }}-windows
           # 保存は main の push だけ（macOS ジョブと同じ理由。#3126）。PR ごとの保存は 1 本約 1.9 GB で、
           # 他の PR から読めないまま main のキャッシュを押し出していた。PR の run の保存の段（2〜4 分）も消える
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: ビルド
+        id: build
         run: cargo build --workspace
       # #2767: `tako setup` 一式を Windows で通しに回す（macOS の test-setup-*.sh に当たる実経路テスト）。
       # 初回起動の自動の段 → `--yes --answers` → `--check` → `bootstrap undo-path / path` → `setup-mcp` と
       # 境界（未ログイン・不正な answers）。USERPROFILE / APPDATA / LOCALAPPDATA / TEMP は一時 dir の砂場、
       # claude は scripts/windows/fake-claude.rs を rustc で組んだ偽物（外部のインストールスクリプトは走らない）。
       # ユーザー環境変数 Path（HKCU）は足した後に読み戻して確かめ、最後に検査前へ戻す。
-      # 全数より手前に名指しで置く（#1282 と同じ理由）。上のビルドの tako.exe を使うので追加の組み立ては無い。
+      # 名指しの段で置く（#1282 と同じ理由）。上のビルドの tako.exe を使うので追加の組み立ては無い。
       # **setup が Path を足さない / 外さない・agent を対話起動する・砂場の外へ書く形へ戻ったらここで落ちる**
       # #2959: 段 7 で、検証プロセス（TAKO_ISOLATED=1）の setup・bootstrap path / undo-path・setup undo が Path を
       # 変えないことと、同じバイナリの旧アーム（TAKO_2959_LEGACY=1）は書き足すこと（A/B）も見る
@@ -672,39 +686,28 @@ jobs:
           $setup = @(Get-ChildItem -LiteralPath $out -Filter '*.exe' -File)
           if ($setup.Count -ne 1) { Write-Error "インストーラーが 1 本に決まらない: $($setup.Name -join ', ')"; exit 1 }
           pwsh -File scripts/windows/test-uninstall-cleanup-2788.ps1 -Setup $setup[0].FullName
-      # **テストの「コンパイル」だけは blocking** にする（#1264）。
-      # 上の `cargo build --workspace` は `tests/` のターゲットをコンパイルしないので、
-      # Windows 専用の統合テスト（`#![cfg(windows)]` = macOS では空クレート）が
-      # 壊れても両ジョブが緑のまま通る。実際に main が「テストが 1 件も走らない」
-      # 状態で放置された（#1264。#1199 の検証ブロックが変数の無い関数に入り E0425 × 3）。
-      # テスト結果の非ブロッキング（#583）は据え置いたまま、コンパイル可能性だけを守る。
-      # **追加の所要時間は実質ゼロ**: 下のテスト実行はここで作ったテストバイナリを
-      # そのまま使う（実機実測: `--no-run` の後の `cargo test --workspace` は再コンパイル 0）
-      - name: テストのコンパイル検査（#1264。結果ではなくビルドを守る）
-        id: test-build
-        run: cargo test --workspace --no-run
       # #1282: 器の列挙が使う Win32 FFI（`NtQueryInformationProcess` でのコマンドライン /
       # `GetProcessTimes` での起動時刻）は **macOS では 1 行も実行できない**。
-      # 全数（下のステップ）より**手前に名指しで置く**のは、そこが赤いと
-      # 以降のステップが skip されて「FFI が通ったのか」が読めなくなるため。
-      # テストバイナリは上のステップで作ってあるので追加の所要は数秒
+      # 全数（windows-tests ジョブ）に任せきりにせず**名指しの段でも回す**のは、全数の赤に埋もれず
+      # 「FFI が通ったのか」を段の名前で読むため。
+      # `-p` で組むと依存の features が `--workspace` と変わるので、最初の段がテストバイナリを組む（1〜3 分）
       - name: Windows FFI の実行検査（#1282。プロセスのコマンドライン / 起動時刻）
         run: cargo test -p tako-core --lib platform::procinfo
       # #1314: psmux は **Windows でしか動かない器**。conf の差し替えは NTFS の rename
       # 意味論（開かれている置換先・`FILE_SHARE_DELETE`）に依存するので、
-      # この器のテストも**全数より手前**に名指しで置く（#1282 と同じ理由）。
+      # この器のテストも名指しの段で置く（#1282 と同じ理由）。
       # #2484 で conf の書き手は本番の 1 本（tmux_backend）へ寄せたので、その差し替えのテストも名指しする。
-      # テストバイナリは上のステップで作ってあるので追加の所要は数秒
+      # テストバイナリは上の段で作ってあるので追加の所要は数秒
       - name: psmux バックエンドの実行検査（#1314 / #2484。conf の原子的な差し替えを含む）
         run: cargo test -p tako-core --lib -- backend::psmux tmux_backend::tests::conf差し替え中も読み手は完全な内容しか見ない tmux_backend::tests::同じ内容のconfは書き直さない
       # #1599: プロセスの停止（`OpenProcess` + `TerminateProcess`）も **macOS では 1 行も
       # 実行できない** FFI。自分で起こした子を実際に止めるか・正体の違う pid を撃たないか・
-      # remote の停止の芯と admin API の shutdown を、全数より手前に名指しで置く（#1282 と同じ理由）
+      # remote の停止の芯と admin API の shutdown を、名指しの段で置く（#1282 と同じ理由）
       - name: プロセスの停止の実行検査（#1599。TerminateProcess と remote の停止）
         run: cargo test -p tako-control --lib -- platform::process::tests remote::tests::停止の芯 remote::tests::daemon_stop_impl remote::tests::kill_stale_daemon remote::tests::admin_apiのshutdown
       # #2454: 子孫の回収（Job Object）も **macOS では 1 行も実行できない** FFI。ペインを閉じたとき・
       # 言語サーバを止めたときに孫まで止まるか（A/B の旧アームでは残るか）・ペインを閉じても
-      # GUI の孫は残るかを、全数より手前に名指しで置く（#1282 と同じ理由）。
+      # GUI の孫は残るかを、名指しの段で置く（#1282 と同じ理由）。
       # --nocapture は孫の pid と結果の行（TAKO2454_*）をログへ残すため
       - name: 子孫の回収の実行検査（#2454。ペインの孫）
         run: cargo test -p tako-core --test issue2454_pane_job_windows -- --nocapture
@@ -722,7 +725,7 @@ jobs:
       # #1632: remote のトークン・QR の置き場の ACL（`SetNamedSecurityInfoW` で継承を切った本人 +
       # SYSTEM の DACL）も **macOS では 1 行も実行できない** FFI。実ファイルの ACL を Win32 と icacls の
       # 2 通りで読み戻し、旧アーム（`TAKO_1632_LEGACY=1`）では継承のままなことも同じ回で見る。
-      # 全数より手前に名指しで置く（#1282 と同じ理由）。--nocapture は読み戻した ACL の行（TAKO1632_* / TAKO2581_*）をログへ残すため。
+      # 名指しの段で置く（#1282 と同じ理由）。--nocapture は読み戻した ACL の行（TAKO1632_* / TAKO2581_*）をログへ残すため。
       # #2581 で control.json・IPC のトークン・usage の塩・shortcuts・スマホから受け取ったファイルも同じ境界を通る
       - name: 本人だけの ACL の実行検査（#1632 / #2581。境界 platform::private_file）
         run: cargo test -p tako-core --lib platform::private_file -- --nocapture
@@ -730,7 +733,7 @@ jobs:
         run: cargo test -p tako-control --lib -- remote::tests::issue1632 remote::tests::issue2581 remote::tests::write_secret_file remote::tests::ensure_state_dir --nocapture
       # #2774: remote daemon → GUI の名前付きパイプの読み取りの上限（overlapped + CancelIoEx）も
       # **macOS では 1 行も実行できない** FFI。答えない相手で上限の経路で戻るか・打ち切りが unix と同じ
-      # 502 と受信失敗の断りになるかを、全数より手前に名指しで置く（#1282 と同じ理由）。
+      # 502 と受信失敗の断りになるかを、名指しの段で置く（#1282 と同じ理由）。
       # --nocapture は戻り方と所要の行（TAKO2774_*）をログへ残すため
       - name: 名前付きパイプの読み取りの上限の実行検査（#2774。remote daemon → GUI）
         run: cargo test -p tako-control --lib -- platform::named_pipe remote::tests::issue2774 --nocapture
@@ -738,7 +741,7 @@ jobs:
       # ChangeTime）・置き換え保存（ReplaceFileW）も **macOS では 1 行も実行できない** FFI。同じ大きさ・更新時刻の
       # まま差し替えたファイルを見分けるか・保存の途中の失敗で元のファイルが残るか（旧アームでは欠けるか）・
       # 他のハンドルが開いているときの扱い・usage の索引と remote daemon の世代が実値で動くかを、
-      # 全数より手前に名指しで置く（#1282 と同じ理由）。--nocapture は結果の行（TAKO2921_*）をログへ残すため
+      # 名指しの段で置く（#1282 と同じ理由）。--nocapture は結果の行（TAKO2921_*）をログへ残すため
       - name: ファイルの同一性・置き換え保存の実行検査（#2921。境界 B37 fs_meta）
         run: cargo test -p tako-core --lib platform::fs_meta -- --nocapture
       - name: 同一性の呼び手の実行検査（#2921。usage の索引・remote daemon の世代）
@@ -747,7 +750,7 @@ jobs:
       # （HKLM MachinePolicy = AllSigned / HKCU UserPolicy = Restricted。5.1 と pwsh 7 の両方の置き場）で
       # 実際に回す。新しい形（本文をテキストで読む -EncodedCommand）は偽の install.ps1 が走って印が残り、
       # 修正前の形（-ExecutionPolicy Bypass -File）は同じ条件で弾かれ、手で打つ案内の 1 行は走ることを見る。
-      # 置いたポリシーはスクリプトの finally で戻し、戻ったことまで読み戻す。全数より手前に名指しで置く
+      # 置いたポリシーはスクリプトの finally で戻し、戻ったことまで読み戻す。名指しの段で置く
       # （#1282 と同じ理由。ポリシーを置いている間に他のテストを走らせない = 全数の中では置かない）
       - name: 実行ポリシーを強制した PC での導入代行の起こし方の実行検査（#2790。HKLM AllSigned / HKCU Restricted）
         shell: pwsh
@@ -757,7 +760,7 @@ jobs:
       # エラーレコードを CLIXML で書く（-OutputFormat Text も見ない = #2790）ので、ゲートは導入代行と同じ
       # powershell_stderr_text で平文へ戻す。テストは ProgramFiles を pwsh 7 の無い置き場へ向けて 5.1 へ倒した回と
       # 既定の解決（pwsh 7）の回を、同じバイナリの TAKO_2800_LEGACY=1（修正前の形）と並べて取る = A/B。
-      # 外部に依らないので毎回走る。全数より手前に名指しで置く（#1282 と同じ理由）。
+      # 外部に依らないので毎回走る。名指しの段で置く（#1282 と同じ理由）。
       # --nocapture は結果の行（TAKO2800_*）をログへ残すため
       # **ゲートの evidence が CLIXML のまま載る形へ戻ったらここで落ちる**
       - name: 受け入れゲートの述語の 5.1 の stderr が平文で読めるかの実行検査（#2800）
@@ -765,7 +768,7 @@ jobs:
       # #2812: 同じ受け入れゲートの述語を実物の 5.1 と pwsh 7 で失敗させ、evidence に pwsh 7 の色の符号（ESC）が
       # 1 バイトも残らないこと、5.1 の最上位の Write-Error でゲートを包むスクリプトの行が出ないこと、本文と利用者の
       # コマンドの位置（At line:4 / 4 |）が残ることを見る。同じバイナリの TAKO_2812_LEGACY=1（修正前の形）と並べ、
-      # TAKO_2800_LEGACY との 4 通りの組み合わせも残す = A/B。外部に依らないので毎回走る。全数より手前に名指しで置く。
+      # TAKO_2800_LEGACY との 4 通りの組み合わせも残す = A/B。外部に依らないので毎回走る。名指しの段で置く。
       # --nocapture は結果の行（TAKO2812_ESC / TAKO2812_EVIDENCE ほか）をログへ残すため
       # **pwsh 7 の色の符号か 5.1 の包みの行が evidence へ戻ったらここで落ちる**
       - name: 受け入れゲートの evidence に色の符号と包みの行が載らないかの実行検査（#2812）
@@ -775,7 +778,7 @@ jobs:
       # 外して製品の解決を倒す）で失敗させる。断りの文に pwsh 7 の色の符号（ESC）が 1 バイトも残らないこと、5.1 の最上位の
       # Write-Error でインストーラ本文が出ないこと、エラーの本文と終了コードが残ること、ネイティブの子の出力は変えないことを
       # 見る。同じバイナリの TAKO_2822_LEGACY=1（修正前の形）と並べ、TAKO_2812_LEGACY との 4 通りも残す = A/B。
-      # 取得（外部）を挟まないので毎回走る。全数より手前に名指しで置く。--nocapture は結果の行（TAKO2822_*）をログへ残すため
+      # 取得（外部）を挟まないので毎回走る。名指しの段で置く。--nocapture は結果の行（TAKO2822_*）をログへ残すため
       # **pwsh 7 の色の符号か 5.1 のインストーラ本文が導入代行の断りの文へ戻ったらここで落ちる**
       - name: 導入代行の失敗の文に色の符号とインストーラ本文が載らないかの実行検査（#2822）
         run: cargo test -p tako-control --test issue2822_install_ansi_windows -- --nocapture
@@ -790,14 +793,14 @@ jobs:
       # （throw / -ErrorAction Stop / $ErrorActionPreference = 'Stop'・& .\x.ps1 の中の throw）でも終了コード（非 0）が側路へ
       # 書かれ、案内と Enter 待ちが出て、Enter で閉じる（対話の PS> に落ちない）ことを見る。文だけを止めるエラーの後ろ・
       # 入れ子の関数・exit N・ネイティブの子の非 0 は修正前と同じ画面と終了コードであること、Ctrl+C の扱いも並べる。
-      # 同じバイナリの TAKO_2827_LEGACY=1（修正前の形）と並べる = A/B。外部に依らないので毎回走る。全数より手前に名指しで置く。
+      # 同じバイナリの TAKO_2827_LEGACY=1（修正前の形）と並べる = A/B。外部に依らないので毎回走る。名指しの段で置く。
       # --nocapture は結果の行（TAKO2827_*）をログへ残すため
       # **終端エラーで包みごと止まる形・利用者のコマンドを try / trap で囲んで意味を変える形へ戻ったらここで落ちる**
       - name: 実行ペインで利用者のコマンドが終端エラーでも終了コードと案内を出すかの実行検査（#2827）
         run: cargo test -p tako-core --test issue2827_run_pane_terminating_windows -- --nocapture
       # #2828: 導入代行（setup_bootstrap::run_installer）の断りの文と応答の output に PowerShell の CR（0x0D）が残らないかを、
       # 偽の install.ps1 を実物の 5.1 と pwsh 7 で失敗させて見る（CRLF・単独の CR・本文の途中の CRLF。本文は消えない）。
-      # 同じバイナリの TAKO_2828_LEGACY=1 と並べる = A/B。取得（外部）を挟まないので毎回走る。全数より手前に名指しで置く。
+      # 同じバイナリの TAKO_2828_LEGACY=1 と並べる = A/B。取得（外部）を挟まないので毎回走る。名指しの段で置く。
       # --nocapture は結果の行（TAKO2828_*）をログへ残すため
       - name: 導入代行の失敗の文に CR が残らないかの実行検査（#2828）
         run: cargo test -p tako-control --test issue2828_install_crlf_windows -- --nocapture
@@ -814,13 +817,13 @@ jobs:
       # data dir ごとの名前で立つか・GUI と同じ discovery::write で書いた名前へビルドした tako が届くかを、GUI と同じ口
       # （IpcServer::start）で見る。同じ data dir の 2 本目が一時名へ逃げて 1 本目が生きたままなことと、A/B
       # （TAKO_2940_LEGACY=1 は固定名に決まる。固定名は張らない）も同じ回で見る。名前付きパイプは macOS では 1 行も
-      # 動かないので全数より手前に名指しで置く（#1282 と同じ理由）。--nocapture は結果の行（TAKO2940_*）をログへ残すため
+      # 動かないので名指しの段で置く（#1282 と同じ理由）。--nocapture は結果の行（TAKO2940_*）をログへ残すため
       - name: 検証起動の受け口が本番の固定名を取らないかの実行検査（#2940）
         run: cargo test -p tako-cli --test issue2940_isolated_pipe_name -- --nocapture
       # #2939: 既知フォルダ（SHGetKnownFolderPath）も **macOS では 1 行も実行できない** FFI。境界 B39 の答えが
       # .NET（[Environment]::GetFolderPath）とシェル（shell:Downloads）の答えと一致するか・#2432 の $PROFILE の
       # 置き場（ドキュメント）が寄せた後も PowerShell の答えと一致するか・スマホのショートカットの既定が注入した
-      # OneDrive のデスクトップを出す（A/B の旧アームでは出さない）かを、全数より手前に名指しで置く（#1282 と
+      # OneDrive のデスクトップを出す（A/B の旧アームでは出さない）かを、名指しの段で置く（#1282 と
       # 同じ理由）。--nocapture は結果の行（TAKO2939_*。値は出さず一致と在るかだけ）をログへ残すため
       - name: 既知フォルダの実行検査（#2939。境界 B39 known_folder・ショートカットの既定・$PROFILE の置き場）
         run: cargo test -p tako-core --lib -- platform::known_folder remote_shortcuts 旧ブロックの置き場はpowershellが答える場所と一致する --nocapture
@@ -829,7 +832,7 @@ jobs:
       # status・入った置き場・agy の取得物が残らない（起動片のスコープ）を、ポリシーなし / HKCU Restricted /
       # HKLM AllSigned の 3 通りで見る。ポリシーなしの回は A/B（TAKO_2791_LEGACY=1 は断る）・既に入っている・
       # 導入元に届かない・途中で失敗する・npm が無いも見る。USERPROFILE / LOCALAPPDATA ほかは砂場、ユーザー環境変数
-      # Path とポリシーは finally で戻す。全数より手前に名指しで置く（#1282 / #2790 と同じ理由）。
+      # Path とポリシーは finally で戻す。名指しの段で置く（#1282 / #2790 と同じ理由）。
       # **外部（chatgpt.com / antigravity.google）から取るので、導入代行に関わるパスを変えた PR・main への push と
       # 定期実行・手動実行でだけ走らせる**（`changes` の agent_install。条件なしで毎回走る形へ戻すと番犬
       # issue2791_windows_agent_install_watchdog が落ちる）。偽物で見る上の #2790 の段は外部に依らないので毎回走る。
@@ -844,7 +847,7 @@ jobs:
       # CLAUDE_CODE_GIT_BASH_PATH が存在しないファイル、の組み合わせで claude を起こす。認証は使わず、偽の Messages API
       # （scripts/windows/lib/fake-anthropic-2433.ps1）へ向けて 1 ターン走らせ、出されたシェルのツールと実際に走ったシェルを見る。
       # 各組み合わせで tako setup bootstrap status も読み、Git の有無で段が変わらないことと導入計画の 1 行を見る。
-      # Git の名前の変更とユーザー環境変数 Path は finally で戻す。全数より手前に名指しで置く（#1282 / #2790 と同じ理由）。
+      # Git の名前の変更とユーザー環境変数 Path は finally で戻す。名指しの段で置く（#1282 / #2790 と同じ理由）。
       # **外部（claude.ai）から取るので、#2791 の段と同じ条件（agent_install）でだけ走らせる**。
       # **上流の claude が Git Bash を必須へ戻す・tako が Git Bash の有無を段の判定に入れる形へ戻ったらここで落ちる**
       - name: Windows の claude が Git Bash 無しで動くことの実走検査（#2433。Git を隠す / PATH から外す / CLAUDE_CODE_GIT_BASH_PATH）
@@ -857,7 +860,7 @@ jobs:
       # GUI と同じ部品（展開・注入の 3 段・ConPTY・IpcServer・ModHub）で組んだテスト
       # （crates/tako-control/tests/issue1886_claude_mod_windows.rs）を --ignored で名指しで回す。組み合わせは
       # env だけ / env の ; 連結 + ペインの PowerShell から打つ / skills/tako の写しだけ / 注入しない対照（どれも空白と
-      # 日本語を含むパス）。ユーザー環境変数 Path は finally で戻す。全数より手前に名指しで置く（#1282 と同じ理由）。
+      # 日本語を含むパス）。ユーザー環境変数 Path は finally で戻す。名指しの段で置く（#1282 と同じ理由）。
       # **外部（claude.ai）から取るので、#2433 の段と同じ条件（agent_install）でだけ走らせる**（mod・展開と注入・写し・
       # mod_turn を組む関数の変更も agent_install に当たる = ci-change-scope.sh）。
       # **上流の claude が CLAUDE_CODE_PLUGIN_DIRS や skills の読み方・mod の API を変える・tako の注入の区切りや
@@ -874,6 +877,101 @@ jobs:
       - name: 任意依存の導入代行の断りの検査（#2433。偽の winget）
         shell: pwsh
         run: pwsh -File scripts/windows/test-deps-install-2433.ps1 -Mode fake
+      # #1537 / #1827: Windows の cfg の内側だけで出るコンパイラの警告（unix 向けの補助が Windows で未使用 など）を
+      # 0 件に保つ。macOS は clippy の -D warnings で 0 件を保っているが、Windows の cfg の内側を見るゲートが無く、
+      # 9 月の 31 件から 11 月の 36 件まで積み上がって新しい警告が埋もれていた。上のビルドで済んだ単位の警告を
+      # cargo に再生させて数える（再コンパイル 0・数秒）。`cargo build` を数えるのは、統合テストの無い tako-app の
+      # 非テストの bin が `--no-run` では作られないため。`cargo test --workspace --no-run` のぶんは、それを組む
+      # windows-tests ジョブの同じ名前の段が数える（#3134）。
+      # RUSTFLAGS=-D warnings にしないのは、env の RUSTFLAGS が .cargo/config.toml の +crt-static を上書きするため
+      # （理由の全文と数え方は scripts/warning-gate.sh。手元の scripts/check-windows.sh も同じ 1 実装を通す）。
+      # ビルドが通っていれば、途中の検査が赤でも走らせる（両方を 1 回の CI で読む）。
+      # Git を一度外す #2433 の実走より手前に置く。**Windows でだけ出る警告を足すとここで落ちる**（位置は PR の
+      # チェックの注釈にも名指しで出る。番犬 crates/tako-control/tests/ci_windows_test_compile.rs）
+      - name: Windows のコンパイラの警告 0 件のゲート（#1537 / #1827。cargo build）
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: bash scripts/warning-gate.sh cargo build --workspace
+      # #2433: 任意依存の導入代行を本物の winget で回す（製品の口 `tako setup deps install`）。psmux を利用者の権限で
+      # 入れて導入の前後の status を記録し、Git は一度外してから「同意なし = 起こさない → --yes = 入る」を確かめて元の
+      # 置き場（machine）へ戻す。**外部（winget の取得元・GitHub Releases）から取るので、導入代行に関わるパスを変えた
+      # PR・main への push と定期実行・手動実行でだけ走らせる**（`changes` の agent_install）。Git を外して入れ直すので、
+      # PATH の git を使う段より後ろ = **このジョブの最後**に置く（全数のテストは別のランナーの windows-tests で回る）。
+      # ユーザー環境変数 Path・psmux・Git はスクリプトの finally で戻す
+      - name: 任意依存の導入代行の実走検査（#2433。本物の winget・psmux と Git）
+        if: needs.changes.outputs.agent_install == 'true'
+        shell: pwsh
+        run: pwsh -File scripts/windows/test-deps-install-2433.ps1 -Mode real
+
+  # Windows の全数のテスト（#3134。windows ジョブと並走する）。分けた理由は windows ジョブの上のコメント。
+  # 段は「準備 → テストのコンパイル → 全数 → 警告ゲート」だけにする。このジョブが Windows の最長の列なので、
+  # 名指しの検査・setup・インストーラー・clippy を足さない（足す先は windows ジョブ）。
+  #   - `cargo build --workspace` は回さない: テストが使う exe（CARGO_BIN_EXE_*）は `cargo test --workspace` が自分で組み、
+  #     target/debug の tako-app.exe を見るテストは無い（遅い段で 5〜6 分のビルドを両方で回さない）
+  #   - キャッシュは windows ジョブのものを読むだけ（shared-key が同じ・save-if は false）。1 本約 1.9 GB あり、自分の
+  #     ぶんを main に足すと Actions の上限 10 GB をあふれて macOS / Windows のキャッシュを押し出す。中身は足りる:
+  #     キャッシュ無しの run 47978533436 で、`cargo build --workspace` の後の `--no-run` が組んだ外部クレートは 0 個
+  #   - 走らせる判定は windows ジョブと同じ行（docs だけなら skip = #2084。分ける前と同じく定期実行でも走る）
+  windows-tests:
+    name: Windows（全数のテスト。#3134）
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    # 上限は 90 分のまま（scripts/wait-pr-checks.sh の既定の待ち 6600 秒の根拠。#2501 の番犬が突き合わせる）
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      # windows ジョブと同じ段（gpui のリンクに要る。2 つの段が同じ文であることは番犬が見る）
+      - name: Spectre-mitigated libs をインストール
+        shell: pwsh
+        run: |
+          $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          Write-Host "VS installation: $vsPath"
+          $process = Start-Process -FilePath "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe" `
+            -ArgumentList "modify", "--installPath", "`"$vsPath`"", `
+              "--add", "Microsoft.VisualStudio.Component.VC.Runtimes.x86.x64.Spectre", `
+              "--quiet", "--norestart", "--nocache" `
+            -Wait -PassThru
+          # 3010 = 成功（要再起動）。ランナーでは再起動不要
+          if (($process.ExitCode -ne 0) -and ($process.ExitCode -ne 3010)) {
+            Write-Error "VS インストーラーが終了コード $($process.ExitCode) で失敗"
+            exit 1
+          }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/tako-remote/package-lock.json
+      # windows ジョブと同じ理由（Issue #574）
+      - name: PWA をビルド（rust_embed が dist/ を要求する）
+        shell: bash
+        working-directory: web/tako-remote
+        run: npm ci --no-audit --no-fund && npm run build
+      # 版は windows ジョブと揃える（番犬が突き合わせる。ずれるとキャッシュの鍵も変わる）
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+      # macOS ジョブと同じ理由（#1915）
+      - name: ルートの Cargo.toml の指紋（rust-cache のキー。#1915）
+        id: cargo-root
+        shell: bash
+        run: key=$(bash scripts/lib/cargo-root-manifest-key.sh) && echo "key=$key" >> "$GITHUB_OUTPUT"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: manifest-${{ steps.cargo-root.outputs.key }}-windows
+          # 保存は windows ジョブだけ（理由は上のコメント。scripts/test-cargo-root-manifest-key-1915.sh が組を見る）
+          save-if: false
+      # **テストの「コンパイル」だけは blocking** にする（#1264）。
+      # windows ジョブの `cargo build --workspace` は `tests/` のターゲットをコンパイルしないので、
+      # Windows 専用の統合テスト（`#![cfg(windows)]` = macOS では空クレート）が
+      # 壊れても両ジョブが緑のまま通る。実際に main が「テストが 1 件も走らない」
+      # 状態で放置された（#1264。#1199 の検証ブロックが変数の無い関数に入り E0425 × 3）。
+      # テスト結果の非ブロッキング（#583）は据え置いたまま、コンパイル可能性だけを守る。
+      # **追加の所要時間は実質ゼロ**: 下のテスト実行はここで作ったテストバイナリを
+      # そのまま使う（実機実測: `--no-run` の後の `cargo test --workspace` は再コンパイル 0）
+      - name: テストのコンパイル検査（#1264。結果ではなくビルドを守る）
+        id: test-build
+        run: cargo test --workspace --no-run
       # **ワークスペース全体のテストを blocking にする**（#1278 / #583）。
       # #583 は「POSIX 前提の既存失敗が残っているあいだ非ブロッキング」で据え置いていたが、
       # そのあいだに未検出が溜まり、実機で 19 → 24 件まで増えていた（#1278）。
@@ -886,33 +984,13 @@ jobs:
       # これでは「直したら次が出る」を 1 PR 1 往復でしか進められない
       - name: テスト（#1278 で blocking 化。全数を採るため --no-fail-fast）
         run: cargo test --workspace --no-fail-fast
-      # #1537 / #1827: Windows の cfg の内側だけで出るコンパイラの警告（unix 向けの補助が Windows で未使用 など）を
-      # 0 件に保つ。macOS は clippy の -D warnings で 0 件を保っているが、Windows の cfg の内側を見るゲートが無く、
-      # 9 月の 31 件から 11 月の 36 件まで積み上がって新しい警告が埋もれていた。上のビルドとテストのコンパイルで
-      # 済んだ単位の警告を cargo に再生させて数える（再コンパイル 0・数秒）。`cargo build` も数えるのは、
-      # 統合テストの無い tako-app の非テストの bin が `--no-run` では作られないため。
-      # RUSTFLAGS=-D warnings にしないのは、env の RUSTFLAGS が .cargo/config.toml の +crt-static を上書きするため
-      # （理由の全文と数え方は scripts/warning-gate.sh。手元の scripts/check-windows.sh も同じ 1 実装を通す）。
-      # テストの全数の後ろに置き、テストのコンパイルが通っていればテストが赤でも走らせる（両方を 1 回の CI で読む）。
-      # Git を一度外す #2433 の実走より手前に置く。**Windows でだけ出る警告を足すとここで落ちる**（位置は PR の
-      # チェックの注釈にも名指しで出る。番犬 crates/tako-control/tests/ci_windows_test_compile.rs）
-      - name: Windows のコンパイラの警告 0 件のゲート（#1537 / #1827）
+      # #1537 / #1827: 警告 0 件のゲートの、テストのコンパイルのぶん（テストの cfg の内側と統合テスト）。上の段で済んだ
+      # 単位の警告を再生させて数える（数秒）。`cargo build --workspace` のぶんは windows ジョブの同じ名前の段が数える。
+      # 理由の全文はそちらのコメント。全数の後ろに置き、テストのコンパイルが通っていればテストが赤でも走らせる
+      - name: Windows のコンパイラの警告 0 件のゲート（#1537 / #1827。cargo test --no-run）
         if: ${{ !cancelled() && steps.test-build.outcome == 'success' }}
         shell: bash
-        run: |
-          rc=0
-          bash scripts/warning-gate.sh cargo build --workspace || rc=$?
-          bash scripts/warning-gate.sh cargo test --workspace --no-run || rc=$?
-          exit "$rc"
-      # #2433: 任意依存の導入代行を本物の winget で回す（製品の口 `tako setup deps install`）。psmux を利用者の権限で
-      # 入れて導入の前後の status を記録し、Git は一度外してから「同意なし = 起こさない → --yes = 入る」を確かめて元の
-      # 置き場（machine）へ戻す。**外部（winget の取得元・GitHub Releases）から取るので、導入代行に関わるパスを変えた
-      # PR・main への push と定期実行・手動実行でだけ走らせる**（`changes` の agent_install）。Git を外して入れ直すので、
-      # PATH の git を使う全数のテストの**後ろ**に置く。ユーザー環境変数 Path・psmux・Git はスクリプトの finally で戻す
-      - name: 任意依存の導入代行の実走検査（#2433。本物の winget・psmux と Git）
-        if: needs.changes.outputs.agent_install == 'true'
-        shell: pwsh
-        run: pwsh -File scripts/windows/test-deps-install-2433.ps1 -Mode real
+        run: bash scripts/warning-gate.sh cargo test --workspace --no-run
 
   # #2850: Windows の cfg の内側を clippy の指摘 0 件に保つ。macOS は 3 つの feature 宇宙で clippy の -D warnings を
   # 通しているが、Windows でだけコンパイルされる行は一度も clippy を受けておらず、着手時に 13 件あった（うち 1 件は
