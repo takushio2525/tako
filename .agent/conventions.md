@@ -4468,7 +4468,7 @@ file:line で名指す（`&&` / `>&2` / `2>&1` / `&>` / `|&`・文字列とコ�
 |---|---|---|---|---|
 | `scripts/lib/isolated-gui.sh:705` | 背景（検証用 GUI） | 書く（GUI が生きている間ずっと） | — | 低（`stop_isolated_gui` は終わりを待つ。途中で GUI が死ぬのは検証が落ちるとき） |
 | `scripts/promo/lib.sh:1100` | 背景（収録のループ） | 書きうる | — | 低（止めるときは `wait` する。自分で終わるときだけ） |
-| `scripts/check-claude-mod.sh:144` | 背景（検査の 1 段） | 書かない（待ちのループは `kill -0` と `sleep 0.2`） | `sleep` | 低（`wait` で刈り取る） |
+| `scripts/check-claude-mod.sh:150` | 背景（検査の 1 段） | 書かない（待ちのループは `kill -0` と `sleep 0.2`） | `sleep` | 低（`wait` で刈り取る） |
 | `scripts/test-nightly-reserve.sh:611` | 背景（夜間リリース） | 書かない（待ちのループは `sleep 0.1`） | `sleep` | 低 |
 | `scripts/test-serve-watch.sh:282` | 背景（消し続けるループ・40 秒） | 書かない（待ちのループは `sleep 1` と置換） | 有る | 低（止めるときは `kill` + `wait`） |
 | `scripts/lib/virtual-display.sh:503` | 背景（`caffeinate -t 2`） | 実経路では書かない（起こした後の本体は待ちのループと置換だけ。異常の注記は `return 0` の前） | 有る（`sleep 0.5` と置換） | なし（#2740 で実測。呼び手はどれも `bash virtual-display.sh ensure` の別プロセス = `set -e` が無く、caffeinate は呼び手の子ではない。source するのは guard テストだけで `vd_wake_displays` を差し替えている。`set -e` で source して `ensure` の後に書き続ける呼び手を足すと当たる） |
