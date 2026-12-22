@@ -16,7 +16,9 @@
 //! なるだけで、アイドルの消灯は `disablesleep=1` でも効く（#311 の実測）。
 //!
 //! 判定は OS に触らない純粋な状態機械で、材料（ディスプレイの列挙 = `power::iokit::external_displays`）と
-//! 消灯の実行（`power::iokit::force_display_sleep`）は呼び手の `super::sync_display_sleep` が渡す
+//! 消灯の実行（`power::iokit::force_display_sleep`）は呼び手の `super::sync_display_sleep` が渡す。
+//! 使うのは macOS だけだが、判定は OS で `cfg` しない: `any(target_os = "macos", test)` で囲むと番犬の走査
+//! （`tests/common/production_range.rs`）がテスト領域と読み、本番の判定が見えなくなる（#1445）
 
 /// A/B: `1` で #3142 より前の判定（外部ディスプレイを見ず、最初の周期で打つ）。**検証プロセスだけが読む**。
 /// 検証プロセスは本物の `pmset` を起こさない（`power::iokit::display_sleep_program`）ので、
@@ -27,7 +29,7 @@ pub const LEGACY_ENV: &str = "TAKO_3142_LEGACY";
 ///
 /// 外部ディスプレイは入力の切り替え・解像度の変更・復帰の途中で一瞬だけ一覧から外れることがある。
 /// 1 回の読みで打つと、その一瞬で使用中の画面が消える。周期は 2 秒なので、消灯は蓋を閉じてから数秒後
-#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) const ABSENT_READS: u8 = 2;
 
 /// A/B（[`LEGACY_ENV`]）が立っているか。検証プロセスの外では常に `false`
@@ -75,7 +77,6 @@ impl DisplaySleepSkip {
 }
 
 /// OS の一覧に居るディスプレイ 1 枚の種類
-#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnlineDisplay {
     /// 内蔵
@@ -89,7 +90,6 @@ pub enum OnlineDisplay {
 }
 
 /// 物理の外部ディスプレイがつながっているか
-#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternalDisplays {
     Present,
@@ -97,7 +97,6 @@ pub enum ExternalDisplays {
     Unknown,
 }
 
-#[cfg(any(target_os = "macos", test))]
 impl ExternalDisplays {
     /// 一覧から決める。物理が 1 枚でも居れば残りは見ない（列挙は 1 枚ごとに OS へ聞く）。
     /// 物理が居ないと言えるのは、内蔵以外が**すべて**仮想と読めたときだけ
@@ -119,7 +118,7 @@ impl ExternalDisplays {
 }
 
 /// 消灯の状態（プロセスに 1 つ。[`Self::tick`] を 2 秒の周期で回す）
-#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DisplaySleepGate {
     /// 今回の「蓋閉じ + 外部なし」で消灯を済ませたか（検証プロセスで起こさなかったときも済み）
@@ -132,7 +131,7 @@ pub(super) struct DisplaySleepGate {
     skip: Option<DisplaySleepSkip>,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl DisplaySleepGate {
     pub(super) const fn new() -> Self {
         Self {
