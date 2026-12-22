@@ -2796,6 +2796,17 @@ FR-3.6 / FR-3.9 実装メモ（2026-06-14。git graph + diff ビューア）:
   渡す関数がこの読み手を通ることを番犬 `crates/tako-control/tests/issue3119_git_quoted_path_watchdog.rs`
   が検査する（`git.rs` の外で git を直に起こす所は、出力をパスとして読まない理由つきの台帳）。
   A/B は `TAKO_3119_LEGACY=1`（検証プロセスの内側でだけ読む）
+- **出力の形を変える利用者の git の設定は固定して読む（#3139）**: `git_command` は `core.quotepath` と同じ口で
+  `PINNED_OUTPUT_CONFIG`（`diff.noprefix=false` / `diff.mnemonicPrefix=false` / `diff.srcPrefix=a/` /
+  `diff.dstPrefix=b/` / `color.ui=never` / `color.diff=never` / `column.ui=never` / `log.showSignature=false` /
+  `i18n.logOutputEncoding=UTF-8`）を `-c` で前置し、`git diff` には起動の口 `git_invocation` が
+  `--no-ext-diff` を付ける（`-c diff.external=` では消せない）。固定しないと利用者の `~/.gitconfig` 次第で
+  差分の名前が空・差分が 0 ファイル・ブランチが 1 本・`tako git show` の hash に署名の検証結果の行・件名の
+  文字化けになる（砂場の実測と、固定しないもの = 形が変わらない・表示だけ・tty でないので起きない設定の表は
+  Issue #3139）。表示言語（LANG）は読みに効かない（`--shortstat` の要約行は git が意図的に英語のまま出す。
+  tako は git の文言を読まない）。git.rs の git の起動はすべて `git_invocation` を通ることを番犬
+  `crates/tako-control/tests/issue3139_git_output_config_watchdog.rs` が検査する。
+  A/B は `TAKO_3139_LEGACY=1`（検証プロセスの内側でだけ読む）
 - **dispatch `GitLog` / `GitDiff`**: pane の cwd → `repo_root` → データ取得 → JSON 応答。
   CLI `tako git log` / `tako git diff` + MCP `tako_git_log` / `tako_git_diff`（**計 25 ツール**）
 - **git パネル（`render_git_view`）**: 右サイドバーの git タブを置き換え。
