@@ -589,7 +589,11 @@ const RETURN_BOUND: Duration = Duration::from_secs(3);
 
 /// 受け入れのスレッドを `watches` の本数だけ止める（どれも同じソケットで accept している）。fd 表を 0 本空きに
 /// して相手を 1 本ずつ繋ぎ、accept に EMFILE を返させる（XNU は取り出した接続を捨てる）。1 本止まるごとに、
-/// 止まったスレッドが閉じた fd を埋め直す（空きが 2 本あると accept と tiny_http の try_clone が通って止まらない）
+/// 止まったスレッドが閉じた fd を埋め直す（空きが 2 本あると accept と tiny_http の try_clone が通って止まらない）。
+/// 止め終えたら待ち行列に残った相手を閉じて空にして返す（[`drain_queue`]。#3125: tiny_http の受け入れのスレッドは
+/// accept の誤りなら何でも抜け、XNU の accept はまれに ECONNABORTED を返す。そのスレッドの数だけ相手が消費されずに
+/// 待ち行列へ残り（実測: 32 本中 2 本が ECONNABORTED で抜け、待ち行列に 2 本残った）、2 本以上残ると backlog 1 に
+/// 縮めた時点で満杯になって [`fill_queue`] が 1 本も入れられなかった）
 #[cfg(unix)]
 fn stop_accept_threads(port: u16, watches: &[&ListenerWatch]) {
     let pre: Vec<fill::PreSocket> = watches.iter().map(|_| fill::PreSocket::new()).collect();
@@ -617,12 +621,55 @@ fn stop_accept_threads(port: u16, watches: &[&ListenerWatch]) {
     drop(refill);
     filled.restore();
     drop(held);
+    let left = drain_queue(port);
+    if left > 0 {
+        eprintln!("#3125: 受け入れのスレッドを止めた後の待ち行列に残った相手 {left} 本を閉じた");
+    }
+}
+
+/// 受け入れのスレッドが 1 本も居ない待ち受け（127.0.0.1:`port`）の待ち行列に残った相手を、同じソケットで
+/// 受け入れて閉じ、空にする。閉じた本数を返す（取り手は他に居ないので、読めると言われた accept は待たない）
+#[cfg(unix)]
+fn drain_queue(port: u16) -> usize {
+    let fd = listening_fd(port);
+    let mut drained = 0;
+    loop {
+        let mut ready = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: 自分のプロセスの fd を 1 つ渡し、待たずに読めるかだけを見る
+        if unsafe { libc::poll(&mut ready, 1, 0) } <= 0 {
+            return drained;
+        }
+        // SAFETY: 相手の名前は要らない（null）。取り出した接続が既に切れていれば誤りが返る（待ち行列からは消える）
+        let conn = unsafe { libc::accept(fd, std::ptr::null_mut(), std::ptr::null_mut()) };
+        if conn >= 0 {
+            // SAFETY: 今受け入れた自分の fd を閉じるだけ
+            unsafe { libc::close(conn) };
+        }
+        drained += 1;
+        assert!(drained <= 256, "待ち行列が空にならない");
+    }
 }
 
 /// 待ち受け（127.0.0.1:`port`）の backlog を縮める。持ち手と複製は同じソケットなので、どの fd から呼んでも効く
 /// （macOS は `qlen > 3 * qlimit / 2` で満杯 = backlog 1 なら相手 2 本で埋まる）
 #[cfg(unix)]
 fn shrink_backlog(port: u16, backlog: libc::c_int) {
+    let fd = listening_fd(port);
+    // SAFETY: 自分のプロセスの待ち受けの fd へ backlog を渡し直すだけ
+    assert_eq!(
+        unsafe { libc::listen(fd, backlog) },
+        0,
+        "backlog を縮められない"
+    );
+}
+
+/// 待ち受け（127.0.0.1:`port`）のソケットの fd を 1 つ引き当てる（持ち手と複製は同じソケットなので、どれでもよい）
+#[cfg(unix)]
+fn listening_fd(port: u16) -> libc::c_int {
     let fds: Vec<libc::c_int> = std::fs::read_dir("/dev/fd")
         .expect("/dev/fd")
         .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
@@ -655,13 +702,7 @@ fn shrink_backlog(port: u16, backlog: libc::c_int) {
         if connected {
             continue;
         }
-        // SAFETY: 自分のプロセスの待ち受けの fd へ backlog を渡し直すだけ
-        assert_eq!(
-            unsafe { libc::listen(fd, backlog) },
-            0,
-            "backlog を縮められない"
-        );
-        return;
+        return fd;
     }
     panic!("ポート {port} の待ち受けの fd が見つからない");
 }
