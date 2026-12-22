@@ -13,8 +13,10 @@
 //!
 //! ディスプレイ消灯（#311）:
 //! - disablesleep=1 は蓋閉じスリープだけでなくディスプレイ消灯も阻害する
-//! - 蓋閉じ + disablesleep 有効を検知したら pmset displaysleepnow でディスプレイだけ消灯
-//! - 蓋が閉じている間はユーザー入力がないため消灯を維持
+//! - 蓋閉じ + disablesleep 有効 + 物理の外部ディスプレイなしを検知したら pmset displaysleepnow で
+//!   ディスプレイだけ消灯（1 回送れば、蓋が閉じている間は入力が無いので消灯が続く）
+//! - 物理の外部ディスプレイがある間は打たない（蓋を閉じて使っている = 入力がある。#3142。判定は
+//!   `platform::lid::display_sleep`）
 //!
 //! モード:
 //! - off: 機能無効
@@ -418,6 +420,9 @@ pub struct SleepGuardState {
     pub thermal_state: ThermalState,
     /// ディスプレイ消灯を強制送信済みか（#311）
     pub display_sleep_forced: bool,
+    /// 蓋閉じ継続が効いているのにディスプレイを消していない理由（#3142）。消した・消す場面でない・
+    /// 制御できない OS は `None`。`lid_override_holder` と同じく判断したプロセスが載せる
+    pub display_sleep_skip: Option<lid::DisplaySleepSkip>,
     /// 蓋閉じ継続の電源条件（#1473。アイドルスリープ側の `power_condition` とは別軸）
     pub lid_power_condition: PowerCondition,
     /// 蓋閉じ継続をバッテリーで続けるときの残量下限（%。#1473）
@@ -455,6 +460,8 @@ impl SleepGuardState {
             "lid_setup_required": self.lid_setup_required,
             "thermal_state": self.thermal_state.as_str(),
             "display_sleep_forced": self.display_sleep_forced,
+            // 消した・消す場面でないときは null（#3142）
+            "display_sleep_skip": self.display_sleep_skip.map(lid::DisplaySleepSkip::as_str),
             "lid_power_condition": self.lid_power_condition.as_str(),
             "lid_battery_floor": self.lid_battery_floor,
             // 読めない環境は null（0% と区別する）
@@ -490,6 +497,11 @@ impl SleepGuardState {
             lid_setup_required: v["lid_setup_required"].as_bool()?,
             thermal_state: ThermalState::from_str_opt(v["thermal_state"].as_str()?)?,
             display_sleep_forced: v["display_sleep_forced"].as_bool()?,
+            // #3142 で足した表示だけの欄。無い（旧い GUI の応答）ことの扱いは `lid_override_holder` と同じ
+            display_sleep_skip: match v.get("display_sleep_skip") {
+                None | Some(Value::Null) => None,
+                Some(other) => Some(lid::DisplaySleepSkip::from_str_opt(other.as_str()?)?),
+            },
             lid_power_condition: PowerCondition::from_str_opt(v["lid_power_condition"].as_str()?)?,
             lid_battery_floor: u8::try_from(v["lid_battery_floor"].as_u64()?).ok()?,
             // `null`（読めない）と「キーが無い」（古い応答 = 嘘になる）を区別する
@@ -1284,8 +1296,13 @@ pub fn update(config: SleepGuardConfig, busy_agents: usize) -> SleepGuardState {
     }
     let lid_sleep_disabled = lid::override_active();
 
-    // --- ディスプレイ消灯（#311。要るのは macOS の `disablesleep` だけ = 境界の内側で決まる） ---
-    lid::sync_display_sleep(lid_closed, lid_sleep_disabled);
+    // --- ディスプレイ消灯（#311 / #3142。要るのは macOS の `disablesleep` だけ = 境界の内側で決まる） ---
+    // 画面が消えた時刻と主を後から引けるよう 1 行残す（#3142 は統合ログとの突き合わせでしか追えなかった）
+    if lid::sync_display_sleep(lid_closed, lid_sleep_disabled) {
+        crate::diag::persist_log(
+            "lid-sleep: 蓋閉じ中のディスプレイを消灯 reason=no-external-display",
+        );
+    }
 
     SleepGuardState {
         assertion_held: power::is_held(),
@@ -1308,6 +1325,7 @@ pub fn update(config: SleepGuardConfig, busy_agents: usize) -> SleepGuardState {
         lid_setup_required: !setup_done,
         thermal_state: thermal,
         display_sleep_forced: lid::display_sleep_forced(),
+        display_sleep_skip: lid::display_sleep_skip(),
         lid_power_condition,
         lid_battery_floor,
         battery_percent: battery,
@@ -1351,6 +1369,7 @@ pub fn status(config: SleepGuardConfig) -> SleepGuardState {
         lid_setup_required: lid_requires_privileged_setup() && !sudoers,
         thermal_state: thermal,
         display_sleep_forced: lid::display_sleep_forced(),
+        display_sleep_skip: lid::display_sleep_skip(),
         lid_power_condition,
         lid_battery_floor,
         battery_percent: battery,
@@ -1524,6 +1543,7 @@ mod tests {
             lid_setup_required: true,
             thermal_state: ThermalState::Nominal,
             display_sleep_forced: false,
+            display_sleep_skip: None,
             lid_power_condition: PowerCondition::AcOnly,
             lid_battery_floor: DEFAULT_LID_BATTERY_FLOOR,
             battery_percent: Some(100),
@@ -1566,6 +1586,7 @@ mod tests {
             lid_setup_required: false,
             thermal_state: ThermalState::Serious,
             display_sleep_forced: true,
+            display_sleep_skip: None,
             // 新フィールドも**既定と違う値**で往復させる（既定のままだと
             // 読み落としに気づけない）
             lid_power_condition: PowerCondition::Always,
@@ -1683,6 +1704,7 @@ mod tests {
             lid_setup_required: true,
             thermal_state: ThermalState::Nominal,
             display_sleep_forced: false,
+            display_sleep_skip: None,
             lid_power_condition: PowerCondition::AcOnly,
             lid_battery_floor: DEFAULT_LID_BATTERY_FLOOR,
             battery_percent: Some(100),
@@ -1708,6 +1730,7 @@ mod tests {
             lid_setup_required: false,
             thermal_state: ThermalState::Nominal,
             display_sleep_forced: false,
+            display_sleep_skip: None,
             lid_power_condition: PowerCondition::AcOnly,
             lid_battery_floor: DEFAULT_LID_BATTERY_FLOOR,
             battery_percent: Some(100),
@@ -1733,6 +1756,7 @@ mod tests {
             lid_setup_required: false,
             thermal_state: ThermalState::Serious,
             display_sleep_forced: false,
+            display_sleep_skip: None,
             lid_power_condition: PowerCondition::AcOnly,
             lid_battery_floor: DEFAULT_LID_BATTERY_FLOOR,
             battery_percent: Some(100),
@@ -1758,6 +1782,7 @@ mod tests {
             lid_setup_required: true,
             thermal_state: ThermalState::Nominal,
             display_sleep_forced: false,
+            display_sleep_skip: None,
             lid_power_condition: PowerCondition::AcOnly,
             lid_battery_floor: DEFAULT_LID_BATTERY_FLOOR,
             battery_percent: Some(100),
@@ -1785,6 +1810,7 @@ mod tests {
             lid_setup_required: true,
             thermal_state: ThermalState::Nominal,
             display_sleep_forced: false,
+            display_sleep_skip: None,
             lid_power_condition: PowerCondition::AcOnly,
             lid_battery_floor: DEFAULT_LID_BATTERY_FLOOR,
             battery_percent: Some(100),
@@ -1810,6 +1836,7 @@ mod tests {
             lid_setup_required: true,
             thermal_state: ThermalState::Nominal,
             display_sleep_forced: false,
+            display_sleep_skip: None,
             lid_power_condition: PowerCondition::AcOnly,
             lid_battery_floor: DEFAULT_LID_BATTERY_FLOOR,
             battery_percent: Some(100),
@@ -1939,6 +1966,7 @@ mod tests {
             lid_setup_required: true,
             thermal_state: ThermalState::Nominal,
             display_sleep_forced: false,
+            display_sleep_skip: None,
             lid_power_condition: PowerCondition::AcOnly,
             lid_battery_floor: DEFAULT_LID_BATTERY_FLOOR,
             battery_percent: Some(100),
@@ -2068,6 +2096,7 @@ mod tests {
             lid_setup_required: false,
             thermal_state: ThermalState::Nominal,
             display_sleep_forced: true,
+            display_sleep_skip: None,
             lid_power_condition: PowerCondition::AcOnly,
             lid_battery_floor: DEFAULT_LID_BATTERY_FLOOR,
             battery_percent: Some(100),
@@ -2244,6 +2273,7 @@ mod tests {
             lid_setup_required: false,
             thermal_state: ThermalState::Nominal,
             display_sleep_forced: false,
+            display_sleep_skip: None,
             lid_power_condition: PowerCondition::Always,
             lid_battery_floor: 20,
             battery_percent: Some(10),
@@ -2292,6 +2322,7 @@ mod tests {
             lid_setup_required: false,
             thermal_state: ThermalState::Nominal,
             display_sleep_forced: false,
+            display_sleep_skip: None,
             lid_power_condition: PowerCondition::Always,
             lid_battery_floor: 20,
             battery_percent: percent,
