@@ -281,6 +281,14 @@ fn guard_state_idle() -> Value {
     })
 }
 
+/// sleep-guard status: 蓋を閉じて外部ディスプレイで使っている（消灯を見送った理由の行。#3142）
+fn guard_state_docked() -> Value {
+    let mut state = guard_state_idle();
+    state["lid_closed"] = json!(true);
+    state["display_sleep_skip"] = json!("external-display");
+    state
+}
+
 /// layout.json の 1 ペイン（`id` と同じ番号の器の名前）
 fn pane(id: u64) -> Value {
     json!({
@@ -395,6 +403,11 @@ fn run_lang(lang: &str) -> Run {
         let gui = sb.fake_gui("g2", guard_state_idle());
         outs.push((
             "status_idle",
+            sb.run(&["sleep-guard", "status"], Some(&gui), &[]),
+        ));
+        let gui = sb.fake_gui("g3", guard_state_docked());
+        outs.push((
+            "status_docked",
             sb.run(&["sleep-guard", "status"], Some(&gui), &[]),
         ));
         outs.push((
@@ -538,6 +551,16 @@ fn expected_ja(name: &str) -> Option<(Option<String>, String, i32)> {
             "  取得元: tako アプリ（IPC）\n  idle-sleep: アサーション未保持\n  モード: off\n  電源条件: always\n  \
              AC 電源: 接続中\n  蓋: 開\n  蓋閉じ防止: off (sudoers: 未登録)\n  蓋閉じ継続の適用: 有効\n  \
              蓋閉じ継続の電源条件: always\n  バッテリー残量: 不明（この機械では取得できません）\n  thermal: nominal\n"
+                .into(),
+            0,
+        ),
+        // #3142 で足した行（#2365 より前の固定文は無い = 今の日本語を固定する）
+        "status_docked" => (
+            None,
+            "  取得元: tako アプリ（IPC）\n  idle-sleep: アサーション未保持\n  モード: off\n  電源条件: always\n  \
+             AC 電源: 接続中\n  蓋: 閉\n  蓋閉じ防止: off (sudoers: 未登録)\n  蓋閉じ継続の適用: 有効\n  \
+             蓋閉じ継続の電源条件: always\n  バッテリー残量: 不明（この機械では取得できません）\n  thermal: nominal\n  \
+             ディスプレイ: 蓋閉じ中も消さない（外部ディスプレイを使用中）\n"
                 .into(),
             0,
         ),

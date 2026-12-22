@@ -76,7 +76,8 @@ const PERIODIC: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "crates/tako-control/src/platform/power/iokit.rs",
-        "force_display_sleep",
+        // 起こす実行ファイルを決める所（検証プロセスには本物を渡さない = #3142）。起こすのは `force_display_sleep`
+        "display_sleep_program",
         "pmset",
         "スリープ防止の周期（蓋を閉じるたび）",
     ),

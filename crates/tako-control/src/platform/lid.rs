@@ -834,8 +834,12 @@ fn restore(saved: &SavedLidState) -> Result<(), LidError> {
 // 記録の読み書き（写し・ロック・原子書き込み・壊れた記録の退避）と持ち主の判定（`claim_for`）は
 // 電源プランの腕と同じ 1 実装を使い、倒す・戻すの判定だけ手段ごと（`pmset::decide`）に持つ。
 
+/// 蓋閉じ中のディスプレイ消灯を打ってよいかの判定（#311 / #3142）
+pub mod display_sleep;
 /// macOS の手段（sudoers の限定登録 + `pmset disablesleep`。#218）
 pub mod pmset;
+
+pub use display_sleep::DisplaySleepSkip;
 
 #[cfg(target_os = "macos")]
 use super::power::iokit;
@@ -1053,12 +1057,13 @@ pub fn requires_privileged_setup() -> bool {
     cfg!(target_os = "macos")
 }
 
-/// 蓋が閉じているか（macOS = IORegistry の `AppleClamshellState`。root 不要。#218）。
+/// 蓋が閉じているか（macOS = IORegistry の `AppleClamshellState`。root 不要。#218。検証プロセスで
+/// 偽の置き場に値があればその値 = #3142）。
 /// 観測できない OS は false（「開いている」と「分からない」の区別は [`state_detectable`]）
 pub fn is_closed() -> bool {
     #[cfg(target_os = "macos")]
     {
-        iokit::clamshell_closed()
+        pmset::fake_lid_closed().unwrap_or_else(iokit::clamshell_closed)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1123,27 +1128,36 @@ pub fn apply_override(enable: bool, include_battery: bool) -> Result<bool, Strin
     }
 }
 
-/// 蓋閉じ中のディスプレイ消灯（#311）。
+/// 消灯の状態（プロセスに 1 つ。#3142）
+#[cfg(target_os = "macos")]
+fn display_sleep_gate() -> std::sync::MutexGuard<'static, display_sleep::DisplaySleepGate> {
+    static GATE: Mutex<display_sleep::DisplaySleepGate> =
+        Mutex::new(display_sleep::DisplaySleepGate::new());
+    GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 蓋閉じ中のディスプレイ消灯（#311）。**この呼び出しで消灯を打ったら `true`**。
 ///
 /// macOS の `disablesleep=1` は蓋閉じスリープだけでなくディスプレイの消灯も止めるので、
-/// 蓋閉じ + 倒している組み合わせでディスプレイだけを明示的に消す（蓋が閉じている間は入力が
-/// 無いので 1 回送れば消灯が続く）。電源プランの lid action はディスプレイの消灯を妨げないので、
-/// macOS 以外では何もしない
-pub fn sync_display_sleep(lid_closed: bool, lid_sleep_disabled: bool) {
+/// 蓋閉じ + 倒している組み合わせでディスプレイだけを明示的に消す。ただし**物理の外部ディスプレイが
+/// つながっている間は打たない**（蓋を閉じて使っている人の画面が消えてロックされる = #3142）。
+/// 判定は [`display_sleep`]、検証プロセスで本物を起こさない門は `iokit::force_display_sleep` の中。
+/// 電源プランの lid action はディスプレイの消灯を妨げないので、macOS 以外では何もしない
+pub fn sync_display_sleep(lid_closed: bool, lid_sleep_disabled: bool) -> bool {
     #[cfg(target_os = "macos")]
     {
-        // 偽の置き場（検証）の「倒れている」で本物の `pmset displaysleepnow` を打たない（#2904。
-        // 蓋を閉じて外部ディスプレイで使っている利用者の画面を検証起動が消す）
-        if lid_closed && lid_sleep_disabled && pmset::fake_sleep_disabled().is_none() {
-            iokit::force_display_sleep();
-        }
-        if !lid_closed || !lid_sleep_disabled {
-            iokit::reset_display_sleep_sent();
-        }
+        display_sleep_gate().tick(
+            lid_closed,
+            lid_sleep_disabled,
+            display_sleep::legacy(),
+            || pmset::fake_external_displays().unwrap_or_else(iokit::external_displays),
+            iokit::force_display_sleep,
+        )
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (lid_closed, lid_sleep_disabled);
+        false
     }
 }
 
@@ -1151,11 +1165,24 @@ pub fn sync_display_sleep(lid_closed: bool, lid_sleep_disabled: bool) {
 pub fn display_sleep_forced() -> bool {
     #[cfg(target_os = "macos")]
     {
-        iokit::display_sleep_sent()
+        display_sleep_gate().forced()
     }
     #[cfg(not(target_os = "macos"))]
     {
         false
+    }
+}
+
+/// 蓋閉じ + 倒しているのに消灯を打っていない理由（#3142）。打った・蓋が開いている・倒していない・
+/// まだ見極めている（数秒）ときは `None`
+pub fn display_sleep_skip() -> Option<DisplaySleepSkip> {
+    #[cfg(target_os = "macos")]
+    {
+        display_sleep_gate().skip()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 

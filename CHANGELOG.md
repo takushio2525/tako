@@ -10,6 +10,14 @@ change-type tag. Entries without a platform tag apply to every platform.
 
 ## [Unreleased]
 
+### Fixed
+
+- [macOS] 蓋を閉じて外部ディスプレイで使っていると、画面が消えてロックされる問題を修正。物理の外部ディスプレイが
+  つながっている間は画面を消さない。`tako sleep-guard status` に消していない理由が出る (#3142)
+  Fixed the screen turning off and locking while a Mac is used with its lid closed on an external display.
+  tako no longer turns displays off while a physical external display is connected, and
+  `tako sleep-guard status` shows why (#3142)
+
 ## [0.8.47] - 2026-12-09
 
 Nightly patch release (automated). Changes since v0.8.46:

@@ -384,6 +384,7 @@ fn 隔離guiのヘルパは本番がペインへ配るenvをすべて落とす()
         "for key in ${ISOLATED_GUI_DROP_ENV[@]+\"${ISOLATED_GUI_DROP_ENV[@]}\"}",
         "drop_args+=(-u \"$key\")",
         "\"TAKO_AUTO_RENAME=${TAKO_AUTO_RENAME:-0}\"",
+        "\"TAKO_2904_FAKE_PMSET=${fake_pmset}\"",
         "\"CLAUDE_CONFIG_DIR=${claude_config}\"",
         "iso_default_zshrc \"$@\"",
     ] {
@@ -1400,6 +1401,20 @@ fn 隔離guiのヘルパは本番のenvを落とし既定を置いて起こす()
         "本番の env が隔離 GUI へ届いた: {leaked:?}"
     );
     assert_eq!(got.get("TAKO_AUTO_RENAME").map(String::as_str), Some("0"));
+    // #3142: 蓋閉じ継続の pmset は空の偽の置き場へ向く（本物の `pmset displaysleepnow` を打たせない）
+    let pmset = scratch.0.join("run/isolated-pmset");
+    assert_eq!(
+        got.get("TAKO_2904_FAKE_PMSET").map(String::as_str),
+        pmset.to_str(),
+        "隔離 GUI が本物の pmset を打てる（蓋を閉じて使っている利用者の画面が消える）"
+    );
+    assert_eq!(
+        std::fs::read_dir(&pmset)
+            .expect("偽の置き場が作られていない")
+            .count(),
+        0,
+        "既定の偽の置き場は空（SleepDisabled = 0 と読む）"
+    );
     assert_eq!(
         got.get("CLAUDE_CONFIG_DIR"),
         None,
@@ -1443,11 +1458,18 @@ fn 隔離guiのヘルパは本番のenvを落とし既定を置いて起こす()
         "並べていない名前は落ちたまま"
     );
 
-    // export された自動リネームの指定は尊重する（本番 tako は配らない名前）
+    // export された自動リネームの指定は尊重する（本番 tako は配らない名前）。偽の pmset の置き場も同じ（#3142）
     let mut env_on = env_ref.clone();
     env_on.push(("TAKO_AUTO_RENAME", "1"));
+    env_on.push(("TAKO_2904_FAKE_PMSET", "/exported/pmset"));
     let got = launch_with(&scratch, &env_on, &[]);
     assert_eq!(got.get("TAKO_AUTO_RENAME").map(String::as_str), Some("1"));
+    let fake_pmset =
+        |got: &std::collections::BTreeMap<String, String>| got.get("TAKO_2904_FAKE_PMSET").cloned();
+    assert_eq!(fake_pmset(&got).as_deref(), Some("/exported/pmset"));
+    // 並べた値は export にも勝つ（#2904 / #2961 の検証が置く偽の sudo）
+    let got = launch_with(&scratch, &env_on, &["TAKO_2904_FAKE_PMSET=/lined/pmset"]);
+    assert_eq!(fake_pmset(&got).as_deref(), Some("/lined/pmset"));
 }
 
 #[cfg(unix)]

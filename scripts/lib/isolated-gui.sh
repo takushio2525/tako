@@ -67,6 +67,11 @@
 #     GUI の子（ペイン・自動リネーム・mod）はすべて GUI の env を継ぐので、ここで落とせば全部へ効く
 #   - 自動リネームは止める（`TAKO_AUTO_RENAME=0`。命名を見る検証は `TAKO_AUTO_RENAME=1` を並べ、
 #     `TAKO_CLAUDE_BIN=<偽の claude>` も並べる。export された値も尊重する）
+#   - 蓋閉じ継続の `pmset` は偽の置き場（ログの置き場の隣の空の dir `isolated-pmset`）へ向ける
+#     （`TAKO_2904_FAKE_PMSET`。#3142: 蓋を閉じて外部ディスプレイで使っている利用者の画面を、検証用 GUI の
+#     起動ごとの `pmset displaysleepnow` が消してロックした）。#3142 以後の tako は検証プロセスなら自分でも
+#     本物を打たないが、それより前のバイナリ（修正前の対照・入っている版）はこの既定だけが守る。偽の `sudo` などを
+#     置く検証は自分の dir を並べる（export された値も尊重する。空の export は未指定と同じ）
 #   - `CLAUDE_CONFIG_DIR` は本物へ向けない。**export された値は使わない**（worker の env の値は本物の
 #     設定 dir）。GUI の HOME が一時の dir なら外すだけ（claude はその HOME の `.claude` を使う）、HOME が
 #     利用者のホームのままならログの置き場の隣の一時 dir（ISOLATED_GUI_CLAUDE_CONFIG_DIR）。本物の認証で
@@ -634,6 +639,17 @@ launch_isolated_gui() {
         env_args+=("TAKO_WINDOW_BOUNDS=${TAKO_WINDOW_BOUNDS:-$ISOLATED_GUI_BOUNDS}")
     # 自動リネームは既定で止める（#1970。本物の claude を `claude -p` で起こす経路）。export された値は尊重する
     env_args+=("TAKO_AUTO_RENAME=${TAKO_AUTO_RENAME:-0}")
+    # 蓋閉じ継続の `pmset` は既定で偽の置き場（空の dir）へ向ける（#3142）。蓋を閉じて外部ディスプレイで使って
+    # いる利用者の画面を、検証用 GUI の起動ごとの `pmset displaysleepnow` が消してロックするのを防ぐ。
+    # 並べた値・export された値（#2904 の検証が置く偽の sudo / SleepDisabled）はそのまま勝つ
+    local fake_pmset="${TAKO_2904_FAKE_PMSET:-}"
+    if [ -z "$fake_pmset" ]; then
+        local pmset_parent
+        pmset_parent=$(iso_phys_dir "$(dirname "$log")") || { iso_err "ログの置き場の dir が無い: $log"; return 1; }
+        fake_pmset="$pmset_parent/isolated-pmset"
+        mkdir -p "$fake_pmset" || { iso_err "偽の pmset の置き場を作れない: $fake_pmset"; return 1; }
+    fi
+    env_args+=("TAKO_2904_FAKE_PMSET=${fake_pmset}")
 
     # claude の設定 dir は本物へ向けない（#1970）。**export された値は使わない**（worker の env の値は
     # 本物の設定 dir）: 並べた値 → GUI の HOME が利用者のホームの外（一時の HOME）なら外すだけ
