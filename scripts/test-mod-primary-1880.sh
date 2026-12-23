@@ -723,14 +723,14 @@ tick_is() { [ "$(tick_f "$1" "$2")" = "$3" ]; }
 boundary_arm() {
   local name="$1" delta="$2" text="$3" pct="$4" over="$5" unread="$6" why="$7" count="$8" p i log no_usage w1m
   shift 8
-  local cfg="$TMP/cfg-boundary-$name"
+  local cfg="$TMP/cfg-boundary-$count"
   log="$cfg/projects/-t3168/s-3144.jsonl"
   mkdir -p "$cfg/projects/-t3168"
   /bin/rm -f "${TAKO_DATA_DIR:?}/supervisor.log"
   no_usage="$(printf '{"schema":1,"mod_version":"t3168","session_id":"s-3144","at":1,"context":{"window":1000000,"compact":%s},"rate_limits":[],"turn":"idle","classic_events":true,"ended":false}' "$W1M")"
   w1m="$(compact_json 180000 18 "$W1M")"
   usage_row 970000 > "$log"
-  start_app "boundary-$name" TAKO_PERSIST=0 CLAUDE_CONFIG_DIR="$cfg" ${@+"$@"}
+  start_app "boundary-$count" TAKO_PERSIST=0 CLAUDE_CONFIG_DIR="$cfg" ${@+"$@"}
   p="$(root_pane)"
   # tick はセッションカタログから会話を引く（疑似の報告だけでは載らないので 1 件書く）
   printf 'entries:\n  s-3144:\n    kind: master\n    agent: claude\n    pane: %s\n    started_at: "2026-12-23T00:00:00Z"\n    last_seen_at: "2026-12-23T00:00:00Z"\n' "$p" > "$TAKO_SESSIONS_FILE"

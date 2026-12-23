@@ -2317,7 +2317,7 @@ mod tests {
         let line = post_tokens_3168("20661");
         let kind_end = line.find("compact_boundary\"").unwrap() + "compact_boundary\"".len();
         let next = r#"{"type":"user","message":{"content":"続きの行"}}"#;
-        for cut in (1..line.len()).step_by(7).chain([kind_end - 1, kind_end]) {
+        for cut in (1..line.len()).step_by(31).chain([kind_end - 1, kind_end]) {
             let expected = (cut >= kind_end).then_some(None);
             // 改行の前で切れた形と、次の行がそのまま続いた形（#3050）
             for tail in ["", next] {

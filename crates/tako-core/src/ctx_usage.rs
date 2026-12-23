@@ -1417,15 +1417,19 @@ mod tests {
         issue3168: true,
     };
 
-    /// 圧縮前の usage が `before` で、その後に圧縮の行がある会話記録
+    /// 圧縮前の usage が `before` で、その後に圧縮の行がある会話記録（0 = 圧縮の前に応答が無い。
+    /// 読み手は合計 0 の usage を読み飛ばすので、モデル名も無い）
     fn compacted(before: u64, tokens: Option<u64>) -> TranscriptCtx {
+        let t = transcript(before);
         TranscriptCtx {
             compacted: Some(PostCompact { tokens }),
-            ..transcript(before)
+            model: t.model.filter(|_| before > 0),
+            ..t
         }
     }
 
-    /// 修正後と修正前（A/B の腕）を同じ材料で出す
+    /// 修正後（製品の口。`TAKO_3168_LEGACY=1` で走らせると修正前の答えになり、下のテストが落ちる）と
+    /// 修正前（A/B の腕）を同じ材料で出す
     fn both_3168(
         m: &ModCtxInput,
         screen: Option<u32>,
@@ -1433,7 +1437,7 @@ mod tests {
     ) -> (CtxResolution, CtxResolution) {
         let screen = screen.map(on_screen);
         (
-            resolve_full_with(m, screen.as_ref(), Some(t), CtxLegacy::default()),
+            resolve_full(m, screen.as_ref(), Some(t)),
             resolve_full_with(m, screen.as_ref(), Some(t), BEFORE_3168),
         )
     }
