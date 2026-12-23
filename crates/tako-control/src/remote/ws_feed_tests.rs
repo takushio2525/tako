@@ -34,7 +34,7 @@ fn cfg() -> FeedConfig {
 struct WsPair {
     client: TcpStream,
     stream: Box<dyn tiny_http::ReadWrite + Send>,
-    sock: Option<TcpStream>,
+    sock: Option<local_endpoint::AdoptedSocket>,
     _server: tiny_http::Server,
 }
 
@@ -107,7 +107,7 @@ fn read_head(client: &mut TcpStream) {
 /// 送り出しのスレッドを立てる
 fn spawn_forward(
     pair_stream: Box<dyn tiny_http::ReadWrite + Send>,
-    sock: Option<TcpStream>,
+    sock: Option<local_endpoint::AdoptedSocket>,
     rx: feed::FeedRx,
     cfg: &FeedConfig,
 ) -> std::thread::JoinHandle<ForwardEnd> {

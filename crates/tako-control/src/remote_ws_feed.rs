@@ -52,6 +52,8 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::platform::local_endpoint::AdoptedSocket;
+
 /// #3047 の A/B の env（`1` = 修正前の形）
 pub const ISSUE3047_LEGACY_ENV: &str = "TAKO_3047_LEGACY";
 
@@ -377,7 +379,7 @@ fn arm_socket(sock: &TcpStream, cfg: &FeedConfig) -> bool {
 /// 購読キューから WebSocket へ送り出す（接続ごとのスレッドの本体）。
 ///
 /// - `stream`: upgrade 後のストリーム（tiny_http が返す箱）
-/// - `sock`: 同じソケットの複製（`platform::local_endpoint::adopt_upgraded_socket`）
+/// - `sock`: 同じソケットの複製（`platform::local_endpoint::adopt_upgraded_socket`。閉じ方は包みの drop = #3162）
 ///
 /// 腕は 3 つ:
 /// - 引き当てたソケットに期限を当てられた（unix のループバック TCP）: このスレッドで期限つきで書き、
@@ -389,7 +391,7 @@ fn arm_socket(sock: &TcpStream, cfg: &FeedConfig) -> bool {
 /// 抜けるときは受け取り口を落として購読を外す
 pub fn forward<S: Read + Write + Send + 'static>(
     stream: S,
-    sock: Option<TcpStream>,
+    sock: Option<AdoptedSocket>,
     rx: FeedRx,
     cfg: &FeedConfig,
 ) -> ForwardEnd {
@@ -406,7 +408,7 @@ pub fn forward<S: Read + Write + Send + 'static>(
 /// 旧アームは `sock` = None で修正前と同じ形（期限なし・受信を読まない・30 秒ごとに keepalive）
 fn forward_inline<S: Read + Write>(
     stream: S,
-    sock: Option<TcpStream>,
+    sock: Option<AdoptedSocket>,
     rx: FeedRx,
     cfg: &FeedConfig,
 ) -> ForwardEnd {

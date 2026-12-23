@@ -1,5 +1,5 @@
-//! **#3147 の番犬**: 待ち受けの fd へ、受け入れのスレッドが閉じる瞬間と重なりうる syscall を当てる形を戻さない・
-//! 足さない。
+//! **#3147 / #3162 の番犬**: 待ち受けの fd・引き当てた接続の複製へ、閉じる瞬間と重なりうる syscall を当てる形を
+//! 戻さない・足さない。
 //!
 //! ## 何が起きうるのか
 //!
@@ -14,6 +14,11 @@
 //! 札（`FdScan` = `tiny_http::hold_listeners_open`）を持つ間だけ当てる。受け入れのスレッドは札が空くまで待って
 //! 閉じるので、重ならない。
 //!
+//! 受け入れた接続の側にも同じ穴があった（#3162）。要求ごとに引き当てた複製（`adopt_upgraded_socket`）を閉じる瞬間に、
+//! ほかのワーカーの引き当て・受信の見張りの列挙が同じ番号に当たると、tiny_http が持つ元の接続が排出中になり、
+//! keep-alive の次の要求を待てずに切れる。いまは、引き当ての返り値を包み（`AdoptedSocket`）にして、手放すと同じ札の
+//! 内側で閉じる。
+//!
 //! ## ここで止めるもの（file:line で名指す）
 //!
 //! 1. 写し（`vendor/tiny_http/src/lib.rs`）: 受け入れのスレッドが待ち受けを `AcceptListener` で持ち、drop で
@@ -27,7 +32,14 @@
 //!    （`listener_fd_alive`）は、その中の A/B の旧アーム（`if self.cfg.watch_fd {`）だけ
 //! 4. 製品コード全体: 自分が持っていない fd へ当てうる口（下の [`FD_TOUCHERS`]）を境界 B4 の外へ足さない。
 //!    残しているものは理由つきの許可リスト（[`ALLOWED`]）
-//! 5. A/B のゲート（`TAKO_3147_LEGACY`）は 1 か所で、検証プロセスの門の内側
+//! 5. A/B のゲート（`TAKO_3147_LEGACY` / `TAKO_3162_LEGACY`）は 1 か所で、検証プロセスの門の内側
+//! 6. 引き当てた複製の閉じ方（境界 B4。#3162）:
+//!    - 引き当ての公開の口は包み（`AdoptedSocket`）を返し、素の複製を返す `imp` の引き当てはその口からだけ呼ぶ
+//!    - 包みの drop は `imp::close_adopted` を通り、札（`FdScan::begin()`）を取ってから閉じる。取らないのは A/B の
+//!      旧アーム（`if super::issue3162_legacy() {`）だけ
+//!    - 行き詰まりを作らない: 札を持つ関数の中で包みを作らない・手放さない（[`TAKES_HOLD`]）。札
+//!      （`hold_listeners_open`）を取るのは境界 B4 の `FdScan::begin` だけ（ほかで持つと、その中の複製の drop が
+//!      自分の札を待って止まる）
 //!
 //! ## 残しているもの（重ならない・重なっても害が無い理由）
 //!
@@ -40,7 +52,9 @@
 //!
 //! 振る舞い（macOS）: `remote::accept_tests::issue3147_*`・`mcp::http::tests::accept_error::issue3147_*`（fd を掴む窓を
 //! `select` で広げ、修正前の形は張り直した後に答えず、修正後は答える）・`remote_accept::tests::issue3147_*`（見つける
-//! 速さは両方の形で同じ）。写しの sha256 は `issue3101_tiny_http_drain_watchdog.rs`。
+//! 速さは両方の形で同じ）。引き当てた複製は `remote::adopted_close_tests::issue3162_*`（同じ接続の次の要求に答えるか）と
+//! `platform::local_endpoint::tests::issue3162_*`（待つ読みの誤りの番号）。
+//! 写しの sha256 は `issue3101_tiny_http_drain_watchdog.rs`。
 
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -236,10 +250,15 @@ fn endpoint_offenders(raw: &str) -> Vec<String> {
                 .rfind("if crate::remote_accept::issue3147_legacy() {")
                 .is_some_and(|g| !src.code[g..at].contains('}'));
         let legacy_watch = inside(None, "listener_fd_alive", 1);
+        // 引き当てた複製を札なしで閉じるのは #3162 の A/B の旧アームだけ
+        let legacy_close = inside(None, "close_adopted", 0)
+            && src.code[..at]
+                .rfind("if super::issue3162_legacy() {")
+                .is_some_and(|g| !src.code[g..at].contains('}'));
         let definition = src.code[..at].ends_with("fn ");
-        if !(gated || legacy_watch || definition) {
+        if !(gated || legacy_watch || legacy_close || definition) {
             out.push(format!(
-                "{ENDPOINT}:{}: 札を取らない走査（`FdScan::ungated()`）が #3147 の A/B の旧アームの外にある（#3147）",
+                "{ENDPOINT}:{}: 札を取らない形（`FdScan::ungated()`）が A/B の旧アームの外にある（#3147 / #3162）",
                 src.line_of(at)
             ));
         }
@@ -253,6 +272,97 @@ fn endpoint_offenders(raw: &str) -> Vec<String> {
                 out.push(format!(
                     "{ENDPOINT}:{line}（fn listener_alive）: 見張りが受け入れのスレッドの印（`has_ended()`）でなく\
                      待ち受けの fd を見ている（250 ms ごとに当たる修正前の形。#3147）"
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// 札（`FdScan::begin()`）を取る口・取る口を通るもの。札を持つ関数の中で使うと、自分の札を待って止まる（#3162）
+const TAKES_HOLD: &[&str] = &[
+    "AdoptedSocket",
+    "close_adopted(",
+    "super::adopt_upgraded_socket(",
+    "super::shutdown_accepted(",
+    "super::accepted_conns(",
+    "super::adopt_listener(",
+];
+
+/// 引き当てた複製の閉じ方（#3162）
+fn adopted_offenders(raw: &str) -> Vec<String> {
+    let src = source(ENDPOINT, raw);
+    // 引き当ての公開の口は包みを返す
+    let mut out = in_order(
+        ENDPOINT,
+        &src,
+        None,
+        "adopt_upgraded_socket",
+        &["imp::adopt_upgraded_socket(", ".map(AdoptedSocket::new)"],
+        "引き当てた複製を包み（`AdoptedSocket`）にして返していない（呼び手が札なしで閉じる。#3162）",
+    );
+    // 素の複製を返す `imp` の引き当ては、その口からだけ呼ぶ
+    let public = fn_body(&src, None, "adopt_upgraded_socket", 0);
+    for (at, _) in src.code.match_indices("imp::adopt_upgraded_socket(") {
+        if !public.is_some_and(|(s, e, _)| (s..e).contains(&at)) {
+            out.push(format!(
+                "{ENDPOINT}:{}: 素の複製を返す `imp::adopt_upgraded_socket` を公開の口の外で呼んでいる = 札なしで閉じ、\
+                 ほかのスレッドの走査と重なると接続が切れる（`adopt_upgraded_socket` を通すこと。#3162）",
+                src.line_of(at)
+            ));
+        }
+    }
+    // 包みの drop は `close_adopted` を通り、札を取ってから閉じる
+    out.extend(in_order(
+        ENDPOINT,
+        &src,
+        Some("AdoptedSocket"),
+        "drop",
+        &["imp::close_adopted("],
+        "包みの drop が札の内側で閉じる口（`imp::close_adopted`）を通っていない（#3162）",
+    ));
+    out.extend(in_order(
+        ENDPOINT,
+        &src,
+        None,
+        "close_adopted",
+        &["FdScan::begin()", "drop(sock);", "drop(scan);"],
+        "札（`FdScan::begin()`）を取ってから複製を閉じ、閉じてから放す形でない（走査の syscall と重なりうる。#3162）",
+    ));
+    // 札を持つ関数の中で、もう 1 枚取る口を使わない
+    for f in src.fns() {
+        let body = &src.code[f.body.0..=f.body.1];
+        if f.name == "close_adopted" || !body.contains("FdScan::begin()") {
+            continue;
+        }
+        for needle in TAKES_HOLD {
+            for (at, _) in body.match_indices(needle) {
+                out.push(format!(
+                    "{ENDPOINT}:{}（fn {}）: 札を持つ関数の中で `{needle}` を使っている = 複製の drop か 2 枚目の札が\
+                     自分の札を待って止まる（#3162）",
+                    src.line_of(f.body.0 + at),
+                    f.name
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// 札を境界 B4 の外で取っている所（持ったまま引き当てた複製を手放すと止まる。#3162）
+fn hold_offenders(files: &[(String, String)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (rel, raw) in files {
+        let src = source(rel, raw);
+        let begin = (rel == ENDPOINT)
+            .then(|| fn_body(&src, Some("FdScan"), "begin", 0))
+            .flatten();
+        for (at, _) in src.code.match_indices("hold_listeners_open") {
+            if !begin.is_some_and(|(s, e, _)| (s..e).contains(&at)) {
+                out.push(format!(
+                    "{rel}:{}: 札（`tiny_http::hold_listeners_open`）を境界 B4 の `FdScan::begin` の外で取っている = 持った\
+                     まま引き当てた複製を手放すと自分を待って止まる（#3162）",
+                    src.line_of(at)
                 ));
             }
         }
@@ -349,7 +459,9 @@ fn product_files() -> Vec<(String, String)> {
             } else if path.extension().is_some_and(|e| e == "rs") && !is_test_file(&path) {
                 let raw = std::fs::read_to_string(&path).unwrap_or_default();
                 // 速さのため、口の字面が無いファイルは読み解かない
-                if FD_TOUCHERS.iter().any(|n| raw.contains(n)) {
+                if FD_TOUCHERS.iter().any(|n| raw.contains(n))
+                    || raw.contains("hold_listeners_open")
+                {
                     let rel = path.strip_prefix(&root).expect("ルートの下");
                     out.push((rel.to_string_lossy().replace('\\', "/"), raw));
                 }
@@ -363,9 +475,11 @@ fn product_files() -> Vec<(String, String)> {
 fn 待ち受けのfdへ閉じる瞬間と重なるsyscallを当てない() {
     let mut hits = vendor_offenders(&read_rel(VENDOR));
     hits.extend(endpoint_offenders(&read_rel(ENDPOINT)));
+    hits.extend(adopted_offenders(&read_rel(ENDPOINT)));
     hits.extend(accept_offenders(&read_rel(ACCEPT)));
     let files = product_files();
     hits.extend(tree_offenders(&files));
+    hits.extend(hold_offenders(&files));
     assert!(hits.is_empty(), "{}", hits.join("\n"));
     // 許可リストの空振り（消えた・改名した）を残さない
     for (file, needle, why) in ALLOWED {
@@ -381,24 +495,28 @@ fn 待ち受けのfdへ閉じる瞬間と重なるsyscallを当てない() {
 /// A/B の env を読むのは製品コードに 1 か所で、検証プロセスの門より後
 #[test]
 fn ab_のゲートは1か所で検証プロセスの門の内側() {
-    let needle = "std::env::var(ISSUE3147_LEGACY_ENV)";
-    let src = source(ACCEPT, &read_rel(ACCEPT));
-    let at: Vec<usize> = src.code.match_indices(needle).map(|(i, _)| i).collect();
-    assert_eq!(at.len(), 1, "{ACCEPT} で `{needle}` を読むのは 1 か所");
-    let (s, e, line) = fn_body(&src, None, "issue3147_legacy", 0).expect("fn issue3147_legacy");
-    assert!((s..e).contains(&at[0]), "{ACCEPT}:{line}");
-    let gate = src.code[s..e]
-        .find("is_verification_process()")
-        .expect("検証プロセスの門");
-    assert!(
-        s + gate < at[0] && src.code[s + gate..at[0]].contains("&&"),
-        "{ACCEPT}:{line}: 検証プロセスの門の内側で読んでいない = 本番で効く（#3147）"
-    );
-    for (rel, raw) in product_files() {
+    for (file, issue) in [(ACCEPT, "3147"), (ENDPOINT, "3162")] {
+        let needle = format!("std::env::var(ISSUE{issue}_LEGACY_ENV)");
+        let gate_fn = format!("issue{issue}_legacy");
+        let src = source(file, &read_rel(file));
+        let at: Vec<usize> = src.code.match_indices(&needle).map(|(i, _)| i).collect();
+        assert_eq!(at.len(), 1, "{file} で `{needle}` を読むのは 1 か所");
+        let (s, e, line) =
+            fn_body(&src, None, &gate_fn, 0).unwrap_or_else(|| panic!("fn {gate_fn}"));
+        assert!((s..e).contains(&at[0]), "{file}:{line}");
+        let gate = src.code[s..e]
+            .find("is_verification_process()")
+            .expect("検証プロセスの門");
         assert!(
-            !raw.contains("\"TAKO_3147_LEGACY\""),
-            "{rel}: env の名前を直に書いている（`remote_accept::issue3147_legacy` を呼ぶこと）"
+            s + gate < at[0] && src.code[s + gate..at[0]].contains("&&"),
+            "{file}:{line}: 検証プロセスの門の内側で読んでいない = 本番で効く（#{issue}）"
         );
+        for (rel, raw) in product_files() {
+            assert!(
+                rel == file || !raw.contains(&format!("\"TAKO_{issue}_LEGACY\"")),
+                "{rel}: env の名前を直に書いている（{file} の `{gate_fn}` を呼ぶこと）"
+            );
+        }
     }
 }
 
@@ -491,6 +609,55 @@ fn 修正前の形の注入を名指す() {
             "                && self.accept_alive(r.watch.as_ref()) != Some(true)",
             "                && r.watch.as_ref().and_then(local_endpoint::listener_fd_alive) != Some(true)",
         ),
+        (
+            "引き当てた複製を札を取らずに閉じる（#3162 の修正前の形）",
+            ENDPOINT,
+            adopted_offenders,
+            "            FdScan::begin()\n        };\n",
+            "            FdScan::ungated()\n        };\n",
+        ),
+        (
+            "札を取らない閉じ方が旧アームの外にある",
+            ENDPOINT,
+            endpoint_offenders,
+            "            FdScan::begin()\n        };\n",
+            "            FdScan::ungated()\n        };\n",
+        ),
+        (
+            "札を放してから複製を閉じる",
+            ENDPOINT,
+            adopted_offenders,
+            "        drop(sock);\n        drop(scan);\n",
+            "        drop(scan);\n        drop(sock);\n",
+        ),
+        (
+            "包みの drop がそのまま閉じる",
+            ENDPOINT,
+            adopted_offenders,
+            "        imp::close_adopted(unsafe {",
+            "        drop(unsafe {",
+        ),
+        (
+            "引き当ての公開の口が包まずに返す",
+            ENDPOINT,
+            adopted_offenders,
+            "    imp::adopt_upgraded_socket(local, peer).map(AdoptedSocket::new)\n",
+            "    imp::adopt_upgraded_socket(local, peer)\n",
+        ),
+        (
+            "接続を畳む口が素の複製を閉じる（#3162 の修正前の形）",
+            ENDPOINT,
+            adopted_offenders,
+            "        None => match adopt_upgraded_socket(local, conn.peer()) {",
+            "        None => match imp::adopt_upgraded_socket(local, conn.peer()) {",
+        ),
+        (
+            "札を持つ走査の中で引き当てて手放す（自分を待って止まる）",
+            ENDPOINT,
+            adopted_offenders,
+            "    pub fn accepted_conns(local: SocketAddr) -> Vec<Accepted> {\n        let scan = FdScan::begin();\n",
+            "    pub fn accepted_conns(local: SocketAddr) -> Vec<Accepted> {\n        let scan = FdScan::begin();\n        drop(super::adopt_upgraded_socket(local, local));\n",
+        ),
     ];
     for (what, rel, check, from, to) in cases {
         let raw = read_rel(rel);
@@ -501,8 +668,8 @@ fn 修正前の形の注入を名指す() {
         );
         let hits = check(&raw.replacen(from, to, 1));
         assert!(
-            hits.iter()
-                .any(|h| h.starts_with(&format!("{rel}:")) && h.contains("#3147")),
+            hits.iter().any(|h| h.starts_with(&format!("{rel}:"))
+                && (h.contains("#3147") || h.contains("#3162"))),
             "注入（{what}）を名指せない: {hits:?}"
         );
     }
@@ -515,6 +682,16 @@ fn 修正前の形の注入を名指す() {
     let hits = tree_offenders(&added);
     assert!(
         hits.len() == 1 && hits[0].starts_with("crates/tako-control/src/remote_http_recv.rs:2:"),
+        "{hits:?}"
+    );
+    // 境界の外で札を取る形（持ったまま複製を手放すと止まる）
+    let added = [(
+        "crates/tako-control/src/remote_http_send.rs".to_string(),
+        "fn quiet() {\n    let _open = tiny_http::hold_listeners_open();\n}\n".to_string(),
+    )];
+    let hits = hold_offenders(&added);
+    assert!(
+        hits.len() == 1 && hits[0].starts_with("crates/tako-control/src/remote_http_send.rs:2:"),
         "{hits:?}"
     );
 }

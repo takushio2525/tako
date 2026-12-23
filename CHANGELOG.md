@@ -26,6 +26,11 @@ change-type tag. Entries without a platform tag apply to every platform.
   `status` showed every time for Claude Code sessions whose auto-compact window is smaller than the model's
   window. The on-screen percentage is now compared with whichever window it is closer to, and when the
   auto-compact window is unknown the warning says the gap may only be a difference in windows (#3164)
+- [macOS] スマホ接続の daemon で、要求に答え終えた瞬間に別の要求や見張りの処理が重なると、使い回している接続が
+  1 本切れることがある問題を修正。切れても繋ぎ直せば続けられる形で、実際に起きた記録は無い (#3162)
+  Fixed a rare case where the phone-access daemon dropped a reused (keep-alive) connection when another request
+  or a monitoring check landed in the very instant a request finished. Clients could simply reconnect, and there
+  is no record of it happening in practice (#3162)
 
 ## [0.8.48] - 2026-12-23
 

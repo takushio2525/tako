@@ -330,7 +330,7 @@ fn refuse_transfer_encoding(request: tiny_http::Request, local: SocketAddr) {
         .copied()
         .and_then(|peer| local_endpoint::adopt_upgraded_socket(local, peer));
     if let Err(e) =
-        crate::http_transfer_encoding::respond_closing(request, &[], None, sock.as_ref())
+        crate::http_transfer_encoding::respond_closing(request, &[], None, sock.as_deref())
     {
         tracing::debug!("MCP 応答の送信に失敗: {e}");
     }

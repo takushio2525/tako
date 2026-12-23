@@ -31,11 +31,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::io::{self, Write as _};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr};
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::platform::local_endpoint::{self, Endpoint};
+use crate::platform::local_endpoint::{self, AdoptedSocket, Endpoint};
 
 /// #3056 の A/B の env（`1` = 修正前の形 = 期限を当てない）
 pub const ISSUE3056_LEGACY_ENV: &str = "TAKO_3056_LEGACY";
@@ -113,7 +113,7 @@ thread_local! {
     static GUARDED: Cell<bool> = const { Cell::new(false) };
     /// いまこのスレッドで捌いている要求の、[`serve`] が引き当てたソケット（[`abandon_request_body`] が受信側を畳む。
     /// `serve` の外・引き当てない形では None）
-    static ARMED: RefCell<Option<Rc<TcpStream>>> = const { RefCell::new(None) };
+    static ARMED: RefCell<Option<Rc<AdoptedSocket>>> = const { RefCell::new(None) };
 }
 
 /// 要求の本文を諦めた（受信の期限切れ・読みの誤り・上限超え）ときに、ハンドラが応答の**前に**呼ぶ（#3068）。
@@ -141,6 +141,13 @@ pub fn armed_read_timeout() -> Option<Duration> {
             .as_ref()
             .and_then(|s| s.read_timeout().ok().flatten())
     })
+}
+
+/// いまこのスレッドで捌いている要求の、[`serve`] が引き当てた複製の fd（テスト専用。#3162 の注入の的）
+#[cfg(all(test, target_os = "macos"))]
+pub fn armed_fd() -> Option<i32> {
+    use std::os::unix::io::AsRawFd;
+    ARMED.with(|a| a.borrow().as_ref().map(|s| s.as_raw_fd()))
 }
 
 /// 応答を書く（remote daemon の HTTP 応答の送り口は**ここ 1 か所**。番犬が名指す）。
@@ -180,7 +187,12 @@ pub fn respond_closing(
     body: Option<&str>,
 ) -> io::Result<()> {
     let sock = ARMED.with(|a| a.borrow().clone());
-    crate::http_transfer_encoding::respond_closing(request, headers, body, sock.as_deref())
+    crate::http_transfer_encoding::respond_closing(
+        request,
+        headers,
+        body,
+        sock.as_deref().map(|s| &**s),
+    )
 }
 
 /// tiny_http の `Request::respond` と同じ手順で書く（`raw_print` → `flush`・相手が閉じた誤りは握る）が、
@@ -306,9 +318,10 @@ pub fn serve(
     armed.finish()
 }
 
-/// 1 本の要求の送信の見張り（引き当てたソケットの複製を要求の間だけ持つ。同じ複製を [`ARMED`] にも置く = #3068）
+/// 1 本の要求の送信の見張り（引き当てたソケットの複製を要求の間だけ持つ。同じ複製を [`ARMED`] にも置く = #3068）。
+/// 複製は要求の終わりに閉じる。ほかのワーカーの走査と重ならないように閉じるのは [`AdoptedSocket`] の drop（#3162）
 struct Armed {
-    sock: Option<Rc<TcpStream>>,
+    sock: Option<Rc<AdoptedSocket>>,
 }
 
 /// 受け入れた接続のソケットを引き当てて送信の期限を当てる（引き当てられなければ何もしない）
