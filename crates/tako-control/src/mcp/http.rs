@@ -717,8 +717,12 @@ mod tests {
 
         /// 書いた `initialize` に 200 と初期化の結果が返ったか（読みの期限 20 秒）
         fn answered_initialize(s: &mut TcpStream) -> bool {
-            s.set_read_timeout(Some(Duration::from_secs(20)))
-                .expect("読みの期限");
+            answered_within(s, Duration::from_secs(20))
+        }
+
+        /// [`answered_initialize`] の本体（読みの期限を選べる）
+        fn answered_within(s: &mut TcpStream, limit: Duration) -> bool {
+            s.set_read_timeout(Some(limit)).expect("読みの期限");
             let mut out = Vec::new();
             let _ = s.read_to_end(&mut out);
             let out = String::from_utf8_lossy(&out);
@@ -780,6 +784,66 @@ mod tests {
             );
             assert!(!mcp.returned());
             drop(held);
+        }
+
+        /// 新しい接続で `initialize` を 1 回送り、`limit` のうちに 200 と結果が返るか
+        #[cfg(target_os = "macos")]
+        fn asks_initialize(port: u16, limit: Duration) -> bool {
+            let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else {
+                return false;
+            };
+            send_initialize(&mut s) && answered_within(&mut s, limit)
+        }
+
+        /// #3147: 見張りの周期が待ち受けの fd の上で syscall の途中の間に、受け入れのスレッドを accept の誤りで
+        /// 抜けさせ、張り直した後を `then` で確かめる（腕は本番と同じ口で引く）。注入の説明は `test_listener_drain`
+        #[cfg(target_os = "macos")]
+        fn drained_mcp(touches: bool, then: impl FnOnce(&crate::test_listener_drain::Side<'_>)) {
+            use crate::test_listener_drain as drain;
+            let mut cfg = AcceptConfig::current_for(issue3067_legacy());
+            cfg.backoff_first = drain::BACKOFF;
+            cfg.backoff_max = drain::BACKOFF;
+            let mcp = Mcp::start(cfg);
+            assert!(initialize_ok(mcp.port), "注入の前に答える");
+            let rearms = || mcp.named("http_accept_rearm");
+            let ask = |limit| asks_initialize(mcp.port, limit);
+            let side = drain::Side {
+                port: mcp.port,
+                rearms: &rearms,
+                ask: &ask,
+            };
+            // tiny_http が持つ 1 本と持ち手のどちらかは外から見分けられないので両方を的にする（見張りが触れるのは
+            // tiny_http が持つ方だけ）
+            let fds = crate::platform::local_endpoint::stretch::listening_fds(mcp.port);
+            assert_eq!(fds.len(), 2, "tiny_http の 1 本 + 持ち手: {fds:?}");
+            drain::rearm_while_touched(&side, &fds, drain::Toucher::Watch { touches });
+            then(&side);
+            assert!(!mcp.returned(), "受けのループが抜けた");
+        }
+
+        /// 受け入れ条件 1（#3147・GUI 内蔵の MCP の HTTP）: 見張りは待ち受けの fd に触れず、張り直した待ち受けは
+        /// 暇な後の `initialize` に毎回答える
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn issue3147_見張りは待ち受けのfdに触れず張り直した後もinitializeに答える() {
+            if tako_core::run_alone!(issue3147_見張りは待ち受けのfdに触れず張り直した後もinitializeに答える)
+            {
+                return;
+            }
+            drained_mcp(false, crate::test_listener_drain::assert_answers);
+        }
+
+        /// A/B（#3147 の旧アーム = 修正前の形・GUI 内蔵の MCP の HTTP）: 見張りの syscall が受け入れのスレッドの
+        /// 閉じる瞬間と重なると、張り直した待ち受けは暇な後の `initialize` で ECONNABORTED で抜けて答えない
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn issue3147_ab_の旧アームは見張りが重なると張り直してもinitializeに答えない() {
+            if tako_core::run_alone!(issue3147_ab_の旧アームは見張りが重なると張り直してもinitializeに答えない)
+            {
+                return;
+            }
+            std::env::set_var(crate::remote_accept::ISSUE3147_LEGACY_ENV, "1");
+            drained_mcp(true, crate::test_listener_drain::assert_drained);
         }
 
         /// A/B: 修正前の形は accept の誤り 1 回で受けのループが抜け、上限を戻しても答えない。理由も残さない

@@ -232,8 +232,8 @@ pub struct ListenerKeeper {
     inner: imp::Keeper,
 }
 
-/// tiny_http の Server が持つ待ち受けの fd の見張り（#3060）。
-/// 受け入れのスレッドが居なくなると、その fd は閉じる（誤りで抜けても panic で巻き戻っても）
+/// tiny_http の Server の受け入れのスレッドの見張り（#3060）。誤りで抜けても panic で巻き戻っても、スレッドの側が
+/// 印を立てる（`tiny_http::AcceptThread`。写しに足した口。#3147）
 pub struct ListenerWatch {
     inner: imp::Watch,
 }
@@ -245,8 +245,13 @@ pub struct ListenerWatch {
 ///   ソケットは 1 つしかない）
 /// - Windows: **引き当てない（None）**。ハンドルを列挙する口が無い（[`adopt_upgraded_socket`] と同じ理由）。
 ///   呼び手は誤りを受けたら同じポートへ張り直す（[`rebind_same`]）
-pub fn adopt_listener(endpoint: &Endpoint) -> Option<(ListenerKeeper, ListenerWatch)> {
-    imp::adopt_listener(endpoint).map(|(keeper, watch)| {
+///
+/// `server` は見張る相手（その待ち受けの受け入れのスレッドを持つ Server）
+pub fn adopt_listener(
+    server: &tiny_http::Server,
+    endpoint: &Endpoint,
+) -> Option<(ListenerKeeper, ListenerWatch)> {
+    imp::adopt_listener(server, endpoint).map(|(keeper, watch)| {
         (
             ListenerKeeper { inner: keeper },
             ListenerWatch { inner: watch },
@@ -265,33 +270,50 @@ impl ListenerKeeper {
     /// 監督は複製の後・スレッドを立てる前に記録の 1 行を書く（立てた直後のスレッドの accept が、待ち行列に溜まった
     /// 接続のために、予備を手放して空いた fd を先に取ってしまうので）
     pub fn prepare_server(&self) -> io::Result<PreparedServer> {
-        let (listener, watch) = imp::clone_for_server(&self.inner)?;
-        Ok(PreparedServer {
-            listener,
-            watch: ListenerWatch { inner: watch },
-        })
+        let (listener, held) = imp::clone_for_server(&self.inner)?;
+        Ok(PreparedServer { listener, held })
     }
 }
 
 /// 持ち手から複製した、受け入れのスレッドをまだ立てていない待ち受け（[`ListenerKeeper::prepare_server`]）
 pub struct PreparedServer {
     listener: tiny_http::Listener,
-    watch: ListenerWatch,
+    held: imp::HeldFd,
 }
 
 impl PreparedServer {
     /// 受け入れのスレッドを立てて Server にする（tiny_http はスレッドを立てられないと panic する。呼び手が受け止める）
     pub fn start(self) -> io::Result<(tiny_http::Server, ListenerWatch)> {
-        let server = tiny_http::Server::from_listener(self.listener, None)
-            .map_err(|e| io::Error::other(format!("待ち受けを立て直せない: {e}")))?;
-        Ok((server, self.watch))
+        let (server, inner) = imp::start_server(self.listener, self.held)?;
+        Ok((server, ListenerWatch { inner }))
     }
 }
 
-/// 見張っている待ち受けがまだ開いているか（`Some(false)` = 受け入れのスレッドが居なくなった）。
-/// この OS では見られないなら None（Windows）
+/// 見張っている受け入れのスレッドがまだ居るか（`Some(false)` = 居なくなった）。
+/// この OS では見られないなら None（Windows）。
+///
+/// **待ち受けの fd へは触れない**（#3147。スレッドの側が立てた印を読むだけ）: macOS は、閉じる fd の上で別の
+/// スレッドが syscall の途中だと、持ち手と共有しているソケット本体を排出中にして二度と戻さない。修正前は
+/// 250 ms ごとに `getsockname` / `getpeername` を当てていた（[`listener_fd_alive`]）ので、受け入れのスレッドが
+/// 抜ける瞬間と重なると、持ち手からの張り直しが効かなくなりえた
 pub fn listener_alive(watch: &ListenerWatch) -> Option<bool> {
     imp::listener_alive(&watch.inner)
+}
+
+/// 修正前の形の見張り（#3147 の A/B の旧アームだけが呼ぶ）: tiny_http が持つ待ち受けの fd へ syscall を当てて、
+/// 閉じたかを見る
+pub fn listener_fd_alive(watch: &ListenerWatch) -> Option<bool> {
+    imp::listener_fd_alive(&watch.inner)
+}
+
+/// テスト専用の注入（#3147。待ち受けの fd に当てた syscall の途中を引き伸ばす）
+#[cfg(all(test, unix))]
+pub use imp::stretch;
+
+/// 見張りが作られたときの、tiny_http が持つ待ち受けの fd（テスト専用。注入の的）
+#[cfg(all(test, unix))]
+pub fn watched_fd(watch: &ListenerWatch) -> i32 {
+    imp::watched_fd(&watch.inner)
 }
 
 /// 持ち手が無いときに、同じ場所へ待ち受けを張り直す（#3060）。ループバックだけ（同じポート）。
@@ -371,7 +393,8 @@ pub fn os_error_name(e: &io::Error) -> String {
 /// 呼び手は 2 つ: `/ws` の送り出し（`remote_ws_feed::forward`）と、`/ws` 以外の要求の頭
 /// （`remote_http_send::serve`。macOS は待ち受けの期限を受け入れた接続が受け継がないので要求ごとに当てる）。
 ///
-/// - unix: 開いている fd を列挙して `getsockname` / `getpeername` で突き合わせ、`F_DUPFD_CLOEXEC` で複製する
+/// - unix: 開いている fd を列挙して `getsockname` / `getpeername` で突き合わせ、`F_DUPFD_CLOEXEC` で複製する。
+///   その間は受け入れのスレッドに待ち受けを閉じさせない（`imp::FdScan`。#3147）
 /// - Windows: **引き当てない（None）**。ソケットのハンドルを列挙する口が無く、総当たりで Winsock を呼ぶと
 ///   ソケットでない同期ハンドル（読み待ちのパイプ等）で I/O の錠を待って固まりうる。送り出しは書き手を
 ///   別スレッドへ出して進みを見張り（`remote_ws_feed::forward`）、相手の Close は次の書き込みの失敗で知る
@@ -797,10 +820,14 @@ mod imp {
 
     /// 自分側の名前が `local` で相手を持つソケットを列挙する（#3068。説明は呼び手）
     pub fn accepted_conns(local: SocketAddr) -> Vec<Accepted> {
-        open_fds()
+        let scan = FdScan::begin();
+        scan.open_fds()
             .into_iter()
-            .filter(|fd| sock_addr(*fd, libc::getsockname) == Some(local))
-            .filter_map(|fd| sock_addr(fd, libc::getpeername).map(|peer| Accepted { fd, peer }))
+            .filter(|fd| scan.sock_addr(*fd, libc::getsockname) == Some(local))
+            .filter_map(|fd| {
+                scan.sock_addr(fd, libc::getpeername)
+                    .map(|peer| Accepted { fd, peer })
+            })
             .collect()
     }
 
@@ -835,10 +862,12 @@ mod imp {
     pub fn shutdown_via_slot(slot: &Slot, conn: &Accepted, local: SocketAddr) -> io::Result<()> {
         use std::os::unix::io::AsRawFd;
         let at = slot.slot.as_raw_fd();
+        // `conn.fd` の番号は列挙の後に待ち受けへ使い回されうる（#3147）
+        let scan = FdScan::begin();
         dup2_cloexec(conn.fd, at)?;
         // 列挙の後に fd 番号が閉じて別のものに使い回されていれば、掴んだ先の 4 つ組が違う = 畳まない
-        let result = if sock_addr(at, libc::getsockname) == Some(local)
-            && sock_addr(at, libc::getpeername) == Some(conn.peer)
+        let result = if scan.sock_addr(at, libc::getsockname) == Some(local)
+            && scan.sock_addr(at, libc::getpeername) == Some(conn.peer)
         {
             // SAFETY: `at` は今掴んだ受け入れた接続（自分の fd）。shutdown はソケットに効く（同じソケットの
             // ほかの fd = tiny_http の 2 本の読み書きも EOF / EPIPE になる）
@@ -859,14 +888,15 @@ mod imp {
     #[cfg(test)]
     pub fn slot_peer_for_test(slot: &Slot) -> Option<SocketAddr> {
         use std::os::unix::io::AsRawFd;
-        sock_addr(slot.slot.as_raw_fd(), libc::getpeername)
+        FdScan::begin().sock_addr(slot.slot.as_raw_fd(), libc::getpeername)
     }
 
     /// 開いている fd から 4 つ組が一致するソケットを探して複製する（#3047。説明は呼び手）
     pub fn adopt_upgraded_socket(local: SocketAddr, peer: SocketAddr) -> Option<TcpStream> {
-        for fd in open_fds() {
-            if sock_addr(fd, libc::getsockname) != Some(local)
-                || sock_addr(fd, libc::getpeername) != Some(peer)
+        let scan = FdScan::begin();
+        for fd in scan.open_fds() {
+            if scan.sock_addr(fd, libc::getsockname) != Some(local)
+                || scan.sock_addr(fd, libc::getpeername) != Some(peer)
             {
                 continue;
             }
@@ -899,19 +929,48 @@ mod imp {
         },
     }
 
-    /// 見張る fd と、そのときの自分側の名前（`getsockname` の生のバイト列）
-    pub struct Watch {
+    /// tiny_http が持つ待ち受けの fd と、そのときの自分側の名前（`getsockname` の生のバイト列）。
+    /// 読むのは #3147 の A/B の旧アーム（[`listener_fd_alive`]）だけ
+    pub struct HeldFd {
         fd: libc::c_int,
         name: Vec<u8>,
     }
 
+    /// 受け入れのスレッドの見張り（#3147。印はスレッドの側が立てる）
+    pub struct Watch {
+        accept: tiny_http::AcceptThread,
+        held: HeldFd,
+    }
+
+    fn watch(server: &tiny_http::Server, held: HeldFd) -> Watch {
+        Watch {
+            accept: server.accept_thread(),
+            held,
+        }
+    }
+
+    /// 複製した待ち受けで Server を立てる（説明は呼び手 `PreparedServer::start`）
+    pub fn start_server(
+        listener: tiny_http::Listener,
+        held: HeldFd,
+    ) -> io::Result<(tiny_http::Server, Watch)> {
+        let server = tiny_http::Server::from_listener(listener, None)
+            .map_err(|e| io::Error::other(format!("待ち受けを立て直せない: {e}")))?;
+        let watch = watch(&server, held);
+        Ok((server, watch))
+    }
+
     /// 待ち受けのソケットを引き当てて複製する（#3060。説明は呼び手 `adopt_listener`）
-    pub fn adopt_listener(endpoint: &Endpoint) -> Option<(Keeper, Watch)> {
-        for fd in open_fds() {
-            if !is_listening(fd) || !names_endpoint(fd, endpoint) {
+    pub fn adopt_listener(
+        server: &tiny_http::Server,
+        endpoint: &Endpoint,
+    ) -> Option<(Keeper, Watch)> {
+        let scan = FdScan::begin();
+        for fd in scan.open_fds() {
+            if !scan.is_listening(fd) || !scan.names_endpoint(fd, endpoint) {
                 continue;
             }
-            let Some(name) = raw_sock_name(fd) else {
+            let Some(name) = scan.raw_sock_name(fd) else {
                 continue;
             };
             // SAFETY: fcntl(F_DUPFD_CLOEXEC) は新しい fd を返すだけで元の fd に触れない
@@ -921,7 +980,9 @@ mod imp {
             }
             // 突き合わせてから複製するまでに fd 番号が閉じて開き直されうる（adopt_upgraded_socket と同じ）。
             // 複製で確かめ直し、違えば閉じて次の fd を見る
-            if !is_listening(dup) || raw_sock_name(dup).as_deref() != Some(name.as_slice()) {
+            if !scan.is_listening(dup)
+                || scan.raw_sock_name(dup).as_deref() != Some(name.as_slice())
+            {
                 // SAFETY: dup は今作った自分の fd
                 unsafe { libc::close(dup) };
                 continue;
@@ -937,13 +998,13 @@ mod imp {
                     name: name.clone(),
                 },
             };
-            return Some((keeper, Watch { fd, name }));
+            return Some((keeper, watch(server, HeldFd { fd, name })));
         }
         None
     }
 
-    /// 持ち手をもう 1 本複製して tiny_http へ渡す形にする（見張りは渡す fd を指す）
-    pub fn clone_for_server(keeper: &Keeper) -> io::Result<(tiny_http::Listener, Watch)> {
+    /// 持ち手をもう 1 本複製して tiny_http へ渡す形にする
+    pub fn clone_for_server(keeper: &Keeper) -> io::Result<(tiny_http::Listener, HeldFd)> {
         use std::os::unix::io::AsRawFd;
         match keeper {
             Keeper::Tcp { listener, name } => {
@@ -951,7 +1012,7 @@ mod imp {
                 let fd = dup.as_raw_fd();
                 Ok((
                     dup.into(),
-                    Watch {
+                    HeldFd {
                         fd,
                         name: name.clone(),
                     },
@@ -962,7 +1023,7 @@ mod imp {
                 let fd = dup.as_raw_fd();
                 Ok((
                     dup.into(),
-                    Watch {
+                    HeldFd {
                         fd,
                         name: name.clone(),
                     },
@@ -971,82 +1032,182 @@ mod imp {
         }
     }
 
-    /// 見張っている fd がまだ同じ待ち受けか（閉じていれば EBADF で false。
-    /// 番号が別のものに使い回されていても、待ち受けでない・名前が違うので false）
     pub fn listener_alive(watch: &Watch) -> Option<bool> {
-        Some(
-            raw_sock_name(watch.fd).as_deref() == Some(watch.name.as_slice())
-                && is_listening(watch.fd),
-        )
+        Some(!watch.accept.has_ended())
     }
 
-    /// 待ち受けのソケットか（fd が閉じている・ソケットでないなら false）。
+    /// 見張っている fd がまだ同じ待ち受けか（閉じていれば EBADF で false。
+    /// 番号が別のものに使い回されていても、待ち受けでない・名前が違うので false）。#3147 の A/B の旧アームだけ
+    pub fn listener_fd_alive(watch: &Watch) -> Option<bool> {
+        let scan = FdScan::ungated();
+        let HeldFd { fd, name } = &watch.held;
+        Some(scan.raw_sock_name(*fd).as_deref() == Some(name.as_slice()) && scan.is_listening(*fd))
+    }
+
+    #[cfg(test)]
+    pub fn watched_fd(watch: &Watch) -> libc::c_int {
+        watch.held.fd
+    }
+
+    /// 自分が持っていない fd（開いている fd の走査・列挙の後に使い回されうる番号）へ syscall を当てる間の札（#3147）。
     ///
-    /// macOS は `getsockopt(SO_ACCEPTCONN)` を読めない（ENOPROTOOPT = 実測）ので、**自分側の名前を持ち、
-    /// 相手を持たない**（`getpeername` が ENOTCONN）ことで見分ける。受け入れた接続・繋いだ接続は相手を持ち、
-    /// ファイル・パイプは `getsockname` が ENOTSOCK で落ちる。待ち受けの名前（ポート・パス）を持つ
-    /// 繋いでいないソケットは、待ち受けが開いている間は他に作れない（bind が EADDRINUSE）
-    fn is_listening(fd: libc::c_int) -> bool {
-        if raw_sock_name(fd).is_none() {
-            return false;
-        }
-        // SAFETY: sockaddr_storage は全ゼロが有効な値。長さを渡して書いてもらうだけ
-        let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-        // SAFETY: ss と len は呼び出しの間生きている。fd が閉じていれば EBADF が返るだけ
-        let rc = unsafe {
-            libc::getpeername(
-                fd,
-                (&mut ss as *mut libc::sockaddr_storage).cast(),
-                &mut len,
-            )
-        };
-        rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOTCONN)
+    /// XNU の close は、閉じる fd で別のスレッドが syscall の途中だと、ソケット本体を排出中（`SS_DRAINING`）にして
+    /// 二度と戻さない。待ち受けのソケット本体は持ち手・張り直した Server と共有しているので、受け入れのスレッドが
+    /// 抜けて fd を閉じる瞬間に走査が重なると、張り直した受け入れのスレッドも暇な後の最初の相手で ECONNABORTED を
+    /// 返して抜ける。札を持つ間は受け入れのスレッドが閉じるのを待つ（`tiny_http::hold_listeners_open`）ので重ならない。
+    ///
+    /// 番号で待ち受けの fd を飛ばす形にしないのは、飛ばすかを決めてから当てるまでに閉じられうるのと、閉じた直後に
+    /// 同じ番号が受け入れた接続へ使い回されると、その接続を引き当て損ねるため。札は 1 枚なので走査どうしも重ならない
+    /// （走査の中で開いた複製を閉じるのも重ならない）。持ったままもう 1 枚取らない（自分を待つ）
+    struct FdScan {
+        _listeners: Option<tiny_http::ListenersOpen>,
     }
 
-    /// 自分側の名前が `endpoint` か（ループバックはポート・UDS はパス）
-    fn names_endpoint(fd: libc::c_int, endpoint: &Endpoint) -> bool {
-        match endpoint {
-            Endpoint::Loopback(port) => {
-                sock_addr(fd, libc::getsockname) == Some(SocketAddr::from((LOOPBACK, *port)))
+    impl FdScan {
+        /// 札を取る（A/B の旧アーム = 取らずに当てる修正前の形）
+        fn begin() -> Self {
+            if crate::remote_accept::issue3147_legacy() {
+                return Self::ungated();
             }
-            Endpoint::Unix(path) => {
-                // 借りて名前を読むだけ（ManuallyDrop で閉じない）。UDS でなければ local_addr が誤りを返す
-                // SAFETY: fd は開いている（is_listening が確かめた）。所有は移さない
-                let borrowed = std::mem::ManuallyDrop::new(unsafe {
-                    std::os::unix::net::UnixListener::from_raw_fd(fd)
-                });
-                borrowed
-                    .local_addr()
-                    .ok()
-                    .and_then(|a| a.as_pathname().map(Path::to_path_buf))
-                    .is_some_and(|p| p == *path)
+            Self {
+                _listeners: Some(tiny_http::hold_listeners_open()),
             }
         }
-    }
 
-    /// `getsockname` の生のバイト列（同じソケットかを見分ける。ソケットでなければ None）
-    fn raw_sock_name(fd: libc::c_int) -> Option<Vec<u8>> {
-        // SAFETY: sockaddr_storage は全ゼロが有効な値。長さを渡して書いてもらうだけ
-        let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-        // SAFETY: ss と len は呼び出しの間生きている。fd が閉じていれば EBADF が返るだけ
-        if unsafe {
-            libc::getsockname(
-                fd,
-                (&mut ss as *mut libc::sockaddr_storage).cast(),
-                &mut len,
-            )
-        } != 0
-        {
-            return None;
+        /// 札を取らない（修正前の形。#3147 の A/B の旧アームだけ）
+        fn ungated() -> Self {
+            Self { _listeners: None }
         }
-        let len = (len as usize).min(std::mem::size_of::<libc::sockaddr_storage>());
-        // SAFETY: ss は len バイトまで書かれている（上で上限へ丸めた）
-        let bytes = unsafe {
-            std::slice::from_raw_parts((&ss as *const libc::sockaddr_storage).cast::<u8>(), len)
-        };
-        Some(bytes.to_vec())
+
+        /// 待ち受けのソケットか（fd が閉じている・ソケットでないなら false）。
+        ///
+        /// macOS は `getsockopt(SO_ACCEPTCONN)` を読めない（ENOPROTOOPT = 実測）ので、**自分側の名前を持ち、
+        /// 相手を持たない**（`getpeername` が ENOTCONN）ことで見分ける。受け入れた接続・繋いだ接続は相手を持ち、
+        /// ファイル・パイプは `getsockname` が ENOTSOCK で落ちる。待ち受けの名前（ポート・パス）を持つ
+        /// 繋いでいないソケットは、待ち受けが開いている間は他に作れない（bind が EADDRINUSE）
+        fn is_listening(&self, fd: libc::c_int) -> bool {
+            if self.raw_sock_name(fd).is_none() {
+                return false;
+            }
+            // SAFETY: sockaddr_storage は全ゼロが有効な値。長さを渡して書いてもらうだけ
+            let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            // SAFETY: ss と len は呼び出しの間生きている。fd が閉じていれば EBADF が返るだけ
+            let rc = unsafe {
+                libc::getpeername(
+                    fd,
+                    (&mut ss as *mut libc::sockaddr_storage).cast(),
+                    &mut len,
+                )
+            };
+            rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOTCONN)
+        }
+
+        /// 自分側の名前が `endpoint` か（ループバックはポート・UDS はパス）
+        fn names_endpoint(&self, fd: libc::c_int, endpoint: &Endpoint) -> bool {
+            match endpoint {
+                Endpoint::Loopback(port) => {
+                    self.sock_addr(fd, libc::getsockname)
+                        == Some(SocketAddr::from((LOOPBACK, *port)))
+                }
+                Endpoint::Unix(path) => {
+                    // 借りて名前を読むだけ（ManuallyDrop で閉じない）。UDS でなければ local_addr が誤りを返す
+                    // SAFETY: fd は開いている（is_listening が確かめた）。所有は移さない
+                    let borrowed = std::mem::ManuallyDrop::new(unsafe {
+                        std::os::unix::net::UnixListener::from_raw_fd(fd)
+                    });
+                    borrowed
+                        .local_addr()
+                        .ok()
+                        .and_then(|a| a.as_pathname().map(Path::to_path_buf))
+                        .is_some_and(|p| p == *path)
+                }
+            }
+        }
+
+        /// `getsockname` の生のバイト列（同じソケットかを見分ける。ソケットでなければ None）
+        fn raw_sock_name(&self, fd: libc::c_int) -> Option<Vec<u8>> {
+            #[cfg(test)]
+            stretch::touch(fd);
+            // SAFETY: sockaddr_storage は全ゼロが有効な値。長さを渡して書いてもらうだけ
+            let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            // SAFETY: ss と len は呼び出しの間生きている。fd が閉じていれば EBADF が返るだけ
+            if unsafe {
+                libc::getsockname(
+                    fd,
+                    (&mut ss as *mut libc::sockaddr_storage).cast(),
+                    &mut len,
+                )
+            } != 0
+            {
+                return None;
+            }
+            let len = (len as usize).min(std::mem::size_of::<libc::sockaddr_storage>());
+            // SAFETY: ss は len バイトまで書かれている（上で上限へ丸めた）
+            let bytes = unsafe {
+                std::slice::from_raw_parts((&ss as *const libc::sockaddr_storage).cast::<u8>(), len)
+            };
+            Some(bytes.to_vec())
+        }
+
+        /// 開いている fd の一覧（`/dev/fd` = macOS / Linux）。読めなければ（fd 表が満杯 = `/dev/fd` を開く fd が無い）
+        /// fd の soft 上限まで（上限 65536）を総当たりする（#3068: 修正前は 0..1024 だけで、soft を引き上げた daemon の
+        /// 1024 番より上の接続を満杯のときに見落とした）
+        fn open_fds(&self) -> Vec<libc::c_int> {
+            match std::fs::read_dir("/dev/fd") {
+                Ok(rd) => rd
+                    .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+                    .collect(),
+                Err(_) => (0..fd_soft_limit()).collect(),
+            }
+        }
+
+        /// fd の自分側 / 相手側の IP アドレス（ソケットでない・IP でない fd は None）
+        fn sock_addr(&self, fd: libc::c_int, name: SockNameFn) -> Option<SocketAddr> {
+            use std::net::{Ipv6Addr, SocketAddrV6};
+            #[cfg(test)]
+            stretch::touch(fd);
+            // SAFETY: sockaddr_storage は全ゼロが有効な値。長さを渡して書いてもらうだけ
+            let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            // SAFETY: ss と len は呼び出しの間生きている。fd が閉じていれば EBADF が返るだけ
+            if unsafe {
+                name(
+                    fd,
+                    (&mut ss as *mut libc::sockaddr_storage).cast(),
+                    &mut len,
+                )
+            } != 0
+            {
+                return None;
+            }
+            match libc::c_int::from(ss.ss_family) {
+                libc::AF_INET => {
+                    // SAFETY: ss_family が AF_INET なら sockaddr_in として読める
+                    let a = unsafe {
+                        &*(&ss as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>()
+                    };
+                    Some(SocketAddr::from((
+                        Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr)),
+                        u16::from_be(a.sin_port),
+                    )))
+                }
+                libc::AF_INET6 => {
+                    // SAFETY: ss_family が AF_INET6 なら sockaddr_in6 として読める
+                    let a = unsafe {
+                        &*(&ss as *const libc::sockaddr_storage).cast::<libc::sockaddr_in6>()
+                    };
+                    Some(SocketAddr::V6(SocketAddrV6::new(
+                        Ipv6Addr::from(a.sin6_addr.s6_addr),
+                        u16::from_be(a.sin6_port),
+                        a.sin6_flowinfo,
+                        a.sin6_scope_id,
+                    )))
+                }
+                _ => None,
+            }
+        }
     }
 
     /// errno の名前（#3060。accept(2) と待ち受けの立て直しが返しうるもの）
@@ -1071,18 +1232,6 @@ mod imp {
         })
     }
 
-    /// 開いている fd の一覧（`/dev/fd` = macOS / Linux）。読めなければ（fd 表が満杯 = `/dev/fd` を開く fd が無い）
-    /// fd の soft 上限まで（上限 65536）を総当たりする（#3068: 修正前は 0..1024 だけで、soft を引き上げた daemon の
-    /// 1024 番より上の接続を満杯のときに見落とした）
-    fn open_fds() -> Vec<libc::c_int> {
-        match std::fs::read_dir("/dev/fd") {
-            Ok(rd) => rd
-                .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
-                .collect(),
-            Err(_) => (0..fd_soft_limit()).collect(),
-        }
-    }
-
     /// fd の soft 上限（読めなければ 1024・上限 65536）
     fn fd_soft_limit() -> libc::c_int {
         // SAFETY: rlimit は全ゼロが有効な値。getrlimit は書くだけ
@@ -1097,49 +1246,6 @@ mod imp {
     type SockNameFn =
         unsafe extern "C" fn(libc::c_int, *mut libc::sockaddr, *mut libc::socklen_t) -> libc::c_int;
 
-    /// fd の自分側 / 相手側の IP アドレス（ソケットでない・IP でない fd は None）
-    fn sock_addr(fd: libc::c_int, name: SockNameFn) -> Option<SocketAddr> {
-        use std::net::{Ipv6Addr, SocketAddrV6};
-        // SAFETY: sockaddr_storage は全ゼロが有効な値。長さを渡して書いてもらうだけ
-        let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-        // SAFETY: ss と len は呼び出しの間生きている。fd が閉じていれば EBADF が返るだけ
-        if unsafe {
-            name(
-                fd,
-                (&mut ss as *mut libc::sockaddr_storage).cast(),
-                &mut len,
-            )
-        } != 0
-        {
-            return None;
-        }
-        match libc::c_int::from(ss.ss_family) {
-            libc::AF_INET => {
-                // SAFETY: ss_family が AF_INET なら sockaddr_in として読める
-                let a =
-                    unsafe { &*(&ss as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>() };
-                Some(SocketAddr::from((
-                    Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr)),
-                    u16::from_be(a.sin_port),
-                )))
-            }
-            libc::AF_INET6 => {
-                // SAFETY: ss_family が AF_INET6 なら sockaddr_in6 として読める
-                let a = unsafe {
-                    &*(&ss as *const libc::sockaddr_storage).cast::<libc::sockaddr_in6>()
-                };
-                Some(SocketAddr::V6(SocketAddrV6::new(
-                    Ipv6Addr::from(a.sin6_addr.s6_addr),
-                    u16::from_be(a.sin6_port),
-                    a.sin6_flowinfo,
-                    a.sin6_scope_id,
-                )))
-            }
-            _ => None,
-        }
-    }
-
     pub fn request_raw_unix(
         endpoint: &Path,
         request: &str,
@@ -1150,6 +1256,97 @@ mod imp {
             stream.set_read_timeout(Some(t)).ok();
         }
         super::roundtrip(&mut stream, request)
+    }
+
+    /// 注入（テスト専用・#3147）: 決めた fd へ次に当てる syscall の**途中**を引き伸ばす。
+    ///
+    /// XNU の close は、閉じる fd で別のスレッドが syscall の途中だと、複製の fd が共有するソケット本体を排出中
+    /// （`SS_DRAINING`）にして二度と戻さない。`getsockname` の途中は数百ナノ秒なので、重なりを当てるのに総当たりが
+    /// 要る。ここでは同じ fd を `select` の例外の組で掴む（待ち受けの例外は立たないので、閉じられるか期限まで
+    /// fd の上で syscall の途中のままになる）。CPU は使わない
+    #[cfg(test)]
+    pub mod stretch {
+        use std::sync::{Mutex, PoisonError};
+        use std::time::Duration;
+
+        struct State {
+            /// まだ掴んでいない的（1 本につき 1 回だけ掴む）
+            targets: Vec<libc::c_int>,
+            hold: Duration,
+            /// 掴み始めた fd（順）
+            held: Vec<libc::c_int>,
+        }
+
+        static STATE: Mutex<State> = Mutex::new(State {
+            targets: Vec::new(),
+            hold: Duration::ZERO,
+            held: Vec::new(),
+        });
+
+        /// `fds` のそれぞれへ次に当てる syscall を 1 回だけ、最長 `hold` 引き伸ばす（`run_alone!` の子の中で使う）
+        pub fn arm(fds: &[libc::c_int], hold: Duration) {
+            assert!(
+                tako_core::test_child::in_alone_child(),
+                "fd を掴む注入は run_alone! の子の中だけ（他のテストの待ち受けに当たる）"
+            );
+            let mut st = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+            st.targets = fds.to_vec();
+            st.hold = hold;
+            st.held.clear();
+        }
+
+        /// 掴み始めた fd（= 待ち受けの fd へ syscall を当てた者が居る）
+        pub fn held() -> Vec<libc::c_int> {
+            STATE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .held
+                .clone()
+        }
+
+        /// ポート `port` の待ち受けの fd（tiny_http が持つ 1 本 + 持ち手）
+        pub fn listening_fds(port: u16) -> Vec<libc::c_int> {
+            let local = super::SocketAddr::from((super::LOOPBACK, port));
+            let scan = super::FdScan::begin();
+            scan.open_fds()
+                .into_iter()
+                .filter(|fd| {
+                    scan.sock_addr(*fd, libc::getsockname) == Some(local)
+                        && scan.sock_addr(*fd, libc::getpeername).is_none()
+                })
+                .collect()
+        }
+
+        /// fd へ syscall を当てる直前に呼ばれる
+        pub(super) fn touch(fd: libc::c_int) {
+            let hold = {
+                let mut st = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some(at) = st.targets.iter().position(|t| *t == fd) else {
+                    return;
+                };
+                st.targets.remove(at);
+                st.held.push(fd);
+                st.hold
+            };
+            // SAFETY: fd_set は全ゼロが空の組。fd は FD_SETSIZE より小さい（テストの子の若い番号）。
+            // select は組と期限を読み書きするだけで、fd の中身には触れない
+            unsafe {
+                assert!((fd as usize) < libc::FD_SETSIZE);
+                let mut except: libc::fd_set = std::mem::zeroed();
+                libc::FD_SET(fd, &mut except);
+                let mut limit = libc::timeval {
+                    tv_sec: hold.as_secs() as libc::time_t,
+                    tv_usec: hold.subsec_micros() as libc::suseconds_t,
+                };
+                libc::select(
+                    fd + 1,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut except,
+                    &mut limit,
+                );
+            }
+        }
     }
 }
 
@@ -1239,15 +1436,32 @@ mod imp {
     /// Windows は見張らない（#3060。受け入れのスレッドが誤りを積まずに居なくなる形は拾えない = 既知の制約）
     pub enum Watch {}
 
-    pub fn adopt_listener(_endpoint: &Endpoint) -> Option<(Keeper, Watch)> {
+    /// 持ち手が無いので、複製した待ち受けも無い
+    pub enum HeldFd {}
+
+    pub fn start_server(
+        _listener: tiny_http::Listener,
+        held: HeldFd,
+    ) -> io::Result<(tiny_http::Server, Watch)> {
+        match held {}
+    }
+
+    pub fn adopt_listener(
+        _server: &tiny_http::Server,
+        _endpoint: &Endpoint,
+    ) -> Option<(Keeper, Watch)> {
         None
     }
 
-    pub fn clone_for_server(keeper: &Keeper) -> io::Result<(tiny_http::Listener, Watch)> {
+    pub fn clone_for_server(keeper: &Keeper) -> io::Result<(tiny_http::Listener, HeldFd)> {
         match *keeper {}
     }
 
     pub fn listener_alive(watch: &Watch) -> Option<bool> {
+        match *watch {}
+    }
+
+    pub fn listener_fd_alive(watch: &Watch) -> Option<bool> {
         match *watch {}
     }
 
@@ -1570,7 +1784,7 @@ mod tests {
     fn issue3060_待ち受けを引き当てて同じポートで立て直せる() {
         use std::io::{Read, Write};
         let (server, ep) = bind(&EndpointSpec::Loopback).expect("bind できる");
-        let (keeper, watch) = adopt_listener(&ep).expect("待ち受けを引き当てる");
+        let (keeper, watch) = adopt_listener(&server, &ep).expect("待ち受けを引き当てる");
         assert_eq!(listener_alive(&watch), Some(true));
         // tiny_http の Server を捨てる = 受け入れのスレッドが抜けて待ち受けの fd を閉じる
         drop(server);
@@ -1609,10 +1823,10 @@ mod tests {
         let dir = tako_core::test_residue::ScratchDir::new("le3060");
         let sock = dir.path().join("s");
         let (server, ep) = bind(&EndpointSpec::Unix(sock.clone())).expect("UDS で待ち受ける");
-        let (_keeper, watch) = adopt_listener(&ep).expect("UDS の待ち受けを引き当てる");
+        let (_keeper, watch) = adopt_listener(&server, &ep).expect("UDS の待ち受けを引き当てる");
         assert_eq!(listener_alive(&watch), Some(true));
         // 別のパスは引き当てない
-        assert!(adopt_listener(&Endpoint::Unix(dir.path().join("other"))).is_none());
+        assert!(adopt_listener(&server, &Endpoint::Unix(dir.path().join("other"))).is_none());
         drop(server);
     }
 

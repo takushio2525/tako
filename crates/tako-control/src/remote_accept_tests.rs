@@ -401,7 +401,7 @@ fn issue3060_udsも張り直した後にパスが残って繋がる() {
                 Arc::new(Retired {
                     server: Arc::clone(&r.server),
                     since: Instant::now(),
-                    watch: local_endpoint::adopt_listener(&endpoint).map(|(_, w)| w),
+                    watch: local_endpoint::adopt_listener(&r.server, &endpoint).map(|(_, w)| w),
                 })
             })
             .collect();
@@ -435,7 +435,7 @@ fn issue3060_受け入れのスレッドが居ない張り直す前のserverはt
     let sup = AcceptSupervisor::new(server, &endpoint, AcceptConfig::for_arm(false));
     // 受け入れのスレッドが居なくなった待ち受けの見張り（別の待ち受けを立てて捨てる）
     let (gone, gone_ep) = loopback();
-    let (_keeper, dead) = local_endpoint::adopt_listener(&gone_ep).expect("引き当てる");
+    let (_keeper, dead) = local_endpoint::adopt_listener(&gone, &gone_ep).expect("引き当てる");
     drop(gone);
     assert!(
         wait_until(
@@ -1072,5 +1072,71 @@ fn issue3098_ab_の門は検証プロセスの内側だけ() {
     for off in ["0", "", "off"] {
         std::env::set_var(ISSUE3098_LEGACY_ENV, off);
         assert!(!issue3098_legacy(), "{off:?}");
+    }
+}
+
+/// #3147: 受け入れのスレッドが抜けたことを見つけるまでの猶予は、印を読む形でも fd を見る形（修正前）でも同じ
+/// （[`DEAD_GRACE`] = 1 秒。見に行く間は [`WATCH_EVERY`] = 250 ms ごと）。実時間は測らず、見張りへ時刻を渡す
+#[cfg(unix)]
+#[test]
+fn issue3147_抜けたことは修正前と同じ猶予で見つける() {
+    // 旧アームは待ち受けの fd の番号へ syscall を当てるので、ほかのテストの待ち受けに当たらない子で走らせる
+    if tako_core::run_alone!(issue3147_抜けたことは修正前と同じ猶予で見つける) {
+        return;
+    }
+    for watch_fd in [false, true] {
+        let (server, endpoint) = loopback();
+        let mut cfg = AcceptConfig::for_arm(false);
+        cfg.watch_fd = watch_fd;
+        let sup = AcceptSupervisor::new(server, &endpoint, cfg);
+        // 受け入れのスレッドが居なくなった見張り（別の待ち受けを立てて捨てる）
+        let (gone, gone_ep) = loopback();
+        let (_keeper, dead) = local_endpoint::adopt_listener(&gone, &gone_ep).expect("引き当てる");
+        assert_eq!(sup.accept_alive(Some(&dead)), Some(true), "{watch_fd}");
+        drop(gone);
+        assert!(
+            wait_until(|| sup.accept_alive(Some(&dead)) == Some(false), BUDGET),
+            "watch_fd={watch_fd}: 抜けたことが分からない"
+        );
+        sup.lock().watch = Some(dead);
+        let first = sup.epoch + WATCH_EVERY;
+        assert!(sup.watch(0, first).is_none(), "{watch_fd}");
+        assert!(
+            sup.watch(0, first + DEAD_GRACE - WATCH_EVERY).is_none(),
+            "watch_fd={watch_fd}: 猶予の前に決めた"
+        );
+        assert!(sup.lock().pending.is_none());
+        assert!(
+            matches!(sup.watch(0, first + DEAD_GRACE), Some(Next::Idle)),
+            "watch_fd={watch_fd}: 猶予を過ぎても見つけない"
+        );
+        let cause = sup.lock().pending.as_ref().map(|p| p.cause.clone());
+        assert_eq!(cause, Some(Cause::AcceptThreadGone), "{watch_fd}");
+    }
+}
+
+/// #3147 の A/B（`TAKO_3147_LEGACY`）は検証プロセスの中でだけ読み、remote daemon と MCP の HTTP の両方の形
+/// （`current_for`）へ効く。ほかの A/B の腕は変えない
+#[test]
+fn issue3147_ab_の門は検証プロセスの内側だけ() {
+    if tako_core::run_alone!(issue3147_ab_の門は検証プロセスの内側だけ) {
+        return;
+    }
+    assert!(tako_core::paths::is_verification_process());
+    std::env::remove_var(ISSUE3147_LEGACY_ENV);
+    assert!(!issue3147_legacy());
+    assert!(!AcceptConfig::current().watch_fd, "既定は印を読む");
+    std::env::set_var(ISSUE3147_LEGACY_ENV, "1");
+    assert!(issue3147_legacy());
+    assert!(AcceptConfig::current().watch_fd);
+    let cfg = AcceptConfig::current_for(false);
+    assert!(cfg.watch_fd && !cfg.legacy && !cfg.release_inline);
+    assert!(
+        !AcceptConfig::for_arm(false).watch_fd,
+        "テストの腕は env を読まない"
+    );
+    for off in ["0", "", "off"] {
+        std::env::set_var(ISSUE3147_LEGACY_ENV, off);
+        assert!(!issue3147_legacy(), "{off:?}");
     }
 }

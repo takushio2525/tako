@@ -140,6 +140,72 @@ pub struct Server {
 
     // result of TcpListener::local_addr()
     listening_addr: ListenAddr,
+
+    // set by the accept thread when it ends
+    accept: AcceptThread,
+}
+
+/// Tells whether the accept thread of a `Server` has ended, without touching the listening socket.
+#[derive(Debug, Clone, Default)]
+pub struct AcceptThread {
+    ended: Arc<AtomicBool>,
+}
+
+impl AcceptThread {
+    /// Returns true once the accept thread accepts no more connections: the server was dropped,
+    /// `accept` returned an error (already pushed to the messages queue) or the thread panicked.
+    /// The thread closes its listening socket right after that.
+    pub fn has_ended(&self) -> bool {
+        self.ended.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+// taken by the accept threads to close their listening socket
+static LISTENER_CLOSE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// While this guard is alive, no accept thread of this process closes its listening socket
+/// (see `hold_listeners_open`).
+#[must_use]
+pub struct ListenersOpen(std::sync::MutexGuard<'static, ()>);
+
+/// Makes the accept threads that are about to end wait before they close their listening socket.
+///
+/// Hold the guard around system calls on file descriptors that the caller does not own, such as a
+/// scan of every open descriptor. On macOS, closing a descriptor while another thread is inside a
+/// system call on that same descriptor marks the underlying socket as draining for good. Every
+/// duplicate of the descriptor shares that mark, and from then on an `accept` that had to wait on
+/// any of them fails with `ECONNABORTED`. Do not take the guard twice on one thread.
+pub fn hold_listeners_open() -> ListenersOpen {
+    ListenersOpen(
+        LISTENER_CLOSE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
+// the listening socket owned by an accept thread; dropped when the thread ends, also by a panic
+struct AcceptListener {
+    listener: Option<Listener>,
+    accept: AcceptThread,
+}
+
+impl AcceptListener {
+    fn accept(&self) -> IoResult<(Connection, Option<std::net::SocketAddr>)> {
+        match &self.listener {
+            Some(listener) => listener.accept(),
+            None => unreachable!(),
+        }
+    }
+}
+
+impl Drop for AcceptListener {
+    fn drop(&mut self) {
+        self.accept
+            .ended
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _closing = hold_listeners_open();
+        self.listener = None;
+    }
 }
 
 enum Message {
@@ -285,6 +351,11 @@ impl Server {
 
         let inside_close_trigger = close_trigger.clone();
         let inside_messages = messages.clone();
+        let accept = AcceptThread::default();
+        let server = AcceptListener {
+            listener: Some(server),
+            accept: accept.clone(),
+        };
         thread::spawn(move || {
             // a tasks pool is used to dispatch the connections into threads
             let tasks_pool = util::TaskPool::new();
@@ -353,6 +424,7 @@ impl Server {
             messages,
             close: close_trigger,
             listening_addr: local_addr,
+            accept,
         })
     }
 
@@ -368,6 +440,11 @@ impl Server {
     #[inline]
     pub fn server_addr(&self) -> ListenAddr {
         self.listening_addr.clone()
+    }
+
+    /// Returns a handle that tells whether the accept thread of this server has ended.
+    pub fn accept_thread(&self) -> AcceptThread {
+        self.accept.clone()
     }
 
     /// Returns the number of clients currently connected to the server.

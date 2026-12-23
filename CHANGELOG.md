@@ -10,6 +10,16 @@ change-type tag. Entries without a platform tag apply to every platform.
 
 ## [Unreleased]
 
+### Fixed
+
+- [macOS] スマホ接続の daemon と GUI 内蔵の MCP の HTTP（`TAKO_MCP_URL`）が、fd の枯渇などで接続の受け入れを
+  張り直した後に、新しい接続のたびに受け入れをやり直し続けることがある問題を修正。受け入れが止まる一瞬に
+  見張りの処理が重なったときだけの形で、実際に起きた記録は無い (#3147)
+  Fixed a rare case where the phone-access daemon and the GUI's built-in MCP HTTP endpoint (`TAKO_MCP_URL`)
+  kept restarting their listener on each new connection after recovering from an accept error such as running
+  out of file descriptors. It needed a monitoring check to land in the very instant the listener stopped, and
+  there is no record of it happening in practice (#3147)
+
 ## [0.8.48] - 2026-12-23
 
 Nightly patch release (automated). Changes since v0.8.47:

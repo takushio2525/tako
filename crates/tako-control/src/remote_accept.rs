@@ -31,7 +31,7 @@
 //!   `local_endpoint::adopt_listener`）。複製が開いている間ソケットは閉じないので、受け入れのスレッドが
 //!   居なくなっても**同じソケット・同じポート**のまま待ち行列に接続が溜まる
 //! - **張り直し**（[`AcceptSupervisor::next`]）: ワーカーが accept の誤りを受けたら、または見張り
-//!   （tiny_http が持つ待ち受けの fd が閉じたか = `local_endpoint::listener_alive`）が受け入れのスレッドの
+//!   （受け入れのスレッドが抜けるときに立てる印 = `local_endpoint::listener_alive`）が受け入れのスレッドの
 //!   消えたことを見つけたら、間を置いて（[`BACKOFF_FIRST`] から倍々で [`BACKOFF_MAX`] まで）持ち手から新しい
 //!   tiny_http の Server を立てる。port ファイルも tailscale serve の向き先も変わらない。張り直すたびに
 //!   audit.log へ `http_accept_rearm`（原因・errno の名前・連続の回数・間）を 1 行残す。張り直すのは fd 表が
@@ -47,6 +47,12 @@
 //!   立て直し（`revive`）・TTL の手放し（`prune_locked`）・監督の drop はどれも呼び手のスレッドで drop せず、
 //!   `local_endpoint::release_retired_detached` へ渡す
 //!   （`prune_locked` の呼び手 `rearm` は状態の錠を持ったまま = 待つとワーカー全員が錠で止まる）
+//! - **待ち受けの fd へ別のスレッドから syscall を当てない**（#3147）: XNU の close は、閉じる fd で別のスレッドが
+//!   syscall の途中だと、持ち手と共有しているソケット本体を排出中（`SS_DRAINING`）にして二度と戻さない。以後
+//!   そのソケットで眠った accept は最初の相手で ECONNABORTED を返して抜けるので、持ち手からの張り直しが効かなく
+//!   なる。見張り（250 ms ごと）は fd でなく印を読み、開いている fd の走査（要求ごとの引き当て・受け入れた接続の
+//!   列挙）は受け入れのスレッドに閉じるのを待たせる（`local_endpoint` の `FdScan`）。持ち手を捨てて bind し直す
+//!   回復は入れていない（重なりが起きないので要らず、bind し直す間にポートを他へ取られうる）
 //! - **降りる**: 張り直しても誤りが [`GIVE_UP_AFTER`] 続いたとき・張り直せない形（UDS で持ち手が無い）・
 //!   張り直しが [`MAX_RETIRED`] を超えたときだけ降りる（[`GaveUp`]）。`run_daemon` が audit.log へ
 //!   `daemon_serve_exit` を残し、state dir へ降りた理由（`tako-remote.exit`）を書く。GUI の 2 秒の確認が
@@ -56,9 +62,10 @@
 //!
 //! A/B（`TAKO_3060_LEGACY=1`）は修正前の形 = 誤り 1 回で全員が降り、理由を残さず、GUI も起こし直さない。
 //! #3098 の A/B（`TAKO_3098_LEGACY=1`）は TTL の手放しと監督の drop を呼び手のスレッドで drop する修正前の形。
+//! #3147 の A/B（`TAKO_3147_LEGACY=1`）は見張りと走査が待ち受けの fd へ閉じる瞬間でも syscall を当てる修正前の形。
 //! A/B と諦めるまでの時間の注入（`TAKO_3060_GIVE_UP_MS`）は検証プロセスの門
 //! （`tako_core::paths::is_verification_process`）の内側でだけ読む。番犬は
-//! `tests/issue3060_daemon_accept_error_watchdog.rs`。
+//! `tests/issue3060_daemon_accept_error_watchdog.rs` と `tests/issue3147_listener_fd_watchdog.rs`。
 
 use std::io;
 use std::panic::AssertUnwindSafe;
@@ -77,6 +84,10 @@ pub const ISSUE3060_LEGACY_ENV: &str = "TAKO_3060_LEGACY";
 /// #3098 の A/B の env（`1` = 修正前の形 = TTL を過ぎた張り直す前の Server と、監督の drop で残りの Server を
 /// 呼び手のスレッドで drop する）
 pub const ISSUE3098_LEGACY_ENV: &str = "TAKO_3098_LEGACY";
+
+/// #3147 の A/B の env（`1` = 修正前の形 = 見張りが待ち受けの fd へ syscall を当て、開いている fd の走査が
+/// 受け入れのスレッドの閉じる瞬間と重なりうる）
+pub const ISSUE3147_LEGACY_ENV: &str = "TAKO_3147_LEGACY";
 
 /// 諦めるまでの時間を縮める注入（ミリ秒。実経路の検証で 30 秒を待たないため）。検証プロセスの外では読まない。
 /// 監督の共通の注入（remote daemon と MCP の HTTP の両方に効く）
@@ -103,8 +114,8 @@ pub const MAX_RETIRED: usize = 32;
 /// 受け入れのスレッドの生死を見る間（ワーカーの誰か 1 本が見る）
 const WATCH_EVERY: Duration = Duration::from_millis(250);
 
-/// 待ち受けの fd が閉じたと見てから「誤りを積まずに居なくなった」と決めるまでの猶予。
-/// 誤りで抜けたときも fd は閉じるので、その間にワーカーが積まれた誤り（errno）を受け取れるようにする
+/// 受け入れのスレッドの印を見てから「誤りを積まずに居なくなった」と決めるまでの猶予。
+/// 誤りで抜けたときも印は立つので、その間にワーカーが積まれた誤り（errno）を受け取れるようにする
 const DEAD_GRACE: Duration = Duration::from_secs(1);
 
 /// 手放す前の Server があるときの 1 回の待ちの上限（古い待ち行列の要求を待たせすぎない）
@@ -124,6 +135,16 @@ pub fn issue3098_legacy() -> bool {
     tako_core::paths::is_verification_process()
         && matches!(
             std::env::var(ISSUE3098_LEGACY_ENV).ok().as_deref(),
+            Some("1" | "true" | "on")
+        )
+}
+
+/// #3147 の A/B が立っているか（**門はここ 1 か所**。検証プロセスの外では常に false = 本番では効かない）。
+/// 見張り（[`AcceptConfig::watch_fd`]）と、境界 B4 の走査（`local_endpoint` の `FdScan`）が引く
+pub fn issue3147_legacy() -> bool {
+    tako_core::paths::is_verification_process()
+        && matches!(
+            std::env::var(ISSUE3147_LEGACY_ENV).ok().as_deref(),
             Some("1" | "true" | "on")
         )
 }
@@ -149,6 +170,9 @@ pub struct AcceptConfig {
     /// 張り直す前の Server を呼び手のスレッドで手放すか（#3098 の A/B の旧アーム = 修正前の形。
     /// 既定は false = 背景で手放す）
     pub release_inline: bool,
+    /// 見張りが待ち受けの fd へ syscall を当てるか（#3147 の A/B の旧アーム = 修正前の形。
+    /// 既定は false = 受け入れのスレッドの側の印を読む）
+    pub watch_fd: bool,
 }
 
 impl AcceptConfig {
@@ -157,7 +181,8 @@ impl AcceptConfig {
         Self::current_for(issue3060_legacy())
     }
 
-    /// 腕を呼び手の A/B で決め、諦めるまでの時間の注入（[`GIVE_UP_ENV`]）と手放しの A/B（#3098）は共通で引く
+    /// 腕を呼び手の A/B で決め、諦めるまでの時間の注入（[`GIVE_UP_ENV`]）・手放しの A/B（#3098）・
+    /// 見張り方の A/B（#3147）は共通で引く
     /// （MCP の HTTP は `mcp::http::issue3067_legacy`）
     pub fn current_for(legacy: bool) -> Self {
         let mut cfg = Self::for_arm(legacy);
@@ -165,6 +190,7 @@ impl AcceptConfig {
             cfg.give_up_after = give_up;
         }
         cfg.release_inline = issue3098_legacy();
+        cfg.watch_fd = issue3147_legacy();
         cfg
     }
 
@@ -177,6 +203,7 @@ impl AcceptConfig {
             give_up_after: GIVE_UP_AFTER,
             settle: SETTLE,
             release_inline: false,
+            watch_fd: false,
         }
     }
 }
@@ -196,7 +223,7 @@ pub fn backoff(cfg: &AcceptConfig, streak: u32) -> Duration {
 pub enum Cause {
     /// `accept(2)` が誤りを返した（tiny_http の受け入れのスレッドは 1 回で抜ける）
     AcceptError { errno: String },
-    /// 受け入れのスレッドが誤りを積まずに居なくなった（panic。待ち受けの fd が閉じた）
+    /// 受け入れのスレッドが誤りを積まずに居なくなった（panic）
     AcceptThreadGone,
 }
 
@@ -315,7 +342,7 @@ struct State {
     watch: Option<ListenerWatch>,
     /// 今の Server を立てた時刻
     gen_since: Instant,
-    /// 見張りが待ち受けの fd の閉じたのを最初に見た時刻（[`DEAD_GRACE`]）
+    /// 見張りが受け入れのスレッドの居なくなったのを最初に見た時刻（[`DEAD_GRACE`]）
     dead_since: Option<Instant>,
     retired: Arc<Vec<Arc<Retired>>>,
     pending: Option<Pending>,
@@ -356,7 +383,7 @@ impl AcceptSupervisor {
         let adopted = if cfg.legacy {
             None
         } else {
-            local_endpoint::adopt_listener(endpoint)
+            local_endpoint::adopt_listener(&server, endpoint)
         };
         let (keeper, watch) = match adopted {
             Some((keeper, watch)) => (Some(keeper), Some(watch)),
@@ -420,6 +447,21 @@ impl AcceptSupervisor {
         self.lock().watch.is_some()
     }
 
+    /// 今の Server の受け入れのスレッドが持つ待ち受けの fd（注入の的。#3147）
+    #[cfg(all(test, unix))]
+    pub fn watched_fd(&self) -> Option<i32> {
+        self.lock().watch.as_ref().map(local_endpoint::watched_fd)
+    }
+
+    /// `watch` の受け入れのスレッドがまだ居るか（見張れなければ None）。受け入れのスレッドの側の印を読む。
+    /// A/B の旧アーム（[`AcceptConfig::watch_fd`]）は待ち受けの fd へ syscall を当てる修正前の形（#3147）
+    fn accept_alive(&self, watch: Option<&ListenerWatch>) -> Option<bool> {
+        if self.cfg.watch_fd {
+            return watch.and_then(local_endpoint::listener_fd_alive);
+        }
+        watch.and_then(local_endpoint::listener_alive)
+    }
+
     /// 張り直した回数（今の Server が何代目か）
     pub fn generation(&self) -> u64 {
         self.lock().generation
@@ -457,7 +499,7 @@ impl AcceptSupervisor {
         let mut keep = Vec::new();
         let mut release = Vec::new();
         for r in st.retired.iter() {
-            if r.watch.as_ref().and_then(local_endpoint::listener_alive) == Some(true) {
+            if self.accept_alive(r.watch.as_ref()) == Some(true) {
                 keep.push(Arc::clone(r));
             } else {
                 release.push(Arc::clone(&r.server));
@@ -573,7 +615,7 @@ impl AcceptSupervisor {
             return None;
         }
         self.prune_locked(&mut st, now);
-        if st.watch.as_ref().and_then(local_endpoint::listener_alive) == Some(false) {
+        if self.accept_alive(st.watch.as_ref()) == Some(false) {
             let since = *st.dead_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= DEAD_GRACE {
                 drop(st);
@@ -777,7 +819,7 @@ impl AcceptSupervisor {
 
     /// [`RETIRE_TTL`] を過ぎた、張り直す前の Server を手放す。
     ///
-    /// 受け入れのスレッドがまだ生きている Server（見張りが「開いている」と言う）は手放さない: 手放すと
+    /// 受け入れのスレッドがまだ生きている Server（見張りが「居る」と言う）は手放さない: 手放すと
     /// そのスレッドが受け入れた接続の要求を誰も読まなくなる（本番は受け入れのスレッドが居なくなってから
     /// 張り直すので起きない形だが、守りとして残す）。
     ///
@@ -787,7 +829,7 @@ impl AcceptSupervisor {
     fn prune_locked(&self, st: &mut State, now: Instant) {
         let expired = |r: &Retired| {
             now.saturating_duration_since(r.since) >= RETIRE_TTL
-                && r.watch.as_ref().and_then(local_endpoint::listener_alive) != Some(true)
+                && self.accept_alive(r.watch.as_ref()) != Some(true)
         };
         if !st.retired.iter().any(|r| expired(r)) {
             return;
