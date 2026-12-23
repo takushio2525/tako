@@ -91,7 +91,8 @@ pub fn response_fields(r: &CtxResolution) -> Value {
         "ctx_model": r.model,
         "ctx_window": r.window,
         "ctx_reason": r.reason.map(|x| x.as_str()),
-        // 画面と比べ先（mod / transcript）の突き合わせ（丸め誤差の範囲を超えたらずれの合図）
+        // 画面と比べ先（mod / transcript）の突き合わせ（丸め誤差の範囲を超えたらずれの合図）。
+        // 比べ先はモデルの窓に対する割合と圧縮の窓に対する割合の近いほう（#3164）
         "ctx_screen_delta": r.screen_delta,
         // #1880: mod を使わなかった理由（null = mod の値を採った）
         "ctx_mod_reason": r.mod_reason,
@@ -148,22 +149,29 @@ pub fn merge_fields(target: &mut Value, fields: Value) {
 /// 窓の宣言が実態とずれていたら警告文を返す（`warnings` へ載せる。#1021 の自己検証）。
 ///
 /// 上流が文脈窓の決め方を変えたら差として現れるので、静かに嘘をつくのではなく気づける。
+/// 画面が圧縮の窓に対する割合を出しているだけならずれではない（`ctx_usage` の `compare_screen`。#3164）。
 /// 警告は型（[`crate::ReplyNote`]）で返す = 呼び手が表示言語で組む（#2365）
 pub fn window_warning(r: &CtxResolution) -> Option<crate::ReplyNote> {
     if !r.window_looks_wrong() {
         return None;
     }
     let delta = r.screen_delta?;
+    let against = r.screen_against?;
     if r.source == CtxSource::Mod {
         // #1880: mod と画面（statusLine の出力）は同じ claude の答えなので、ずれるのは
         // どちらかが古いとき（statusLine の更新待ち・mod の flush 待ち）か、画面の読み違い
         return Some(crate::ReplyNote::CtxModDrift {
             delta,
             percent: r.percent?,
+            against,
         });
     }
     let window = r.window?;
-    Some(crate::ReplyNote::CtxTranscriptDrift { delta, window })
+    Some(crate::ReplyNote::CtxTranscriptDrift {
+        delta,
+        window,
+        against,
+    })
 }
 
 #[cfg(test)]
@@ -365,6 +373,168 @@ mod tests {
             model: None,
         };
         assert!(window_warning(&resolve(None, Some(&screen_ok), &fresh)).is_none());
+    }
+
+    // --- #3164: 画面の値はどちらの窓の割合か ---
+
+    use tako_core::ctx_usage::{CompactReport, CompactWindow, CtxLegacy, TranscriptCtx};
+    use tako_core::i18n::Lang;
+
+    /// モデルの窓が 100 万の報告（`tokens` が `None` = まだ使用量を答えていない）
+    fn mod_3164(tokens: Option<u64>, compact: CompactReport) -> ModCtxInput {
+        ModCtxInput::Fresh(ModCtx {
+            percent: tokens.and_then(|t| ctx_usage::used_percent(t, 1_000_000)),
+            tokens,
+            window: Some(1_000_000),
+            model: Some("claude-opus-5-6".into()),
+            compact,
+        })
+    }
+
+    fn window_3164(window: u64) -> CompactReport {
+        CompactReport::On(CompactWindow {
+            window,
+            at: Some(window - 33_000),
+        })
+    }
+
+    /// 応答に載る ctx の欄と警告を 1 本の文字列にする（`self` / `worker_status` が載せる順のまま）
+    fn reply_3164(
+        m: &ModCtxInput,
+        screen: u32,
+        transcript: Option<u64>,
+        issue3164: bool,
+    ) -> (CtxResolution, String) {
+        let screen = ScreenCtx {
+            percent: Some(screen),
+            model: Some("Opus 5.6".into()),
+        };
+        let t = transcript.map(|total_input_tokens| TranscriptCtx {
+            total_input_tokens,
+            model: Some("claude-opus-5-6".into()),
+        });
+        let legacy = CtxLegacy {
+            issue3144: false,
+            issue3164,
+        };
+        let r = ctx_usage::resolve_full_with(m, Some(&screen), t.as_ref(), legacy);
+        let mut v = response_fields(&r);
+        merge_fields(&mut v, compact_fields(Some(&r), r.percent, &Value::Null));
+        let note = window_warning(&r);
+        v["warnings"] = json!([
+            note.as_ref().map(|n| n.text_in(Lang::Ja)),
+            note.as_ref().map(|n| n.text_in(Lang::En)),
+        ]);
+        (r, v.to_string())
+    }
+
+    /// 受け入れ 4: 圧縮の窓とモデルの窓が同じセッションの応答は、修正前とバイト一致
+    #[test]
+    fn issue3164_窓が同じセッションの応答は修正前とバイト一致() {
+        let same = window_3164(1_000_000);
+        let mut warned = 0;
+        for tokens in (0..=1_000_000).step_by(20_000) {
+            for screen in 0..=100 {
+                for (m, t) in [
+                    (mod_3164(Some(tokens), same), None),
+                    (mod_3164(None, same), Some(tokens)),
+                ] {
+                    let (r, new) = reply_3164(&m, screen, t, false);
+                    let (_, old) = reply_3164(&m, screen, t, true);
+                    assert_eq!(new, old, "{tokens} トークン / 画面 {screen}");
+                    warned += usize::from(window_warning(&r).is_some());
+                }
+            }
+        }
+        assert!(warned > 1_000, "警告の出る組も比べている（{warned}）");
+        // A/B の腕ごと変わっていないこと（#3164 の前の main が返していた応答そのもの）
+        let (_, v) = reply_3164(&mod_3164(Some(180_000), same), 22, None, false);
+        assert_eq!(
+            serde_json::from_str::<Value>(&v).unwrap(),
+            json!({
+                "ctx_percent": 18, "ctx_source": "mod", "ctx_model": "claude-opus-5-6",
+                "ctx_window": 1_000_000, "ctx_reason": null, "ctx_screen_delta": 4,
+                "ctx_mod_reason": null, "ctx_compact_window": 1_000_000, "ctx_compact_at": 967_000,
+                "ctx_compact_percent": 18, "ctx_compact_reason": null,
+                "ctx_judged_percent": 18, "ctx_judged_by": "ctx_percent",
+                "warnings": [
+                    "ctx% の画面と mod の報告が 4 ポイントずれています\
+                     （mod の値 18% を採用。statusLine の更新待ちなら次のターンで揃います。\
+                     揃わなければ画面の読み取りか mod の報告を疑う）",
+                    "the ctx% on screen and the one reported by mod differ by 4 points (using \
+                     mod's 18%. If the statusLine has not refreshed yet, they match from the \
+                     next turn; if they still differ, suspect the screen reading or the mod report)",
+                ],
+            })
+        );
+    }
+
+    /// 受け入れ 1 / 5: 圧縮の窓が 40 万のセッションの応答（修正前 → 修正後）
+    #[test]
+    fn issue3164_圧縮の窓の割合を出す画面では警告が載らない() {
+        let narrow = window_3164(400_000);
+        for (m, screen, t) in [
+            (mod_3164(Some(284_000), narrow), 71, None),
+            (mod_3164(None, narrow), 34, Some(136_000)),
+        ] {
+            let (new, _) = reply_3164(&m, screen, t, false);
+            let (old, _) = reply_3164(&m, screen, t, true);
+            assert_eq!(window_warning(&new), None, "{new:?}");
+            assert!(window_warning(&old).is_some(), "修正前は誤報: {old:?}");
+            let v = response_fields(&new);
+            assert_eq!(v["ctx_screen_delta"], json!(0));
+            assert_eq!(v["ctx_window"], json!(1_000_000));
+            // ctx_percent は ctx_window に対する割合（(b) は 14% で、画面の 34% は判定の値に残る）
+            let tokens = t.unwrap_or(284_000);
+            assert_eq!(
+                v["ctx_percent"],
+                json!(ctx_usage::used_percent(tokens, 1_000_000))
+            );
+            assert_eq!(
+                compact_fields(Some(&new), new.percent, &Value::Null)["ctx_judged_percent"],
+                json!(screen)
+            );
+        }
+    }
+
+    /// 受け入れ 2 / 3: 文は近いほうとの差を言い、窓が分からなければどちらかを疑えと言い切らない
+    #[test]
+    fn issue3164_警告の文は比べた相手を言い窓が分からなければ言い切らない() {
+        let text = |m: &ModCtxInput, screen, t, lang| {
+            let (r, _) = reply_3164(m, screen, t, false);
+            window_warning(&r).expect("警告が出る").text_in(lang)
+        };
+        // どちらとも合わない（圧縮の窓の 50% に近い 60%）
+        let narrow = window_3164(400_000);
+        let known = mod_3164(Some(200_000), narrow);
+        let ja = text(&known, 60, None, Lang::Ja);
+        assert!(ja.contains("10 ポイントずれています"), "{ja}");
+        assert!(ja.contains("自動圧縮の窓 400000 に対する 50%"), "{ja}");
+        assert!(ja.contains("mod の値 20% を採用"), "{ja}");
+        let en = text(&known, 60, None, Lang::En);
+        assert!(en.contains("differ by 10 points"), "{en}");
+        assert!(
+            en.contains("50% of the auto-compact window of 400000"),
+            "{en}"
+        );
+        // 初回応答の前: ctx_percent に入れたのは transcript の側なので、そう言う
+        let ja = text(&mod_3164(None, narrow), 60, Some(200_000), Lang::Ja);
+        assert!(ja.contains("10 ポイント"), "{ja}");
+        assert!(ja.contains("transcript の値を採用"), "{ja}");
+        assert!(!ja.contains("画面の値を採用"), "{ja}");
+
+        // 圧縮の窓が分からない: 窓の違いかもしれないと言い、「疑う」と言わない
+        let old_mod = mod_3164(Some(284_000), CompactReport::NotReported);
+        for (m, t) in [(&old_mod, None), (&absent(), Some(284_000))] {
+            let ja = text(m, 71, t, Lang::Ja);
+            assert!(ja.contains("自動圧縮の窓が分からない"), "{ja}");
+            assert!(ja.contains("どちらの値も正しい"), "{ja}");
+            assert!(!ja.contains("疑う"), "{ja}");
+            let en = text(m, 71, t, Lang::En);
+            assert!(en.contains("auto-compact window is unknown"), "{en}");
+            assert!(en.contains("both values are right"), "{en}");
+            assert!(!en.contains("suspect"), "{en}");
+        }
     }
 
     #[test]

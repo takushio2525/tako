@@ -19,6 +19,13 @@ change-type tag. Entries without a platform tag apply to every platform.
   kept restarting their listener on each new connection after recovering from an accept error such as running
   out of file descriptors. It needed a monitoring check to land in the very instant the listener stopped, and
   there is no record of it happening in practice (#3147)
+- 自動圧縮の窓がモデルの窓より小さい Claude Code のセッションで、`tako orchestrator self` / `status` に
+  「ctx% の画面と mod の報告がずれています」という誤った警告が毎回載る問題を修正。画面の割合は、モデルの窓と
+  自動圧縮の窓の近いほうと比べる。自動圧縮の窓が分からないときは、窓の違いかもしれないことを警告に書く (#3164)
+  Fixed a false "the ctx% on screen and the one reported by mod differ" warning that `tako orchestrator self` /
+  `status` showed every time for Claude Code sessions whose auto-compact window is smaller than the model's
+  window. The on-screen percentage is now compared with whichever window it is closer to, and when the
+  auto-compact window is unknown the warning says the gap may only be a difference in windows (#3164)
 
 ## [0.8.48] - 2026-12-23
 

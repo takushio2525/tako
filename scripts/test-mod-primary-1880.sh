@@ -16,6 +16,8 @@
 #   fake   — 報告を `tako mod report` で直に送る（claude 不要・決定的）。1 / 3 / 4 / 5 / 6 / エッジ
 #   compact — 自動圧縮の窓（#3144）。疑似の報告で CLI / MCP の self・worker_status・#749 の tick と
 #            実際の知らせ（supervisor.log）が窓 40 万で超え、100 万で超えないこと。A/B は `TAKO_3144_LEGACY=1`
+#   window — 画面の割合の分母（#3164）。画面が圧縮の窓の割合を出すとき、CLI / MCP の self と worker_status に
+#            「ずれています」が載らないこと（報告の前は会話記録と比べる）。A/B は `TAKO_3164_LEGACY=1`
 #   claude — 実 claude（haiku）を statusLine なしで動かす。1 / 2 / 3（claude を SIGSTOP して止める）
 #
 # **本番の tako / 本番の claude 設定には触らない**: data / discovery / tmux は mktemp 配下と専用ソケット、
@@ -23,7 +25,7 @@
 # 設定 dir を**読むだけ**で使う（認証が要るため）。statusLine は `--settings` でこのセッションだけ外す
 # （設定ファイルは書かない）。窓は常設の仮想ディスプレイ（tako-vd）へ出る（#1141）。
 #
-# 選んで回す: ONLY=fake|compact|claude（既定は全部）。**CI には登録しない**（実 GUI と実 claude の認証が要る）。
+# 選んで回す: ONLY=fake|compact|window|claude（既定は全部）。**CI には登録しない**（実 GUI と実 claude の認証が要る）。
 # CI 側の担保は単体テストと番犬（`crates/tako-control/tests/issue1880_mod_primary_watchdog.rs`）。
 #
 # 使い方: bash scripts/test-mod-primary-1880.sh
@@ -31,7 +33,8 @@ set -uo pipefail
 
 # **本番 GUI を指す env を最初に落とす**（#1449 / #1450 で本番にペインが漏れた実例が 2 件）
 unset TAKO_SOCKET TAKO_TOKEN TAKO_PANE_ID TAKO_TAB_ID TAKO_ORCHESTRATOR_ROLE TAKO_MCP_URL \
-  CLAUDE_CODE_PLUGIN_DIRS TAKO_CLI TAKO_1877_NO_MOD TAKO_1877_S2_LEGACY TAKO_3144_LEGACY
+  CLAUDE_CODE_PLUGIN_DIRS TAKO_CLI TAKO_1877_NO_MOD TAKO_1877_S2_LEGACY TAKO_3144_LEGACY \
+  TAKO_3164_LEGACY
 unset CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_SESSION_ID CLAUDECODE
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -616,8 +619,94 @@ phase_compact() {
   stop_app
 }
 
+# --- window: 画面の割合はどちらの窓に対するものか（#3164） ---------------------------
+# statusLine 風のフッター（値だけ差し替える）
+footer() {
+  printf '%s\n' "⏺ 実装を進めます" "" "────────────────────────────" "❯ " "────────────────────────────" \
+    "  [Opus 5.6 · MAX]  worker" "  ctx  ${1}% ████░░░░░░" > "$TMP/footer-window.txt"
+  echo "$TMP/footer-window.txt"
+}
+# 応答から突き合わせの欄を 1 行にする
+WINDOW_KEYS='ctx_source ctx_percent ctx_window ctx_compact_percent ctx_judged_percent ctx_judged_by ctx_over_threshold ctx_screen_delta'
+window_line() {
+  python3 -I -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("absent"); sys.exit()
+warn = [w for w in d.get("warnings") or [] if "ctx%" in w]
+line = " ".join("%s=%s" % (k.replace("ctx_", ""), json.dumps(d[k])) for k in sys.argv[1].split() if k in d)
+print(line + " / " + (" ".join(warn) or "警告なし"))' "$WINDOW_KEYS"
+}
+# window_case <名前> <ペイン> <報告> <期待: ctx_percent / 差 / 判定の値 / 警告に含む文（空なら警告なし）>
+window_case() {
+  local label="$1" pane="$2" body="$3" pct="$4" delta="$5" judged="$6" text="$7" cli
+  send_report "$pane" "$body"
+  cli="$("$TAKO_BIN" orchestrator self --pane "$pane" 2>/dev/null | window_line)"
+  echo "    $label: $cli"
+  check_eq "$label: CLI と MCP の self が同じ" "$cli" "$(mcp_call tako_orchestrator_self "{\"pane\":$pane}" | window_line)"
+  check_eq "$label: ctx_percent" "$pct" "$(self_f "$pane" ctx_percent)"
+  check_eq "$label: ctx_screen_delta" "$delta" "$(self_f "$pane" ctx_screen_delta)"
+  check_eq "$label: ctx_judged_percent" "$judged" "$(self_f "$pane" ctx_judged_percent)"
+  local st
+  st="$("$TAKO_BIN" orchestrator status --pane "$pane" 2>/dev/null | window_line)"
+  if [ -z "$text" ]; then
+    check_eq "$label: self に警告が無い" "true" "$(contains "$cli" "警告なし")"
+    check_eq "$label: status に警告が無い" "true" "$(contains "$st" "警告なし")"
+  else
+    check_eq "$label: self の警告" "true" "$(contains "$cli" "$text")"
+    check_eq "$label: status の警告" "true" "$(contains "$st" "$text")"
+  fi
+}
+phase_window() {
+  echo "== window: 画面の割合の分母（TAKO_PERSIST=0・claude は起こさない）"
+  local cfg="$TMP/cfg-window" p a before w1m old
+  mkdir -p "$cfg/projects/-t3164"
+  # 初回応答の前に比べる会話記録（136,000 トークン = モデルの窓の 14% / 圧縮の窓 40 万の 34%）
+  printf '%s\n' '{"type":"assistant","sessionId":"s-3144","message":{"role":"assistant","model":"claude-opus-5-6","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":6000,"cache_creation_input_tokens":10000,"cache_read_input_tokens":120000,"output_tokens":5}}}' \
+    > "$cfg/projects/-t3164/s-3144.jsonl"
+  a="$(compact_json 284000 28 "$W400")"
+  w1m="$(compact_json 180000 18 "$W1M")"
+  old="$(compact_json 284000 28 null)"
+  before="$(printf '{"schema":1,"mod_version":"t3164","session_id":"s-3144","at":1,"context":{"window":1000000,"compact":%s},"rate_limits":[],"turn":"idle","classic_events":true,"ended":false}' "$W400")"
+
+  start_app window TAKO_PERSIST=0 CLAUDE_CONFIG_DIR="$cfg"
+  p="$(root_pane)"
+  "$TAKO_BIN" title --pane "$p" --role "orchestrator-master:t3164" >/dev/null 2>&1
+  start_display "$p" "$(footer 71)"
+  window_case "(a) 画面 71 = 圧縮の窓の割合" "$p" "$a" 28 0 71 ""
+  show_screen "$p" "$(footer 28)"
+  window_case "(a) 画面 28 = モデルの窓の割合" "$p" "$a" 28 0 71 ""
+  show_screen "$p" "$(footer 80)"
+  window_case "(a) どちらとも合わない" "$p" "$a" 28 9 71 "自動圧縮の窓 400000 に対する 71%"
+  show_screen "$p" "$(footer 71)"
+  window_case "(a) 窓を答えない版の mod" "$p" "$old" 28 43 71 "自動圧縮の窓が分からない"
+  show_screen "$p" "$(footer 22)"
+  window_case "窓が同じ（100 万）で画面が先" "$p" "$w1m" 18 4 18 "揃わなければ画面の読み取りか mod の報告を疑う"
+  local same_after
+  same_after="$("$TAKO_BIN" orchestrator self --pane "$p" 2>/dev/null | window_line)"
+  show_screen "$p" "$(footer 34)"
+  window_case "(b) 初回応答の前・画面 34" "$p" "$before" 14 0 34 ""
+  stop_app
+
+  echo "== window: A/B（TAKO_3164_LEGACY=1）"
+  start_app window-ab TAKO_PERSIST=0 CLAUDE_CONFIG_DIR="$cfg" TAKO_3164_LEGACY=1
+  p="$(root_pane)"
+  "$TAKO_BIN" title --pane "$p" --role "orchestrator-master:t3164" >/dev/null 2>&1
+  start_display "$p" "$(footer 71)"
+  window_case "修正前の (a) 画面 71" "$p" "$a" 28 43 71 "43 ポイントずれています"
+  show_screen "$p" "$(footer 22)"
+  send_report "$p" "$w1m"
+  check_eq "窓が同じセッションの応答は修正前と同じ" "$("$TAKO_BIN" orchestrator self --pane "$p" 2>/dev/null | window_line)" "$same_after"
+  show_screen "$p" "$(footer 34)"
+  window_case "修正前の (b) 画面 34" "$p" "$before" 34 20 34 "20 ポイントずれています"
+  stop_app
+}
+
 want fake && phase_fake
 want compact && phase_compact
+want window && phase_window
 want claude && phase_claude
 
 echo
