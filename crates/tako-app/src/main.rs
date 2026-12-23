@@ -20370,6 +20370,15 @@ impl TakoApp {
             if !decision.should_send() {
                 continue;
             }
+            // #3168: 読み直す時期を過ぎた控えは圧縮前の値かもしれない（mod が答えていた間は読み直さず、
+            // 圧縮の後に mod の使用量が欠けた最初の tick で昔の控えが出てくる）。この tick で読み直すので、
+            // 次の tick の値で決める
+            if ctx_source == tako_core::ctx_usage::CtxSource::Transcript
+                && self.transcript_ctx_scan.stale(now)
+                && !tako_core::ctx_usage::issue3168_legacy()
+            {
+                continue;
+            }
             let handoff_path =
                 tako_control::orchestrator::handoff_path(&profile).map(|p| p.display().to_string());
             let prompt = handoff::nudge_prompt(judged, threshold, handoff_path.as_deref());

@@ -412,10 +412,12 @@ mod tests {
         let t = transcript.map(|total_input_tokens| TranscriptCtx {
             total_input_tokens,
             model: Some("claude-opus-5-6".into()),
+            compacted: None,
         });
         let legacy = CtxLegacy {
             issue3144: false,
             issue3164,
+            issue3168: false,
         };
         let r = ctx_usage::resolve_full_with(m, Some(&screen), t.as_ref(), legacy);
         let mut v = response_fields(&r);
@@ -537,6 +539,67 @@ mod tests {
         }
     }
 
+    /// #3168: `self` / `worker_status` の応答の形で、圧縮の後の誤報が消えて判定の値が残ること
+    #[test]
+    fn issue3168_圧縮の後の応答は警告を載せず画面が無ければ圧縮後の値を返す() {
+        use tako_core::ctx_usage::PostCompact;
+        let reply = |screen: Option<u32>, tokens: Option<u64>, issue3168: bool| {
+            let screen = screen.map(|percent| ScreenCtx {
+                percent: Some(percent),
+                model: None,
+            });
+            let t = TranscriptCtx {
+                total_input_tokens: 800_000,
+                model: Some("claude-opus-5-6".into()),
+                compacted: Some(PostCompact { tokens }),
+            };
+            let m = mod_3164(None, window_3164(1_000_000));
+            // 修正後は製品の口（`TAKO_3168_LEGACY=1` で走らせると、このテストが落ちる）
+            let r = if issue3168 {
+                let legacy = CtxLegacy {
+                    issue3168,
+                    ..CtxLegacy::default()
+                };
+                ctx_usage::resolve_full_with(&m, screen.as_ref(), Some(&t), legacy)
+            } else {
+                ctx_usage::resolve_full(&m, screen.as_ref(), Some(&t))
+            };
+            let mut v = response_fields(&r);
+            merge_fields(&mut v, compact_fields(Some(&r), r.percent, &Value::Null));
+            v["warning"] = json!(window_warning(&r).map(|n| n.text_in(Lang::Ja)));
+            v
+        };
+        let pick = |v: &Value| {
+            json!([
+                v["ctx_percent"],
+                v["ctx_judged_percent"],
+                v["ctx_screen_delta"],
+                v["ctx_reason"],
+                v["ctx_source"]
+            ])
+        };
+        // 画面 0%（Issue の表の 1 行目）
+        let (new, old) = (
+            reply(Some(0), Some(20_661), false),
+            reply(Some(0), Some(20_661), true),
+        );
+        assert_eq!(new["warning"], Value::Null, "{new}");
+        assert_eq!(pick(&new), json!([0, 0, null, null, "screen"]));
+        assert_eq!(pick(&old), json!([0, 0, -80, null, "screen"]));
+        let w = old["warning"].as_str().expect("修正前は誤報が載る");
+        assert!(w.contains("-80 ポイントずれています"), "{w}");
+        // 画面に値が無い
+        let v = reply(None, Some(20_661), false);
+        assert_eq!(pick(&v), json!([2, 2, null, null, "transcript"]));
+        let v = reply(None, Some(20_661), true);
+        assert_eq!(pick(&v), json!([80, 80, null, null, "transcript"]));
+        let v = reply(None, None, false);
+        assert_eq!(
+            pick(&v),
+            json!([null, null, null, "post_compact_unknown", "none"])
+        );
+    }
+
     #[test]
     fn 窓のずれは警告文になる() {
         // 画面 7% / トークン 334286（実態は 33% 相当）= 窓の宣言が実態とずれている形
@@ -547,6 +610,7 @@ mod tests {
         let t = tako_core::ctx_usage::TranscriptCtx {
             total_input_tokens: 334_286,
             model: Some("claude-opus-5".into()),
+            compacted: None,
         };
         let r = tako_core::ctx_usage::resolve(Some(&screen), Some(&t));
         let w = window_warning(&r)
