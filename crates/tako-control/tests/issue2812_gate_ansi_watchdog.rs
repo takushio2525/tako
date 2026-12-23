@@ -7,7 +7,7 @@
 //!    共有の 1 実装の中で除く。ゲートの側に 2 つ目の除き方を書かない）。入口は `!legacy_2812()` を渡す
 //! 2. ゲートの包み（`powershell_output_script`）は 5.1 のときだけ `$MyInvocation` を外し、その片を利用者のコマンドより
 //!    前（2 行目の末尾 = 利用者のコマンドの行番号を変えない）に置く。入口は `legacy_2812()` を渡す
-//! 3. Windows の CI が実物の 5.1 / pwsh 7 でゲートの述語を失敗させる検査を、全数より手前に名指しで回す
+//! 3. Windows の CI が実物の 5.1 / pwsh 7 でゲートの述語を失敗させる検査を、名指しの段で回す
 //! 4. 仕様（`.agent/orchestrator-design.md`）が「色の符号は残る」へ戻っていない
 
 use std::path::{Path, PathBuf};
@@ -184,14 +184,6 @@ fn issue2812_windowsのciが実物の51とpwsh7でゲートを失敗させる検
     assert!(
         !step.contains("continue-on-error") && !step.contains("if:"),
         "#2812 のステップが非ブロッキング・条件つきに倒されている（外部に依らないので毎回走らせる）:\n{step}"
-    );
-    let full = steps
-        .iter()
-        .position(|s| s.contains("cargo test --workspace --no-fail-fast"))
-        .expect("windows ジョブに全数のテストのステップが無い");
-    assert!(
-        gate < full,
-        "#2812 のステップは全数より手前に置く（#1282 と同じ理由）"
     );
 
     let test = read(&format!("crates/tako-control/tests/{WINDOWS_TEST}.rs"));

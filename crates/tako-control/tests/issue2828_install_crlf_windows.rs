@@ -13,7 +13,7 @@
 //! 修正前の形は同じバイナリの `TAKO_2828_LEGACY=1` で並べて取る = A/B。env を書くので `run_alone!` の子の中で
 //! 走らせる（#2400）。偽物はテストごとの置き場へ書く（#2659）。
 //!
-//! CI は `.github/workflows/ci.yml` の windows ジョブが全数より手前に名指しで回す。結果の行（`TAKO2828_*`）を
+//! CI は `.github/workflows/ci.yml` の windows ジョブが名指しの段で回す。結果の行（`TAKO2828_*`）を
 //! `--nocapture` でログへ残す（CR はログで見えないので `<CR>` に置き換え、数を `cr=` に出す）。
 
 #![cfg(windows)]

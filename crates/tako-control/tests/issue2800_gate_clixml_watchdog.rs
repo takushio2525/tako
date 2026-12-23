@@ -9,7 +9,7 @@
 //! 1. `execute_command` は捕捉した stderr を `format_evidence(…, !legacy_2800())` へ渡す（平文化を切って渡さない）
 //! 2. `format_evidence` は stderr の範囲を `plain_stderr_window` へ通し、そこは
 //!    `platform::shell::powershell_stderr_text` を呼ぶ（CLIXML の読み方をゲートの側に 2 つ目として書かない）
-//! 3. Windows の CI が実物の powershell.exe（5.1）でゲートの述語を失敗させる検査を、全数より手前に名指しで回す
+//! 3. Windows の CI が実物の powershell.exe（5.1）でゲートの述語を失敗させる検査を、名指しの段で回す
 //! 4. `powershell_output_script` の doc が「既知の限界」（evidence が XML で読みにくい）へ戻っていない
 
 use std::path::{Path, PathBuf};
@@ -174,14 +174,6 @@ fn issue2800_windowsのciが51でゲートを失敗させる検査を名指し�
     assert!(
         !step.contains("continue-on-error") && !step.contains("if:"),
         "#2800 のステップが非ブロッキング・条件つきに倒されている（外部に依らないので毎回走らせる）:\n{step}"
-    );
-    let full = steps
-        .iter()
-        .position(|s| s.contains("cargo test --workspace --no-fail-fast"))
-        .expect("windows ジョブに全数のテストのステップが無い");
-    assert!(
-        gate < full,
-        "#2800 のステップは全数より手前に置く（#1282 と同じ理由）"
     );
 
     let test = read(&format!("crates/tako-control/tests/{WINDOWS_TEST}.rs"));

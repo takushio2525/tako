@@ -13,7 +13,7 @@
 //! （pwsh 7 を入れていない PC と同じ）。env を書くので `run_alone!` の子の中で走らせる（#2400）。
 //! 修正前の形は同じバイナリの `TAKO_2800_LEGACY=1`（捕捉したまま載せる）で並べて取る = A/B。
 //!
-//! CI は `.github/workflows/ci.yml` の windows ジョブが全数より手前に名指しで回す。結果の行（`TAKO2800_*`）を
+//! CI は `.github/workflows/ci.yml` の windows ジョブが名指しの段で回す。結果の行（`TAKO2800_*`）を
 //! `--nocapture` でログへ残す。
 
 #![cfg(windows)]
