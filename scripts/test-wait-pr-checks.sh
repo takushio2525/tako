@@ -51,6 +51,8 @@ unset TAKO_WAIT_PR_CHECKS_TIMEOUT TAKO_2047_LEGACY TAKO_1704_LEGACY TAKO_GH_RETR
 export TAKO_GH_RETRY_BASE=0
 WAIT_SH="${REPO_ROOT}/scripts/wait-pr-checks.sh"
 MERGE_SH="${REPO_ROOT}/scripts/merge-pr.sh"
+# shellcheck source=lib/fake-exec.sh
+. "${REPO_ROOT}/scripts/lib/fake-exec.sh"
 
 PASS=0
 FAIL=0
@@ -102,7 +104,7 @@ if [ "$*" != "+%s" ] || [ ! -f "${TAKO_GH_MOCK_DIR}/clock" ]; then exec "${TAKO_
 read -r skipped < "${TAKO_GH_MOCK_DIR}/clock"
 echo "$(($("${TAKO_MOCK_REAL_DATE}" +%s) + skipped))"
 DATE_EOF
-chmod +x "${TMP}/bin/sleep" "${TMP}/bin/date"
+fake_exec_warm "${TMP}/bin/sleep" "${TMP}/bin/date"
 
 # ---------------------------------------------------------------- 偽 gh
 # checks.<n>.json を呼び出し回数の順に返す（足りなくなったら最後のものを返し続ける）。
