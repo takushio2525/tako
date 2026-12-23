@@ -284,12 +284,8 @@ pub struct PreparedServer {
 impl PreparedServer {
     /// 受け入れのスレッドを立てて Server にする（tiny_http はスレッドを立てられないと panic する。呼び手が受け止める）
     pub fn start(self) -> io::Result<(tiny_http::Server, ListenerWatch)> {
-        let server = tiny_http::Server::from_listener(self.listener, None)
-            .map_err(|e| io::Error::other(format!("待ち受けを立て直せない: {e}")))?;
-        let watch = ListenerWatch {
-            inner: imp::watch(&server, self.held),
-        };
-        Ok((server, watch))
+        let (server, inner) = imp::start_server(self.listener, self.held)?;
+        Ok((server, ListenerWatch { inner }))
     }
 }
 
@@ -946,11 +942,22 @@ mod imp {
         held: HeldFd,
     }
 
-    pub fn watch(server: &tiny_http::Server, held: HeldFd) -> Watch {
+    fn watch(server: &tiny_http::Server, held: HeldFd) -> Watch {
         Watch {
             accept: server.accept_thread(),
             held,
         }
+    }
+
+    /// 複製した待ち受けで Server を立てる（説明は呼び手 `PreparedServer::start`）
+    pub fn start_server(
+        listener: tiny_http::Listener,
+        held: HeldFd,
+    ) -> io::Result<(tiny_http::Server, Watch)> {
+        let server = tiny_http::Server::from_listener(listener, None)
+            .map_err(|e| io::Error::other(format!("待ち受けを立て直せない: {e}")))?;
+        let watch = watch(&server, held);
+        Ok((server, watch))
     }
 
     /// 待ち受けのソケットを引き当てて複製する（#3060。説明は呼び手 `adopt_listener`）
@@ -1239,6 +1246,18 @@ mod imp {
     type SockNameFn =
         unsafe extern "C" fn(libc::c_int, *mut libc::sockaddr, *mut libc::socklen_t) -> libc::c_int;
 
+    pub fn request_raw_unix(
+        endpoint: &Path,
+        request: &str,
+        read_timeout: Option<Duration>,
+    ) -> io::Result<String> {
+        let mut stream = UnixStream::connect(endpoint)?;
+        if let Some(t) = read_timeout {
+            stream.set_read_timeout(Some(t)).ok();
+        }
+        super::roundtrip(&mut stream, request)
+    }
+
     /// 注入（テスト専用・#3147）: 決めた fd へ次に当てる syscall の**途中**を引き伸ばす。
     ///
     /// XNU の close は、閉じる fd で別のスレッドが syscall の途中だと、複製の fd が共有するソケット本体を排出中
@@ -1328,18 +1347,6 @@ mod imp {
                 );
             }
         }
-    }
-
-    pub fn request_raw_unix(
-        endpoint: &Path,
-        request: &str,
-        read_timeout: Option<Duration>,
-    ) -> io::Result<String> {
-        let mut stream = UnixStream::connect(endpoint)?;
-        if let Some(t) = read_timeout {
-            stream.set_read_timeout(Some(t)).ok();
-        }
-        super::roundtrip(&mut stream, request)
     }
 }
 
@@ -1432,7 +1439,10 @@ mod imp {
     /// 持ち手が無いので、複製した待ち受けも無い
     pub enum HeldFd {}
 
-    pub fn watch(_server: &tiny_http::Server, held: HeldFd) -> Watch {
+    pub fn start_server(
+        _listener: tiny_http::Listener,
+        held: HeldFd,
+    ) -> io::Result<(tiny_http::Server, Watch)> {
         match held {}
     }
 

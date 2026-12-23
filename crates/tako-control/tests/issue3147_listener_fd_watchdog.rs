@@ -457,6 +457,13 @@ fn 修正前の形の注入を名指す() {
             "    pub fn accepted_peer(conn: &Accepted) -> SocketAddr {\n        unsafe { libc::getpeername(conn.fd, std::ptr::null_mut(), std::ptr::null_mut()) };\n        conn.peer\n",
         ),
         (
+            "立て直した Server の待ち受けの fd の名前を札なしで読む",
+            ENDPOINT,
+            endpoint_offenders,
+            "        let watch = watch(&server, held);\n",
+            "        unsafe { libc::getsockname(held.fd, std::ptr::null_mut(), std::ptr::null_mut()) };\n        let watch = watch(&server, held);\n",
+        ),
+        (
             "札を取る門が旧アームの外でも札を取らない",
             ENDPOINT,
             endpoint_offenders,
