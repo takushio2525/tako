@@ -12,12 +12,15 @@
 #   エッジ: 画面と mod の ctx の食い違い（warnings）/ `tako mod off` の理由 / 版の下限未満の理由 /
 #          tako の再起動をまたいで届く報告
 #
-# 段は 3 種類:
+# 段の種類:
 #   fake   — 報告を `tako mod report` で直に送る（claude 不要・決定的）。1 / 3 / 4 / 5 / 6 / エッジ
 #   compact — 自動圧縮の窓（#3144）。疑似の報告で CLI / MCP の self・worker_status・#749 の tick と
 #            実際の知らせ（supervisor.log）が窓 40 万で超え、100 万で超えないこと。A/B は `TAKO_3144_LEGACY=1`
 #   window — 画面の割合の分母（#3164）。画面が圧縮の窓の割合を出すとき、CLI / MCP の self と worker_status に
 #            「ずれています」が載らないこと（報告の前は会話記録と比べる）。A/B は `TAKO_3164_LEGACY=1`
+#   boundary — 圧縮の後・次の応答の前（#3168）。会話記録の最後の usage の後に圧縮の行があるとき、self / worker_status に
+#            「ずれています」が載らず、画面に値が無ければ圧縮後のトークン数で答え、#749 の tick が圧縮前の控えで
+#            知らせを送らないこと。A/B は `TAKO_3168_LEGACY=1`
 #   claude — 実 claude（haiku）を statusLine なしで動かす。1 / 2 / 3（claude を SIGSTOP して止める）
 #
 # **本番の tako / 本番の claude 設定には触らない**: data / discovery / tmux は mktemp 配下と専用ソケット、
@@ -25,7 +28,7 @@
 # 設定 dir を**読むだけ**で使う（認証が要るため）。statusLine は `--settings` でこのセッションだけ外す
 # （設定ファイルは書かない）。窓は常設の仮想ディスプレイ（tako-vd）へ出る（#1141）。
 #
-# 選んで回す: ONLY=fake|compact|window|claude（既定は全部）。**CI には登録しない**（実 GUI と実 claude の認証が要る）。
+# 選んで回す: ONLY=fake|compact|window|boundary|claude（既定は全部）。**CI には登録しない**（実 GUI と実 claude の認証が要る）。
 # CI 側の担保は単体テストと番犬（`crates/tako-control/tests/issue1880_mod_primary_watchdog.rs`）。
 #
 # 使い方: bash scripts/test-mod-primary-1880.sh
@@ -34,7 +37,7 @@ set -uo pipefail
 # **本番 GUI を指す env を最初に落とす**（#1449 / #1450 で本番にペインが漏れた実例が 2 件）
 unset TAKO_SOCKET TAKO_TOKEN TAKO_PANE_ID TAKO_TAB_ID TAKO_ORCHESTRATOR_ROLE TAKO_MCP_URL \
   CLAUDE_CODE_PLUGIN_DIRS TAKO_CLI TAKO_1877_NO_MOD TAKO_1877_S2_LEGACY TAKO_3144_LEGACY \
-  TAKO_3164_LEGACY
+  TAKO_3164_LEGACY TAKO_3168_LEGACY
 unset CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_SESSION_ID CLAUDECODE
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -704,9 +707,85 @@ phase_window() {
   stop_app
 }
 
+# --- boundary: 圧縮の後・次の応答の前（#3168） ----------------------------------------
+# 会話記録（値は作り物。圧縮の行のキーの並びは claude 2.1.353 が書く順）
+usage_row() {
+  printf '{"type":"assistant","sessionId":"s-3144","message":{"role":"assistant","model":"claude-opus-5-6","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":%s,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":5}}}\n' "$1"
+}
+# compact_row <compactMetadata の残り（先頭のカンマから）>
+compact_row() {
+  printf '{"parentUuid":null,"logicalParentUuid":"u-1","isSidechain":false,"type":"system","subtype":"compact_boundary","content":"Conversation compacted","level":"info","compactMetadata":{"trigger":"auto","preTokens":971000%s},"uuid":"u-2","sessionId":"s-3144"}\n' "$1"
+  printf '{"type":"user","isCompactSummary":true,"sessionId":"s-3144","message":{"role":"user","content":"summary"}}\n'
+}
+tick_f() { self_f "$1" "auto_handoff_tick.$2"; }
+tick_is() { [ "$(tick_f "$1" "$2")" = "$3" ]; }
+# boundary_arm <名前> <期待: 画面 0% の差 / 警告の文 / 画面に値が無いときの割合 / 閾値を超えたか / 数が読めないときの割合 / その理由 / 知らせの数> [env…]
+boundary_arm() {
+  local name="$1" delta="$2" text="$3" pct="$4" over="$5" unread="$6" why="$7" count="$8" p i log no_usage w1m
+  shift 8
+  local cfg="$TMP/cfg-boundary-$name"
+  log="$cfg/projects/-t3168/s-3144.jsonl"
+  mkdir -p "$cfg/projects/-t3168"
+  /bin/rm -f "${TAKO_DATA_DIR:?}/supervisor.log"
+  no_usage="$(printf '{"schema":1,"mod_version":"t3168","session_id":"s-3144","at":1,"context":{"window":1000000,"compact":%s},"rate_limits":[],"turn":"idle","classic_events":true,"ended":false}' "$W1M")"
+  w1m="$(compact_json 180000 18 "$W1M")"
+  usage_row 970000 > "$log"
+  start_app "boundary-$name" TAKO_PERSIST=0 CLAUDE_CONFIG_DIR="$cfg" ${@+"$@"}
+  p="$(root_pane)"
+  # tick はセッションカタログから会話を引く（疑似の報告だけでは載らないので 1 件書く）
+  printf 'entries:\n  s-3144:\n    kind: master\n    agent: claude\n    pane: %s\n    started_at: "2026-12-23T00:00:00Z"\n    last_seen_at: "2026-12-23T00:00:00Z"\n' "$p" > "$TAKO_SESSIONS_FILE"
+  "$TAKO_BIN" title --pane "$p" --role "orchestrator-master:t3168" >/dev/null 2>&1
+  start_display "$p" "$IDLE_SCREEN"
+
+  # 知らせ: 圧縮前の 97% を tick に控えさせ、mod が答えている間（18%）に控えを古くしてから圧縮する。
+  # 起動直後 60 秒は送らない（NUDGE_GRACE）ので、控えさせた時点では知らせは出ない
+  send_report "$p" "$no_usage"
+  wait_for 20 tick_is "$p" ctx_percent 97 || true
+  check_eq "$name: 圧縮の前に tick が控えた値" "97 transcript" "$(tick_f "$p" ctx_percent) $(tick_f "$p" ctx_source)"
+  for i in 1 2 3 4 5 6 7; do send_report "$p" "$w1m"; sleep 10; done
+  check_eq "$name: mod が 18% と答えている間は知らせが出ない" "0" "$(nudges)"
+  compact_row ',"postTokens":20661,"durationMs":9' >> "$log"
+  for i in 1 2 3; do send_report "$p" "$no_usage"; sleep 4; done
+  check_eq "$name: 圧縮の後の知らせの数" "$count" "$(nudges)"
+  check_eq "$name: 圧縮の後に tick が比べた値" "$pct $pct" "$(tick_f "$p" ctx_percent) $(tick_f "$p" ctx_judged_percent)"
+
+  # 画面に値が無い: self / worker_status
+  window_case "$name: 画面に値が無い" "$p" "$no_usage" "$pct" null "$pct" ""
+  check_eq "$name: 画面に値が無い: ctx_over_threshold" "$over" "$(self_f "$p" ctx_over_threshold)"
+  check_eq "$name: 画面に値が無い: status の ctx_percent" "$pct" "$(status_f "$p" ctx_percent)"
+
+  # 画面 0%（本番で誤報が載っていた形）。窓が同じセッションと、圧縮の窓が 40 万のセッション
+  show_screen "$p" "$(footer 0)"
+  window_case "$name: 画面 0・窓 100 万" "$p" "$no_usage" 0 "$delta" 0 "$text"
+  window_case "$name: 画面 0・窓 40 万" "$p" "${no_usage/"$W1M"/$W400}" 0 "$delta" 0 "$text"
+
+  # 次の応答が来たらまた比べる（合えば差 0・本物のずれは載る）
+  usage_row 110000 >> "$log"
+  show_screen "$p" "$(footer 11)"
+  window_case "$name: 次の応答の後・画面 11" "$p" "$no_usage" 11 0 11 ""
+  show_screen "$p" "$(footer 50)"
+  window_case "$name: 次の応答の後・画面 50" "$p" "$no_usage" 50 39 50 "39 ポイントずれています"
+
+  # 圧縮後のトークン数が無い・行が途中で切れている
+  show_screen "$p" "$IDLE_SCREEN"
+  { usage_row 970000; compact_row ''; } > "$log"
+  window_case "$name: postTokens が無い" "$p" "$no_usage" "$unread" null "$unread" ""
+  check_eq "$name: postTokens が無い: ctx_reason" "$why" "$(self_f "$p" ctx_reason)"
+  { usage_row 970000; compact_row ',"postTokens":20661' | head -1 | cut -c1-230 | tr -d '\n'; } > "$log"
+  window_case "$name: 圧縮の行が途中で切れている" "$p" "$no_usage" "$unread" null "$unread" ""
+  stop_app
+}
+phase_boundary() {
+  echo "== boundary: 圧縮の後・次の応答の前（TAKO_PERSIST=0・claude は起こさない）"
+  boundary_arm "修正後" null "" 2 false null post_compact_unknown 0
+  echo "== boundary: A/B（TAKO_3168_LEGACY=1）"
+  boundary_arm "修正前" -97 "-97 ポイントずれています" 97 true 97 null 1 TAKO_3168_LEGACY=1
+}
+
 want fake && phase_fake
 want compact && phase_compact
 want window && phase_window
+want boundary && phase_boundary
 want claude && phase_claude
 
 echo

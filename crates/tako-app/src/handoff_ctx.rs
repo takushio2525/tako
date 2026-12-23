@@ -44,6 +44,12 @@ impl TranscriptCtxScan {
     pub(crate) fn mark(&mut self, now: Instant) {
         self.last = Some(now);
     }
+
+    /// 控えが読み直す時期を過ぎているか（#3168）。過ぎた値では引き継ぎの知らせを送らない:
+    /// 控えは対象が無い間（mod か画面が答えている間）読み直されず、いつの値か分からない
+    pub(crate) fn stale(&self, now: Instant) -> bool {
+        self.due(1, now)
+    }
 }
 
 /// background: セッションカタログ → transcript → ctx%。
@@ -95,5 +101,19 @@ mod tests {
         assert!(!scan.due(3, now), "直後は読まない");
         assert!(!scan.due(3, now + INTERVAL - Duration::from_secs(1)));
         assert!(scan.due(3, now + INTERVAL), "間隔を過ぎたら読む");
+    }
+
+    /// #3168: 送らないのは同じ tick で読み直すときだけ = 知らせが止まったままにならない
+    #[test]
+    fn issue3168_古い控えは読み直す時期とちょうど重なる() {
+        let mut scan = TranscriptCtxScan::default();
+        let now = Instant::now();
+        assert!(scan.stale(now), "一度も読んでいない");
+        scan.mark(now);
+        for secs in [0, 2, 29, 30, 31, 3600] {
+            let at = now + Duration::from_secs(secs);
+            assert_eq!(scan.stale(at), scan.due(1, at), "{secs} 秒後");
+            assert_eq!(scan.stale(at), secs >= 30, "{secs} 秒後");
+        }
     }
 }

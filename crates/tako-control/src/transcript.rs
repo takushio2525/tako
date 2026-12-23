@@ -231,6 +231,8 @@ const USAGE_TAIL_BYTES: u64 = 1 << 20;
 /// ctx% は**上流と同じ式**で自分で出す。分子がこれ、分母が文脈窓
 /// （[`tako_core::ctx_usage::used_percent`]）。
 ///
+/// その応答より後に圧縮されていれば、分子は圧縮**前**の値なので `compacted` に印を付けて返す（#3168）
+///
 /// **ペインの内容も発話も返さない**（トークン数とモデル id だけ = 診断の絶対ルール）
 pub fn last_context_usage(session_id: &str) -> Option<tako_core::ctx_usage::TranscriptCtx> {
     last_context_usage_at(&find_transcript(session_id)?)
@@ -245,16 +247,19 @@ pub fn last_context_usage_at(path: &Path) -> Option<tako_core::ctx_usage::Transc
     // 末尾の窓に usage 行が無い（巨大なツール出力が続いた等）ときだけ全走査へ落ちる。
     // 行の読みは 1 実装（UTF-8 でない行も打ち切らない = その後ろの usage 行も見る。#3050）
     let file = std::fs::File::open(path).ok()?;
-    let mut last = None;
+    let mut last: Option<tako_core::ctx_usage::TranscriptCtx> = None;
     for line in crate::transcript_lines::lines(std::io::BufReader::new(file)) {
         if let Some(u) = usage_from_line(&line) {
             last = Some(u);
+        } else if let Some(c) = compaction_from_line(&line) {
+            last.get_or_insert_default().compacted = Some(c);
         }
     }
     last
 }
 
-/// ファイル末尾 [`USAGE_TAIL_BYTES`] を読み、**後ろから**最初に見つかった usage 行を返す
+/// ファイル末尾 [`USAGE_TAIL_BYTES`] を読み、**後ろから**最初に見つかった usage 行を返す。
+/// そこまでに圧縮の行を通っていれば、最後の圧縮を添える（#3168）
 fn scan_tail_for_usage(path: &Path) -> Option<tako_core::ctx_usage::TranscriptCtx> {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -272,7 +277,14 @@ fn scan_tail_for_usage(path: &Path) -> Option<tako_core::ctx_usage::TranscriptCt
     if start > 0 && !lines.is_empty() {
         lines.remove(0);
     }
-    lines.iter().rev().find_map(|l| usage_from_line(l))
+    let mut compacted = None;
+    for line in lines.iter().rev() {
+        if let Some(u) = usage_from_line(line) {
+            return Some(tako_core::ctx_usage::TranscriptCtx { compacted, ..u });
+        }
+        compacted = compacted.or_else(|| compaction_from_line(line));
+    }
+    None
 }
 
 /// transcript の 1 行から assistant の usage を読む（該当しなければ `None`）
@@ -300,6 +312,35 @@ fn usage_from_line(line: &str) -> Option<tako_core::ctx_usage::TranscriptCtx> {
     Some(tako_core::ctx_usage::TranscriptCtx {
         total_input_tokens: total,
         model: obj["message"]["model"].as_str().map(str::to_string),
+        compacted: None,
+    })
+}
+
+/// transcript の 1 行が本体の圧縮の行なら、圧縮後のトークン数を読む（#3168。該当しなければ `None`）。
+///
+/// 数が読めない（欄が無い・正の整数でない・行が途中で切れている）ときも「圧縮された」ことは返す:
+/// 読み飛ばすと、圧縮前の usage が今の値に見える
+fn compaction_from_line(line: &str) -> Option<tako_core::ctx_usage::PostCompact> {
+    // JSON パースの前に安い篩をかける。文字列の中に引用された圧縮の行は `\"` になるので当たらない
+    if !line.contains("\"compact_boundary\"") {
+        return None;
+    }
+    let Ok(obj) = serde_json::from_str::<Value>(line) else {
+        // 途中で切れた行（claude が書いている途中・書きかけで落ちた）。`isSidechain` は `subtype` より前に並ぶ
+        let (head, _) = line.rsplit_once("\"subtype\":\"compact_boundary\"")?;
+        let (_, sidechain) = head.rsplit_once("\"isSidechain\":").unwrap_or_default();
+        return (!sidechain.starts_with("true")).then(Default::default);
+    };
+    if obj["type"].as_str() != Some("system")
+        || obj["subtype"].as_str() != Some("compact_boundary")
+        // サブエージェントの圧縮は本体の文脈使用率を変えない
+        || obj["isSidechain"].as_bool() == Some(true)
+    {
+        return None;
+    }
+    let tokens = obj["compactMetadata"]["postTokens"].as_u64();
+    Some(tako_core::ctx_usage::PostCompact {
+        tokens: tokens.filter(|t| *t > 0),
     })
 }
 
@@ -2162,6 +2203,158 @@ mod tests {
             texts,
             vec!["\u{FFFD}", "壊れた行の後の架空の依頼", "架空の本文 200"]
         );
+    }
+
+    // --- #3168: 圧縮の行 ---
+
+    /// 圧縮の行（値は作り物。キーの並びは claude 2.1.353 が書く順 = `isSidechain` と `subtype` が先）
+    fn compact_line_3168(sidechain: bool, metadata: &str) -> String {
+        format!(
+            r#"{{"parentUuid":null,"logicalParentUuid":"u-1","isSidechain":{sidechain},"type":"system","subtype":"compact_boundary","content":"Conversation compacted","level":"info","compactMetadata":{metadata},"uuid":"u-2","sessionId":"s-3168"}}"#
+        )
+    }
+
+    fn post_tokens_3168(value: &str) -> String {
+        let metadata = format!(
+            r#"{{"trigger":"auto","preTokens":801000,"postTokens":{value},"durationMs":9}}"#
+        );
+        compact_line_3168(false, &metadata)
+    }
+
+    /// 読みの答え（最後の usage のトークン数, 圧縮の印）。同じ会話を 3 つの形で読ませて答えが同じことも見る:
+    /// そのまま（末尾の読みで足りる）・usage と圧縮の行の間に 1 MiB 超（全走査へ落ちる）・末尾に 1 MiB 超
+    fn read_3168(before: &[&str], after: &[&str]) -> (u64, Option<Option<u64>>) {
+        let scratch = tako_core::test_residue::ScratchDir::new("transcript-3168");
+        let path = scratch.path().join("s.jsonl");
+        let filler =
+            json!({"type": "user", "message": {"content": "架空の長い出力".repeat(60_000)}});
+        let filler = filler.to_string();
+        assert!(filler.len() as u64 > USAGE_TAIL_BYTES);
+        let read = |parts: [&[&str]; 4]| {
+            std::fs::write(&path, parts.concat().join("\n")).unwrap();
+            let c = last_context_usage_at(&path).expect("読める");
+            (c.total_input_tokens, c.compacted.map(|c| c.tokens))
+        };
+        let answer = read([before, &[], after, &[]]);
+        // 末尾の読みだけで答えが出ている = 圧縮の行が増えても全走査へ落ちない
+        assert_eq!(scan_tail_for_usage(&path).is_some(), answer.0 > 0);
+        assert_eq!(read([before, &[&filler], after, &[]]), answer, "間に長い行");
+        // 書きかけの行は最後にしか来ないので、改行で終わる形にして足す
+        assert_eq!(
+            read([before, &[], after, &[&filler]]),
+            answer,
+            "末尾に長い行"
+        );
+        answer
+    }
+
+    #[test]
+    fn issue3168_最後の応答より後の圧縮だけに印が付く() {
+        let old = usage_line(800_000, "claude-opus-5");
+        let compact = post_tokens_3168("20661");
+        let summary =
+            r#"{"type":"user","isCompactSummary":true,"message":{"content":"架空の要約"}}"#;
+        assert_eq!(read_3168(&[&old], &[]), (800_000, None));
+        assert_eq!(
+            read_3168(&[&old], &[&compact, summary]),
+            (800_000, Some(Some(20_661)))
+        );
+        // 応答でない assistant の行（API エラーの控え = usage が 0）では消えない
+        let synthetic = usage_line(0, "<synthetic>");
+        assert_eq!(
+            read_3168(&[&old], &[&compact, summary, &synthetic]),
+            (800_000, Some(Some(20_661)))
+        );
+        // 次の応答が来たら消える
+        let next = usage_line(110_000, "claude-opus-5");
+        assert_eq!(
+            read_3168(&[&old], &[&compact, summary, &next]),
+            (110_000, None)
+        );
+        // 続けて 2 回: 後の圧縮の値。後のほうが読めなければ前の圧縮の値へも戻さない
+        let (second, unread) = (post_tokens_3168("9000"), post_tokens_3168("null"));
+        assert_eq!(
+            read_3168(&[&old], &[&compact, summary, &second]),
+            (800_000, Some(Some(9_000)))
+        );
+        assert_eq!(
+            read_3168(&[&old], &[&compact, summary, &unread]),
+            (800_000, Some(None))
+        );
+        // 圧縮の前に応答が無い会話
+        assert_eq!(read_3168(&[], &[&compact]), (0, Some(Some(20_661))));
+        // モデルは圧縮前の応答のもの（窓の宣言表を引くのに要る）
+        let scratch = tako_core::test_residue::ScratchDir::new("transcript-3168");
+        let path = scratch.path().join("s.jsonl");
+        std::fs::write(&path, [old, compact].join("\n")).unwrap();
+        let model = last_context_usage_at(&path).unwrap().model;
+        assert_eq!(model.as_deref(), Some("claude-opus-5"));
+    }
+
+    #[test]
+    fn issue3168_圧縮後のトークン数が読めなくても圧縮されたことは返す() {
+        let old = usage_line(800_000, "claude-opus-5");
+        // 数でない・負・小数・0
+        for value in ["null", "\"20661\"", "-1", "20661.5", "0", "[]", "true"] {
+            let line = post_tokens_3168(value);
+            assert_eq!(
+                read_3168(&[&old], &[&line]),
+                (800_000, Some(None)),
+                "{value}"
+            );
+        }
+        // 欄が無い・まとまりごと無い
+        for metadata in [r#"{"trigger":"manual","preTokens":801000}"#, "{}", "null"] {
+            let line = compact_line_3168(false, metadata);
+            assert_eq!(
+                read_3168(&[&old], &[&line]),
+                (800_000, Some(None)),
+                "{metadata}"
+            );
+        }
+        // 行が途中で切れている: 種別まで書けていれば「圧縮された・数は分からない」。数の途中で切れた形
+        // （20661 → 206）を値として読まない。種別より前で切れた行は、何の行か分からないので読み飛ばす
+        let line = post_tokens_3168("20661");
+        let kind_end = line.find("compact_boundary\"").unwrap() + "compact_boundary\"".len();
+        let next = r#"{"type":"user","message":{"content":"続きの行"}}"#;
+        for cut in (1..line.len()).step_by(7).chain([kind_end - 1, kind_end]) {
+            let expected = (cut >= kind_end).then_some(None);
+            // 改行の前で切れた形と、次の行がそのまま続いた形（#3050）
+            for tail in ["", next] {
+                let broken = format!("{}{tail}", &line[..cut]);
+                let got = read_3168(&[&old], &[&broken]);
+                assert_eq!(got, (800_000, expected), "{cut} バイト目 / 続き {tail:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn issue3168_本体の圧縮でない行には印を付けない() {
+        let old = usage_line(800_000, "claude-opus-5");
+        let compact = post_tokens_3168("20661");
+        // サブエージェントの圧縮（途中で切れていても）・道具の結果に引用された行・別の種別
+        let side = compact_line_3168(true, r#"{"postTokens":20661}"#);
+        let side_broken = &side[..side.len() - 40];
+        let quoted = json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "content": compact}]}});
+        let quoted = quoted.to_string();
+        let quoted_broken = &quoted[..quoted.len() - 5];
+        let micro = compact.replace("compact_boundary", "microcompact_boundary");
+        let nested = json!({"type": "user", "toolUseResult": {
+            "type": "system", "subtype": "compact_boundary"}});
+        let nested = nested.to_string();
+        let others = [&side, side_broken, &quoted, quoted_broken, &micro, &nested];
+        for line in others {
+            assert_eq!(read_3168(&[&old], &[line]), (800_000, None), "{line}");
+        }
+        // 本体の圧縮の後ろに並んでも、本体の値のまま
+        for line in others {
+            assert_eq!(
+                read_3168(&[&old], &[&compact, line]),
+                (800_000, Some(Some(20_661))),
+                "{line}"
+            );
+        }
     }
 
     #[test]

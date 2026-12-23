@@ -26,6 +26,15 @@ change-type tag. Entries without a platform tag apply to every platform.
   `status` showed every time for Claude Code sessions whose auto-compact window is smaller than the model's
   window. The on-screen percentage is now compared with whichever window it is closer to, and when the
   auto-compact window is unknown the warning says the gap may only be a difference in windows (#3164)
+- Claude Code が会話を圧縮した後、次の応答が来るまでの間、`tako orchestrator self` / `status` に
+  「ctx% の画面と transcript がずれています」という誤った警告が載り続ける問題を修正。会話記録に残った圧縮前の
+  使用量とは比べない。画面に ctx% が出ていないセッションでは圧縮後のトークン数から ctx% を出すので、圧縮した
+  直後に圧縮前の値で引き継ぎの知らせが届くこともない (#3168)
+  Fixed a false "the ctx% on screen and the transcript differ" warning that `tako orchestrator self` / `status`
+  kept showing after Claude Code compacted a conversation, until the next response arrived. The usage left in the
+  transcript from before the compaction is no longer compared. For sessions that do not show ctx% on screen,
+  ctx% is now derived from the token count after the compaction, so a handoff notice is no longer sent right
+  after a compaction because of the old value (#3168)
 - [macOS] スマホ接続の daemon で、要求に答え終えた瞬間に別の要求や見張りの処理が重なると、使い回している接続が
   1 本切れることがある問題を修正。切れても繋ぎ直せば続けられる形で、実際に起きた記録は無い (#3162)
   Fixed a rare case where the phone-access daemon dropped a reused (keep-alive) connection when another request

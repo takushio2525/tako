@@ -25,6 +25,11 @@
 //! 6. 画面の値の突き合わせは `compare_screen` の 1 本（#3164。モデルの窓と圧縮の窓の近いほうと比べる）:
 //!    差を出す 2 か所（[`COMPARED`]）がそれを通る。直に引き算へ戻すと、窓の狭いセッションだけ
 //!    「ずれています」の誤報が毎回載る
+//! 7. 圧縮前の値を今の値に使わない（#3168）。単体テストの届かない 3 点だけを縛る:
+//!    - 会話記録の usage を読む関数は、圧縮の行（`compaction_from_line`）も見る。見ない読み手を足すと、
+//!      圧縮した後に応答が無いセッションだけ圧縮前の値を返す
+//!    - #749 の知らせは、読み直す時期を過ぎた控え（`transcript_ctx_scan.stale`）では送らない
+//!    - A/B の `TAKO_3168_LEGACY` は検証プロセスの中でだけ読む
 //!
 //! # 見逃す側へ倒れないための作り
 //!
@@ -45,6 +50,7 @@ const DISPATCH: &str = "crates/tako-control/src/dispatch.rs";
 const CLAUDE_CTX: &str = "crates/tako-control/src/claude_ctx.rs";
 const LIMIT_STOP: &str = "crates/tako-control/src/limit_stop.rs";
 const CTX_USAGE: &str = "crates/tako-core/src/ctx_usage.rs";
+const TRANSCRIPT: &str = "crates/tako-control/src/transcript.rs";
 const MAIN: &str = "crates/tako-app/src/main.rs";
 const CHAT_VIEW: &str = "crates/tako-app/src/chat_view.rs";
 const CORE_MOD: &str = "crates/tako-core/src/claude_mod.rs";
@@ -242,7 +248,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 fn current() -> Sources {
     let files = [
-        DISPATCH, CLAUDE_CTX, LIMIT_STOP, MAIN, CHAT_VIEW, CORE_MOD, CTX_USAGE,
+        DISPATCH, CLAUDE_CTX, LIMIT_STOP, MAIN, CHAT_VIEW, CORE_MOD, CTX_USAGE, TRANSCRIPT,
     ]
     .into_iter()
     .map(|f| (f, read(f)))
@@ -424,10 +430,74 @@ fn scan_compared(s: &Sources) -> Vec<String> {
     out
 }
 
+/// 圧縮前の値を今の値に使わない（#3168）
+fn scan_post_compact(s: &Sources) -> Vec<String> {
+    let mut out = Vec::new();
+    // 会話記録の usage を読む関数（字下げの無い `fn` から `}` まで）は圧縮の行も見る
+    let src = s.get(TRANSCRIPT);
+    let lines: Vec<&str> = src.lines().collect();
+    let is_fn = |l: &str| l.starts_with("fn ") || l.starts_with("pub fn ");
+    let mut readers = 0;
+    for (i, line) in lines.iter().enumerate() {
+        if is_comment(line) || is_fn(line) || !line.contains("usage_from_line(") {
+            continue;
+        }
+        readers += 1;
+        let open = lines[..i].iter().rposition(|l| is_fn(l)).unwrap_or(0);
+        let close = lines[i..].iter().position(|l| *l == "}").unwrap_or(0);
+        let body = &lines[open..=i + close];
+        if !body
+            .iter()
+            .any(|l| !is_comment(l) && l.contains("compaction_from_line("))
+        {
+            out.push(report(
+                TRANSCRIPT,
+                i + 1,
+                "会話記録の usage を読む関数が圧縮の行（`compaction_from_line`）を見ていない。\
+                 圧縮した後に応答が無いセッションで圧縮前の値を返す（#3168）",
+            ));
+        }
+    }
+    if readers == 0 {
+        out.push(report(
+            TRANSCRIPT,
+            0,
+            "会話記録の usage の読み手が見つからない",
+        ));
+    }
+    // 古い控えで知らせを送らない
+    match window(s.get(MAIN), "    fn drive_handoff_nudge(", "    }") {
+        None => out.push(report(MAIN, 0, "#749 の知らせの関数が見つからない")),
+        Some((line, body)) => {
+            let guard = body.find("self.transcript_ctx_scan.stale(now)");
+            let send = body.find("self.queue_prompt_flow(pane_id, prompt)");
+            if !matches!((guard, send), (Some(g), Some(q)) if g < q) {
+                out.push(report(
+                    MAIN,
+                    line,
+                    "#749 の知らせが、読み直す時期を過ぎた控え（`transcript_ctx_scan.stale`）でも送られる。\
+                     圧縮した直後に圧縮前の値で引き継ぎを始める（#3168）",
+                ));
+            }
+        }
+    }
+    // A/B は検証プロセスの中でだけ効く
+    match window(s.get(CTX_USAGE), "pub fn issue3168_legacy(", "}") {
+        Some((_, body)) if body.contains("crate::paths::is_verification_process()") => {}
+        found => out.push(report(
+            CTX_USAGE,
+            found.map_or(0, |(line, _)| line),
+            "`TAKO_3168_LEGACY` を検証プロセスかどうかを確かめずに読んでいる（本番の GUI で効いてしまう）",
+        )),
+    }
+    out
+}
+
 fn all(s: &Sources) -> Vec<String> {
     let mut out = scan_routes(s);
     out.extend(scan_judged(s));
     out.extend(scan_compared(s));
+    out.extend(scan_post_compact(s));
     out.extend(scan_tree(s));
     out.extend(scan_limit_stop(s));
     out
@@ -565,6 +635,30 @@ fn 逆戻りを名指しできる() {
         });
         assert_named(&found, CTX_USAGE, name);
     }
+    // 7. 圧縮前の値を今の値に使う形へ戻す（読み手 2 つを 1 つずつ・控えの見送り・A/B の門）
+    for open in ["pub fn last_context_usage_at(", "fn scan_tail_for_usage("] {
+        let found = mutate(&|s| {
+            let src = s.get_mut(TRANSCRIPT);
+            let (_, body) = window(src, open, "}").expect("読み手の窓が採れる");
+            *src = src.replacen(&body, &body.replace("compaction_from_line(", "ignore("), 1);
+        });
+        let (line, body) = window(base.get(TRANSCRIPT), open, "}").unwrap();
+        let at = body.lines().position(|l| l.contains("usage_from_line("));
+        let named = format!("{TRANSCRIPT}:{}: ", line + at.unwrap());
+        assert_named(&found, &named, "#3168");
+    }
+    let found = mutate(&|s| {
+        let main = s.get_mut(MAIN);
+        *main = main.replacen("self.transcript_ctx_scan.stale(now)", "false", 1);
+    });
+    assert_named(&found, MAIN, "#3168");
+    let found = mutate(&|s| {
+        let src = s.get_mut(CTX_USAGE);
+        let (_, body) = window(src, "pub fn issue3168_legacy(", "}").expect("門の窓が採れる");
+        let open = body.replace("crate::paths::is_verification_process()", "true");
+        *src = src.replacen(&body, &open, 1);
+    });
+    assert_named(&found, CTX_USAGE, "TAKO_3168_LEGACY");
     // 注入の前の状態は綺麗（上の名指しは注入が原因）
     assert!(all(&base).is_empty());
 }
