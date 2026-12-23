@@ -1446,8 +1446,8 @@ tgit() { git -c core.hooksPath=/dev/null -c commit.gpgsign=false -c user.email=p
 
 # $1 = PR 番号, $2 = head に足す job（空可）, $3 = base（と手元の木）に足す job（空可）,
 # $4 = no-workflows なら head から .github を消す。head の SHA を HEAD_SHA_T に置き、api-pull.json を書く。
-# 3 つ組（手元の木・origin・worker）は git を 20 回近く起こして作るので、引数と元の workflow が同じ組は
-# 1 回だけ作って写す（#3133）。腕が使うのはいつも自分の写しで、origin の置き場は相対パスなので写し先を指す
+# 手元の木・origin・worker は git を十数回起こして作るので、引数と元の workflow が同じなら 1 回だけ作って
+# 写す（#3133）。腕が使うのはいつも自分の写しで、origin の置き場は相対パスなので写し先を指す
 seed_pr_repos() {
   local made
   made="${TMP}/seeded/$({ printf '%s\n' "$@"; cat "${CASE_DIR}"/repo/.github/workflows/*.yml; } | cksum | tr ' ' '-')"
