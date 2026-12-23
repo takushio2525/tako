@@ -19,6 +19,9 @@ pub mod finder_reveal;
 /// Windows = 電源プランの lid action。#697 / #2857）
 pub mod lid;
 pub mod local_endpoint;
+/// 主スレッドのスタックの写し（境界 B40。診断専用。macOS arm64 = `thread_suspend` + フレームポインタ、
+/// それ以外 = 対象外。#2666）
+pub mod main_stack;
 /// Layer 1 IPC の Windows トランスポート（named pipe。境界 B3）
 #[cfg(windows)]
 pub mod named_pipe;

@@ -260,7 +260,8 @@ pub fn issue2665_legacy() -> bool {
 
 /// #2666 の A/B 用の逃げ道（`TAKO_2666_LEGACY=1`）。同一バイナリのまま修正前（#2665 の分類）へ戻す:
 /// 画面構成の変更の通知を登録しない・届いた通知（検証の合成を含む）を記録しない・UI ストールの分類に
-/// 画面構成の変更を使わない（記録が無いので perf.log の再構成の行も出ない）
+/// 画面構成の変更を使わない（記録が無いので perf.log の再構成の行も出ない）・塞がりの最中のスタックを
+/// 採らない・描き終わりまでの区間の行を書かない（段 2）
 pub fn issue2666_legacy() -> bool {
     static LEGACY: OnceLock<bool> = OnceLock::new();
     *LEGACY.get_or_init(|| {
@@ -732,7 +733,10 @@ static MAIN_THREAD: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
 /// 「メインスレッド専有 73ms」と記録され、UI ストールの容疑者に見えていた。
 /// 登録後は、別スレッドの区間を watchdog の対象（= ハング容疑）にも
 /// 「メインスレッド専有」の記録にも入れない
+///
+/// 塞がりの最中のスタックを採る相手（境界 B40）としても登録する（#2666 段 2）
 pub fn mark_main_thread() {
+    crate::platform::main_stack::register_current_thread();
     *MAIN_THREAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current().id());
 }
 
@@ -924,6 +928,91 @@ fn span_log_rate_ok() -> bool {
     }
 }
 
+// ===== 描き終わりまでの区間（#2666 段 2） =====
+//
+// `render` の計測区間は要素の木を作るところまでで、その後のレイアウト・塗り・`present`（GPUI が
+// `next_drawable()` で描画の面を待つ所）は入っていない。UI ストールが「計測区間の外」と書かれたとき、
+// 描画の待ちだったのかを分けられるよう、`render` の頭から `present` の終わりまでを別に測る。
+// 計測区間（`perf_span`）にはしない: UI ストールの分類が「tako の専有」と数える相手を変えないため（#2665）。
+
+/// 描き終わりまでがこれ以上なら perf.log へ残す。UI ストールの下限（0.5 秒）に届かない固まりも
+/// 拾える長さで、普段の遅いフレーム（本番の `render` の専有は中央値 50〜110 ms）では書かない
+pub const FRAME_REPORT_OVER: Duration = Duration::from_millis(250);
+
+thread_local! {
+    /// 最後に終わった `render`（始まり・終わり）
+    static RENDER_ENDED: std::cell::Cell<Option<(Instant, Instant)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// 1 フレームの時計。`render` の頭で始め、`cx.defer` の中で [`Self::presented`] を呼ぶ:
+/// GPUI は 1 回の更新の中で `draw`（= `render`）→ `present` と進み、`defer` はその更新の最後に走る。
+/// `render` を通らないフレーム（`present` だけ）は測れない
+#[derive(Debug, Clone, Copy)]
+pub struct FrameClock {
+    started: Instant,
+}
+
+impl FrameClock {
+    /// `render` の頭で呼ぶ
+    pub fn start() -> Self {
+        Self {
+            started: Instant::now(),
+        }
+    }
+
+    /// `render` を抜けるときに落ちる番人（`render` の分とその後を分ける）
+    pub fn render_part(self) -> RenderPart {
+        RenderPart(self.started)
+    }
+
+    /// `present` まで終わった
+    pub fn presented(self) {
+        if let Some(line) = self.report(Instant::now()) {
+            if !issue2666_legacy() && span_log_rate_ok() {
+                perf_log(&line);
+            }
+        }
+    }
+
+    /// 描き終わりが `now` のときの perf.log の行（普段のフレームは `None`）
+    fn report(self, now: Instant) -> Option<String> {
+        let took = now.saturating_duration_since(self.started);
+        if took < FRAME_REPORT_OVER {
+            return None;
+        }
+        let render = RENDER_ENDED
+            .get()
+            .filter(|(started, _)| *started == self.started)
+            .map(|(started, ended)| ended.saturating_duration_since(started));
+        Some(frame_line(took, render))
+    }
+}
+
+/// [`FrameClock::render_part`] の番人
+pub struct RenderPart(Instant);
+
+impl Drop for RenderPart {
+    fn drop(&mut self) {
+        RENDER_ENDED.set(Some((self.0, Instant::now())));
+    }
+}
+
+/// 描き終わりまでの区間の perf.log の行（`render` は中の `render` の分。分からなければ `None`）
+fn frame_line(took: Duration, render: Option<Duration>) -> String {
+    let parts = render.map_or(String::new(), |r| {
+        format!(
+            "（render {}ms・その後のレイアウト / 塗り / present {}ms）",
+            r.as_millis(),
+            took.saturating_sub(r).as_millis()
+        )
+    });
+    format!(
+        "描き終わりまで長い: render の頭 → present の終わり {}ms{parts}。#2666",
+        took.as_millis()
+    )
+}
+
 // ===== スケジューラ遅延の観測と、UI ストールの原因分類（#643） =====
 //
 // 「UI ストール」は foreground executor の再開遅延で測っている。ところが Windows では
@@ -968,6 +1057,33 @@ const SCHED_OVERLOAD_OVER: Duration = Duration::from_millis(500);
 
 /// UI ストールとして記録する再開遅延の下限（#113）
 pub const STALL_REPORT_OVER: Duration = Duration::from_millis(500);
+
+/// UI ストール監視ループが掛けているタイマー（#2666 段 2。監視スレッドが塞がりの最中に見る）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StallTimer {
+    /// 掛けるたびに増える番号（変わったら、その間の塞がりは終わっている）
+    pub seq: u64,
+    pub deadline: Instant,
+}
+
+static STALL_TIMER: Mutex<Option<StallTimer>> = Mutex::new(None);
+
+/// 監視ループがタイマーを掛ける時刻を取り、期限を監視スレッドへ見せる（1 秒に 1 回・主スレッドで）。
+/// 返した時刻を [`stall_line`] へ渡す
+pub fn arm_stall_timer(period: Duration) -> Instant {
+    let armed = Instant::now();
+    let mut timer = STALL_TIMER.lock().unwrap_or_else(|e| e.into_inner());
+    *timer = Some(StallTimer {
+        seq: timer.map_or(0, |t| t.seq + 1),
+        deadline: armed + period,
+    });
+    armed
+}
+
+/// いま掛かっているタイマー（監視ループが始まる前は `None`）
+pub fn stall_timer() -> Option<StallTimer> {
+    *STALL_TIMER.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// UI ストール監視ループの 1 周の判定（#113 / #643 / #1968 / #2665 / #2666）。記録すべきなら perf.log の
 /// 1 行（日本語）を返す。
@@ -1449,11 +1565,21 @@ pub enum Issue2666Step {
     Sleep(Duration),
     /// 計測区間（`t2666_inject`）の中でメインスレッドを塞ぐ
     Span(Duration),
+    /// この注入の間、塞がりの最中のスタックを採れないことにする（段 2 の失敗の経路）
+    NoStack,
+}
+
+/// [`Issue2666Step::NoStack`] の最中か（立てるのは検証プロセスの注入だけ）
+static ISSUE2666_NO_STACK: AtomicBool = AtomicBool::new(false);
+
+/// 検証の注入がスタックの採取を失敗させているか（本番の GUI では常に偽）
+pub fn issue2666_no_stack() -> bool {
+    ISSUE2666_NO_STACK.load(Ordering::Relaxed)
 }
 
 /// #2666 の検証専用の注入（`TAKO_2666_INJECT_FILE`）。蓋の開閉は検証で起こせず、tako-vd も触らないので、
 /// 画面構成の変更は**通知の合成**で再現する。env が指すファイルの中身（空白区切りの手の並び:
-/// `begin` / `end` / `sleep=<ms>` / `span=<ms>` / `displays=<n>`（合成する画面の数・既定 2））を、
+/// `begin` / `end` / `sleep=<ms>` / `span=<ms>` / `nostack` / `displays=<n>`（合成する画面の数・既定 2））を、
 /// `tako window list` の処理でメインスレッド上に書いた順に行う（例 `begin sleep=1800 end`）。
 /// begin / end は呼び手が渡す合成の口（tako-app の `platform::display_reconfig::synthesize` = 本物の
 /// コールバックの関数を呼ぶ）を通る。
@@ -1484,6 +1610,7 @@ impl Issue2666Inject {
             match word.split_once('=') {
                 None if word == "begin" => out.steps.push(Issue2666Step::Begin),
                 None if word == "end" => out.steps.push(Issue2666Step::End),
+                None if word == "nostack" => out.steps.push(Issue2666Step::NoStack),
                 Some(("sleep", v)) => out.steps.extend(ms(v).map(Issue2666Step::Sleep)),
                 Some(("span", v)) => out.steps.extend(ms(v).map(Issue2666Step::Span)),
                 Some(("displays", v)) => {
@@ -1526,11 +1653,15 @@ impl Issue2666Inject {
                     (1..=self.displays).for_each(|d| synthesize(ReconfigPhase::End, d));
                 }
                 Issue2666Step::Sleep(d) => std::thread::sleep(d),
+                Issue2666Step::NoStack => ISSUE2666_NO_STACK.store(true, Ordering::Relaxed),
                 Issue2666Step::Span(d) => {
                     let _span = perf_span("t2666_inject");
                     std::thread::sleep(d);
                 }
             }
+        }
+        if self.steps.contains(&Issue2666Step::NoStack) {
+            ISSUE2666_NO_STACK.store(false, Ordering::Relaxed);
         }
     }
 }
@@ -1548,6 +1679,7 @@ pub fn spawn_stall_watchdog() {
         .name("tako-stall-watchdog".into())
         .spawn(|| {
             let mut last_stats = Instant::now();
+            let mut stack = crate::stall_stack::Watch::default();
             loop {
                 let tick = Instant::now();
                 std::thread::sleep(Duration::from_millis(50));
@@ -1558,6 +1690,10 @@ pub fn spawn_stall_watchdog() {
                 }
                 // #2666: 終わった画面構成の変更を 1 回につき 1 行（コールバックの側では I/O しない）
                 for line in take_reconfig_reports() {
+                    perf_log(&line);
+                }
+                // #2666 段 2: 画面構成の変更の近くで塞がっている間だけ、主スレッドのスタックを写す
+                if let Some(line) = stack.tick() {
                     perf_log(&line);
                 }
                 if perf_verbose() && last_stats.elapsed() >= Duration::from_secs(10) {
@@ -2210,6 +2346,12 @@ mod tests {
                 displays: 3,
             }
         );
+        // スタックを採れないことにするのは、その注入の間だけ（段 2）
+        let inj = Issue2666Inject::parse("nostack end");
+        assert_eq!(inj.steps, vec![Issue2666Step::NoStack, Issue2666Step::End]);
+        let during = std::cell::Cell::new(false);
+        inj.run(|_, _| during.set(issue2666_no_stack()));
+        assert!(during.get() && !issue2666_no_stack());
         // 合成は画面ごと・書いた順
         let seen = std::cell::RefCell::new(Vec::new());
         Issue2666Inject::parse("begin sleep=1 end displays=2")
@@ -2228,6 +2370,35 @@ mod tests {
             Issue2666Inject::for_request(false),
             Issue2666Inject::default()
         );
+    }
+
+    #[test]
+    fn 描き終わりまでは長いときだけ_render_とその後を分けて書く() {
+        let frame = FrameClock::start();
+        let at = |ms| frame.started + Duration::from_millis(ms);
+        // 普段のフレームは書かない
+        assert_eq!(frame.report(at(0)), None);
+        assert_eq!(frame.report(at(249)), None);
+        // `render` を抜けた時刻が無ければ合計だけ
+        assert_eq!(
+            frame.report(at(250)).as_deref(),
+            Some("描き終わりまで長い: render の頭 → present の終わり 250ms。#2666")
+        );
+        // 抜けた時刻があれば、`render` の分とその後に分ける
+        RENDER_ENDED.set(Some((frame.started, at(40))));
+        assert_eq!(
+            frame.report(at(1800)).as_deref(),
+            Some(
+                "描き終わりまで長い: render の頭 → present の終わり 1800ms\
+                 （render 40ms・その後のレイアウト / 塗り / present 1760ms）。#2666"
+            )
+        );
+        // 別のフレームの `render` の終わりは使わない
+        RENDER_ENDED.set(Some((at(1), at(40))));
+        assert!(!frame.report(at(1800)).unwrap().contains("（render "));
+        // 番人は `render` を抜けたときに、そのフレームの終わりとして残す
+        drop(frame.render_part());
+        assert_eq!(RENDER_ENDED.get().map(|(s, _)| s), Some(frame.started));
     }
 
     #[test]

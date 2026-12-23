@@ -1717,6 +1717,7 @@ MCP / CLI から受け、UI 層がレイアウト矩形に変換して描画す�
 | インストーラーの記録（B20 `tako_core::platform::install_info`。入れた版数 `installed_version`・入れた先 `install_location`・「入れた本体か」の判定の正本 `runs_from_install_dir`。呼び手 = アプリ内更新の配布系統の判定（#2434）と tako の CLI の解決 `dispatch::resolve_tako_binary` の ②「入れた本体の隣を PATH より先に」（#2931）。比べ方を 1 実装にして、更新と MCP の登録先で「入れた本体か」の答えをずらさない） | 記録なし（`None`。入れた本体は `.app` で決まり、CLI の解決は ① の `/Applications/tako.app` で見る = ② に当たらない） | Inno Setup のアンインストールキー（HKCU の `DisplayVersion` / `InstallLocation`）。比べ方は Windows のパスの流儀（大文字小文字・`/` と `\`・末尾の区切り・`\\?\` を同一視）。ポータブル zip・開発ビルドは入れた先の外 |
 | Web ビュー（wry）が URL を解釈できるか（B38 `tako_control::platform::webview_url::webview_parses`。呼び手は `tako_control::web_url::check` の 1 か所 = 生成・読み込みの前の検査。#2937） | wry と同じ `+[NSURL URLWithString:]` を同じプロセスで先に呼び、nil なら解釈できない（wry の `unwrap` が GUI ごと abort する形。同じプロセス・同じ SDK の印なので wry が受ける結果と一致する。規則を手で写さない） | 確かめない（常に通す）。WebView2 の `Navigate` は解釈できない URL を `E_INVALIDARG` の Err で返し、wry も Err で返す（落ちない）ので、tako は「URL 読み込み失敗」・生成失敗の理由として返す |
 | 既知フォルダ（B39 `tako_core::platform::known_folder`。`os_path(KnownFolder)` = プロファイル・デスクトップ・ダウンロード・ドキュメントの OS が答える置き場・`KnownFolder::home_relative` = 答えが無いときのホームの下の慣例の名前。呼び手 = スマホのファイル閲覧の既定のショートカット `remote_shortcuts::defaults_for`（#2939）と、以前の版が書いた `$PROFILE` の置き場 `shell_integration` の Windows の腕（#2432。#2939 でここへ寄せた）。答えは本物の利用者の置き場で `HOME` / `USERPROFILE` の差し替えに追従しないので、検証プロセスの扱いは呼び手が決める: #2432 は本物の「ドキュメント」を見ない、#2939 は渡されたホームが OS のプロファイル（`FOLDERID_Profile`）と同じとき = 砂場へ差し替えていないときだけ使う。A/B `TAKO_2939_LEGACY=1`（ショートカットだけ修正前の `~\Desktop` 決め打ち）・番犬 `issue2939_known_folder_watchdog`・CI の Windows ジョブの名指しの段 `platform::known_folder`） | 答えない（`None`。既知フォルダの登録が無い = 呼び手が `~/Desktop` / `~/Downloads` で組む。macOS のデスクトップは iCloud へ寄せても `~/Desktop` のまま） | `SHGetKnownFolderPath`（フラグなし = 置き場が無ければ失敗 → `None`。GUID の表は OS に依らないデータで、正規の文字列の形との一致を macOS のテストも見る）。OneDrive へ移した（Known Folder Move）デスクトップは `~\OneDrive\デスクトップ` を返す |
+| 主スレッドのスタックの写し（B40 `tako-control::platform::main_stack`。**診断専用**。`register_current_thread` / `capture` / `frames`。いつ採るかと perf.log の行は `tako_control::stall_stack`。#2666 段 2） | arm64 だけ。`thread_suspend` → レジスタ → フレームポインタの鎖を主スレッドのスタックの範囲の中だけで辿る → `thread_resume` → 動かしてから `dladdr` で名前を引く。止めている間は割り当て・錠・出力をしない（器と関数の番地は止める前に用意する） | 何もしない（`SUPPORTED` が偽。画面構成の変更の通知 B33 も macOS だけ）。macOS の x86_64 も対象外 |
 | シェル統合 | zsh / bash / fish | PowerShell |
 
 trait で抽象化し、core/ と control/ は platform/ の trait のみに依存する。
@@ -2404,6 +2405,27 @@ lid-guard.json が使う）:
   macOS 以外は何もしない。A/B は `TAKO_2666_LEGACY=1`（登録しない・記録しない = #2665 の分類）、実経路は通知の合成
   `TAKO_2666_INJECT_FILE`（検証プロセスでだけ効く・本物のコールバックの関数を通る・
   `scripts/test-display-reconfig-2666.sh`）、番犬は `issue2666_display_reconfig_stall_watchdog`
+- **画面構成の変更の近くで塞がったら、止まっている関数を名指す**（#2666 段 2・`stall_stack`・境界 B40
+  `platform::main_stack`。診断専用）: 監視ループは `diag::arm_stall_timer` でタイマーの期限を監視スレッドへ見せる。
+  監視スレッドは 50 ms ごとに「期限を 0.5 秒（`STALL_REPORT_OVER`）過ぎた」→「期限から今までに画面構成の変更が
+  重なる」（分類と同じ `reconfig_overlapping_since`）の順に見て、そろったら主スレッドのスタックを 1 周に 1 枚、
+  塞がりが終わるか 10 秒（`CAPTURE_MAX`）まで写し、**終わったら 1 行だけ**書く（場所ごとの枚数・期限からの遅れ・
+  手前からの関数名）。塞がり 1 回につき 1 行・採取の間隔 2 秒・直近 24 時間で 10 回まで。採らなかった・採れなかった
+  ときは理由の 1 行。遅れは `Instant`（スリープ中に進まない = 監視ループのタイマーと同じ時計）、間隔と 1 日の窓は
+  `Stamp` で測る。
+  **行に入るのは関数名・モジュールのファイル名・モジュールの頭からの距離・ビルドの印だけ**（パス・引数・番地・
+  メモリの中身は書かず、原本も残さない）。配布物は strip 済みなので tako の関数は `tako-app+0x…` になる。行の末尾の
+  「tako-app のビルド」が `dwarfdump --uuid <tako-app>` の先頭 8 桁と同じバイナリの距離で、名前は同じコミットを
+  `CARGO_PROFILE_RELEASE_STRIP=none` でビルドして引く（距離は数百バイトずれるので、その番地の関数の命令の並びを
+  `llvm-objdump -d` で突き合わせる）。
+  `/usr/bin/sample` を使わないのは、起こしてから 1 枚目までが実測 0.16〜0.86 秒で、本番の塞がりの多くに間に合わない
+  ため。実経路は `scripts/test-stall-stack-2666.sh`
+- **`render` の頭から `present` の終わりまでを 1 区間として測る**（#2666 段 2・`diag::FrameClock`）: `render` の計測区間は
+  要素の木を作るところまでで、レイアウト・塗り・`present`（GPUI が `next_drawable()` で描画の面を待つ所）は
+  入っていない。`render` の頭で時刻を取り、`cx.defer`（GPUI は 1 回の更新の中で `draw` → `present` と進み、defer は
+  その最後に走る）で終わりを取る。250 ms（`FRAME_REPORT_OVER`）以上のときだけ「描き終わりまで長い」の 1 行を書く。
+  **計測区間（`perf_span`）には入れない** = UI ストールの分類が「tako の専有」と数える相手は変わらない（#2665）。
+  `render` を通らないフレーム（`present` だけ）は映らない。A/B は段 1 と同じ `TAKO_2666_LEGACY=1`
 - **プロセス走査の共有と変化検出**（#772 / #779）: `agents::ProcessSnapshot` が tmux pane PID と
   `ps` の親子関係を 1 回ずつ採取し、stale binary と sleep guard が同一 tick で共有する。
   sleep guard の 2 秒 tick は assertion の評価頻度であって、tmux / ps の採取頻度ではない。

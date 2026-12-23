@@ -153,6 +153,8 @@ pub mod sleep_guard;
 pub mod spawn_advice;
 pub mod ssh_detect;
 pub mod stale_binary;
+/// 塞がりの最中の主スレッドのスタックを perf.log の 1 行にする（診断専用。#2666 段 2）
+pub mod stall_stack;
 pub mod tailscale;
 pub mod task_checkpoints;
 pub mod telemetry;
