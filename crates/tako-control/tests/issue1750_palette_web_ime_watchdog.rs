@@ -35,8 +35,17 @@
 //! 採れていることを固定し、[`逆戻りを名指しできる`] で**注入 15 通り**が `file:line` で
 //! 名指しされることを確かめる。範囲取りは #1420 の 1 実装（`production_range`）を通す
 //! （`main.rs` は本番コードと隔離セルフテストが交互に並ぶ）。
+//!
+//! # 同じ眺めを何度も組み直さない（#3130）
+//!
+//! `scan_all` は 1 回で窓を 76 回・ファイル全体の眺めを 30 回引き、注入のたびにもう一度走る。引くたびに
+//! 11 万行の `main.rs` を行へ割り直し、注釈を落とし直していたころは、この番犬 1 本で CI の macOS が
+//! 約 70 秒かかっていた（窓の切り出しが 47%・全体の眺めが 37%）。1 ファイルの中身だけで決まる値は
+//! [`Source`] が**作るときに 1 回だけ**求め、後は読むだけにする。注入は [`Source::new`] で別の値を作って
+//! 差し替えるので、元の眺めは変わらず、差し替えていないファイルは写しどうしで共有する。
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 #[path = "common/production_range.rs"]
 mod production_range;
@@ -83,38 +92,110 @@ impl Offender {
     }
 }
 
-/// 関数の窓（1-based の宣言行・終わりの行・本文）
-type Window = (usize, usize, String);
+/// 窓を引く綴りが必ず含む語（[`Source::heads`] はこのどれかを含む行）
+const HEAD_WORDS: &[&str] = &["fn ", "struct ", "mod "];
 
-/// 関数の窓（1-based の宣言行・終わりの行と本文）。終わりは**宣言行と同じ字下げの `}`**
-fn fn_window(src: &str, needle: &str) -> Option<Window> {
-    let lines: Vec<&str> = src.lines().collect();
-    let start = lines.iter().position(|l| l.contains(needle))?;
-    let indent = lines[start].len() - lines[start].trim_start().len();
-    let close = format!("{}}}", " ".repeat(indent));
-    let end = lines
-        .iter()
-        .enumerate()
-        .skip(start + 1)
-        .find(|(_, l)| **l == close)
-        .map(|(i, _)| i)
-        .unwrap_or(lines.len() - 1);
-    Some((start + 1, end + 1, lines[start..=end].join("\n")))
+/// 1 ファイルぶんの本番コードと、そこから 1 回だけ求めた眺め（作った後は読むだけ）
+struct Source {
+    /// 本番コードの本文
+    text: String,
+    /// `text` の注釈（`//` `//!` `///`）の行を空へ落とした眺め（行数は同じ）。検査は**コードだけ**を見る
+    code: String,
+    /// 各行の `text` / `code` の中の範囲（改行は含まない）
+    text_spans: Vec<(usize, usize)>,
+    code_spans: Vec<(usize, usize)>,
+    /// [`HEAD_WORDS`] のどれかを含む行（窓の始まりの候補。0-based）
+    heads: Vec<usize>,
+    /// 字下げと `}` だけの行（窓の終わりの候補。0-based）
+    closers: Vec<usize>,
 }
 
-/// 注釈（`//` `//!` `///`）の行を空へ落とした眺め（行数は保つ）。検査は**コードだけ**を見る
-fn code_only(window: &str) -> String {
-    window
-        .lines()
-        .map(|l| {
-            if l.trim_start().starts_with("//") {
-                ""
-            } else {
-                l
+impl Source {
+    fn new(text: String) -> Arc<Self> {
+        let mut code = String::with_capacity(text.len());
+        let (mut text_spans, mut code_spans) = (Vec::new(), Vec::new());
+        let (mut heads, mut closers) = (Vec::new(), Vec::new());
+        let mut from = 0;
+        for (i, raw) in text.split_inclusive('\n').enumerate() {
+            // 行の割り方は `str::lines` と同じ
+            let line = raw.lines().next().unwrap_or("");
+            text_spans.push((from, from + line.len()));
+            from += raw.len();
+            let trimmed = line.trim_start();
+            if i > 0 {
+                code.push('\n');
             }
+            let code_from = code.len();
+            if !trimmed.starts_with("//") {
+                code.push_str(line);
+            }
+            code_spans.push((code_from, code.len()));
+            if HEAD_WORDS.iter().any(|w| line.contains(w)) {
+                heads.push(i);
+            }
+            if trimmed == "}" {
+                closers.push(i);
+            }
+        }
+        Arc::new(Self {
+            text,
+            code,
+            text_spans,
+            code_spans,
+            heads,
+            closers,
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+    }
+
+    /// 本文の `i` 行目（0-based。注釈の行もそのまま）
+    fn line(&self, i: usize) -> &str {
+        let (s, e) = self.text_spans[i];
+        &self.text[s..e]
+    }
+
+    /// `needle` を含む最初の行から始まる窓（0-based の始まりと終わりの行）。
+    /// 終わりは**宣言行と同じ字下げの `}`**
+    fn window_lines(&self, needle: &str) -> Option<(usize, usize)> {
+        assert!(
+            HEAD_WORDS.iter().any(|w| needle.contains(w)),
+            "窓を引く綴り `{needle}` に `HEAD_WORDS` の語が無い（始まりの候補に載らず、在っても見つからない）"
+        );
+        let start = *self
+            .heads
+            .iter()
+            .find(|&&i| self.line(i).contains(needle))?;
+        let head = self.line(start);
+        let close = format!("{}}}", " ".repeat(head.len() - head.trim_start().len()));
+        let after = self.closers.partition_point(|&i| i <= start);
+        let end = self.closers[after..]
+            .iter()
+            .copied()
+            .find(|&i| self.line(i) == close)
+            .unwrap_or(self.text_spans.len() - 1);
+        Some((start, end))
+    }
+
+    /// `mark` を含むコードの行（1-based。1 行に 2 つ在っても 1 回）。行ごとに `contains` で見るより、
+    /// 全体から字面を探して行へ直すほうが速い（デバッグビルドの `main.rs` で 1 回 26〜37 ms → 3〜10 ms）
+    fn code_lines_with(&self, mark: &str) -> Vec<usize> {
+        let mut lines: Vec<usize> = self
+            .code
+            .match_indices(mark)
+            .map(|(at, _)| self.code_spans.partition_point(|&(from, _)| from <= at))
+            .collect();
+        lines.dedup();
+        lines
+    }
+}
+
+/// 関数の窓（1-based の宣言行・終わりの行・注釈の行を落とした本文）
+type Window<'a> = (usize, usize, &'a str);
+
+/// `needle` の関数の窓（検査が見る眺め）
+fn fn_window<'a>(src: &'a Source, needle: &str) -> Option<Window<'a>> {
+    let (start, end) = src.window_lines(needle)?;
+    let body = &src.code[src.code_spans[start].0..src.code_spans[end].1];
+    Some((start + 1, end + 1, body))
 }
 
 /// コードの行だけを走査して `needle` を含む最初の行（0-based の相対位置）
@@ -124,22 +205,29 @@ fn code_line_with(window: &str, needle: &str) -> Option<usize> {
         .position(|l| !l.trim_start().starts_with("//") && l.contains(needle))
 }
 
+/// 走査するファイル（写しは中身を共有する。注入は 1 ファイルを新しい [`Source`] に差し替える）
+#[derive(Clone)]
 struct Sources {
-    main: String,
-    overlays: String,
-    status_bar: String,
+    main: Arc<Source>,
+    overlays: Arc<Source>,
+    status_bar: Arc<Source>,
 }
 
 impl Sources {
-    fn load(root: &Path) -> Self {
-        Self {
-            main: prod(root, MAIN),
-            overlays: prod(root, OVERLAYS),
-            status_bar: prod(root, STATUS_BAR),
-        }
+    /// 今のソース（読み込みと眺め作りは 1 回だけ。テストの間で共有する）
+    fn current() -> &'static Self {
+        static CURRENT: OnceLock<Sources> = OnceLock::new();
+        CURRENT.get_or_init(|| {
+            let root = workspace_root();
+            Self {
+                main: Source::new(prod(&root, MAIN)),
+                overlays: Source::new(prod(&root, OVERLAYS)),
+                status_bar: Source::new(prod(&root, STATUS_BAR)),
+            }
+        })
     }
 
-    fn get(&self, file: &'static str) -> &str {
+    fn get(&self, file: &'static str) -> &Source {
         match file {
             MAIN => &self.main,
             OVERLAYS => &self.overlays,
@@ -162,8 +250,7 @@ fn require_in_fn(
             line: 0,
             why: format!("`{needle}` が見つからない（走査が空振り）"),
         }),
-        Some((at, _, window)) => {
-            let body = code_only(&window);
+        Some((at, _, body)) => {
             for (mark, why) in must {
                 if !body.contains(mark) {
                     out.push(Offender {
@@ -192,8 +279,8 @@ fn forbid_in_fn(
             line: 0,
             why: format!("`{needle}` が見つからない（走査が空振り）"),
         }),
-        Some((at, _, window)) => {
-            if let Some(i) = code_line_with(&code_only(&window), mark) {
+        Some((at, _, body)) => {
+            if let Some(i) = code_line_with(body, mark) {
                 out.push(Offender {
                     file,
                     line: at + i,
@@ -223,7 +310,7 @@ fn only_inside(
     why: &str,
     out: &mut Vec<Offender>,
 ) {
-    let windows: Vec<(&'static str, Option<Window>)> = allowed
+    let windows: Vec<(&'static str, Option<Window<'_>>)> = allowed
         .iter()
         .map(|(file, needle)| (*file, fn_window(sources.get(file), needle)))
         .collect();
@@ -245,12 +332,7 @@ fn only_inside(
         });
     }
     for file in files {
-        let code = code_only(sources.get(file));
-        for (i, line) in code.lines().enumerate() {
-            let n = i + 1;
-            if !line.contains(mark) {
-                continue;
-            }
+        for n in sources.get(file).code_lines_with(mark) {
             if *file == MAIN && self_test.is_some_and(|(s, e)| (s..=e).contains(&n)) {
                 continue;
             }
@@ -277,10 +359,9 @@ fn scan_ime_target(sources: &Sources) -> Vec<Offender> {
             line: 0,
             why: "`app_text_input` が見つからない（走査が空振り）".into(),
         }),
-        Some((at, _, window)) => {
-            let body = code_only(&window);
-            let palette = code_line_with(&body, "return Some(AppTextInput::Palette)");
-            let palette_cond = code_line_with(&body, "self.command_palette.is_some()");
+        Some((at, _, body)) => {
+            let palette = code_line_with(body, "return Some(AppTextInput::Palette)");
+            let palette_cond = code_line_with(body, "self.command_palette.is_some()");
             match (palette_cond, palette) {
                 (Some(c), Some(p)) if c < p => {
                     // 打鍵の振り分け（handle_key）と同じく、パレットは他の入力欄より先に見る
@@ -290,7 +371,7 @@ fn scan_ime_target(sources: &Sources) -> Vec<Offender> {
                         "AppTextInput::GitCommit",
                         "AppTextInput::TaskComment",
                     ] {
-                        if code_line_with(&body, other).is_some_and(|o| o < p) {
+                        if code_line_with(body, other).is_some_and(|o| o < p) {
                             out.push(Offender {
                                 file: MAIN,
                                 line: at + p,
@@ -324,7 +405,7 @@ fn scan_ime_target(sources: &Sources) -> Vec<Offender> {
                     "Web dock の URL 欄",
                 ),
             ] {
-                match (code_line_with(&body, cond), code_line_with(&body, ret)) {
+                match (code_line_with(body, cond), code_line_with(body, ret)) {
                     (Some(c), Some(r)) if c < r => {}
                     _ => out.push(Offender {
                         file: MAIN,
@@ -485,8 +566,7 @@ fn scan_no_handrolled(sources: &Sources) -> Vec<Offender> {
             line: 0,
             why: "`struct TakoApp` が見つからない（走査が空振り）".into(),
         }),
-        Some((at, _, window)) => {
-            let body = code_only(&window);
+        Some((at, _, body)) => {
             for (must, why) in [
                 (
                     "webview_dock_url: crate::text_field::TextField,",
@@ -510,7 +590,7 @@ fn scan_no_handrolled(sources: &Sources) -> Vec<Offender> {
                 "webview_dock_url_cursor:",
                 "HashMap<u64, (String, usize)>",
             ] {
-                if let Some(i) = code_line_with(&body, mark) {
+                if let Some(i) = code_line_with(body, mark) {
                     out.push(Offender {
                         file: MAIN,
                         line: at + i,
@@ -774,8 +854,7 @@ fn scan_visibility(sources: &Sources) -> Vec<Offender> {
             line: 0,
             why: "`handle_key` が見つからない（走査が空振り）".into(),
         }),
-        Some((at, _, window)) => {
-            let body = code_only(&window);
+        Some((at, _, body)) => {
             let lines: Vec<&str> = body.lines().collect();
             for (i, line) in lines.iter().enumerate() {
                 let t = line.trim();
@@ -867,8 +946,7 @@ fn report(offenders: &[Offender]) -> String {
 
 #[test]
 fn パレットとwebの入力欄のimeの構造が保たれている() {
-    let root = workspace_root();
-    let offenders = scan_all(&Sources::load(&root));
+    let offenders = scan_all(Sources::current());
     assert!(
         offenders.is_empty(),
         "#1750 の構造が崩れている:\n{}",
@@ -879,8 +957,7 @@ fn パレットとwebの入力欄のimeの構造が保たれている() {
 /// 走査が空振りしていれば上のテストは無意味に緑になるので、窓が採れていることを固定する
 #[test]
 fn 走査が空振りしていない() {
-    let root = workspace_root();
-    let sources = Sources::load(&root);
+    let sources = Sources::current();
     for (file, needle) in [
         (MAIN, "fn app_text_input(&self)"),
         (MAIN, "fn insert_app_text_input("),
@@ -937,17 +1014,17 @@ fn 走査が空振りしていない() {
         ("fn focus_web_dock_url(", "webview_dock_url_focused = true"),
         ("fn blur_web_dock_url(", "webview_dock_url_focused = false"),
     ] {
-        let (_, _, window) = fn_window(&sources.main, needle).expect("窓");
+        let (_, _, body) = fn_window(&sources.main, needle).expect("窓");
         assert!(
-            code_only(&window).contains(mark),
+            body.contains(mark),
             "`{needle}` の中に `{mark}` が無い（綴りが変わり、`only_inside` の検査が素通りになる）"
         );
     }
     // 範囲取りが本文を残していること（潰れた眺めを渡していない）
     assert!(
-        sources.main.lines().count() > 20000,
+        sources.main.text.lines().count() > 20000,
         "main.rs の本番コードが {} 行しか残っていない（範囲取りが壊れている）",
-        sources.main.lines().count()
+        sources.main.text.lines().count()
     );
 }
 
@@ -964,25 +1041,23 @@ fn expect_hit(sources: &Sources, file: &str, needle: &str) {
 }
 
 /// 窓の中だけを置き換える（同じ綴りが別の関数にあっても注入が漏れないように）
-fn replace_in_fn(src: &str, needle: &str, from: &str, to: &str) -> String {
-    let (_, _, window) = fn_window(src, needle).expect("注入先の窓");
+fn replace_in_fn(src: &Source, needle: &str, from: &str, to: &str) -> Arc<Source> {
+    let (start, end) = src.window_lines(needle).expect("注入先の窓");
+    let window = &src.text[src.text_spans[start].0..src.text_spans[end].1];
     assert!(
         window.contains(from),
         "注入先 `{needle}` に `{from}` が無い"
     );
-    src.replace(&window, &window.replacen(from, to, 1))
+    Source::new(src.text.replace(window, &window.replacen(from, to, 1)))
 }
 
 #[test]
 fn 逆戻りを名指しできる() {
-    let root = workspace_root();
-    assert!(
-        scan_all(&Sources::load(&root)).is_empty(),
-        "注入前が既に汚れている"
-    );
+    let sources = Sources::current();
+    assert!(scan_all(sources).is_empty(), "注入前が既に汚れている");
 
     // (1) 真因の逆戻り: パレットを IME の宛先から外す
-    let mut s = Sources::load(&root);
+    let mut s = sources.clone();
     s.main = replace_in_fn(
         &s.main,
         "fn app_text_input(&self)",
@@ -992,7 +1067,7 @@ fn 逆戻りを名指しできる() {
     expect_hit(&s, MAIN, "開いているパレットを");
 
     // (2) パレットが他の入力欄より後ろで決まる（裏の git の欄が変換を握る）
-    let mut s = Sources::load(&root);
+    let mut s = sources.clone();
     s.main = replace_in_fn(
         &s.main,
         "fn app_text_input(&self)",
@@ -1002,7 +1077,7 @@ fn 逆戻りを名指しできる() {
     expect_hit(&s, MAIN, "`AppTextInput::GitBranch` より後ろで決まっている");
 
     // (3) dock の URL 欄を修正前の「None = ペイン束縛」へ戻す
-    let mut s = Sources::load(&root);
+    let mut s = sources.clone();
     s.main = replace_in_fn(
         &s.main,
         "fn app_text_input(&self)",
@@ -1012,7 +1087,7 @@ fn 逆戻りを名指しできる() {
     expect_hit(&s, MAIN, "dock の URL 欄を生のフラグで見ている");
 
     // (4) アドレスバーの宛先の枝ごと消える
-    let mut s = Sources::load(&root);
+    let mut s = sources.clone();
     s.main = replace_in_fn(
         &s.main,
         "fn app_text_input(&self)",
@@ -1022,7 +1097,7 @@ fn 逆戻りを名指しできる() {
     expect_hit(&s, MAIN, "Web のアドレスバーを可視判定");
 
     // (5) IME の確定・unmark がパレットへ入らない
-    let mut s = Sources::load(&root);
+    let mut s = sources.clone();
     s.main = replace_in_fn(
         &s.main,
         "fn insert_app_text_input(",
@@ -1032,7 +1107,7 @@ fn 逆戻りを名指しできる() {
     expect_hit(&s, MAIN, "self.palette_insert(");
 
     // (6) ⌘V がパレットへ自前で挿入する（経路が割れる）
-    let mut s = Sources::load(&root);
+    let mut s = sources.clone();
     s.main = replace_in_fn(
         &s.main,
         "    fn paste(&mut self",
@@ -1043,7 +1118,7 @@ fn 逆戻りを名指しできる() {
     expect_hit(&s, MAIN, "`palette_insert` の外から挿入している");
 
     // (7) パレットが開いている間の確定文字列がターミナルへ流れる
-    let mut s = Sources::load(&root);
+    let mut s = sources.clone();
     s.main = replace_in_fn(
         &s.main,
         "    fn replace_text_in_range(",
@@ -1053,7 +1128,7 @@ fn 逆戻りを名指しできる() {
     expect_hit(&s, MAIN, "パレットが開いている間の確定文字列");
 
     // (8) dock の URL 欄の打鍵が手書きの挿入へ戻る
-    let mut s = Sources::load(&root);
+    let mut s = sources.clone();
     s.main = replace_in_fn(
         &s.main,
         "fn handle_webview_dock_url_key(",
@@ -1064,16 +1139,18 @@ fn 逆戻りを名指しできる() {
     expect_hit(&s, MAIN, "`insert_str(` が居る");
 
     // (9) 状態が手書きの本文 + カーソルへ戻る
-    let mut s = Sources::load(&root);
-    s.main = s.main.replace(
-        "    webview_dock_url: crate::text_field::TextField,\n",
+    let mut s = sources.clone();
+    let field = "    webview_dock_url: crate::text_field::TextField,\n";
+    assert!(s.main.text.contains(field), "注入先に `{field}` が無い");
+    s.main = Source::new(s.main.text.replace(
+        field,
         "    webview_dock_url_input: String,\n    webview_dock_url_cursor: usize,\n",
-    );
+    ));
     expect_hit(&s, MAIN, "dock の URL 欄の状態が `TextField` ではない");
     expect_hit(&s, MAIN, "`webview_dock_url_cursor:`");
 
     // (10) 出口の外でパレットを閉じる（Esc が直に None を書く）
-    let mut s = Sources::load(&root);
+    let mut s = sources.clone();
     s.main = replace_in_fn(
         &s.main,
         "fn handle_palette_key(",
@@ -1087,7 +1164,7 @@ fn 逆戻りを名指しできる() {
     );
 
     // (11) アドレスバーを閉じても宛ての変換を捨てない
-    let mut s = Sources::load(&root);
+    let mut s = sources.clone();
     s.main = replace_in_fn(
         &s.main,
         "fn close_web_address_bar(",
@@ -1097,7 +1174,7 @@ fn 逆戻りを名指しできる() {
     expect_hit(&s, MAIN, "閉じた入力欄宛ての変換を捨てていない");
 
     // (12) アドレスバーを開く入口が他の欄を畳まない
-    let mut s = Sources::load(&root);
+    let mut s = sources.clone();
     s.main = replace_in_fn(
         &s.main,
         "fn open_web_address_bar(",
@@ -1107,7 +1184,7 @@ fn 逆戻りを名指しできる() {
     expect_hit(&s, MAIN, "他の入力欄を畳んでいない");
 
     // (13) パレットの未確定文字列を描かない
-    let mut s = Sources::load(&root);
+    let mut s = sources.clone();
     s.overlays = replace_in_fn(
         &s.overlays,
         "pub(crate) fn render_command_palette(",
@@ -1121,7 +1198,7 @@ fn 逆戻りを名指しできる() {
     );
 
     // (14) 打鍵の振り分けが生のフラグへ戻る（閉じた dock の URL 欄が打鍵を奪う）
-    let mut s = Sources::load(&root);
+    let mut s = sources.clone();
     s.main = replace_in_fn(
         &s.main,
         "    fn handle_key(&mut self, keystroke: &Keystroke",
@@ -1131,7 +1208,7 @@ fn 逆戻りを名指しできる() {
     expect_hit(&s, MAIN, "生のフラグ `self.webview_dock_url_focused");
 
     // (15) 長い URL を詰めずに並べる（キャレットと読みが欄の外へ押し出される）
-    let mut s = Sources::load(&root);
+    let mut s = sources.clone();
     s.main = replace_in_fn(
         &s.main,
         "fn render_webview_address_bar(",
