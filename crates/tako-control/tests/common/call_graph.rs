@@ -34,11 +34,23 @@
 //!     match のガード `… if …legacy() =>` の腕。`&&` などで他の条件と組んだものは読まない
 //!     （見逃す側へ倒さない）
 //!   - 別スレッドへ渡すクロージャ（`thread::spawn(` / `thread::Builder::new()…spawn(` の引数）
+//!
+//! # 同じ値を何度も組み直さない（#3129）
+//!
+//! 番犬は「腕ごと × 到達した関数ごと × 葉の綴りごと」に [`Graph::hits`] を呼ぶ。呼ばれるたびに
+//! 生きた範囲を組み直していたころは、#2956 の番犬 1 本で CI の macOS が約 81 秒かかっていた
+//! （そのうち範囲の組み直しが 65%）。値の決まり方で置き場を分けて、1 回だけ求める:
+//!
+//! - ファイルの中だけで決まるもの（生きた範囲・呼び出し・葉の当たり）は [`Source`] が持つ。
+//!   `clone` した写しどうしで共有するので、注入で 1 ファイルだけ差し替えたグラフも他のファイルの
+//!   ぶんを引き継ぐ。差し替えたファイルは [`Source::new`] で新しく作るので、元の値と混ざらない
+//! - 他のファイルの関数にも左右されるもの（呼び出しの行き先）は [`Graph`] が持つ
 
 // 取り込む番犬ごとに使う関数が違う（片方しか使わないファイルがある）
 #![allow(dead_code)]
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// 走査する 1 ファイル（コメント・文字列・テスト領域を潰した眺め）
 #[derive(Clone)]
@@ -57,6 +69,17 @@ pub struct Source {
     /// このファイルの関数（`file` は [`Graph::build`] が付け直す）。注入で 1 ファイルだけ
     /// 差し替えたグラフを組み直すとき、他のファイルを読み直さないためにここで持つ
     fns: Vec<FnDef>,
+    /// `fns` と同じ並びの、1 回だけ求める値（写しどうしで共有する）
+    memo: Arc<Vec<FnMemo>>,
+}
+
+/// 関数 1 つについて、[`Source`] の中身だけで決まる値（最初に要ったときに 1 回だけ求める。#3129）
+#[derive(Default)]
+struct FnMemo {
+    live: OnceLock<Vec<(usize, usize)>>,
+    calls: OnceLock<Vec<Call>>,
+    /// 綴り → 生きた範囲で当たる行
+    hits: Mutex<HashMap<String, Vec<usize>>>,
 }
 
 impl Source {
@@ -75,8 +98,10 @@ impl Source {
             line_starts,
             imports,
             fns: Vec::new(),
+            memo: Arc::default(),
         };
         source.fns = collect_fns(&source);
+        source.memo = Arc::new(source.fns.iter().map(|_| FnMemo::default()).collect());
         source
     }
 
@@ -91,6 +116,116 @@ impl Source {
             Ok(i) => i + 1,
             Err(i) => i,
         }
+    }
+
+    /// このファイルの `i` 番目の関数の中に入れ子で書かれた関数の本体（`(開始, 終了)`。終了は含まない）
+    fn nested_bodies(&self, i: usize) -> Vec<(usize, usize)> {
+        let def = &self.fns[i];
+        self.fns
+            .iter()
+            .filter(|g| g.body.0 > def.body.0 && g.body.1 < def.body.1)
+            .map(|g| (g.body.0, g.body.1 + 1))
+            .collect()
+    }
+
+    /// [`Graph::live_ranges`] の本体
+    fn live(&self, i: usize) -> &[(usize, usize)] {
+        self.memo[i].live.get_or_init(|| {
+            let (start, end) = (self.fns[i].body.0, self.fns[i].body.1 + 1);
+            let mut holes = self.nested_bodies(i);
+            holes.extend(skipped_regions(self.code.as_bytes(), start, end));
+            without_holes(start, end, holes)
+        })
+    }
+
+    /// `i` 番目の関数の生きた範囲の呼び出し
+    fn calls(&self, i: usize) -> &[Call] {
+        self.memo[i].calls.get_or_init(|| {
+            let code = self.code.as_bytes();
+            let mut out: Vec<Call> = self
+                .live(i)
+                .iter()
+                .flat_map(|&(s, e)| s..e)
+                .filter(|&p| code[p] == b'(')
+                .filter_map(|p| call_at(code, p))
+                .collect();
+            let bound = self.bound_names(i);
+            for call in out.iter_mut().filter(|c| c.form == CallForm::Plain) {
+                call.bound = bound.contains(call.name.as_str());
+            }
+            out
+        })
+    }
+
+    /// [`Graph::hits`] の本体
+    fn hits(&self, i: usize, needle: &str) -> Vec<usize> {
+        // 錠を持ったまま落ちる処理は無いが、別のテストの失敗で全部が落ちる形にはしない
+        let mut memo = self.memo[i]
+            .hits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(lines) = memo.get(needle) {
+            return lines.clone();
+        }
+        let mut lines = BTreeSet::new();
+        for &(s, e) in self.live(i) {
+            for (at, _) in self.code[s..e].match_indices(needle) {
+                lines.insert(self.line_of(s + at));
+            }
+        }
+        let lines: Vec<usize> = lines.into_iter().collect();
+        memo.insert(needle.to_string(), lines.clone());
+        lines
+    }
+
+    /// `i` 番目の関数がその場で束ねている名前（`let name` / 引数 `name:` / クロージャの引数 `|name|`）。
+    /// そのとき `name(` は同名の関数ではなく、束ねたクロージャ・関数値を呼んでいる。
+    ///
+    /// 呼び出しの名前ごとに本体を探すと、`dispatch_inner` のような巨大な関数で「名前の数 × 本体の長さ」に
+    /// なるので、束ねる綴りの側を 1 回の走査で拾う（#3129）
+    fn bound_names(&self, i: usize) -> HashSet<&str> {
+        let def = &self.fns[i];
+        let body = &self.code[def.body.0..=def.body.1];
+        let sig = &self.code[def.head..def.body.0];
+        let mut out = HashSet::new();
+        // `let name` / `let mut name`（`xlet name` は拾わない）
+        for (at, head) in body.match_indices("let ") {
+            if at > 0 && ident_byte(body.as_bytes()[at - 1]) {
+                continue;
+            }
+            let from = at + head.len();
+            out.insert(ident_from(body, from));
+            if body[from..].starts_with("mut ") {
+                out.insert(ident_from(body, from + "mut ".len()));
+            }
+        }
+        // 引数 `name: T`（`name::Type` のパスは束ねではない）
+        for (at, _) in sig.match_indices(':') {
+            if sig.as_bytes().get(at + 1) != Some(&b':') {
+                out.insert(ident_until(sig, at));
+            }
+        }
+        // クロージャの先頭の引数（`|name|` / `|name, …|` / `|name: T|` / `|mut name|`）と
+        // 最後の引数（`|…, name|`）。途中の `, name,` は普通の引数の並びと区別できないので読まない
+        for (at, _) in body.match_indices('|') {
+            let mut from = at + 1;
+            if body[from..].starts_with("mut ") {
+                from += "mut ".len();
+            }
+            let first = ident_from(body, from);
+            if matches!(
+                body.as_bytes().get(from + first.len()),
+                Some(b'|') | Some(b',') | Some(b':')
+            ) {
+                out.insert(first);
+            }
+            let last = ident_until(body, at);
+            if body[..at - last.len()].ends_with(", ") {
+                out.insert(last);
+            }
+        }
+        out.remove("");
+        out
     }
 }
 
@@ -240,6 +375,8 @@ struct Call {
     at: usize,
     name: String,
     form: CallForm,
+    /// [`CallForm::Plain`] で、呼び手が同じ名前をその場で束ねている（[`Source::bound_names`]）
+    bound: bool,
 }
 
 /// 到達の記録（どこから来たか）
@@ -258,11 +395,27 @@ pub struct Graph {
     by_name: HashMap<String, Vec<usize>>,
     /// ファイルごとの関数の添字の範囲（`fns` はファイル順に並ぶ）
     file_fns: Vec<std::ops::Range<usize>>,
+    /// 関数ごとの、解決できた呼び出し（`(呼び出しの位置, 行き先)`。本体に出る順。1 回だけ求める）
+    edges: Vec<OnceLock<Vec<(usize, usize)>>>,
 }
 
 /// 識別子の文字
 fn ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// `at` から始まる識別子（無ければ空）
+fn ident_from(text: &str, at: usize) -> &str {
+    let rest = &text.as_bytes()[at..];
+    let len = rest.iter().take_while(|b| ident_byte(**b)).count();
+    &text[at..at + len]
+}
+
+/// `at` の直前で終わる識別子（無ければ空）
+fn ident_until(text: &str, at: usize) -> &str {
+    let head = &text.as_bytes()[..at];
+    let len = head.iter().rev().take_while(|b| ident_byte(**b)).count();
+    &text[at - len..at]
 }
 
 /// 呼び出しに見えるが関数ではない語
@@ -409,12 +562,20 @@ impl Graph {
         for (i, f) in fns.iter().enumerate() {
             by_name.entry(f.name.clone()).or_default().push(i);
         }
+        let edges = fns.iter().map(|_| OnceLock::new()).collect();
         Self {
             sources,
             fns,
             by_name,
             file_fns,
+            edges,
         }
+    }
+
+    /// 関数 `f` のファイルと、そのファイルの中での番号
+    fn local(&self, f: usize) -> (&Source, usize) {
+        let file = self.fns[f].file;
+        (&self.sources[file], f - self.file_fns[file].start)
     }
 
     /// ファイル `rel` の関数 `name`（同名が複数なら全部）
@@ -425,28 +586,8 @@ impl Graph {
     /// 関数の本体のうち「UI スレッドの経路として読む」部分（入れ子の関数・辿らない領域を除く）。
     /// `(開始, 終了)` の並び（終了は含まない）
     pub fn live_ranges(&self, f: usize) -> Vec<(usize, usize)> {
-        let def = &self.fns[f];
-        let code = self.sources[def.file].code.as_bytes();
-        let (start, end) = (def.body.0, def.body.1 + 1);
-        let mut holes: Vec<(usize, usize)> = self.fns[self.file_fns[def.file].clone()]
-            .iter()
-            .filter(|g| g.body.0 > def.body.0 && g.body.1 < def.body.1)
-            .map(|g| (g.body.0, g.body.1 + 1))
-            .collect();
-        holes.extend(skipped_regions(code, start, end));
-        holes.sort();
-        let mut out = Vec::new();
-        let mut cursor = start;
-        for (s, e) in holes {
-            if s > cursor {
-                out.push((cursor, s));
-            }
-            cursor = cursor.max(e);
-        }
-        if cursor < end {
-            out.push((cursor, end));
-        }
-        out
+        let (src, i) = self.local(f);
+        src.live(i).to_vec()
     }
 
     /// 関数の本体のうち、入れ子の関数と **A/B の旧経路の腕だけ**を除いた範囲（#1533）。
@@ -455,55 +596,32 @@ impl Graph {
     /// 「UI スレッドで走るか」ではなく「製品の既定の経路で走るか」を問う番犬のための眺め
     /// （ログインシェルを上限なしで待つ形は、どのスレッドで待っても呼び手が固まる）
     pub fn product_ranges(&self, f: usize) -> Vec<(usize, usize)> {
+        let (src, i) = self.local(f);
         let def = &self.fns[f];
-        let code = self.sources[def.file].code.as_bytes();
+        let code = src.code.as_bytes();
         let (start, end) = (def.body.0, def.body.1 + 1);
-        let mut holes: Vec<(usize, usize)> = self.fns[self.file_fns[def.file].clone()]
-            .iter()
-            .filter(|g| g.body.0 > def.body.0 && g.body.1 < def.body.1)
-            .map(|g| (g.body.0, g.body.1 + 1))
-            .collect();
+        let mut holes = src.nested_bodies(i);
         let text = std::str::from_utf8(&code[start..end]).unwrap_or("");
         for (i, _) in text.match_indices("legacy()") {
             holes.extend(legacy_region(code, start, start + i, end));
         }
-        holes.sort();
-        let mut out = Vec::new();
-        let mut cursor = start;
-        for (s, e) in holes {
-            if s > cursor {
-                out.push((cursor, s));
-            }
-            cursor = cursor.max(e);
-        }
-        if cursor < end {
-            out.push((cursor, end));
-        }
-        out
+        without_holes(start, end, holes)
     }
 
-    /// 関数の生きた範囲の呼び出し
-    fn calls(&self, f: usize) -> Vec<Call> {
-        let def = &self.fns[f];
-        let code = self.sources[def.file].code.as_bytes();
-        let mut out = Vec::new();
-        for (s, e) in self.live_ranges(f) {
-            for p in s..e {
-                if code[p] == b'(' {
-                    out.extend(call_at(code, p));
-                }
-            }
-        }
-        out
+    /// 関数 `f` の生きた範囲の呼び出しのうち、行き先が解決できたもの（`(呼び出しの位置, 行き先)`）
+    fn edges(&self, f: usize) -> &[(usize, usize)] {
+        self.edges[f].get_or_init(|| {
+            let (src, i) = self.local(f);
+            src.calls(i)
+                .iter()
+                .flat_map(|c| self.resolve(f, c).into_iter().map(|g| (c.at, g)))
+                .collect()
+        })
     }
 
     /// 関数 `f` が生きた範囲で呼ぶ関数（解決できたものだけ）
     pub fn callees(&self, f: usize) -> Vec<usize> {
-        let mut out: Vec<usize> = self
-            .calls(f)
-            .iter()
-            .flat_map(|c| self.resolve(f, c))
-            .collect();
+        let mut out: Vec<usize> = self.edges(f).iter().map(|&(_, g)| g).collect();
         out.sort();
         out.dedup();
         out
@@ -515,13 +633,10 @@ impl Graph {
     pub fn callees_in(&self, f: usize, from: usize, to: usize) -> Vec<(usize, usize)> {
         let src = &self.sources[self.fns[f].file];
         let mut out: Vec<(usize, usize)> = self
-            .calls(f)
+            .edges(f)
             .iter()
-            .filter(|c| c.at >= from && c.at < to)
-            .flat_map(|c| {
-                let line = src.line_of(c.at);
-                self.resolve(f, c).into_iter().map(move |g| (g, line))
-            })
+            .filter(|(at, _)| (from..to).contains(at))
+            .map(|&(at, g)| (g, src.line_of(at)))
             .collect();
         out.sort();
         out.dedup_by_key(|(g, _)| *g);
@@ -541,7 +656,7 @@ impl Graph {
             },
             CallForm::Plain => {
                 // 呼び手の中で同じ名前を `let` で束ねていれば、それはクロージャ（関数ではない）
-                if self.binds_locally(caller, &call.name) {
+                if call.bound {
                     return Vec::new();
                 }
                 let nested = self.named(&call.name, &|g| {
@@ -577,40 +692,6 @@ impl Graph {
             .copied()
             .filter(|&i| pred(&self.fns[i]))
             .collect()
-    }
-
-    /// 呼び手が `name` をその場で束ねている（`let name` / 引数 `name:` / クロージャの引数 `|name|`）。
-    /// そのとき `name(` は同名の関数ではなく、束ねたクロージャ・関数値を呼んでいる
-    fn binds_locally(&self, caller: usize, name: &str) -> bool {
-        let def = &self.fns[caller];
-        let code = &self.sources[def.file].code;
-        let body = &code[def.body.0..=def.body.1];
-        let sig = &code[def.head..def.body.0];
-        // 識別子で始まる綴りは語の頭からの一致に限る（`xlet name` / `my_name:` を拾わない）
-        let starts_word = |text: &str, pat: &str, i: usize| {
-            !pat.bytes().next().is_some_and(ident_byte)
-                || i == 0
-                || !ident_byte(text.as_bytes()[i - 1])
-        };
-        let bound = |text: &str, pat: &str, tail_ok: &dyn Fn(Option<&u8>) -> bool| {
-            text.match_indices(pat).any(|(i, _)| {
-                starts_word(text, pat, i) && tail_ok(text.as_bytes().get(i + pat.len()))
-            })
-        };
-        let word_end = |c: Option<&u8>| c.is_none_or(|c| !ident_byte(*c));
-        ["let ", "let mut "]
-            .iter()
-            .any(|head| bound(body, &format!("{head}{name}"), &word_end))
-            // 引数 `name: T`（`name::Type` のパスは束ねではない）
-            || bound(sig, &format!("{name}:"), &|c| c != Some(&b':'))
-            // クロージャの先頭の引数（`|name|` / `|name, …|` / `|name: T|` / `|mut name|`）と
-            // 最後の引数（`|…, name|`）。途中の `, name,` は普通の引数の並びと区別できないので読まない
-            || ["|", "|mut "].iter().any(|head| {
-                bound(body, &format!("{head}{name}"), &|c| {
-                    matches!(c, Some(b'|') | Some(b',') | Some(b':'))
-                })
-            })
-            || bound(body, &format!(", {name}|"), &|_| true)
     }
 
     /// `quals::name(` の行き先（`depth` は `use` の展開の段数 = 循環の歯止め）
@@ -705,20 +786,18 @@ impl Graph {
         }
         while let Some(f) = queue.pop_front() {
             let src = &self.sources[self.fns[f].file];
-            for call in self.calls(f) {
-                for g in self.resolve(f, &call) {
-                    if g == f || seen.contains_key(&g) || barrier(f, g) {
-                        continue;
-                    }
-                    seen.insert(
-                        g,
-                        Reach {
-                            from: Some(f),
-                            call_line: src.line_of(call.at),
-                        },
-                    );
-                    queue.push_back(g);
+            for &(at, g) in self.edges(f) {
+                if g == f || seen.contains_key(&g) || barrier(f, g) {
+                    continue;
                 }
+                seen.insert(
+                    g,
+                    Reach {
+                        from: Some(f),
+                        call_line: src.line_of(at),
+                    },
+                );
+                queue.push_back(g);
             }
         }
         seen
@@ -739,16 +818,26 @@ impl Graph {
 
     /// 関数の生きた範囲で `needle` を含む行（1 始まり）
     pub fn hits(&self, f: usize, needle: &str) -> Vec<usize> {
-        let def = &self.fns[f];
-        let src = &self.sources[def.file];
-        let mut lines = BTreeSet::new();
-        for (s, e) in self.live_ranges(f) {
-            for (i, _) in src.code[s..e].match_indices(needle) {
-                lines.insert(src.line_of(s + i));
-            }
-        }
-        lines.into_iter().collect()
+        let (src, i) = self.local(f);
+        src.hits(i, needle)
     }
+}
+
+/// `[start, end)` から `holes` を除いた残り（`(開始, 終了)` の並び。終了は含まない）
+fn without_holes(start: usize, end: usize, mut holes: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    holes.sort();
+    let mut out = Vec::new();
+    let mut cursor = start;
+    for (s, e) in holes {
+        if s > cursor {
+            out.push((cursor, s));
+        }
+        cursor = cursor.max(e);
+    }
+    if cursor < end {
+        out.push((cursor, end));
+    }
+    out
 }
 
 /// 1 ファイルの関数定義を集める（`{` ごとに頭を読み、囲むブロックの積み上げを保つ。`file` は仮の 0）
@@ -860,6 +949,7 @@ fn call_at(code: &[u8], p: usize) -> Option<Call> {
             at: start,
             name,
             form,
+            bound: false,
         });
     }
     if code[..start].ends_with(b"::") {
@@ -891,6 +981,7 @@ fn call_at(code: &[u8], p: usize) -> Option<Call> {
             at: start,
             name,
             form: CallForm::Path(quals),
+            bound: false,
         });
     }
     // 定義の頭（`fn f(`）は呼び出しではない
@@ -906,6 +997,7 @@ fn call_at(code: &[u8], p: usize) -> Option<Call> {
         at: start,
         name,
         form: CallForm::Plain,
+        bound: false,
     })
 }
 

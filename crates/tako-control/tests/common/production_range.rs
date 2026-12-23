@@ -135,11 +135,19 @@ pub fn scan_with_mode(src: &str, mode: CfgMode) -> Production {
         blank(&mut out, start, end);
         removed += end - start;
     }
+    // 範囲は前から順に並び重ならないので、行番号は前の位置の続きから数える（範囲ごとに
+    // ファイルの頭から数え直すと、テストの多い大きなファイルで眺め作りの大半を占める = #3129）
+    let mut counted = (0usize, 1usize);
+    let mut line_at = |offset: usize| {
+        counted.1 += newlines(&view.as_bytes()[counted.0..offset]);
+        counted.0 = offset;
+        counted.1
+    };
     Production {
         text: to_text(out),
         regions: ranges
             .iter()
-            .map(|&(s, e)| (line_at(&view, s), line_at(&view, e.saturating_sub(1))))
+            .map(|&(s, e)| (line_at(s), line_at(e.saturating_sub(1))))
             .collect(),
         removed_bytes: removed,
     }
@@ -354,9 +362,9 @@ fn to_text(out: Vec<u8>) -> String {
     String::from_utf8(out).expect("空白で潰しても UTF-8 は壊れない")
 }
 
-/// バイト位置の行番号（1 始まり）
-fn line_at(view: &str, offset: usize) -> usize {
-    view[..offset.min(view.len())].matches('\n').count() + 1
+/// 改行の数
+fn newlines(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|b| **b == b'\n').count()
 }
 
 // --------------------------------------------------------------- ファイル単位の境界
