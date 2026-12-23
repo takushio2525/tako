@@ -553,12 +553,17 @@ mod tests {
                 model: Some("claude-opus-5-6".into()),
                 compacted: Some(PostCompact { tokens }),
             };
-            let legacy = CtxLegacy {
-                issue3168,
-                ..CtxLegacy::default()
-            };
             let m = mod_3164(None, window_3164(1_000_000));
-            let r = ctx_usage::resolve_full_with(&m, screen.as_ref(), Some(&t), legacy);
+            // 修正後は製品の口（`TAKO_3168_LEGACY=1` で走らせると、このテストが落ちる）
+            let r = if issue3168 {
+                let legacy = CtxLegacy {
+                    issue3168,
+                    ..CtxLegacy::default()
+                };
+                ctx_usage::resolve_full_with(&m, screen.as_ref(), Some(&t), legacy)
+            } else {
+                ctx_usage::resolve_full(&m, screen.as_ref(), Some(&t))
+            };
             let mut v = response_fields(&r);
             merge_fields(&mut v, compact_fields(Some(&r), r.percent, &Value::Null));
             v["warning"] = json!(window_warning(&r).map(|n| n.text_in(Lang::Ja)));

@@ -38,6 +38,8 @@
 
 use std::path::{Path, PathBuf};
 
+use tako_core::source_scan::is_top_level_fn_head;
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -436,14 +438,16 @@ fn scan_post_compact(s: &Sources) -> Vec<String> {
     // 会話記録の usage を読む関数（字下げの無い `fn` から `}` まで）は圧縮の行も見る
     let src = s.get(TRANSCRIPT);
     let lines: Vec<&str> = src.lines().collect();
-    let is_fn = |l: &str| l.starts_with("fn ") || l.starts_with("pub fn ");
     let mut readers = 0;
     for (i, line) in lines.iter().enumerate() {
-        if is_comment(line) || is_fn(line) || !line.contains("usage_from_line(") {
+        if is_comment(line) || is_top_level_fn_head(line) || !line.contains("usage_from_line(") {
             continue;
         }
         readers += 1;
-        let open = lines[..i].iter().rposition(|l| is_fn(l)).unwrap_or(0);
+        let open = lines[..i]
+            .iter()
+            .rposition(|l| is_top_level_fn_head(l))
+            .unwrap_or(0);
         let close = lines[i..].iter().position(|l| *l == "}").unwrap_or(0);
         let body = &lines[open..=i + close];
         if !body
