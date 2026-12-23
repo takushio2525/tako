@@ -538,7 +538,8 @@ jobs:
       # **「出ているチェックが全部 pending でなければ完了」へ戻ったらここで落ちる**
       # （push 直後は Cloudflare Pages しか登録されておらず、そこで merge すると
       # CI 完了前 merge になる = #1313 / #1253 / #1282。判定の正は
-      # scripts/wait-pr-checks.sh の 1 実装で、master / worker もこれを呼ぶ = #1333）
+      # scripts/wait-pr-checks.sh の 1 実装で、master / worker もこれを呼ぶ = #1333）。
+      # 待ちは仮想の時計で進め、節は 3 組に分けて並べる（#3133。以前は本当に計 140 秒眠って 218〜250 秒かかった）
       - name: CI 完了待ちのモックテスト
         run: bash scripts/test-wait-pr-checks.sh
       # Windows の警告ゲート（#1537 / #1827）のテスト。偽の cargo（Windows の CRLF・`\` の位置・重複の数え方）と、

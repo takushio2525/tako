@@ -29,6 +29,12 @@
 # CI の macOS の runner の `bash` は macOS 同梱の 3.2（Homebrew の bash が無い）なので、手元の再現は
 # PATH の先頭の `bash` を /bin/bash にして回す。
 #
+# 待ちは仮想の時計で進める（#3133）: 偽の `sleep` は頼まれた秒数だけ腕の時計（mock/clock）を進めて
+# すぐ返り、偽の `date +%s` は本物の時刻にその分を足して返す。wait-pr-checks.sh から見える経過は
+# 本当に眠ったときと同じなので、間隔・上限・観測の回数と順序は変わらず、眠るぶん（計 140 秒）だけ消える。
+# 本物の時刻も足すので、眠らずに回り続ける形へ壊れても上限で止まる。整数の秒と `+%s` 以外は本物へ渡す。
+# ログの時刻（[HH:MM:SS]・手掛かりの開始と終了）は本物の時刻なので、「経過」より短く見える。
+#
 # 使い方: bash scripts/test-wait-pr-checks.sh
 #   TAKO_2690_INJECT=<merge-rc|classify> を付けると、Test 39 の t39merge の腕の 1 回だけ、CI で出た
 #   「5 のはずが 1・到達性の名指しが無い」と同じ 2 件の FAIL を起こす（手掛かりが出ることの確認用）:
@@ -45,6 +51,8 @@ unset TAKO_WAIT_PR_CHECKS_TIMEOUT TAKO_2047_LEGACY TAKO_1704_LEGACY TAKO_GH_RETR
 export TAKO_GH_RETRY_BASE=0
 WAIT_SH="${REPO_ROOT}/scripts/wait-pr-checks.sh"
 MERGE_SH="${REPO_ROOT}/scripts/merge-pr.sh"
+# shellcheck source=lib/fake-exec.sh
+. "${REPO_ROOT}/scripts/lib/fake-exec.sh"
 
 PASS=0
 FAIL=0
@@ -62,8 +70,41 @@ assert_has() { if grep -qF -- "$2" <<<"$3"; then ok "$1"; else ng "$1" "出力�
 assert_hasnt() { if grep -qF -- "$2" <<<"$3"; then ng "$1" "出力にあってはいけない: $2"; else ok "$1"; fi; }
 
 TMP="$(mktemp -d)"
-trap 'rm -rf "${TMP}"' EXIT
+# 途中で止められたら、走っている組（末尾）を先に止めてから消す
+cleanup() {
+  local lanes
+  lanes="$(jobs -pr)"
+  # shellcheck disable=SC2086 # pid の並びを語に分けて渡す
+  if [[ -n "${lanes}" ]]; then kill ${lanes} 2>/dev/null; wait; fi
+  rm -rf "${TMP}"
+}
+trap cleanup EXIT
 mkdir -p "${TMP}/bin"
+
+# ---------------------------------------------------------------- 仮想の時計（#3133。先頭の説明を参照）
+# 本物の置き場は PATH に偽物を挿す前に控える
+TAKO_MOCK_REAL_DATE="$(command -v date)"
+TAKO_MOCK_REAL_SLEEP="$(command -v sleep)"
+export TAKO_MOCK_REAL_DATE TAKO_MOCK_REAL_SLEEP
+cat > "${TMP}/bin/sleep" <<'SLEEP_EOF'
+#!/bin/sh
+# 0 以上の整数 1 つだけを引き受ける。それ以外（小数・単位つき・空・引数の数違い）は本物に判断させる
+case "$#:${1:-}" in
+  1: | 1:*[!0-9]* | 1:0?*) exec "${TAKO_MOCK_REAL_SLEEP}" "$@" ;;
+  1:*) ;;
+  *) exec "${TAKO_MOCK_REAL_SLEEP}" "$@" ;;
+esac
+skipped=0
+if [ -f "${TAKO_GH_MOCK_DIR}/clock" ]; then read -r skipped < "${TAKO_GH_MOCK_DIR}/clock"; fi
+echo "$((skipped + $1))" > "${TAKO_GH_MOCK_DIR}/clock"
+SLEEP_EOF
+cat > "${TMP}/bin/date" <<'DATE_EOF'
+#!/bin/sh
+if [ "$*" != "+%s" ] || [ ! -f "${TAKO_GH_MOCK_DIR}/clock" ]; then exec "${TAKO_MOCK_REAL_DATE}" "$@"; fi
+read -r skipped < "${TAKO_GH_MOCK_DIR}/clock"
+echo "$(($("${TAKO_MOCK_REAL_DATE}" +%s) + skipped))"
+DATE_EOF
+fake_exec_warm "${TMP}/bin/sleep" "${TMP}/bin/date"
 
 # ---------------------------------------------------------------- 偽 gh
 # checks.<n>.json を呼び出し回数の順に返す（足りなくなったら最後のものを返し続ける）。
@@ -197,6 +238,10 @@ export PATH="${TMP}/bin:${PATH}"
 
 # ---------------------------------------------------------------- 偽リポジトリと応答の道具
 
+# 空のリポジトリはどの腕でも同じなので、1 回だけ作って腕ごとに写す（#3133。組を並べる前に作り終える）
+mkdir -p "${TMP}/empty-repo"
+git -C "${TMP}/empty-repo" init -q --template= >/dev/null
+
 # $1 = リポジトリのパス, $2 = 追加の job（空可）
 make_repo() {
   local root="$1" extra="${2:-}"
@@ -238,7 +283,7 @@ make_repo() {
     echo "    steps:"
     echo "      - run: echo hi"
   } > "${root}/.github/workflows/release-windows.yml"
-  git -C "${root}" init -q 2>/dev/null || git -C "${root}" init >/dev/null
+  cp -R "${TMP}/empty-repo/.git" "${root}/.git"
 }
 
 # 応答 JSON を組み立てる。引数は "名前|bucket|完了時刻"（bucket=pending は完了時刻を捨てる）
@@ -267,6 +312,13 @@ checks_json() {
 CF="Cloudflare Pages"
 MAC="macOS（build + lint + test）"
 WIN="Windows（build + test スモーク）"
+
+# 2 つ以上の組で使う応答: GitHub に届かないときの gh の言い分（#1704）と、3 本とも緑
+GH_DNS_ERR="ERR 1 error connecting to api.github.com
+check your internet connection or https://githubstatus.com"
+green_checks() {
+  checks_json "${CF}|pass|2026-09-24T04:24:00Z" "${MAC}|pass|2026-09-24T04:56:50Z" "${WIN}|pass|2026-09-24T04:49:33Z"
+}
 
 # 新しいモック環境を用意して TAKO_GH_MOCK_DIR を設定する
 new_case() {
@@ -367,6 +419,10 @@ calls_of() {
   printf '%s' "${n}"
 }
 
+# ---------------------------------------------------------------- 節（3 組。末尾で並べて走らせる = #3133）
+# 組は続き番号の節をまとめた関数で、所要がそろう所で切っている。ヒアドキュメントが多いので中身は字下げしない。
+# 節を足すときは最後の組へ書く。組をまたいで使う関数・変数はこの行より上に置く（別のシェルで走る）
+tests_1_to_29() {
 echo "== Test 1: 期待するチェック名をワークフローから導く =="
 new_case t1
 printf 'ERR 1 no checks reported on the %s branch\n' "'improve/x'" > "${TAKO_GH_MOCK_DIR}/checks.1.json"
@@ -887,7 +943,9 @@ out="$(TAKO_1430_LEGACY=1 run_merge_at "${CASE_DIR}/wt" 1431 --timeout 20 --inte
 rc=$?
 assert_eq "修正前は merge 済みへの再実行が 1" "${rc}" "1"
 assert_has "修正前は「OPEN ではない」で拒む" "OPEN ではない（MERGED）" "${out}"
+}
 
+tests_30_to_41() {
 echo "== Test 30: skip（docs だけの PR の macOS / Windows）は完了・緑として数える（#2084）=="
 new_case t30
 checks_json "${CF}|pass|2026-10-15T01:02:00Z" "${MAC}|skipping|2026-10-15T01:00:30Z" "${WIN}|skipping|2026-10-15T01:00:30Z" \
@@ -1095,11 +1153,6 @@ fi
 # 9/24 に PR #1669 / #1630 の worker が踏んだ形: CI は全緑なのに gh pr checks が 1 回だけ
 # `error connecting to api.github.com` で落ち、待ちが 3（gh のエラー）で終わった。
 # 呼び手は 3 と 1（赤）をどちらも「merge してはいけない」と読むので、ネットの瞬断が赤に化ける
-GH_DNS_ERR="ERR 1 error connecting to api.github.com
-check your internet connection or https://githubstatus.com"
-green_checks() {
-  checks_json "${CF}|pass|2026-09-24T04:24:00Z" "${MAC}|pass|2026-09-24T04:56:50Z" "${WIN}|pass|2026-09-24T04:49:33Z"
-}
 VIEW_OK='{"number":1669,"state":"OPEN","isDraft":false,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN",
  "headRefName":"fix/1704-x","baseRefName":"main","title":"[修正] テスト用","url":"https://example.invalid/pr/1669"}'
 
@@ -1367,7 +1420,9 @@ while [[ ${t41} -lt ${T41_RUNS} ]]; do
   assert_has "merge しない理由に到達性を名指しする（${t41} 回目）" "merge しない: gh pr merge が GitHub API に届かなかった" "${out}"
   assert_hasnt "merge で書き込みが割り込まれない（${t41} 回目）" "write error" "${out}"
 done
+}
 
+tests_42_to_46() {
 echo "== Test 42: CI に job が増えた後の main から、それより前に分かれた PR を待つ（#2883）=="
 # 再現の形（2026-11-10）: PR #2862 が windows-clippy を足して main に入った後、それより前の main から
 # 分かれた PR #2878（CI 7 本とも緑）を、main に追従した共有ツリーから merge-pr.sh したら返らなかった。
@@ -1390,15 +1445,31 @@ ADDED_JOB="  added:
 tgit() { git -c core.hooksPath=/dev/null -c commit.gpgsign=false -c user.email=probe@example.invalid -c user.name=probe "$@"; }
 
 # $1 = PR 番号, $2 = head に足す job（空可）, $3 = base（と手元の木）に足す job（空可）,
-# $4 = no-workflows なら head から .github を消す。head の SHA を HEAD_SHA_T に置き、api-pull.json を書く
+# $4 = no-workflows なら head から .github を消す。head の SHA を HEAD_SHA_T に置き、api-pull.json を書く。
+# 手元の木・origin・worker は git を十数回起こして作るので、引数と元の workflow が同じなら 1 回だけ作って
+# 写す（#3133）。腕が使うのはいつも自分の写しで、origin の置き場は相対パスなので写し先を指す
 seed_pr_repos() {
-  local repo="${CASE_DIR}/repo" origin="${CASE_DIR}/origin.git" worker="${CASE_DIR}/worker"
-  local pr="$1" head_extra="${2:-}" base_extra="${3:-}" mode="${4:-}"
+  local made
+  made="${TMP}/seeded/$({ printf '%s\n' "$@"; cat "${CASE_DIR}"/repo/.github/workflows/*.yml; } | cksum | tr ' ' '-')"
+  if [[ ! -d "${made}" ]]; then
+    mkdir -p "${made}"
+    cp -R "${CASE_DIR}/repo" "${made}/repo"
+    build_pr_repos "${made}" "$@"
+  fi
+  rm -rf "${CASE_DIR:?}/repo"
+  cp -R "${made}/repo" "${made}/origin.git" "${made}/worker" "${CASE_DIR}/"
+  HEAD_SHA_T="$(<"${made}/head-sha")"
+  printf '{"head":{"sha":"%s"},"base":{"ref":"main"}}\n' "${HEAD_SHA_T}" > "${TAKO_GH_MOCK_DIR}/api-pull.json"
+}
+# $1 = 置き場（repo はできている）, $2 以降 = seed_pr_repos の引数
+build_pr_repos() {
+  local repo="$1/repo" origin="$1/origin.git" worker="$1/worker"
+  local pr="$2" head_extra="${3:-}" base_extra="${4:-}" mode="${5:-}"
   tgit -C "${repo}" add -A >/dev/null 2>&1
   tgit -C "${repo}" commit -qm "分かれる前の main" >/dev/null 2>&1
   tgit -C "${repo}" branch -M main >/dev/null 2>&1
   tgit init -q --bare "${origin}" >/dev/null 2>&1
-  tgit -C "${repo}" remote add origin "${origin}"
+  tgit -C "${repo}" remote add origin ../origin.git
   tgit -C "${repo}" push -q origin main >/dev/null 2>&1
   tgit clone -q -b main "${origin}" "${worker}" >/dev/null 2>&1
   echo "PR の変更" > "${worker}/change.txt"
@@ -1407,14 +1478,14 @@ seed_pr_repos() {
   tgit -C "${worker}" add -A >/dev/null 2>&1
   tgit -C "${worker}" commit -qm "PR の head" >/dev/null 2>&1
   tgit -C "${worker}" push -q origin "HEAD:refs/pull/${pr}/head" >/dev/null 2>&1
-  HEAD_SHA_T="$(git -C "${worker}" rev-parse HEAD)"
+  tgit -C "${worker}" remote set-url origin ../origin.git
+  git -C "${worker}" rev-parse HEAD > "$1/head-sha"
   # head が分かれた後に base が job を足して進み、手元の木（共有ツリー）もそれに追従する
   if [[ -n "${base_extra}" ]]; then
     printf '%s\n' "${base_extra}" >> "${repo}/.github/workflows/ci.yml"
     tgit -C "${repo}" commit -qam "base に job を足す" >/dev/null 2>&1
     tgit -C "${repo}" push -q origin main >/dev/null 2>&1
   fi
-  printf '{"head":{"sha":"%s"},"base":{"ref":"main"}}\n' "${HEAD_SHA_T}" > "${TAKO_GH_MOCK_DIR}/api-pull.json"
 }
 view_json() { # $1 = PR 番号
   printf '{"number":%s,"state":"OPEN","isDraft":false,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN",
@@ -1651,6 +1722,43 @@ out="$(TAKO_WAIT_PR_CHECKS_EXPECT="${CF},${MAC},${WIN}" run_wait 2909 --timeout 
 assert_eq "TAKO_WAIT_PR_CHECKS_EXPECT は従来どおり書いた名前だけで判定する" "$?" "0"
 assert_eq "上書きでは PR を引かない" "$(calls_of 'pulls/')" "0"
 assert_has "出どころを言う" "期待名の出どころ: TAKO_WAIT_PR_CHECKS_EXPECT" "${out}"
+}
+
+# ---------------------------------------------------------------- 3 組を並べて走らせる（#3133）
+# 同時に走るのは 3 本まで（1 本は短い子プロセスを順に起こすだけ。CI の macOS の runner は 3 コア）。
+# 腕の置き場・偽 gh の応答・時計は腕ごとの dir、件数は組ごとのシェルにあり、組の間で共有しない。
+# 出力は組ごとに溜め、節の番号の順に、書かれた端から出す（固まっても、どの節まで進んだかがログに残る）
+LANES="tests_1_to_29 tests_30_to_41 tests_42_to_46"
+LANE_PIDS=""
+for lane in ${LANES}; do
+  : > "${TMP}/${lane}.out"
+  (
+    "${lane}"
+    echo "${PASS} ${FAIL}" > "${TMP}/${lane}.count"
+  ) >> "${TMP}/${lane}.out" 2>&1 &
+  LANE_PIDS="${LANE_PIDS} $!"
+done
+# shellcheck disable=SC2086 # pid の並びを語に分ける
+set -- ${LANE_PIDS}
+for lane in ${LANES}; do
+  # 書くのは cat に任せる（組が終わった SIGCHLD が、親のシェルの書き込みに重ならない = #2690）。
+  # 同じ fd を渡すので、次の cat は前の続きから読む
+  exec 3< "${TMP}/${lane}.out"
+  while kill -0 "$1" 2>/dev/null; do
+    cat <&3
+    "${TAKO_MOCK_REAL_SLEEP}" 0.2
+  done
+  cat <&3
+  exec 3<&-
+  shift
+  if [[ -f "${TMP}/${lane}.count" ]]; then
+    read -r lane_pass lane_fail < "${TMP}/${lane}.count"
+    PASS=$((PASS + lane_pass))
+    FAIL=$((FAIL + lane_fail))
+  else
+    ng "${lane} が最後の節まで走る" "途中で止まった。上の出力の最後の節を見る"
+  fi
+done
 
 echo
 echo "=== 結果: PASS=${PASS} FAIL=${FAIL} ==="
