@@ -10,8 +10,9 @@
 #   **Windows 形（ペインの PowerShell の起動引数で読ませる経路。#2432 より前は `$PROFILE`
 #   へブロックを置いていた）の表示・注記・残りの判断**は
 #   macOS 上で `Status` を組んで通す Rust 側（`shell_integration::stage_tests` と
-#   番犬 `issue1504_setup_shell_integration_watchdog`）が担当するので、
-#   このスクリプトの最後でまとめて走らせて件数を数える（実機は要求しない）。
+#   番犬 `issue1504_setup_shell_integration_watchdog`）が担当する（実機は要求しない）。
+#   全数の `cargo test --workspace` に含まれるのでこのスクリプトでは回さず、
+#   個別に走らせるコマンドを最後に案内する（#3131）。
 #
 # どう隔離するか（**本番の ~/.zshrc / ~/.zprofile / ~/Library/... へ 1 バイトも書かない**）:
 #   - `HOME` を一時ディレクトリへ振る（`TAKO_DATA_DIR` では `~/.zshrc` を隔離できない）
@@ -36,7 +37,6 @@ export TAKO_LANG=ja
 unset TAKO_SOCKET TAKO_TOKEN TAKO_PANE_ID
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-. "$ROOT/scripts/lib/queue.sh" # run_heavy = 重い処理を順番待ちへ（#1994）
 TAKO="${TAKO_BIN:-$ROOT/target/debug/tako}"
 PTY="$ROOT/scripts/lib/pty-answer.py"
 PASS=0; FAIL=0
@@ -268,20 +268,14 @@ if [ -z "${TAKO_1504_LEGACY:-}" ]; then
   missing  "旧アームは統合スクリプトを置かない（#1504 の症状）" "$SI"
 fi
 
-# --- H. Windows 形の分岐と番犬（Rust 側）------------------------------------
-# 実機を持たない環境で Launch 経路（ペインの PowerShell の起動引数で読ませる。#2432）の
-# 表示・注記・残りを通すのはここ。`Status` を組んで純粋関数へ渡すので macOS でも全分岐を通る
-echo "== H) Windows 形の分岐と配線の番犬（Rust） =="
-for t in "-p tako-control --lib shell_integration::" \
-         "-p tako-control --test issue1504_setup_shell_integration_watchdog" \
-         "-p tako-control --lib setup_remaining::"; do
-  # shellcheck disable=SC2086
-  if ( cd "$ROOT" && run_heavy cargo test $t -- --quiet ) > "$SANDBOX/h.log" 2>&1; then
-    ok "cargo test ${t}（$(grep -oE '[0-9]+ passed' "$SANDBOX/h.log" | head -1)）"
-  else
-    ng "cargo test ${t} が落ちた: $(tail -3 "$SANDBOX/h.log" | tr '\n' ' ')"
-  fi
-done
+# --- Windows 形の分岐と番犬（Rust 側）はここでは回さない（#3131）---------------
+# 全数の `cargo test --workspace`（CI は `macos` ジョブ）が受け持つ。ここで `-p tako-control` で回すと
+# feature の宇宙が `--workspace` と違う（#1383）ので、同じテストを組み直して CI で 200〜300 秒かかっていた
+echo
+echo "Windows 形の表示・残りと配線の番犬（Rust）は全数の cargo test --workspace が受け持つ。個別に走らせるなら:"
+echo "  tako queue cargo test -p tako-control --lib shell_integration::"
+echo "  tako queue cargo test -p tako-control --test issue1504_setup_shell_integration_watchdog"
+echo "  tako queue cargo test -p tako-control --lib setup_remaining::"
 
 echo
 echo "===================================="
