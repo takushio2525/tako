@@ -83,7 +83,8 @@ impl Write for Stream {
 }
 
 pub struct RefinedTcpStream {
-    stream: Stream,
+    // `None` only while being dropped
+    stream: Option<Stream>,
     close_read: bool,
     close_write: bool,
 }
@@ -98,13 +99,13 @@ impl RefinedTcpStream {
         let (read, write) = (stream.clone(), stream);
 
         let read = RefinedTcpStream {
-            stream: read,
+            stream: Some(read),
             close_read: true,
             close_write: false,
         };
 
         let write = RefinedTcpStream {
-            stream: write,
+            stream: Some(write),
             close_read: false,
             close_write: true,
         };
@@ -112,41 +113,52 @@ impl RefinedTcpStream {
         (read, write)
     }
 
+    fn stream(&mut self) -> &mut Stream {
+        match &mut self.stream {
+            Some(stream) => stream,
+            None => unreachable!(),
+        }
+    }
+
     /// Returns true if this struct wraps around a secure connection.
     #[inline]
     pub(crate) fn secure(&self) -> bool {
-        self.stream.secure()
+        self.stream.as_ref().map_or(false, Stream::secure)
     }
 
     pub(crate) fn peer_addr(&mut self) -> IoResult<Option<SocketAddr>> {
-        self.stream.peer_addr()
+        self.stream().peer_addr()
     }
 }
 
 impl Drop for RefinedTcpStream {
     fn drop(&mut self) {
         if self.close_read {
-            self.stream.shutdown(Shutdown::Read).ok();
+            self.stream().shutdown(Shutdown::Read).ok();
         }
 
         if self.close_write {
-            self.stream.shutdown(Shutdown::Write).ok();
+            self.stream().shutdown(Shutdown::Write).ok();
         }
+
+        // the other half may still be in use, see `hold_connections_open`
+        let _closing = crate::hold_connections_open();
+        self.stream = None;
     }
 }
 
 impl Read for RefinedTcpStream {
     fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
-        self.stream.read(buf)
+        self.stream().read(buf)
     }
 }
 
 impl Write for RefinedTcpStream {
     fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
-        self.stream.write(buf)
+        self.stream().write(buf)
     }
 
     fn flush(&mut self) -> IoResult<()> {
-        self.stream.flush()
+        self.stream().flush()
     }
 }

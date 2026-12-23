@@ -418,6 +418,19 @@ pub fn issue3162_legacy() -> bool {
         )
 }
 
+/// #3171 の A/B の env（`1` = 修正前の形 = tiny_http が接続の fd を、走査が終わるのを待たずに閉じる）
+pub const ISSUE3171_LEGACY_ENV: &str = "TAKO_3171_LEGACY";
+
+/// #3171 の A/B が立っているか（**門はここ 1 か所**。検証プロセスの外では常に false = 本番では効かない）。
+/// 走査の側が接続の札を取らない形にする（`imp::FdScan::begin`）ので、写しの tiny_http は env を読まない
+pub fn issue3171_legacy() -> bool {
+    tako_core::paths::is_verification_process()
+        && matches!(
+            std::env::var(ISSUE3171_LEGACY_ENV).ok().as_deref(),
+            Some("1" | "true" | "on")
+        )
+}
+
 /// 引き当てた接続のソケットの複製（[`adopt_upgraded_socket`]）。`TcpStream` として使い、手放すと、開いている fd の
 /// 走査が終わるのを待ってから閉じる（#3162）。
 ///
@@ -425,6 +438,8 @@ pub fn issue3162_legacy() -> bool {
 /// して二度と戻さない（#3147 の待ち受けと同じ仕組み）。複製の番号は開いている fd の一覧に載るので、ほかのワーカーの
 /// 引き当て・受信の見張りの列挙が当たる。重なると tiny_http が持つ元の接続の待つ読みが EBADF で返り、
 /// keep-alive の次の要求を待てずに接続が切れた。
+///
+/// tiny_http が持つ元の fd 2 本を閉じる側は、写しの `RefinedTcpStream` の drop が同じように待つ（#3171）。
 ///
 /// `try_clone` で増やさない（増えた方は待たずに閉じる）。境界の中の走査（`imp::FdScan` を持つ関数）では作らない・
 /// 手放さない（走査が終わるのを自分で待って止まる）
@@ -1125,12 +1140,18 @@ mod imp {
     /// 引き当てた複製（`AdoptedSocket`）を閉じるのも同じ札を取る（[`close_adopted`]。#3162）。受け入れた接続の
     /// ソケット本体は tiny_http の側の fd と共有しているので、重なると接続の側が同じく排出中になる。
     ///
+    /// tiny_http が受け入れた接続の fd を閉じるのも待たせる（もう 1 枚の札 `tiny_http::hold_connections_open`。#3171）。
+    /// tiny_http は 1 つの接続に fd を 2 本（読み側・書き側）持ち、片方を先に閉じる。走査が重なると残った方の待つ
+    /// 読み書きが EBADF で返り、書いている途中の大きな応答が切れる。2 枚取るのはここだけ・順はいつも「待ち受け → 接続」で、
+    /// tiny_http の閉じる側はどちらか 1 枚しか取らないので、待ち合って止まることは無い。
+    ///
     /// 番号で待ち受けの fd を飛ばす形にしないのは、飛ばすかを決めてから当てるまでに閉じられうるのと、閉じた直後に
-    /// 同じ番号が受け入れた接続へ使い回されると、その接続を引き当て損ねるため。札は 1 枚なので走査どうしも重ならない
-    /// （走査の中で開いた複製を閉じるのも重ならない）。持ったままもう 1 枚取らない（自分を待つ）= 札を持つ関数の中で
-    /// `AdoptedSocket` を作らない・手放さない
+    /// 同じ番号が受け入れた接続へ使い回されると、その接続を引き当て損ねるため。待ち受けの札は同時に 1 本のスレッドしか
+    /// 持てないので、走査どうしも重ならない（走査の中で開いた複製を閉じるのも重ならない）。持ったまま取り直さない
+    /// （自分を待つ）= 札を持つ関数の中で `AdoptedSocket`・tiny_http の要求を作らない・手放さない
     struct FdScan {
         _listeners: Option<tiny_http::ListenersOpen>,
+        _connections: Option<tiny_http::ConnectionsOpen>,
     }
 
     impl FdScan {
@@ -1139,14 +1160,20 @@ mod imp {
             if crate::remote_accept::issue3147_legacy() {
                 return Self::ungated();
             }
+            let listeners = tiny_http::hold_listeners_open();
+            let connections = (!super::issue3171_legacy()).then(tiny_http::hold_connections_open);
             Self {
-                _listeners: Some(tiny_http::hold_listeners_open()),
+                _listeners: Some(listeners),
+                _connections: connections,
             }
         }
 
         /// 札を取らない（修正前の形。#3147 / #3162 の A/B の旧アームだけ）
         fn ungated() -> Self {
-            Self { _listeners: None }
+            Self {
+                _listeners: None,
+                _connections: None,
+            }
         }
 
         /// 待ち受けのソケットか（fd が閉じている・ソケットでないなら false）。
@@ -1385,6 +1412,33 @@ mod imp {
                         && scan.sock_addr(*fd, libc::getpeername).is_none()
                 })
                 .collect()
+        }
+
+        /// `connect` で繋いだ接続を tiny_http が受け入れて持つ fd 2 本（accept の fd, その `try_clone`。#3171）。
+        /// `budget` のうちに 2 本にならなければ None。
+        ///
+        /// 2 本は番号の若い順で見分ける（空いている番号の若い方から取るので、間に fd が閉じなければ accept が先）。
+        /// 列挙は `/dev/fd` を開いて閉じるので、受け入れと重なると順が逆になる（見張りと並べた実測で 2000 回中
+        /// 158 回）。札を持ったまま繋いでほかの走査を待たせ、ここも `/dev/fd` を開かずに番号を順に見る
+        pub fn accepted_halves<T>(
+            budget: Duration,
+            connect: impl FnOnce() -> (T, super::SocketAddr),
+        ) -> Option<(T, [libc::c_int; 2])> {
+            let scan = super::FdScan::begin();
+            let (conn, me) = connect();
+            let deadline = std::time::Instant::now() + budget;
+            loop {
+                let fds: Vec<libc::c_int> = (0..libc::FD_SETSIZE as libc::c_int)
+                    .filter(|fd| scan.sock_addr(*fd, libc::getpeername) == Some(me))
+                    .collect();
+                if let [accepted, cloned] = fds[..] {
+                    return Some((conn, [accepted, cloned]));
+                }
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
 
         /// fd へ syscall を当てる直前に呼ばれる

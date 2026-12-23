@@ -4,10 +4,12 @@
 > `[patch.crates-io]` in the workspace `Cargo.toml`. The code changes are the ones in
 > tiny-http/tiny-http#294 (drain unread request bodies through a fixed-size buffer),
 > tiny-http/tiny-http#291 (do not reserve an idle worker twice during a burst of connections),
-> and a small tako-only addition in `src/lib.rs` (the accept thread reports that it has ended, and
-> waits for `hold_listeners_open` before it closes the listening socket).
+> and two small tako-only additions: the accept thread reports that it has ended, and waits for
+> `hold_listeners_open` before it closes the listening socket (`src/lib.rs`); and the two halves of
+> an accepted connection wait for `hold_connections_open` before they close their descriptors
+> (`src/lib.rs`, `src/util/refined_tcp_stream.rs`).
 > Remove this copy once crates.io ships a tiny_http release that contains both fixes and an
-> equivalent of that addition.
+> equivalent of those additions.
 
 ## 何の写しか
 
@@ -135,7 +137,41 @@ ECONNABORTED を返して抜ける。tako の監督（`remote_accept`）は待�
 受け入れのスレッドが抜けたことを fd に触れずに知る口と、走査の間は閉じるのを待たせる口は、待ち受けを持っている
 tiny_http の中にしか作れない（`Server` は待ち受けを外から見せず、閉じるのは受け入れのスレッド）。
 
-### 4. `Cargo.toml` の末尾に `[lints.rust] warnings = "allow"`
+### 4. `src/util/refined_tcp_stream.rs` の接続の fd の閉じ方と、待たせる札（tako だけの差分）
+
+上流の PR は無い。足した公開の口は 1 つ（`src/lib.rs` の `hold_connections_open` → `ConnectionsOpen`）で、既存の口の形と
+振る舞いは変えていない。`RefinedTcpStream` は `Stream` を `Option` で持ち（`None` になるのは drop の中だけ）、`shutdown` は
+今までどおりその場で行い、fd を閉じるところだけ札の錠を取る。
+
+```diff
+--- a/src/util/refined_tcp_stream.rs
++++ b/src/util/refined_tcp_stream.rs
+@@ pub struct RefinedTcpStream
+-    stream: Stream,
++    // `None` only while being dropped
++    stream: Option<Stream>,
+@@ impl Drop for RefinedTcpStream
+         if self.close_write {
+-            self.stream.shutdown(Shutdown::Write).ok();
++            self.stream().shutdown(Shutdown::Write).ok();
+         }
++
++        // the other half may still be in use, see `hold_connections_open`
++        let _closing = crate::hold_connections_open();
++        self.stream = None;
+     }
+```
+
+（ほかの行は `self.stream` を `self.stream()` で引く形への置き換えだけ）
+
+**理由**（tako の Issue #3171）: tiny_http は受け入れた接続 1 本に fd を 2 本持つ（accept の fd = 書き側、その
+`try_clone` = 読み側）。次の要求がもう来ないと分かると（`Connection: close`・相手の片側閉じ・受信の期限切れ）、応答を
+書いている途中でも読み側を閉じる。macOS では、その瞬間に別のスレッドの `getpeername` 等が同じ番号に当たっていると、
+差分 3 と同じ仕組みでソケット本体が排出中になり、書き側の待つ書きが EBADF で返って大きな応答が途中で切れた。本文を
+読まずに断ったときは逆に書き側が先に閉じ、残りの本文の読み捨てが打ち切られて、送っている相手へ RST が返った。
+どちらの半分も `RefinedTcpStream` の drop でしか閉じないので、待たせる所はここ 1 つで足りる。
+
+### 5. `Cargo.toml` の末尾に `[lints.rust] warnings = "allow"`
 
 registry の依存は cargo が `--cap-lints allow` で警告を黙らせるが、path の写しは local の扱いになり、
 上流のコードの警告（未使用の import・使われない trait の 2 件）が毎回のビルドに出て、警告ゲート
@@ -155,7 +191,8 @@ registry の依存は cargo が `--cap-lints allow` で警告を黙らせるが�
 ## 外す条件
 
 crates.io の tiny_http が、この確保（差分 1）と仕事の積み残し（差分 2）の両方を直し、受け入れのスレッドの終わりを
-fd に触れずに知って閉じるのを待たせる口（差分 3）にあたるものを持った版を出したら外す。
+fd に触れずに知って閉じるのを待たせる口（差分 3）と、接続の fd を閉じるのを待たせる口（差分 4）にあたるものを持った版を
+出したら外す。
 一部だけなら、残りの差分を当てたまま版を上げる（写しを作り直し、表を新しい配布物の値にする）。
 0.12.x の版なら、ワークスペースの `Cargo.toml` の `[patch.crates-io]` と `exclude` の `vendor`、
 この `vendor/tiny_http/` を消し、番犬（`crates/tako-control/tests/issue3101_tiny_http_drain_watchdog.rs`・
@@ -170,7 +207,7 @@ fd に触れずに知って閉じるのを待たせる口（差分 3）にあた
 
 `crates/tako-control/tests/issue3101_tiny_http_drain_watchdog.rs` が次を検査する。
 
-- 写しの各ファイルが、下の表の配布物の sha256 と一致する（差分を当てた 4 ファイルとこのファイルを除く）。
+- 写しの各ファイルが、下の表の配布物の sha256 と一致する（差分を当てた 5 ファイルとこのファイルを除く）。
   表に無いファイルが増えていない・写さなかったファイルが戻っていない
 - `EqualReader::drop` が残りの長さで確保しない（固定の大きさのバッファで読み捨てる）
 - `Cargo.toml` の `[patch.crates-io]` と `exclude`、`Cargo.lock` の tiny_http が registry ではなく写しを指す
@@ -186,6 +223,8 @@ fd に触れずに知って閉じるのを待たせる口（差分 3）にあた
 
 - 受け入れのスレッドが待ち受けを `AcceptListener` で持ち、印を立ててから札の内側で閉じる
 - 札を持つ間は待ち受けが閉じず、受け入れのスレッドが抜けたことは閉じる前に分かる
+- `RefinedTcpStream` が `shutdown` の後に札の内側で接続の fd を閉じる。札を持つ間は 2 本とも閉じず、応答の終わりは
+  先に相手へ届く
 
 ## 配布物の各ファイルの sha256
 

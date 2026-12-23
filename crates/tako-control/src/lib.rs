@@ -156,6 +156,9 @@ pub mod stale_binary;
 pub mod tailscale;
 pub mod task_checkpoints;
 pub mod telemetry;
+/// tiny_http が接続の fd を閉じる瞬間に、開いている fd の走査を重ねる注入（#3171）
+#[cfg(all(test, target_os = "macos"))]
+mod test_conn_close;
 /// fd 表を埋める注入（tiny_http の待ち受けの accept の誤りのテスト。#3060 / #3067）
 #[cfg(all(test, unix))]
 mod test_fd_fill;

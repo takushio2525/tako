@@ -15,11 +15,12 @@
 //! 8 KiB のバッファで読み捨てる）だけを当てた写し（`vendor/tiny_http/`）を `[patch.crates-io]` で使う。
 //! 差分・理由・外す条件は `vendor/tiny_http/PATCHES.md`。同じ写しへ #3125 で `TaskPool::spawn` の差分
 //! （上流 PR tiny-http/tiny-http#291 と同じ）も当てた（その形と振る舞いは `issue3125_tiny_http_task_pool_watchdog.rs`）。
-//! #3147 で受け入れのスレッドの印と閉じるのを待たせる札（`src/lib.rs`。`issue3147_listener_fd_watchdog.rs`）も足した。
+//! #3147 で受け入れのスレッドの印と閉じるのを待たせる札（`src/lib.rs`）、#3171 で接続の fd を閉じるのを待たせる札
+//! （`src/lib.rs`・`src/util/refined_tcp_stream.rs`）も足した（どちらも `issue3147_listener_fd_watchdog.rs`）。
 //!
 //! ## この番犬が見ること
 //!
-//! - 写しの各ファイルが PATCHES.md の表（配布物の sha256）と一致する。差分を当てた 4 ファイルと PATCHES.md
+//! - 写しの各ファイルが PATCHES.md の表（配布物の sha256）と一致する。差分を当てた 5 ファイルと PATCHES.md
 //!   だけが例外で、表に無いファイルが増えていない・写さなかったファイルが戻っていない（一括の書き換えで
 //!   写しが黙って変わらない）
 //! - `EqualReader::drop` が残りの長さで確保しない
@@ -47,10 +48,12 @@ const ISIZE_MAX_PLUS_1: u64 = i64::MAX as u64 + 1;
 const BUDGET: Duration = Duration::from_secs(20);
 
 /// 差分を当てたファイル（配布物の sha256 と一致しないのが正しい。中身は下の検査と
-/// `issue3125_tiny_http_task_pool_watchdog.rs`（`task_pool.rs`）・`issue3147_listener_fd_watchdog.rs`（`lib.rs`）で見る）
-const PATCHED: [&str; 4] = [
+/// `issue3125_tiny_http_task_pool_watchdog.rs`（`task_pool.rs`）・`issue3147_listener_fd_watchdog.rs`（`lib.rs`・
+/// `refined_tcp_stream.rs`）で見る）
+const PATCHED: [&str; 5] = [
     "src/lib.rs",
     "src/util/equal_reader.rs",
+    "src/util/refined_tcp_stream.rs",
     "src/util/task_pool.rs",
     "Cargo.toml",
 ];
@@ -154,7 +157,7 @@ fn 写しは配布物そのものに差分だけを当てた形() {
     }
     assert!(
         drifted.is_empty(),
-        "写しのファイルが配布物と違う（差分は EqualReader::drop・TaskPool::spawn（#3125）・受け入れのスレッドの印と札（#3147）と Cargo.toml の lints だけ）: {drifted:?}"
+        "写しのファイルが配布物と違う（差分は EqualReader::drop・TaskPool::spawn（#3125）・受け入れのスレッドの印と札（#3147）・接続の fd を閉じる所の札（#3171）と Cargo.toml の lints だけ）: {drifted:?}"
     );
     for path in &PATCHED {
         assert_ne!(
