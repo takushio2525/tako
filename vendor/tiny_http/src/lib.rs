@@ -183,6 +183,33 @@ pub fn hold_listeners_open() -> ListenersOpen {
     )
 }
 
+// taken to close one of the two descriptors of an accepted connection
+static CONNECTION_CLOSE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// While this guard is alive, this crate closes no descriptor of an accepted connection
+/// (see `hold_connections_open`).
+#[must_use]
+pub struct ConnectionsOpen(std::sync::MutexGuard<'static, ()>);
+
+/// Makes the threads that are done with one half of an accepted connection wait before they close
+/// its descriptor.
+///
+/// An accepted connection has two descriptors for one socket, a reading and a writing half, and
+/// one half is often closed while the other one is still in use: the reading half is closed as
+/// soon as no more requests can come, which may be in the middle of writing a long response. On
+/// macOS, if another thread is inside a system call on the descriptor being closed, the socket is
+/// marked as draining for good, and every read or write that has to wait on the other half fails
+/// with `EBADF`. Hold this guard for the same kind of scan as `hold_listeners_open`. A thread that
+/// takes both takes `hold_listeners_open` first. Do not take the guard twice on one thread, and do
+/// not drop a `Request` or anything obtained from one while holding it.
+pub fn hold_connections_open() -> ConnectionsOpen {
+    ConnectionsOpen(
+        CONNECTION_CLOSE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
 // the listening socket owned by an accept thread; dropped when the thread ends, also by a panic
 struct AcceptListener {
     listener: Option<Listener>,

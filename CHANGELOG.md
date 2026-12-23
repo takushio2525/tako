@@ -31,6 +31,12 @@ change-type tag. Entries without a platform tag apply to every platform.
   Fixed a rare case where the phone-access daemon dropped a reused (keep-alive) connection when another request
   or a monitoring check landed in the very instant a request finished. Clients could simply reconnect, and there
   is no record of it happening in practice (#3162)
+- [macOS] スマホ接続の daemon と GUI 内蔵の MCP の HTTP（`TAKO_MCP_URL`）で、大きな応答や 30 秒を超えるダウンロードの
+  途中に別の要求や見張りの処理が重なると、応答が最後まで届かずに切れることがある問題を修正。ごく短い間に重なったときだけの
+  形で、実際に起きた記録は無い (#3171)
+  Fixed a rare case where the phone-access daemon and the GUI's built-in MCP HTTP endpoint (`TAKO_MCP_URL`) cut a
+  large response, or a download longer than 30 seconds, short when another request or a monitoring check landed in
+  a very brief window. There is no record of it happening in practice (#3171)
 
 ## [0.8.48] - 2026-12-23
 

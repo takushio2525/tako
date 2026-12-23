@@ -1,5 +1,5 @@
-//! **#3147 / #3162 の番犬**: 待ち受けの fd・引き当てた接続の複製へ、閉じる瞬間と重なりうる syscall を当てる形を
-//! 戻さない・足さない。
+//! **#3147 / #3162 / #3171 の番犬**: 待ち受けの fd・引き当てた接続の複製・tiny_http が持つ接続の fd へ、閉じる
+//! 瞬間と重なりうる syscall を当てる形を戻さない・足さない。
 //!
 //! ## 何が起きうるのか
 //!
@@ -19,6 +19,11 @@
 //! keep-alive の次の要求を待てずに切れる。いまは、引き当ての返り値を包み（`AdoptedSocket`）にして、手放すと同じ札の
 //! 内側で閉じる。
 //!
+//! tiny_http 自身が持つ接続の fd も同じだった（#3171）。1 つの接続に読み側と書き側の 2 本があり、片方を先に閉じるので、
+//! 走査が重なると残った方の待つ読み書きが EBADF で返る（書いている途中の大きな応答が切れる・断りの後に本文を
+//! 送っている相手の接続が切れる）。いまは、写しの `RefinedTcpStream` の drop がもう 1 枚の札
+//! （`tiny_http::hold_connections_open`）の内側で閉じ、走査は 2 枚とも持つ間だけ当てる。
+//!
 //! ## ここで止めるもの（file:line で名指す）
 //!
 //! 1. 写し（`vendor/tiny_http/src/lib.rs`）: 受け入れのスレッドが待ち受けを `AcceptListener` で持ち、drop で
@@ -32,7 +37,7 @@
 //!    （`listener_fd_alive`）は、その中の A/B の旧アーム（`if self.cfg.watch_fd {`）だけ
 //! 4. 製品コード全体: 自分が持っていない fd へ当てうる口（下の [`FD_TOUCHERS`]）を境界 B4 の外へ足さない。
 //!    残しているものは理由つきの許可リスト（[`ALLOWED`]）
-//! 5. A/B のゲート（`TAKO_3147_LEGACY` / `TAKO_3162_LEGACY`）は 1 か所で、検証プロセスの門の内側
+//! 5. A/B のゲート（`TAKO_3147_LEGACY` / `TAKO_3162_LEGACY` / `TAKO_3171_LEGACY`）は 1 か所で、検証プロセスの門の内側
 //! 6. 引き当てた複製の閉じ方（境界 B4。#3162）:
 //!    - 引き当ての公開の口は包み（`AdoptedSocket`）を返し、素の複製を返す `imp` の引き当てはその口からだけ呼ぶ
 //!    - 包みの drop は `imp::close_adopted` を通り、札（`FdScan::begin()`）を取ってから閉じる。取らないのは A/B の
@@ -40,6 +45,12 @@
 //!    - 行き詰まりを作らない: 札を持つ関数の中で包みを作らない・手放さない（[`TAKES_HOLD`]）。札
 //!      （`hold_listeners_open`）を取るのは境界 B4 の `FdScan::begin` だけ（ほかで持つと、その中の複製の drop が
 //!      自分の札を待って止まる）
+//! 7. tiny_http が持つ接続の fd の閉じ方（#3171）:
+//!    - 写し（`vendor/tiny_http/src/util/refined_tcp_stream.rs`）の `RefinedTcpStream` は、`shutdown` の後に札
+//!      （`hold_connections_open()`）を取ってから fd を閉じる
+//!    - `FdScan::begin` は「待ち受けの札 → 接続の札」の順に 2 枚取る（逆の順に取る所を作らない）。接続の札を
+//!      取らないのは A/B の旧アーム（`issue3171_legacy()`）だけ
+//!    - 札を持つ関数の中で tiny_http の要求を手放さない（[`TAKES_HOLD`]）
 //!
 //! ## 残しているもの（重ならない・重なっても害が無い理由）
 //!
@@ -53,7 +64,9 @@
 //! 振る舞い（macOS）: `remote::accept_tests::issue3147_*`・`mcp::http::tests::accept_error::issue3147_*`（fd を掴む窓を
 //! `select` で広げ、修正前の形は張り直した後に答えず、修正後は答える）・`remote_accept::tests::issue3147_*`（見つける
 //! 速さは両方の形で同じ）。引き当てた複製は `remote::adopted_close_tests::issue3162_*`（同じ接続の次の要求に答えるか）と
-//! `platform::local_endpoint::tests::issue3162_*`（待つ読みの誤りの番号）。
+//! `platform::local_endpoint::tests::issue3162_*`（待つ読みの誤りの番号）。tiny_http が持つ接続の fd は
+//! `remote::conn_close_tests::issue3171_*`（大きな応答が最後まで届くか）と `mcp::http::conn_close_tests::issue3171_*`
+//! （それに加えて、断りの後の残りの本文を受け取るか）。
 //! 写しの sha256 は `issue3101_tiny_http_drain_watchdog.rs`。
 
 use std::net::TcpStream;
@@ -67,6 +80,7 @@ mod production_range;
 mod call_graph;
 
 const VENDOR: &str = "vendor/tiny_http/src/lib.rs";
+const VENDOR_CONN: &str = "vendor/tiny_http/src/util/refined_tcp_stream.rs";
 const ENDPOINT: &str = "crates/tako-control/src/platform/local_endpoint.rs";
 const ACCEPT: &str = "crates/tako-control/src/remote_accept.rs";
 
@@ -184,6 +198,14 @@ fn vendor_offenders(raw: &str) -> Vec<String> {
     out.extend(in_order(
         VENDOR,
         &src,
+        None,
+        "hold_connections_open",
+        &["CONNECTION_CLOSE", ".lock()"],
+        "接続の札が錠を取っていない（走査の間も接続の fd が閉じる。#3171）",
+    ));
+    out.extend(in_order(
+        VENDOR,
+        &src,
         Some("Server"),
         "from_listener",
         &[
@@ -194,6 +216,43 @@ fn vendor_offenders(raw: &str) -> Vec<String> {
         "受け入れのスレッドが待ち受けを `AcceptListener` で持っていない（抜けても印が立たない）",
     ));
     out
+}
+
+/// tiny_http が持つ接続の fd の閉じ方（#3171）
+fn vendor_conn_offenders(raw: &str) -> Vec<String> {
+    let src = source(VENDOR_CONN, raw);
+    in_order(
+        VENDOR_CONN,
+        &src,
+        Some("RefinedTcpStream"),
+        "drop",
+        &[
+            ".shutdown(Shutdown::Read)",
+            ".shutdown(Shutdown::Write)",
+            "let _closing = crate::hold_connections_open();",
+            "self.stream = None;",
+        ],
+        "接続の fd を札の内側で閉じる形でない（走査の syscall と重なると、もう片方で書いている応答が切れる。#3171）",
+    )
+}
+
+/// 走査の札の取り方（#3171）: 待ち受け → 接続 の順に 2 枚。接続の札を取らないのは A/B の旧アームだけ
+fn scan_hold_offenders(raw: &str) -> Vec<String> {
+    let src = source(ENDPOINT, raw);
+    in_order(
+        ENDPOINT,
+        &src,
+        Some("FdScan"),
+        "begin",
+        &[
+            "let listeners = tiny_http::hold_listeners_open();",
+            "(!super::issue3171_legacy()).then(tiny_http::hold_connections_open);",
+            "_listeners: Some(listeners),",
+            "_connections: connections,",
+        ],
+        "走査が「待ち受けの札 → 接続の札」の順に 2 枚取って持つ形でない（tiny_http が接続の fd を閉じる瞬間と\
+         重なりうる・取る順が割れると待ち合って止まる。#3171）",
+    )
 }
 
 /// 開いている fd を走査する関数（札を取る）
@@ -287,6 +346,7 @@ const TAKES_HOLD: &[&str] = &[
     "super::shutdown_accepted(",
     "super::accepted_conns(",
     "super::adopt_listener(",
+    "tiny_http::Request",
 ];
 
 /// 引き当てた複製の閉じ方（#3162）
@@ -349,7 +409,13 @@ fn adopted_offenders(raw: &str) -> Vec<String> {
     out
 }
 
-/// 札を境界 B4 の外で取っている所（持ったまま引き当てた複製を手放すと止まる。#3162）
+/// 写しの札の口（閉じる側が待つ相手）と、入れた Issue
+const HOLDS: [(&str, &str); 2] = [
+    ("hold_listeners_open", "#3162"),
+    ("hold_connections_open", "#3171"),
+];
+
+/// 札を境界 B4 の外で取っている所（持ったまま引き当てた複製・tiny_http の要求を手放すと止まる。#3162 / #3171）
 fn hold_offenders(files: &[(String, String)]) -> Vec<String> {
     let mut out = Vec::new();
     for (rel, raw) in files {
@@ -357,13 +423,15 @@ fn hold_offenders(files: &[(String, String)]) -> Vec<String> {
         let begin = (rel == ENDPOINT)
             .then(|| fn_body(&src, Some("FdScan"), "begin", 0))
             .flatten();
-        for (at, _) in src.code.match_indices("hold_listeners_open") {
-            if !begin.is_some_and(|(s, e, _)| (s..e).contains(&at)) {
-                out.push(format!(
-                    "{rel}:{}: 札（`tiny_http::hold_listeners_open`）を境界 B4 の `FdScan::begin` の外で取っている = 持った\
-                     まま引き当てた複製を手放すと自分を待って止まる（#3162）",
-                    src.line_of(at)
-                ));
+        for (hold, issue) in HOLDS {
+            for (at, _) in src.code.match_indices(hold) {
+                if !begin.is_some_and(|(s, e, _)| (s..e).contains(&at)) {
+                    out.push(format!(
+                        "{rel}:{}: 札（`tiny_http::{hold}`）を境界 B4 の `FdScan::begin` の外で取っている = 持ったまま\
+                         引き当てた複製か tiny_http の要求を手放すと自分を待って止まる（{issue}）",
+                        src.line_of(at)
+                    ));
+                }
             }
         }
     }
@@ -460,7 +528,7 @@ fn product_files() -> Vec<(String, String)> {
                 let raw = std::fs::read_to_string(&path).unwrap_or_default();
                 // 速さのため、口の字面が無いファイルは読み解かない
                 if FD_TOUCHERS.iter().any(|n| raw.contains(n))
-                    || raw.contains("hold_listeners_open")
+                    || HOLDS.iter().any(|(hold, _)| raw.contains(hold))
                 {
                     let rel = path.strip_prefix(&root).expect("ルートの下");
                     out.push((rel.to_string_lossy().replace('\\', "/"), raw));
@@ -474,6 +542,8 @@ fn product_files() -> Vec<(String, String)> {
 #[test]
 fn 待ち受けのfdへ閉じる瞬間と重なるsyscallを当てない() {
     let mut hits = vendor_offenders(&read_rel(VENDOR));
+    hits.extend(vendor_conn_offenders(&read_rel(VENDOR_CONN)));
+    hits.extend(scan_hold_offenders(&read_rel(ENDPOINT)));
     hits.extend(endpoint_offenders(&read_rel(ENDPOINT)));
     hits.extend(adopted_offenders(&read_rel(ENDPOINT)));
     hits.extend(accept_offenders(&read_rel(ACCEPT)));
@@ -495,7 +565,7 @@ fn 待ち受けのfdへ閉じる瞬間と重なるsyscallを当てない() {
 /// A/B の env を読むのは製品コードに 1 か所で、検証プロセスの門より後
 #[test]
 fn ab_のゲートは1か所で検証プロセスの門の内側() {
-    for (file, issue) in [(ACCEPT, "3147"), (ENDPOINT, "3162")] {
+    for (file, issue) in [(ACCEPT, "3147"), (ENDPOINT, "3162"), (ENDPOINT, "3171")] {
         let needle = format!("std::env::var(ISSUE{issue}_LEGACY_ENV)");
         let gate_fn = format!("issue{issue}_legacy");
         let src = source(file, &read_rel(file));
@@ -658,6 +728,41 @@ fn 修正前の形の注入を名指す() {
             "    pub fn accepted_conns(local: SocketAddr) -> Vec<Accepted> {\n        let scan = FdScan::begin();\n",
             "    pub fn accepted_conns(local: SocketAddr) -> Vec<Accepted> {\n        let scan = FdScan::begin();\n        drop(super::adopt_upgraded_socket(local, local));\n",
         ),
+        (
+            "tiny_http が接続の fd を札を取らずに閉じる（#3171 の修正前の形）",
+            VENDOR_CONN,
+            vendor_conn_offenders,
+            "        let _closing = crate::hold_connections_open();\n",
+            "",
+        ),
+        (
+            "tiny_http が接続の fd を drop の後に閉じる（札はもう放している）",
+            VENDOR_CONN,
+            vendor_conn_offenders,
+            "        let _closing = crate::hold_connections_open();\n        self.stream = None;\n",
+            "        let _closing = crate::hold_connections_open();\n",
+        ),
+        (
+            "接続の札が錠を取らない",
+            VENDOR,
+            vendor_offenders,
+            "        CONNECTION_CLOSE\n",
+            "        LISTENER_CLOSE\n",
+        ),
+        (
+            "走査が接続の札を取らない（#3171 の修正前の形）",
+            ENDPOINT,
+            scan_hold_offenders,
+            "(!super::issue3171_legacy()).then(tiny_http::hold_connections_open);",
+            "None;",
+        ),
+        (
+            "走査が接続の札をその場で放す",
+            ENDPOINT,
+            scan_hold_offenders,
+            "                _connections: connections,\n",
+            "                _connections: None,\n",
+        ),
     ];
     for (what, rel, check, from, to) in cases {
         let raw = read_rel(rel);
@@ -669,7 +774,7 @@ fn 修正前の形の注入を名指す() {
         let hits = check(&raw.replacen(from, to, 1));
         assert!(
             hits.iter().any(|h| h.starts_with(&format!("{rel}:"))
-                && (h.contains("#3147") || h.contains("#3162"))),
+                && ["#3147", "#3162", "#3171"].iter().any(|i| h.contains(i))),
             "注入（{what}）を名指せない: {hits:?}"
         );
     }
@@ -684,16 +789,19 @@ fn 修正前の形の注入を名指す() {
         hits.len() == 1 && hits[0].starts_with("crates/tako-control/src/remote_http_recv.rs:2:"),
         "{hits:?}"
     );
-    // 境界の外で札を取る形（持ったまま複製を手放すと止まる）
-    let added = [(
-        "crates/tako-control/src/remote_http_send.rs".to_string(),
-        "fn quiet() {\n    let _open = tiny_http::hold_listeners_open();\n}\n".to_string(),
-    )];
-    let hits = hold_offenders(&added);
-    assert!(
-        hits.len() == 1 && hits[0].starts_with("crates/tako-control/src/remote_http_send.rs:2:"),
-        "{hits:?}"
-    );
+    // 境界の外で札を取る形（持ったまま複製・要求を手放すと止まる）
+    for (hold, _) in HOLDS {
+        let added = [(
+            "crates/tako-control/src/remote_http_send.rs".to_string(),
+            format!("fn quiet() {{\n    let _open = tiny_http::{hold}();\n}}\n"),
+        )];
+        let hits = hold_offenders(&added);
+        assert!(
+            hits.len() == 1
+                && hits[0].starts_with("crates/tako-control/src/remote_http_send.rs:2:"),
+            "{hits:?}"
+        );
+    }
 }
 
 /// 待つ上限（混み合った CI を見込む。満たせば待たない）
@@ -736,4 +844,55 @@ fn 素のtiny_httpは札を持つ間は待ち受けを閉じず抜けたこと�
         wait_until(|| TcpStream::connect(addr).is_err()),
         "札を放しても待ち受けが閉じない"
     );
+}
+
+/// このプロセスで開いている fd の数（一覧を開く 1 本も含む = 差だけを見る）
+#[cfg(unix)]
+fn open_fd_count() -> usize {
+    std::fs::read_dir("/dev/fd").expect("/dev/fd").count()
+}
+
+/// 写しの口の振る舞い（#3171）: 札を持つ間は、応答を書き終えた接続の fd を 2 本とも閉じず（相手には終わりが
+/// 届いている）、札を放すと閉じる。fd を数えるので子で走らせる
+#[cfg(unix)]
+#[test]
+fn 素のtiny_httpは札を持つ間は接続のfdを閉じず応答の終わりは先に届く() {
+    use std::io::{Read, Write};
+    if tako_core::run_alone!(素のtiny_httpは札を持つ間は接続のfdを閉じず応答の終わりは先に届く)
+    {
+        return;
+    }
+    let server = tiny_http::Server::http("127.0.0.1:0").expect("bind");
+    let addr = server.server_addr().to_ip().expect("TCP");
+    let before = open_fd_count();
+    let mut peer = TcpStream::connect(addr).expect("繋がる");
+    peer.set_read_timeout(Some(BUDGET)).expect("読みの期限");
+    peer.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .expect("要求を送れる");
+    let open = tiny_http::hold_connections_open();
+    // 札を持つスレッドで要求を手放すと自分を待って止まるので、受けて答えるのは別のスレッド
+    let worker = std::thread::spawn(move || {
+        let request = server.recv().expect("要求");
+        request
+            .respond(tiny_http::Response::from_string("ok"))
+            .expect("応答を書ける");
+        server
+    });
+    let mut answer = String::new();
+    peer.read_to_string(&mut answer)
+        .expect("札を持っていても応答の終わりは届く");
+    assert!(answer.ends_with("ok"), "{answer}");
+    // 相手 1 本 + 受け入れた側 2 本（読み側・書き側）
+    assert_eq!(
+        open_fd_count(),
+        before + 3,
+        "札を持っているのに接続の fd が閉じた"
+    );
+    drop(open);
+    assert!(
+        wait_until(|| open_fd_count() == before + 1),
+        "札を放しても接続の fd が閉じない: {} 本（繋ぐ前 {before} 本）",
+        open_fd_count()
+    );
+    drop(worker.join().expect("受けるスレッド"));
 }

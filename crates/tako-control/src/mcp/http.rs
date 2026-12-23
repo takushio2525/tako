@@ -1139,3 +1139,8 @@ mod tests {
 /// 読まれない・断った接続を読まない・`Content-Length` の要求は今までどおり通る）
 #[cfg(test)]
 mod transfer_encoding_tests;
+
+/// #3171 の tiny_http の接続の fd の閉じ方のテスト（読み側・書き側の fd を閉じる瞬間へ走査を重ね、大きな応答と
+/// 断りが最後まで届くことを、本物の受け口で確かめる）。macOS のソケットだけの形
+#[cfg(all(test, target_os = "macos"))]
+mod conn_close_tests;

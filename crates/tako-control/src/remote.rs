@@ -14975,3 +14975,8 @@ mod accept_tests;
 /// 答えることを、本番と同じ組み立ての daemon で確かめる）。macOS のソケットだけの形なので macOS でだけ組む
 #[cfg(all(test, target_os = "macos"))]
 mod adopted_close_tests;
+
+/// #3171 の tiny_http の接続の fd の閉じ方のテスト（応答を書いている間に読み側の fd を閉じる瞬間へ走査を重ね、
+/// 応答が最後まで届くことを、本番と同じ組み立ての daemon で確かめる）。macOS のソケットだけの形
+#[cfg(all(test, target_os = "macos"))]
+mod conn_close_tests;
