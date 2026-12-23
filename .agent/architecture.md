@@ -4890,9 +4890,9 @@ A/B は `TAKO_1038_LEGACY=1`（UDS 固定 + 自己疎通チェック無し = #10
 
 | 口 | unix | Windows |
 |---|---|---|
-| `adopt_listener(endpoint)` | 開いている fd から、自分側の名前が待ち受けの名前（ポート・パス）で**相手を持たない**（`getpeername` が ENOTCONN）ソケットを引き当てて `F_DUPFD_CLOEXEC` で複製する。macOS は `getsockopt(SO_ACCEPTCONN)` を読めない（ENOPROTOOPT = 実測）ので相手の有無で見分ける | **None**（ハンドルを列挙する口が無い = `adopt_upgraded_socket` と同じ理由） |
+| `adopt_listener(server, endpoint)` | 開いている fd から、自分側の名前が待ち受けの名前（ポート・パス）で**相手を持たない**（`getpeername` が ENOTCONN）ソケットを引き当てて `F_DUPFD_CLOEXEC` で複製する。macOS は `getsockopt(SO_ACCEPTCONN)` を読めない（ENOPROTOOPT = 実測）ので相手の有無で見分ける | **None**（ハンドルを列挙する口が無い = `adopt_upgraded_socket` と同じ理由） |
 | `ListenerKeeper::spawn_server` / `prepare_server` → `PreparedServer::start` | 持ち手をもう 1 本複製して `tiny_http::Server::from_listener` へ渡す（ポートもパスも変わらない = port ファイル・tailscale serve の向き先はそのまま）。監督は 2 段（複製 → 受け入れのスレッドを立てる）に分けて使い、間で張り直しの 1 行を書く（立てた直後の accept が、待ち行列の接続のために予備を手放して空いた fd を先に取るので。#3067） | — |
-| `listener_alive(watch)` | tiny_http が持つ待ち受けの fd が同じ名前の待ち受けのままか（閉じれば EBADF で false） | **None**（見られない） |
+| `listener_alive(watch)` | 受け入れのスレッドがまだ居るか。**待ち受けの fd に触れず**、スレッドの側が抜けるときに立てる印（写しの tiny_http に足した `Server::accept_thread` → `AcceptThread::has_ended`）を読む（#3147）。修正前の形（fd へ `getsockname` / `getpeername` を当て、閉じれば EBADF）は `listener_fd_alive` に残し、A/B の旧アームだけが呼ぶ | **None**（見られない） |
 | `rebind_same(endpoint, send_stall)` | 持ち手が無いときの張り直し（ループバックだけ・同じポート。UDS は `Unsupported` = 張り直さずに降りる）。送信の期限は最初の bind と同じ値を呼び手が渡す（監督の `with_rebind_send_stall`。remote daemon は #3047 の期限・MCP の HTTP は当てない） | 同じ（Windows はこれが張り直しの経路） |
 | `release_retired(server, endpoint)` | 張り直す前の Server を手放す。ループバックは呼び手のスレッドで drop、**UDS は drop しない**（tiny_http の Server は drop でソケットのパスを消す）。監督が呼ぶのは #3098 の A/B の旧アームだけ | 同じ |
 | `release_retired_detached(servers, endpoint)` | 同じことを呼び手のスレッドで待たずに行う（監督の手放しの 3 か所 = #3079 の立て直し・#3098 の TTL の手放しと監督の drop）。tiny_http の Server は drop で自分の待ち受けへ connect するので、共有のソケットの待ち行列が埋まっていて受け入れのスレッドが居ないと connect の期限まで返らない（macOS のループバックの実測で 1 本あたり約 8 秒 × 手放す本数。上限 32 本で約 4 分。隔離 GUI で張り直しが 23 秒 = 3 本ぶん止まった・TTL の手放しは状態の錠を持ったまま止まる）。ループバックは背景のスレッドで drop（立てられなければその場で）・0 個ならスレッドを立てない | 同じ |
@@ -4900,6 +4900,24 @@ A/B は `TAKO_1038_LEGACY=1`（UDS 固定 + 自己疎通チェック無し = #10
 
 XNU の accept は EMFILE のとき、待ち行列から取り出した接続を戻さずに捨てる（相手は切られる）ので、救えるのは
 張り直した後に来る接続。Windows は誤りを積まずに居なくなる形（panic）を見張れない（既知の制約・#3073）。全体は FR-6.32。
+
+**待ち受けの fd へ、閉じる瞬間と重なりうる syscall を当てない（#3147）**: XNU の close は、閉じる fd の上で別の
+スレッドが syscall の途中だと（`fileproc_drain` → `soo_drain`）、ソケット本体を排出中（`SS_DRAINING`）にして二度と
+戻さない。以後そのソケットで眠った accept は、最初の相手を待ち行列に残したまま ECONNABORTED を返して抜ける
+（C の実験は #3140）。ソケット本体は持ち手・張り直した Server と共有しているので、受け入れのスレッドが抜けて fd を
+閉じる瞬間に重なると、持ち手からの張り直しが効かなくなる（remote daemon は `too_many_rearms` で降りて GUI が新しい
+ソケットで起こし直すが、MCP の HTTP は同じ持ち手から立て直すので GUI を再起動するまで直らない）。当てていたのは
+見張り（250 ms ごと）と、開いている fd の走査（要求ごとの `adopt_upgraded_socket`・受信の見張りの
+`accepted_conns` / `shutdown_accepted`・起動時の `adopt_listener`）。見張りは上の印へ替え、走査は境界の中の型
+`FdScan` のメソッドにだけ syscall を置いて、札（`tiny_http::hold_listeners_open`）を持つ間だけ当てる。受け入れの
+スレッドは、印を立ててから、札が空くのを待って閉じる（写しの `AcceptListener` の drop。誤り・panic・Server の drop の
+どれでも通る）。走査は fd ごとに syscall 2 回の短い処理なので、閉じるのが遅れても次の張り直しは持ち手から進む。
+待ち受けの番号を飛ばす形にしないのは、飛ばすかを決めてから当てるまでに閉じられうるのと、閉じた直後に同じ番号が
+受け入れた接続へ使い回されると引き当て損ねるため。ECONNABORTED が続いたら持ち手を捨てて bind し直す回復も
+入れていない（重なりが起きないので要らず、閉じてから bind するまでに同じポートを他へ取られると
+`TAKO_MCP_URL` と port ファイルの向き先が変わる。待ち行列の接続も切れる）。別のプロセスが `lsof` 等で fd を覗く瞬間は、
+このプロセスの中の札では防げない。A/B `TAKO_3147_LEGACY=1`（`AcceptConfig::watch_fd` と `FdScan::begin`）は検証プロセスの
+門の内側でだけ読む。番犬は `tests/issue3147_listener_fd_watchdog.rs`。
 
 監督は待ち受けの種類を問わない 1 実装で、GUI 内蔵の MCP の HTTP（`TAKO_MCP_URL`・`mcp/http.rs` の
 `serve_mcp_requests`）も同じ監督から受ける（#3067・FR-2.3.6）。呼び手ごとに違うのは記録の書き先（remote daemon =
@@ -4961,6 +4979,9 @@ tako の規約へ書き換えない。差分・理由・外す条件・配布物
 待っている数が列に残っている仕事の数より多いときだけにした（残りはスレッドを足す）。tako 側の受け入れの監督
 （`remote_accept`）では直せない（待ち行列の接続を一度に受け入れるのは tiny_http の受け入れのスレッドで、受け入れた
 接続を外から渡す口も無い）。番犬は `tests/issue3125_tiny_http_task_pool_watchdog.rs`（差分の形・素の tiny_http の振る舞い）。
+
+**同じ写しへ #3147 で受け入れのスレッドの印と、閉じるのを待たせる札も足した**（上の「待ち受けの fd へ、閉じる瞬間と
+重なりうる syscall を当てない」。上流の PR は無い tako だけの差分なので、写しを外す条件に入れてある）。
 
 **`Transfer-Encoding` 付きの要求は入口で断る（#3110）**: tiny_http 0.12.0 は `Transfer-Encoding` 付きの要求の本文を
 値を見ずに chunked で読み、途中までしか読まずに応答すると**読み残しを読み捨てずに同じ接続の次の要求として読む**

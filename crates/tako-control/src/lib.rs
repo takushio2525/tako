@@ -162,6 +162,9 @@ mod test_fd_fill;
 /// テストが `HOME` を差し替えるためのガード（#893。Drop で必ず戻す）
 #[cfg(test)]
 mod test_home;
+/// 受け入れのスレッドが抜ける瞬間に、別のスレッドの syscall を待ち受けの fd へ重ねる注入（#3147）
+#[cfg(all(test, target_os = "macos"))]
+mod test_listener_drain;
 /// 番犬: テストプロセスが本番相当の置き場へ書かないこと（#944 / #1030）
 #[cfg(test)]
 mod test_write_isolation;

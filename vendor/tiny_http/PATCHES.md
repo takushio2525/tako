@@ -1,10 +1,13 @@
 # tiny_http 0.12.0 の写し（tako が当てた差分）
 
 > English summary: this is the crates.io release of tiny_http 0.12.0, used through
-> `[patch.crates-io]` in the workspace `Cargo.toml`. The only code changes are the ones in
-> tiny-http/tiny-http#294 (drain unread request bodies through a fixed-size buffer) and
-> tiny-http/tiny-http#291 (do not reserve an idle worker twice during a burst of connections).
-> Remove this copy once crates.io ships a tiny_http release that contains both fixes.
+> `[patch.crates-io]` in the workspace `Cargo.toml`. The code changes are the ones in
+> tiny-http/tiny-http#294 (drain unread request bodies through a fixed-size buffer),
+> tiny-http/tiny-http#291 (do not reserve an idle worker twice during a burst of connections),
+> and a small tako-only addition in `src/lib.rs` (the accept thread reports that it has ended, and
+> waits for `hold_listeners_open` before it closes the listening socket).
+> Remove this copy once crates.io ships a tiny_http release that contains both fixes and an
+> equivalent of that addition.
 
 ## 何の写しか
 
@@ -94,7 +97,45 @@ crates.io の配布物 `tiny_http-0.12.0.crate`（sha256
 10 回中 10 回通る。列に積むのは「待っている数 > 列に残っている仕事の数」のときだけになり、残りはスレッドを
 足して走らせる（待っている数の増減は列の錠の内側だけで起きるので、列に積んだ仕事には必ず取り手が居る）。
 
-### 3. `Cargo.toml` の末尾に `[lints.rust] warnings = "allow"`
+### 3. `src/lib.rs` の受け入れのスレッドの印と、閉じるのを待たせる札（tako だけの差分）
+
+上流の PR は無い。足した公開の口は 3 つ（`Server::accept_thread` → `AcceptThread::has_ended`・`hold_listeners_open` →
+`ListenersOpen`）で、既存の口の形と振る舞いは変えていない。受け入れのスレッドは待ち受けを素の `Listener` でなく
+`AcceptListener` で持ち、drop（ループを抜けた・panic で巻き戻った・スレッドを立てられなかった）で印を立ててから、
+札の錠を取って閉じる。
+
+```diff
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ from_listener
+         let inside_close_trigger = close_trigger.clone();
+         let inside_messages = messages.clone();
++        let accept = AcceptThread::default();
++        let server = AcceptListener {
++            listener: Some(server),
++            accept: accept.clone(),
++        };
+         thread::spawn(move || {
+@@ AcceptListener（足した型）
++impl Drop for AcceptListener {
++    fn drop(&mut self) {
++        self.accept
++            .ended
++            .store(true, std::sync::atomic::Ordering::Release);
++        let _closing = hold_listeners_open();
++        self.listener = None;
++    }
++}
+```
+
+**理由**（tako の Issue #3147）: macOS（XNU）の close は、閉じる fd の上で別のスレッドが syscall の途中だと、
+ソケット本体を排出中（`SS_DRAINING`）にして二度と戻さない。以後そのソケットで眠った accept は、最初の相手で
+ECONNABORTED を返して抜ける。tako の監督（`remote_accept`）は待ち受けの複製を持ち、受け入れのスレッドが抜けたら
+同じソケットで張り直すので、抜ける瞬間に見張りや fd の走査の `getsockname` が重なると、張り直しが効かなくなる。
+受け入れのスレッドが抜けたことを fd に触れずに知る口と、走査の間は閉じるのを待たせる口は、待ち受けを持っている
+tiny_http の中にしか作れない（`Server` は待ち受けを外から見せず、閉じるのは受け入れのスレッド）。
+
+### 4. `Cargo.toml` の末尾に `[lints.rust] warnings = "allow"`
 
 registry の依存は cargo が `--cap-lints allow` で警告を黙らせるが、path の写しは local の扱いになり、
 上流のコードの警告（未使用の import・使われない trait の 2 件）が毎回のビルドに出て、警告ゲート
@@ -113,11 +154,13 @@ registry の依存は cargo が `--cap-lints allow` で警告を黙らせるが�
 
 ## 外す条件
 
-crates.io の tiny_http が、この確保（差分 1）と仕事の積み残し（差分 2）の両方を直した版を出したら外す。
-片方だけなら、直っていない差分を残したまま版を上げる（写しを作り直し、表を新しい配布物の値にする）。
+crates.io の tiny_http が、この確保（差分 1）と仕事の積み残し（差分 2）の両方を直し、受け入れのスレッドの終わりを
+fd に触れずに知って閉じるのを待たせる口（差分 3）にあたるものを持った版を出したら外す。
+一部だけなら、残りの差分を当てたまま版を上げる（写しを作り直し、表を新しい配布物の値にする）。
 0.12.x の版なら、ワークスペースの `Cargo.toml` の `[patch.crates-io]` と `exclude` の `vendor`、
-この `vendor/tiny_http/` を消し、番犬（`crates/tako-control/tests/issue3101_tiny_http_drain_watchdog.rs` と
-`crates/tako-control/tests/issue3125_tiny_http_task_pool_watchdog.rs`）の写しの検査を外して
+この `vendor/tiny_http/` を消し、番犬（`crates/tako-control/tests/issue3101_tiny_http_drain_watchdog.rs`・
+`crates/tako-control/tests/issue3125_tiny_http_task_pool_watchdog.rs`・
+`crates/tako-control/tests/issue3147_listener_fd_watchdog.rs`）の写しの検査を外して
 `cargo update -p tiny_http` する（`THIRD-PARTY-LICENSES.md` は `bash scripts/third-party-licenses.sh` で
 作り直す）。0.13 以上でしか直らないなら、破壊的変更を確かめてから上げる。
 差分の振る舞いのテスト（巨大な Content-Length の要求の後も答える・待ち行列に溜まった接続を一度に受け入れても
@@ -127,7 +170,7 @@ crates.io の tiny_http が、この確保（差分 1）と仕事の積み残し
 
 `crates/tako-control/tests/issue3101_tiny_http_drain_watchdog.rs` が次を検査する。
 
-- 写しの各ファイルが、下の表の配布物の sha256 と一致する（差分を当てた 3 ファイルとこのファイルを除く）。
+- 写しの各ファイルが、下の表の配布物の sha256 と一致する（差分を当てた 4 ファイルとこのファイルを除く）。
   表に無いファイルが増えていない・写さなかったファイルが戻っていない
 - `EqualReader::drop` が残りの長さで確保しない（固定の大きさのバッファで読み捨てる）
 - `Cargo.toml` の `[patch.crates-io]` と `exclude`、`Cargo.lock` の tiny_http が registry ではなく写しを指す
@@ -138,6 +181,11 @@ crates.io の tiny_http が、この確保（差分 1）と仕事の積み残し
 - `TaskPool::spawn` が列に残っている仕事の数と待っているスレッドの数を比べて積むか足すかを決める
   （`waiting_tasks == 0` の判定へ戻っていない）
 - 何も送らない接続と要求を書いた接続を待ち行列に溜めてから受け入れを始めても、要求に答える
+
+`crates/tako-control/tests/issue3147_listener_fd_watchdog.rs` が次を検査する。
+
+- 受け入れのスレッドが待ち受けを `AcceptListener` で持ち、印を立ててから札の内側で閉じる
+- 札を持つ間は待ち受けが閉じず、受け入れのスレッドが抜けたことは閉じる前に分かる
 
 ## 配布物の各ファイルの sha256
 
