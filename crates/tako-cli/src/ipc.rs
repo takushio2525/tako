@@ -718,10 +718,14 @@ mod tests {
         use crate::ipc::transport::roundtrip_within;
         use crate::ipc::TransportError;
 
+        /// 返事をしない受け口が接続を持ち続ける長さ。テストの上限（0.4 秒）の 50 倍で、
+        /// 上限で諦めない形はここで切断を受け取る
+        const SILENT_HOLD: Duration = Duration::from_secs(20);
+
         /// 偽の受け口の振る舞い
         #[derive(Clone, Copy)]
         enum Fake {
-            /// 接続を受けて要求も読まず、返事をしないまま持ち続ける（固まった GUI）
+            /// 接続を受けて要求も読まず、返事をしないまま [`SILENT_HOLD`] だけ持ち続ける（固まった GUI）
             Silent,
             /// 要求を 1 行読み、`delay` 置いてから応答を返す
             ReplyAfter(Duration),
@@ -793,8 +797,7 @@ mod tests {
             use std::io::BufRead;
             match fake {
                 Fake::Silent => {
-                    // 返事をしないまま持ち続ける（テストの上限より十分長く）
-                    std::thread::sleep(Duration::from_secs(20));
+                    std::thread::sleep(SILENT_HOLD);
                     drop((read_half, write_half));
                 }
                 Fake::ReplyAfter(delay) => {
@@ -816,16 +819,14 @@ mod tests {
             let started = Instant::now();
             let result = roundtrip_within(&endpoint, "t", Request::List, None, Some(limit));
             let waited = started.elapsed();
+            // 上限で諦めたことは返り方で見る（待ちの長さの上は測らない。#3167）: 上限を過ぎても待つ形なら
+            // 受け口が先に手放し（[`SILENT_HOLD`]）、時間切れではなく切断で返る
             match result {
                 Err(TransportError::Timeout(got)) => assert_eq!(got, limit),
                 Err(e) => panic!("時間切れではない: {}", e.message()),
                 Ok(v) => panic!("返事をしない受け口から応答が来た: {v}"),
             }
             assert!(waited >= limit, "上限より早く諦めた: {waited:?}");
-            assert!(
-                waited < Duration::from_secs(5),
-                "上限を過ぎても待ち続けた: {waited:?}"
-            );
         }
 
         #[test]
