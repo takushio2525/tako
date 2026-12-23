@@ -5085,6 +5085,7 @@ mod tests {
 
     /// #3023 の偽の配布元。頭を返して `body` を `chunks` 個に分け `gap` おきに送る。`stall_after` 個を送ったら黙る
     /// （無通信）。`head_stall` なら要求を読んだだけで頭も返さずに黙る。黙ったまま持つのは戻り値の送り手を落とすまで
+    /// （長くても [`HOLD_LIMIT`]。過ぎたら接続を畳む）
     fn issue3023_fake_download(
         body: Vec<u8>,
         chunks: usize,
@@ -5103,7 +5104,7 @@ mod tests {
             let mut buf = [0u8; 4096];
             let _ = stream.read(&mut buf);
             if head_stall {
-                let _ = held.recv();
+                let _ = held.recv_timeout(HOLD_LIMIT);
                 return;
             }
             let _ = write!(
@@ -5115,7 +5116,7 @@ mod tests {
             let step = body.len().div_ceil(chunks.max(1)).max(1);
             for (i, part) in body.chunks(step).enumerate() {
                 if stall_after == Some(i) {
-                    let _ = held.recv();
+                    let _ = held.recv_timeout(HOLD_LIMIT);
                     return;
                 }
                 if stream
@@ -5131,7 +5132,19 @@ mod tests {
         (url, hold)
     }
 
-    /// #3023: 届き続けている取得は、無通信の上限（注入で 1 秒）より長くかかっても全体の時間では切らない
+    /// #3023 の注入の量: 無通信の上限は 4 秒（`TAKO_3023_DOWNLOAD_TIMEOUT_SECS`）、届く本文は 4 個を 1.5 秒おき
+    /// = 最後の 1 個は頭から 4.5 秒。どの待ちも上限より 2.5 秒短く、配る側が 2 秒遅れても切れない
+    /// （#3158: 0.4 秒おき・上限 1 秒では 0.6 秒の遅れで切れた。#3149 の取得のテストと同じ量）
+    const TRICKLE_LIMIT_SECS: &str = "4";
+    const TRICKLE_CHUNKS: usize = 4;
+    const TRICKLE_GAP: Duration = Duration::from_millis(1500);
+    /// 黙った取得の上限の注入（無通信で切るのを待つだけなので短くてよい）
+    const STALL_LIMIT_SECS: &str = "1";
+    /// 配る側が黙ったまま接続を持つ上限（#3158）。受け手が自分の上限で切らなければここで畳むので、
+    /// 上限が効かない形でもテストは返り、理由は打ち切りではなく切断になる
+    const HOLD_LIMIT: Duration = Duration::from_secs(10);
+
+    /// #3023: 届き続けている取得は、無通信の上限（注入で 4 秒）より長くかかっても全体の時間では切らない
     #[test]
     fn issue3023_届き続ける取得は全体の時間では切らない() {
         if tako_core::run_alone!(issue3023_届き続ける取得は全体の時間では切らない)
@@ -5139,32 +5152,32 @@ mod tests {
             return;
         }
         std::env::remove_var(tako_control::dispatch::ISSUE3023_LEGACY_ENV);
-        std::env::set_var(DOWNLOAD_TIMEOUT_OVERRIDE_ENV, "1");
+        std::env::set_var(DOWNLOAD_TIMEOUT_OVERRIDE_ENV, TRICKLE_LIMIT_SECS);
         let body: Vec<u8> = (0..4000u32).map(|i| (i % 251) as u8).collect();
-        // 8 個を 0.4 秒おき = 全体で約 3.2 秒（上限 1 秒の 3 倍）。どの待ちも 1 秒に届かない
         let (url, _hold) =
-            issue3023_fake_download(body.clone(), 8, Duration::from_millis(400), None, false);
+            issue3023_fake_download(body.clone(), TRICKLE_CHUNKS, TRICKLE_GAP, None, false);
         let dir = tako_core::test_residue::ScratchDir::new("update-3023-trickle");
         let dest = dir.path().join("tako.zip");
         let started = std::time::Instant::now();
         download_zip(&url, &dest).expect("届き続ける取得が切られた");
         let took = started.elapsed();
-        assert!(
-            took >= Duration::from_secs(2),
-            "配る側が遅らせていない: {took:?}"
-        );
+        let limit = Duration::from_secs(TRICKLE_LIMIT_SECS.parse().unwrap());
+        assert!(took > limit, "配る側が上限より長く配っていない: {took:?}");
         assert_eq!(std::fs::read(&dest).unwrap(), body, "取った中身が違う");
     }
 
-    /// #3023: 本文の途中・応答の頭の前で黙った取得は、無通信の上限（注入で 1 秒）で理由つきで打ち切る
+    /// #3023: 本文の途中・応答の頭の前で黙った取得は、無通信の上限（注入で 1 秒）で理由つきで打ち切る。
+    /// A/B: `TAKO_3023_LEGACY=1` を付けて走らせると修正前の形（上限なし）で落ちる（配る側が [`HOLD_LIMIT`] で
+    /// 畳むまで待ち、打ち切りではなく切断で返る）
     #[test]
     fn issue3023_黙った取得は無通信の上限で打ち切る() {
         if tako_core::run_alone!(issue3023_黙った取得は無通信の上限で打ち切る) {
             return;
         }
-        std::env::remove_var(tako_control::dispatch::ISSUE3023_LEGACY_ENV);
-        std::env::set_var(DOWNLOAD_TIMEOUT_OVERRIDE_ENV, "1");
+        std::env::set_var(DOWNLOAD_TIMEOUT_OVERRIDE_ENV, STALL_LIMIT_SECS);
         let dir = tako_core::test_residue::ScratchDir::new("update-3023-stall");
+        // 自分の上限で返ったことは理由で見る（所要は測らない。#3158）: 上限が HOLD_LIMIT より長い・効かない形なら
+        // 配る側が先に畳み、DownloadStalled ではなく切断で返る
         for (label, stall_after, head_stall) in
             [("本文の途中", Some(2), false), ("応答の頭の前", None, true)]
         {
@@ -5178,16 +5191,10 @@ mod tests {
             let dest = dir
                 .path()
                 .join(format!("tako-{}.zip", u8::from(head_stall)));
-            let started = std::time::Instant::now();
             let refusal = download_zip(&url, &dest).expect_err(label);
-            let waited = started.elapsed();
             assert!(
                 matches!(refusal, UpdateRefusal::DownloadStalled { waited_secs: 1 }),
                 "{label}: {refusal:?}"
-            );
-            assert!(
-                waited < Duration::from_secs(5),
-                "{label}: 上限で返っていない: {waited:?}"
             );
             drop(hold);
         }
