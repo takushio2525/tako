@@ -129,13 +129,30 @@ fi
 # rust-cache の保存は main の push だけ（#3126）。PR のキャッシュは GitHub の仕様でその PR の ref からしか
 # 読めず（他の PR からは読めない）、1 本 1.7〜1.9 GB で上限 10 GB を埋めて main のキャッシュを押し出す。
 # 2026-12-08 は合計 11.6 GB で main の macOS のキャッシュが消え、PR の run がコールドのまま 90 分で打ち切られた。
-# $1 = workflow → rust-cache の本数と「main だけで保存する」行の本数が違えば「本数 保存の本数」を出す（コメント行は数えない）
-MAIN_ONLY_SAVE="save-if: \${{ github.ref == 'refs/heads/main' }}"
+# 保存しない箇所（save-if: false）は「ほかのジョブが main で保存するキャッシュを読むだけ」の形に限る（#3134。
+# windows-tests が windows のキャッシュを読む。自分のぶんを足すと上限 10 GB をあふれる）: shared-key が同じ
+# 箇所のうち保存するものがちょうど 1 つ無いと、毎回コールドになるか、2 つが同じ鍵を奪い合って中身が揺れる。
+# $1 = workflow → 問題を「行番号: 理由」で 1 行 1 件出す（コメント行は読まない。何も出なければ合格）
+MAIN_ONLY_SAVE="\${{ github.ref == 'refs/heads/main' }}"
 save_if_gap() {
-  local u s
-  u=$(grep -c 'uses: Swatinem/rust-cache@' "$1")
-  s=$(grep -v '^[[:space:]]*#' "$1" | grep -cF "$MAIN_ONLY_SAVE")
-  [ "$u" = "$s" ] || echo "$u $s"
+  awk -v main_only="$MAIN_ONLY_SAVE" '
+    /^[[:space:]]*#/ { next }
+    /^[[:space:]]*- / || /^  [A-Za-z0-9_-]+:/ { cur = 0 }
+    /uses: Swatinem\/rust-cache@/ { cur = ++n; at[n] = NR; next }
+    cur && /^[[:space:]]*save-if:/ { v = $0; sub(/^[[:space:]]*save-if:[[:space:]]*/, "", v); sub(/[[:space:]]*$/, "", v); save[cur] = v }
+    cur && /^[[:space:]]*shared-key:/ { v = $0; sub(/^[[:space:]]*shared-key:[[:space:]]*/, "", v); sub(/[[:space:]]*$/, "", v); shared[cur] = v }
+    END {
+      for (i = 1; i <= n; i++) if (save[i] == main_only && shared[i] != "") savers[shared[i]]++
+      for (i = 1; i <= n; i++) {
+        if (save[i] == main_only) {
+          if (shared[i] != "" && savers[shared[i]] > 1) print at[i] ": 同じ shared-key を保存する箇所が 2 つ以上ある"
+        } else if (save[i] == "false") {
+          if (shared[i] == "") print at[i] ": 保存しないのに shared-key が無い（毎回コールドになる）"
+          else if (savers[shared[i]] != 1) print at[i] ": 読むだけの shared-key を main で保存する箇所が無い（毎回コールドになる）"
+        } else print at[i] ": main の push でだけ保存する save-if が無い"
+      }
+    }
+  ' "$1"
 }
 
 echo "== workflow の配線（rust-cache を使うすべての箇所が指紋を key に渡す）"
@@ -156,7 +173,7 @@ for wf in "$ROOT"/.github/workflows/*.yml; do
     }
   ' "$wf")
   same "${rel}: 指紋のステップは rust-cache の直前" "" "$bad"
-  same "${rel}: rust-cache ${uses} 本がすべて main の push でだけ保存する（save-if。#3126）" "" "$(save_if_gap "$wf")"
+  same "${rel}: rust-cache ${uses} 本は main の push でだけ保存するか、保存済みのキャッシュを読むだけ（save-if。#3126 / #3134）" "" "$(save_if_gap "$wf")"
 done
 
 echo "== 検出力: 保存の絞り込みを外した写しを名指す（#3126）"
@@ -164,6 +181,20 @@ awk '/^[[:space:]]*save-if:/ && !done { done = 1; next } { print }' "$ROOT/.gith
 diff_ "（注入）save-if を 1 本消すと名指す" "" "$(save_if_gap "$SANDBOX/ci-nosave.yml")"
 sed 's/^\([[:space:]]*\)save-if: .*/\1save-if: true/' "$ROOT/.github/workflows/ci.yml" > "$SANDBOX/ci-saveall.yml"
 diff_ "（注入）PR でも保存する形（save-if: true）を名指す" "" "$(save_if_gap "$SANDBOX/ci-saveall.yml")"
+# 読むだけの箇所（#3134）: 保存する側が消える・鍵がずれる・両方が保存する・鍵を共有しない、のどれも名指す
+has_() { # $1 = 名前, $2 = 含まれるべき語, $3 = 実際
+  case "$3" in *"$2"*) ok "$1" ;; *) ng "$1（「$2」が無い: $3）" ;; esac
+}
+# windows ジョブ（保存する側）だけを書き換えた写し。$1 = sed の式
+in_windows() { sed "/^  windows:/,/^  windows-tests:/$1" "$ROOT/.github/workflows/ci.yml"; }
+in_windows 's/^\([[:space:]]*\)save-if: .*/\1save-if: false/' > "$SANDBOX/ci-nosaver.yml"
+has_ "（注入）windows のキャッシュを誰も保存しない形を名指す（#3134）" "main で保存する箇所が無い" "$(save_if_gap "$SANDBOX/ci-nosaver.yml")"
+in_windows 's/^\([[:space:]]*\)shared-key: .*/\1key: manifest-x/' > "$SANDBOX/ci-keygap.yml"
+has_ "（注入）windows と windows-tests の鍵がずれた形を名指す（#3134）" "main で保存する箇所が無い" "$(save_if_gap "$SANDBOX/ci-keygap.yml")"
+sed "s|^\([[:space:]]*\)save-if: false\$|\1save-if: ${MAIN_ONLY_SAVE}|" "$ROOT/.github/workflows/ci.yml" > "$SANDBOX/ci-twosavers.yml"
+has_ "（注入）同じ鍵を 2 つのジョブが保存する形を名指す（#3134）" "保存する箇所が 2 つ以上ある" "$(save_if_gap "$SANDBOX/ci-twosavers.yml")"
+sed 's/^\([[:space:]]*\)shared-key: .*/\1key: manifest-x/' "$ROOT/.github/workflows/ci.yml" > "$SANDBOX/ci-noshared.yml"
+has_ "（注入）保存しないのに鍵を共有しない形を名指す（#3134）" "shared-key が無い" "$(save_if_gap "$SANDBOX/ci-noshared.yml")"
 
 # GitHub のキャッシュは ref ごとに分かれ、タグの run が読めるのはそのタグと既定ブランチの
 # ものだけ（別のタグのものは読めない）。夜間リリースはタグが毎晩変わるので、タグで走る

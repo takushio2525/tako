@@ -58,7 +58,7 @@ fn windows_steps() -> Vec<String> {
     steps
 }
 
-/// 1. Windows の CI が本物の claude を、製品の口で入れて、全数より手前で、条件つきのブロッキングで起こす
+/// 1. Windows の CI が本物の claude を、製品の口で入れて、名指しの段で、条件つきのブロッキングで起こす
 #[test]
 fn issue2433_windowsのciがclaudeのgit_bashの要否を名指しの段で見張る() {
     let steps = windows_steps();
@@ -83,13 +83,9 @@ fn issue2433_windowsのciがclaudeのgit_bashの要否を名指しの段で見�
         .iter()
         .position(|s| s.contains("cargo build --workspace"))
         .expect("windows ジョブにビルドのステップが無い");
-    let full = steps
-        .iter()
-        .position(|s| s.contains("cargo test --workspace --no-fail-fast"))
-        .expect("windows ジョブに全数のテストのステップが無い");
     assert!(
-        build < run && run < full,
-        "Git Bash の要否の検査はビルド（tako.exe）の後・全数より手前に置く（#1282 / #2790 と同じ理由）"
+        build < run,
+        "Git Bash の要否の検査はビルド（tako.exe）の後に置く"
     );
     // 変更範囲の判定: 検査そのものと偽の API を変えた PR でも走る
     let scope = read("scripts/ci-change-scope.sh");

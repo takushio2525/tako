@@ -23,6 +23,8 @@ use std::path::{Path, PathBuf};
 const WAIT_SH: &str = "scripts/wait-pr-checks.sh";
 const MERGE_SH: &str = "scripts/merge-pr.sh";
 const CI_YML: &str = ".github/workflows/ci.yml";
+/// 並走する Windows の job（#3134）。待ちが覆うのは長いほうなので、上限の大きいほうを実値にする
+const WIN_JOBS: [&str; 2] = ["windows", "windows-tests"];
 const COMMANDS_MD: &str = ".agent/commands.md";
 const CONVENTIONS_MD: &str = ".agent/conventions.md";
 
@@ -140,25 +142,26 @@ fn job_timeout(ci_yml: &str, job: &str) -> Option<Located> {
 struct Actual {
     default_secs: u64,
     mac_min: u64,
-    win_min: u64,
+    /// [`WIN_JOBS`] の上限の大きいほう（分, job）
+    win: (u64, &'static str),
 }
 
 fn actual(src: &Sources) -> Result<Actual, Vec<String>> {
     let d = default_timeout(src.get(WAIT_SH));
     let m = job_timeout(src.get(CI_YML), "macos");
-    let w = job_timeout(src.get(CI_YML), "windows");
+    let w = WIN_JOBS.map(|job| job_timeout(src.get(CI_YML), job).map(|x| (x.0, job)));
     match (d, m, w) {
-        (Some((d, _)), Some((m, _)), Some((w, _))) => Ok(Actual {
+        (Some((d, _)), Some((m, _)), [Some(a), Some(b)]) => Ok(Actual {
             default_secs: d,
             mac_min: m,
-            win_min: w,
+            win: if b.0 > a.0 { b } else { a },
         }),
         (d, m, w) => Err(vec![format!(
             "実値を読めない（{WAIT_SH} の DEFAULT_TIMEOUT={:?} / {CI_YML} の macos の timeout-minutes={:?} / \
-             windows の timeout-minutes={:?}）。置き場か書き方が変わったらこの番犬の読み方も直す",
+             {WIN_JOBS:?} の timeout-minutes={:?}）。置き場か書き方が変わったらこの番犬の読み方も直す",
             d.map(|x| x.0),
             m.map(|x| x.0),
-            w.map(|x| x.0),
+            w.map(|x| x.map(|x| x.0)),
         )]),
     }
 }
@@ -363,7 +366,7 @@ enum Expect {
     DefaultWait,
     /// ci.yml の macOS の job の `timeout-minutes`
     MacJob,
-    /// ci.yml の Windows の job の `timeout-minutes`
+    /// ci.yml の Windows の job（[`WIN_JOBS`]）の `timeout-minutes` の大きいほう
     WinJob,
     /// 既定の待ち − macOS の job の上限（判定と runner 待ちの余裕）
     MarginOverMac,
@@ -372,13 +375,13 @@ enum Expect {
 impl Expect {
     /// (秒, どこから来た値か)
     fn secs(self, a: &Actual) -> (u64, String) {
-        let (d, m, w) = (a.default_secs, a.mac_min, a.win_min);
+        let (d, m, (w, win_job)) = (a.default_secs, a.mac_min, a.win);
         match self {
             Expect::DefaultWait => (d, format!("{WAIT_SH} の DEFAULT_TIMEOUT={d}")),
             Expect::MacJob => (m * 60, format!("{CI_YML} の macos の timeout-minutes: {m}")),
             Expect::WinJob => (
                 w * 60,
-                format!("{CI_YML} の windows の timeout-minutes: {w}"),
+                format!("{CI_YML} の {win_job} の timeout-minutes: {w}"),
             ),
             Expect::MarginOverMac => (
                 d.saturating_sub(m * 60),
@@ -644,7 +647,7 @@ fn 記述の数字を1か所ずらすとその行を名指しして落ちる() {
 #[test]
 fn 実値だけを変えると依る記述が全部落ちる() {
     let src = Sources::load();
-    let cases: [(&str, Option<Located>, &[Expect]); 3] = [
+    let cases: [(&str, Option<Located>, &[Expect]); 4] = [
         (
             WAIT_SH,
             default_timeout(src.get(WAIT_SH)),
@@ -657,7 +660,12 @@ fn 実値だけを変えると依る記述が全部落ちる() {
         ),
         (
             CI_YML,
-            job_timeout(src.get(CI_YML), "windows"),
+            job_timeout(src.get(CI_YML), WIN_JOBS[0]),
+            &[Expect::WinJob],
+        ),
+        (
+            CI_YML,
+            job_timeout(src.get(CI_YML), WIN_JOBS[1]),
             &[Expect::WinJob],
         ),
     ];

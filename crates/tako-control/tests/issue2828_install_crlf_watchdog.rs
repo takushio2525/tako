@@ -8,7 +8,7 @@
 //! 2. `powershell_captured_text` は `legacy_2828()` の門の下でだけ素通しし、インタプリタの判定は
 //!    `ShellDialect::from_program` の 1 実装（bash / sh の経路 = macOS を 1 バイトも変えない）
 //! 3. 受け入れゲートの evidence が通る平文化（`powershell_stderr_text`）には #2828 を入れない（ゲートの経路は不変）
-//! 4. Windows の CI が実物の 5.1 / pwsh 7 で導入代行を失敗させる検査を、全数より手前に名指しで回す
+//! 4. Windows の CI が実物の 5.1 / pwsh 7 で導入代行を失敗させる検査を、名指しの段で回す
 //! 5. 仕様（`.agent/requirements.md` の FR-2.33.1）が #2828 の形を書いている
 
 use std::path::{Path, PathBuf};
@@ -138,10 +138,6 @@ fn windows_steps() -> Vec<String> {
 #[test]
 fn issue2828_windowsのciが実物の51とpwsh7で導入代行を失敗させる検査を名指しで回す() {
     let steps = windows_steps();
-    let full = steps
-        .iter()
-        .position(|s| s.contains("cargo test --workspace --no-fail-fast"))
-        .expect("windows ジョブに全数のテストのステップが無い");
     let at = steps
         .iter()
         .position(|s| s.contains(&format!("--test {INSTALL_TEST}")))
@@ -156,10 +152,6 @@ fn issue2828_windowsのciが実物の51とpwsh7で導入代行を失敗させる
     assert!(
         !step.contains("continue-on-error") && !step.contains("if:"),
         "#2828 の {INSTALL_TEST} のステップが非ブロッキング・条件つきに倒されている（外部に依らないので毎回走らせる）:\n{step}"
-    );
-    assert!(
-        at < full,
-        "#2828 の {INSTALL_TEST} のステップは全数より手前に置く（#1282 と同じ理由）"
     );
     let body = read(&format!("crates/tako-control/tests/{INSTALL_TEST}.rs"));
     for needle in [

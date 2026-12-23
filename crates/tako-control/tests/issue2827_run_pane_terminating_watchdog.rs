@@ -12,7 +12,7 @@
 //!    `-NoExit` は口の字面から決める（口と食い違わない）
 //! 4. **利用者のコマンドを `try` / `trap` で囲まない**（文だけを止めるエラーの後ろが走らなくなる = 意味が変わる）
 //! 5. 受け入れゲートの経路（PTY 無しの包み）は口も `-NoExit` も持たない
-//! 6. Windows の CI が実物の 5.1 / pwsh 7 の ConPTY で新旧を並べる検査を、全数より手前に名指しで回す
+//! 6. Windows の CI が実物の 5.1 / pwsh 7 の ConPTY で新旧を並べる検査を、名指しの段で回す
 //! 7. 仕様（`.agent/requirements.md` の FR-3.18.1 / FR-2.5.14）が #2827 の形を書いている
 
 use std::path::{Path, PathBuf};
@@ -259,10 +259,6 @@ fn windows_steps() -> Vec<String> {
 #[test]
 fn issue2827_windowsのciが実物の51とpwsh7のconptyで新旧を並べる検査を名指しで回す() {
     let steps = windows_steps();
-    let full = steps
-        .iter()
-        .position(|s| s.contains("cargo test --workspace --no-fail-fast"))
-        .expect("windows ジョブに全数のテストのステップが無い");
     let at = steps
         .iter()
         .position(|s| s.contains(&format!("--test {PANE_TEST}")))
@@ -277,10 +273,6 @@ fn issue2827_windowsのciが実物の51とpwsh7のconptyで新旧を並べる検
     assert!(
         !step.contains("continue-on-error") && !step.contains("if:"),
         "#2827 の {PANE_TEST} のステップが非ブロッキング・条件つきに倒されている（外部に依らないので毎回走らせる）:\n{step}"
-    );
-    assert!(
-        at < full,
-        "#2827 の {PANE_TEST} のステップは全数より手前に置く（#1282 と同じ理由）"
     );
     let body = read(&format!("crates/tako-core/tests/{PANE_TEST}.rs"));
     for needle in [

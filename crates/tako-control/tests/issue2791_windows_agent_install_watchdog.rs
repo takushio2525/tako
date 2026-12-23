@@ -158,7 +158,7 @@ fn windows_steps() -> Vec<String> {
     steps
 }
 
-/// 3. Windows の CI が本物の install.ps1 の実走を、全数より手前に名指しで、ブロッキングで回す
+/// 3. Windows の CI が本物の install.ps1 の実走を、名指しの段で、ブロッキングで回す
 #[test]
 fn issue2791_windowsのciが本物のインストーラの実走を名指しで回す() {
     let steps = windows_steps();
@@ -175,14 +175,7 @@ fn issue2791_windowsのciが本物のインストーラの実走を名指しで�
         .iter()
         .position(|s| s.contains("cargo build --workspace"))
         .expect("windows ジョブにビルドのステップが無い");
-    let full = steps
-        .iter()
-        .position(|s| s.contains("cargo test --workspace --no-fail-fast"))
-        .expect("windows ジョブに全数のテストのステップが無い");
-    assert!(
-        build < run && run < full,
-        "実走の検査はビルド（tako.exe）の後・全数より手前に置く（#1282 / #2790 と同じ理由）"
-    );
+    assert!(build < run, "実走の検査はビルド（tako.exe）の後に置く");
 
     let script = read(SCRIPT);
     for (needle, why) in [

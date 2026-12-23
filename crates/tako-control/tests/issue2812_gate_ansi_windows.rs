@@ -14,7 +14,7 @@
 //! #2800 の A/B（`TAKO_2800_LEGACY=1`）との組み合わせも 1 つの述語で並べて残す。env を書くので
 //! `run_alone!` の子の中で走らせる（#2400）。
 //!
-//! CI は `.github/workflows/ci.yml` の windows ジョブが全数より手前に名指しで回す。結果の行（`TAKO2812_*`）を
+//! CI は `.github/workflows/ci.yml` の windows ジョブが名指しの段で回す。結果の行（`TAKO2812_*`）を
 //! `--nocapture` でログへ残す（ESC はログで見えないので `<ESC>` に置き換え、数を `esc=` に出す）。
 
 #![cfg(windows)]
