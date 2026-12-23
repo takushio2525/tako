@@ -282,6 +282,14 @@ fn legacy_2136() -> bool {
 /// 普段は 1 ms もかからない。上限は drop（GUI の終了など）を固めないためだけにある
 const ACCEPT_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+#[cfg(test)]
+thread_local! {
+    /// [`AcceptStop::close`] が accept スレッドの終わりを待つ口へ入った回数（#3172 の観る口）。
+    /// 待ったかを所要で見ると、テストの側が止まった回に落ちる。drop は呼んだスレッドで走るので、
+    /// スレッドローカルなら並列の他のテストの drop が混ざらない
+    static ACCEPT_STOP_WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// accept スレッドを止める口（#2136）。
 ///
 /// accept スレッドは受け口（unix の listener / windows の待ち受け中のパイプ）を握ったまま
@@ -333,6 +341,8 @@ impl AcceptStop {
         // drop を固めないのが優先で、そのときスレッドは見張りの次の時間切れで抜ける
         // （見張らない A/B では修正前と同じく残る）
         if wake && wake_accept(endpoint) {
+            #[cfg(test)]
+            ACCEPT_STOP_WAITS.set(ACCEPT_STOP_WAITS.get() + 1);
             // 送る者は居ないので、返るのは「切れた」（= 閉じた）か上限だけ
             let _ = self.done.recv_timeout(ACCEPT_STOP_WAIT);
         }
@@ -2339,20 +2349,46 @@ mod tests {
         );
     }
 
-    /// #2136: ソケットファイルを外から消されていると、起こす 1 本が繋がらない。そのとき drop は
-    /// 待たずに戻る（受け口は修正前と同じく残るが、drop = GUI の終了を固めないのが優先）
+    /// `f` の間に、このスレッドの drop / close が accept スレッドの終わりを待つ口へ入った回数（#3172）
+    fn accept_stop_waits_in(f: impl FnOnce()) -> usize {
+        let before = ACCEPT_STOP_WAITS.get();
+        f();
+        ACCEPT_STOP_WAITS.get() - before
+    }
+
+    /// #2136: ソケットファイルを外から消されていると、accept スレッドを起こせない。そのとき drop は
+    /// 待たずに戻る（受け口は修正前と同じく残るが、drop = GUI の終了を固めないのが優先）。
+    ///
+    /// 見るのは所要ではなく、待つ口へ入った回数（#3172。所要は混んだ機でテストの側が止まると延びる）。
+    /// 起こせない側へ進む経路は 2 つあるので両方を通す。受け口は見張らせない（見張ると、テストの側が
+    /// 止まっている間に張り直されて、起こせるようになる）
     #[test]
     fn ソケットファイルを外から消されていてもdropは待たずに戻る() {
-        let (tx, _rx) = unbounded::<IncomingRequest>();
-        let server = IpcServer::start(tx, TEST_TOKEN.into()).unwrap();
+        // 起こせたら待つ = 観る口がいつも 0 を返す形ではここで落ちる
+        let server = watched_server(None);
+        assert_eq!(
+            accept_stop_waits_in(|| drop(server)),
+            1,
+            "起こせたのに accept スレッドの終わりを待っていない（か、待った回数を数えていない）"
+        );
+
+        // パスが自分の受け口のものでないと判り（#2002）、起こしにかからない
+        let server = watched_server(None);
         std::fs::remove_file(server.endpoint()).unwrap();
-        let started = std::time::Instant::now();
-        drop(server);
-        let took = started.elapsed();
-        println!("#2136 起こせないときの drop: {took:?}");
-        assert!(
-            took < ACCEPT_STOP_WAIT,
-            "起こせないのに上限まで待った（{took:?}）"
+        assert_eq!(
+            accept_stop_waits_in(|| drop(server)),
+            0,
+            "起こしていないのに accept スレッドの終わりを待った"
+        );
+
+        // 受け口の実体を控えられなかった: パスを照合できないので起こしにかかり、断られる
+        let server = watched_server(None);
+        *server.file_id.lock().unwrap() = None;
+        std::fs::remove_file(server.endpoint()).unwrap();
+        assert_eq!(
+            accept_stop_waits_in(|| drop(server)),
+            0,
+            "起こす 1 本が断られたのに accept スレッドの終わりを待った"
         );
     }
 
