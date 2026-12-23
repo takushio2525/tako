@@ -252,6 +252,7 @@ fn issue3171_受信の期限より長い応答は列挙が重なっても最後�
 
 /// A/B（#3171 の旧アーム = 修正前の形）: 読み側の fd を閉じる瞬間に走査が重なると、大きな応答が途中で切れる
 fn assert_cut(cause: Cause, scanner: Scanner) {
+    tako_core::test_child::assert_alone("remote::conn_close_tests::assert_cut");
     std::env::set_var(local_endpoint::ISSUE3171_LEGACY_ENV, "1");
     assert!(
         !whole_after_overlapped_close(cause, scanner),
