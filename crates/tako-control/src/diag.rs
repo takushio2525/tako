@@ -947,7 +947,8 @@ thread_local! {
 
 /// 1 フレームの時計。`render` の頭で始め、`cx.defer` の中で [`Self::presented`] を呼ぶ:
 /// GPUI は 1 回の更新の中で `draw`（= `render`）→ `present` と進み、`defer` はその更新の最後に走る。
-/// `render` を通らないフレーム（`present` だけ）は測れない
+/// `render` を通らないフレーム（`present` だけ）は測れない。CLI / MCP の応答の前に描く分（`ipc_frame` ほか
+/// `window.draw` だけを呼ぶ所）は `present` を伴わないので、`draw` の終わりまでになる
 #[derive(Debug, Clone, Copy)]
 pub struct FrameClock {
     started: Instant,
@@ -966,7 +967,7 @@ impl FrameClock {
         RenderPart(self.started)
     }
 
-    /// `present` まで終わった
+    /// 画面の更新が終わった（display link の描画なら `present` まで）
     pub fn presented(self) {
         if let Some(line) = self.report(Instant::now()) {
             if !issue2666_legacy() && span_log_rate_ok() {
@@ -1008,7 +1009,7 @@ fn frame_line(took: Duration, render: Option<Duration>) -> String {
         )
     });
     format!(
-        "描き終わりまで長い: render の頭 → present の終わり {}ms{parts}。#2666",
+        "描き終わりまで長い: render の頭 → 画面の更新の終わり {}ms{parts}。#2666",
         took.as_millis()
     )
 }
@@ -2382,14 +2383,14 @@ mod tests {
         // `render` を抜けた時刻が無ければ合計だけ
         assert_eq!(
             frame.report(at(250)).as_deref(),
-            Some("描き終わりまで長い: render の頭 → present の終わり 250ms。#2666")
+            Some("描き終わりまで長い: render の頭 → 画面の更新の終わり 250ms。#2666")
         );
         // 抜けた時刻があれば、`render` の分とその後に分ける
         RENDER_ENDED.set(Some((frame.started, at(40))));
         assert_eq!(
             frame.report(at(1800)).as_deref(),
             Some(
-                "描き終わりまで長い: render の頭 → present の終わり 1800ms\
+                "描き終わりまで長い: render の頭 → 画面の更新の終わり 1800ms\
                  （render 40ms・その後のレイアウト / 塗り / present 1760ms）。#2666"
             )
         );

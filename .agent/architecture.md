@@ -2425,7 +2425,9 @@ lid-guard.json が使う）:
   入っていない。`render` の頭で時刻を取り、`cx.defer`（GPUI は 1 回の更新の中で `draw` → `present` と進み、defer は
   その最後に走る）で終わりを取る。250 ms（`FRAME_REPORT_OVER`）以上のときだけ「描き終わりまで長い」の 1 行を書く。
   **計測区間（`perf_span`）には入れない** = UI ストールの分類が「tako の専有」と数える相手は変わらない（#2665）。
-  `render` を通らないフレーム（`present` だけ）は映らない。A/B は段 1 と同じ `TAKO_2666_LEGACY=1`
+  `render` を通らないフレーム（`present` だけ）は映らない。CLI / MCP の応答の前に描く分（`window.draw` だけ。
+  受信ループの分は同じ時刻に `ipc_frame` の専有の行が並ぶ）は `present` を含まず、その後の `present` だけの
+  フレームで待った分もこの行には出ない（塞がりの最中のスタックで見る）。A/B は段 1 と同じ `TAKO_2666_LEGACY=1`
 - **プロセス走査の共有と変化検出**（#772 / #779）: `agents::ProcessSnapshot` が tmux pane PID と
   `ps` の親子関係を 1 回ずつ採取し、stale binary と sleep guard が同一 tick で共有する。
   sleep guard の 2 秒 tick は assertion の評価頻度であって、tmux / ps の採取頻度ではない。
