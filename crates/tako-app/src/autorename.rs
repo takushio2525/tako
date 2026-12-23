@@ -1346,14 +1346,18 @@ TAIL
         let bin = dir.join("claude");
         let log = dir.join("args.log");
         let grandchild_pid = dir.join("grandchild.pid");
-        // 孫（`sleep 30`）が stdout を握ったまま残る形。背景で起こして pid を残すのは
-        // 後始末のため（#1748）で、`wait` で待つので偽 claude 自身は上限まで返らない
+        // 孫（30 秒眠って、印を置いてから終わる）が stdout を握ったまま残る形。背景で起こして pid を
+        // 残すのは後始末のため（#1748）で、`wait` で待つので偽 claude 自身は上限まで返らない
+        let let_go = dir.join("grandchild.done");
         std::fs::write(
             &bin,
             format!(
-                "#!/bin/sh\necho \"$@\" >> '{}'\ncat >/dev/null\nsleep 30 &\necho $! > '{}'\nwait\n",
-                log.display(),
-                grandchild_pid.display()
+                "#!/bin/sh\necho \"$@\" >> '{log}'\ncat >/dev/null\n\
+                 {{ sleep 30 & echo $! >> '{pid}'; wait; : > '{done}'; }} &\n\
+                 echo $! >> '{pid}'\nwait\n",
+                log = log.display(),
+                pid = grandchild_pid.display(),
+                done = let_go.display()
             ),
         )
         .expect("眠る偽 claude を書ける");
@@ -1373,10 +1377,11 @@ TAIL
             waited >= limit,
             "上限まで待たずに失敗している（{waited:?}）"
         );
-        // 偽 claude の孫は 30 秒眠る。`join` で待つ実装ならここが 30 秒を超える
+        // 孫が stdout を手放す前に返っている。`join` で待つ実装は孫が終わるまで返らないので、
+        // 必ず印の後に返る（順序で見る。所要の上は測らない = #3167）
         assert!(
-            waited < Duration::from_secs(20),
-            "上限で打ち切っていない（{waited:?} 待った = 孫が stdout を握ったまま）"
+            !let_go.exists(),
+            "上限で打ち切っていない（{waited:?} 待った = 孫が stdout を手放すまで返らなかった）"
         );
         // 起動回数は「2 回目が無い」だけを見る。**1 回目が何行書けたかは測らない**
         // （負荷が高いと偽 CLI が `echo` へ到達する前に kill されるので、

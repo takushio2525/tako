@@ -4749,7 +4749,7 @@ mod tests {
     }
 
     /// 答えない（受けるだけで何も返さない）・答える偽の GitHub API を立てる（#3018）。
-    /// `delay` だけ待ってから `body` を返す。`None` なら返さずに持ち続ける
+    /// `body` が `None` なら返さずに持ち続ける（長くても [`HOLD_LIMIT`]。過ぎたら接続を畳む）
     fn issue3018_fake_api(body: Option<&'static str>) -> (String, std::sync::mpsc::Sender<()>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4769,11 +4769,11 @@ mod tests {
                             body.len()
                         );
                     }
-                    // 答えずに持ち続ける（テストが終わるまで）
-                    None => {
-                        let _ = stopped.recv();
-                        return;
-                    }
+                    // 答えずに持ち続ける（テストが終わるまで。長くても HOLD_LIMIT で畳んで次の接続へ）
+                    None => match stopped.recv_timeout(HOLD_LIMIT) {
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        _ => return,
+                    },
                 }
             }
         });
@@ -4781,7 +4781,8 @@ mod tests {
     }
 
     /// #3018: GitHub API が答えないとき、更新の確認は上限（検証の上書き 1 秒）で打ち切って理由つきで返る。
-    /// 修正前は上限を設定しておらず、返らなかった
+    /// 修正前は上限を設定しておらず、返らなかった。上限で返ったことは理由で見る（所要は測らない。#3167）:
+    /// 上限が効かない形なら API が先に畳み（[`HOLD_LIMIT`]）、打ち切りではなく切断で返る
     #[test]
     fn issue3018_github_apiが答えなければ上限で打ち切る() {
         // env を書き換えるので、この 1 本だけの子で走らせる（#2400）
@@ -4793,13 +4794,7 @@ mod tests {
         std::env::set_var(TIMEOUT_OVERRIDE_ENV, "1");
         std::env::remove_var(tako_control::dispatch::ISSUE3018_LEGACY_ENV);
         assert_eq!(update_http_timeout(), Duration::from_secs(1));
-        let started = std::time::Instant::now();
         let json = update_check_json(None);
-        let took = started.elapsed();
-        assert!(
-            took < Duration::from_secs(5),
-            "上限で返っていない: {took:?}"
-        );
         assert_eq!(json["available"], false, "{json}");
         assert_eq!(json["error"]["type"], "network", "{json}");
         assert_eq!(json["error"]["timed_out"], true, "{json}");

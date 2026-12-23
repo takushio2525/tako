@@ -2683,21 +2683,35 @@ mod tests {
             tako_core::ipc_socket::Occupant::Dead,
             "旧判定で満杯の受け口を残骸と読む（#2360 の症状）が再現しない"
         );
-        let drain = drain_after(listener, std::time::Duration::from_millis(80));
-        let started = std::time::Instant::now();
-        let occupant = unix_imp::occupant_with(&path, false);
-        let took = started.elapsed();
+        // 繋ぎ直しの間に受け口が追いつく（accept して待ち行列を空ける）。間を待つ口の中で空けるので、
+        // 1 回目の connect が断られてから空く順序が、スレッドの遅れに依らず決まる（#3167）
+        listener.set_nonblocking(true).unwrap();
+        let mut accepted = Vec::new();
+        let mut waits = 0;
+        let occupant = tako_core::ipc_socket::judge_occupant(
+            true,
+            || UnixStream::connect(&path).is_ok(),
+            || None,
+            |_| {
+                waits += 1;
+                while let Ok((stream, _)) = listener.accept() {
+                    accepted.push(stream);
+                }
+            },
+            false,
+        );
         assert_eq!(
             occupant,
             tako_core::ipc_socket::Occupant::Live,
-            "満杯で一時的に繋がらない生きた受け口を残骸と読んだ（#2360。{took:?}）"
+            "満杯で一時的に繋がらない生きた受け口を残骸と読んだ（#2360。間 {waits} 回）"
         );
-        assert!(
-            took >= std::time::Duration::from_millis(50),
-            "繋ぎ直さずに判定した: {took:?}"
+        assert_eq!(waits, 1, "空いた受け口に 1 回の繋ぎ直しで繋がっていない");
+        // 製品の口（本物の connect・sleep）でも、空いた受け口は生きている
+        assert_eq!(
+            unix_imp::occupant_with(&path, false),
+            tako_core::ipc_socket::Occupant::Live
         );
-        drop(held);
-        drain.join().unwrap();
+        drop((held, accepted));
         let _ = std::fs::remove_file(&path);
     }
 

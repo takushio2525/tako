@@ -3259,27 +3259,17 @@ mod tests {
         );
     }
 
-    /// 返らない git は上限で打ち切る。`.git/HEAD` を FIFO にすると `git rev-parse` は書き手を
-    /// 待って返らない（偽の git を置かずに再現する）
+    /// 返らない git は上限で打ち切る（`git rev-parse` が `.git/HEAD` の FIFO で止まる）。
+    /// 上限で返ったことは返り方で見る（所要は測らない。#3167）: 上限が [`crate::hung_git::HOLD_LIMIT`]
+    /// より長い・効かない形なら git が先に放され、打ち切りではなく「git 管理外」で返る。
+    /// A/B: `TAKO_1503_LEGACY=1`（上限なしの待ち）を付けて走らせると落ちる
     #[cfg(unix)]
     #[test]
     fn file_historyは返らないgitを上限で打ち切る() {
-        let dir = std::env::temp_dir().join(format!("tako-git-2014-fifo-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(".git/objects")).expect("mkdir");
-        std::fs::create_dir_all(dir.join(".git/refs")).expect("mkdir");
-        let head = std::ffi::CString::new(dir.join(".git/HEAD").as_os_str().as_encoded_bytes())
-            .expect("NUL を含まない");
-        // SAFETY: NUL 終端のパスを渡すだけ
-        assert_eq!(unsafe { libc::mkfifo(head.as_ptr(), 0o644) }, 0);
-        std::fs::write(dir.join("f.txt"), "x\n").expect("write");
-        let start = Instant::now();
-        let got = file_history(&dir.join("f.txt"), 50, Duration::from_millis(500));
-        let waited = start.elapsed();
-        let _ = std::fs::remove_dir_all(&dir);
+        let repo = crate::hung_git::HungGitRepo::new("tako-git-2014-fifo");
+        let got = file_history(&repo.path().join("f.txt"), 50, Duration::from_millis(500));
         let err = got.expect_err("上限で打ち切る");
         assert_eq!(err.step, "rev-parse --show-toplevel");
-        assert!(waited < Duration::from_secs(5), "{waited:?}");
         let msg = err.to_string();
         assert!(msg.contains("git rev-parse --show-toplevel"), "{msg}");
         assert!(msg.contains(CHANGELOG_TIMEOUT_ENV), "{msg}");
@@ -3287,6 +3277,21 @@ mod tests {
             !msg.contains("tako-git-2014"),
             "パスを載せない（#927）: {msg}"
         );
+    }
+
+    /// 返らない git を使うテスト 4 本（このファイルと tako-control に 2 本ずつ）の後ろ盾（#3167）:
+    /// 止めていた git を放すと、待つ側は打ち切りではなく git の失敗で返る。上限が効かなくなった形は
+    /// この返り方になるので、4 本は止まらずに落ちる
+    #[cfg(unix)]
+    #[test]
+    fn 返らないgitを放すと打ち切りではなくgitの失敗で返る() {
+        let hold = Duration::from_millis(300);
+        let repo = crate::hung_git::HungGitRepo::with_hold("git-3167-history", hold);
+        let history = file_history(&repo.path().join("f.txt"), 50, DEFAULT_CHANGELOG_TIMEOUT);
+        assert_eq!(history, Ok(FileHistory::default()));
+        let repo = crate::hung_git::HungGitRepo::with_hold("git-3167-diff", hold);
+        let diff = commit_file_diff(repo.path(), "abc1234", "f.txt", DEFAULT_CHANGELOG_TIMEOUT);
+        assert_eq!(diff, Ok(Vec::new()));
     }
 
     // ──────────────── 変更履歴の行の diff の展開（#2150）────────────────
@@ -3353,26 +3358,15 @@ mod tests {
         assert!(diff_file_commit(&root, missing, "a.txt").is_empty());
     }
 
-    /// 返らない git は上限で打ち切る。`.git/HEAD` を FIFO にすると `git diff` も書き手を待って
-    /// 返らない（偽の git を置かずに再現する。#2014 と同じ材料）
+    /// 返らない git は上限で打ち切る（`git diff` も `.git/HEAD` の FIFO で止まる）。判定と A/B は
+    /// `file_historyは返らないgitを上限で打ち切る` と同じ
     #[cfg(unix)]
     #[test]
     fn commit_file_diffは返らないgitを上限で打ち切る() {
-        let dir = std::env::temp_dir().join(format!("tako-git-2150-fifo-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(".git/objects")).expect("mkdir");
-        std::fs::create_dir_all(dir.join(".git/refs")).expect("mkdir");
-        let head = std::ffi::CString::new(dir.join(".git/HEAD").as_os_str().as_encoded_bytes())
-            .expect("NUL を含まない");
-        // SAFETY: NUL 終端のパスを渡すだけ
-        assert_eq!(unsafe { libc::mkfifo(head.as_ptr(), 0o644) }, 0);
-        let start = Instant::now();
-        let got = commit_file_diff(&dir, "abc1234", "f.txt", Duration::from_millis(500));
-        let waited = start.elapsed();
-        let _ = std::fs::remove_dir_all(&dir);
+        let repo = crate::hung_git::HungGitRepo::new("tako-git-2150-fifo");
+        let got = commit_file_diff(repo.path(), "abc1234", "f.txt", Duration::from_millis(500));
         let err = got.expect_err("上限で打ち切る");
         assert_eq!(err.step, "diff");
-        assert!(waited < Duration::from_secs(5), "{waited:?}");
         let msg = err.to_string();
         assert!(msg.contains("`git diff`"), "{msg}");
         assert!(msg.contains(CHANGELOG_TIMEOUT_ENV), "{msg}");

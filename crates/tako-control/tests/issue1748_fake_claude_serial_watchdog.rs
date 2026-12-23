@@ -266,9 +266,15 @@ fn 逆戻りを名指しできる() {
         found.len() == 1 && found[0].contains("止めていない"),
         "孫を止めない注入を名指しできない: {found:?}"
     );
-    // 4'. #1748 以前の形（前景の `sleep 30`・pid を残さない）へ戻す → 名指しされる
-    let legacy = src.replacen("sleep 30 &\\necho $! > '{}'\\nwait\\n", "sleep 30\\n", 1);
-    assert_ne!(legacy, src, "注入の足場（偽 claude の本文）が無い");
+    // 4'. #1748 以前の形（孫の pid を残さない）へ戻す → 名指しされる。孫は印を置く側と眠る側の
+    // 2 つ（#3167）で、どちらの pid も残さない形にする
+    let record = "echo $! >> '{pid}'";
+    assert_eq!(
+        src.matches(record).count(),
+        2,
+        "注入の足場（偽 claude の本文の {record:?} 2 つ）が無い"
+    );
+    let legacy = src.replace(record, ":");
     let found = offenders(&legacy);
     assert!(
         found.len() == 1 && found[0].contains("止めていない"),

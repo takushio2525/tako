@@ -44082,19 +44082,12 @@ mod tests {
     }
 
     /// #2014: 返らない git は上限で打ち切り、状態を変えずに失敗として返す。
-    /// `.git/HEAD` を FIFO にすると `git rev-parse` は書き手を待って返らない（偽の git を置かずに再現）
+    /// 返らない git は `tako_core::hung_git`（`git rev-parse` が `.git/HEAD` の FIFO で止まる）
     #[cfg(unix)]
     #[test]
     fn preview_changelogは返らないgitを上限で失敗として返し状態を変えない() {
-        let dir = std::env::temp_dir().join(format!("tako-2014-fifo-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(".git/objects")).unwrap();
-        std::fs::create_dir_all(dir.join(".git/refs")).unwrap();
-        let head =
-            std::ffi::CString::new(dir.join(".git/HEAD").as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: NUL 終端のパスを渡すだけ
-        assert_eq!(unsafe { libc::mkfifo(head.as_ptr(), 0o644) }, 0);
-        std::fs::write(dir.join("f.txt"), "x\n").unwrap();
+        let repo = tako_core::hung_git::HungGitRepo::new("tako-2014-fifo");
+        let dir = repo.path().to_path_buf();
         let mut host = MockHost::new();
         let root = host.root_pane();
         host.previews.insert(
@@ -44105,12 +44098,10 @@ mod tests {
             ),
         );
         let job = preview_changelog_prepare(&host, Some(root), None).expect("準備");
-        let start = std::time::Instant::now();
         let landing = job.run(std::time::Duration::from_millis(500));
-        let waited = start.elapsed();
+        // 上限で返ったことは失敗の型と文で見る（所要は測らない。#3167）。上限が効かない形
+        // （`TAKO_1503_LEGACY=1`）では git が先に放され、失敗ではなく空の結果で返る
         let err = preview_changelog_land(&mut host, landing).expect_err("上限で失敗");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(waited < std::time::Duration::from_secs(5), "{waited:?}");
         let msg = err.to_string();
         // 打ち切りの文は表示言語に従う（#2365）ので、日英どちらの正本の文とも突き合わせる
         let timed_out = tako_core::git::HistoryTimedOut {
@@ -44297,19 +44288,12 @@ mod tests {
     }
 
     /// #2150: 返らない git は上限で打ち切り、状態を変えずに失敗として返す。
-    /// `.git/HEAD` を FIFO にすると `git diff` は書き手を待って返らない（偽の git を置かずに再現）
+    /// 返らない git は `tako_core::hung_git`（`git diff` も `.git/HEAD` の FIFO で止まる）
     #[cfg(unix)]
     #[test]
     fn preview_changelogの行の展開は返らないgitを上限で失敗として返し状態を変えない() {
-        let dir = std::env::temp_dir().join(format!("tako-2150-fifo-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(".git/objects")).unwrap();
-        std::fs::create_dir_all(dir.join(".git/refs")).unwrap();
-        let head =
-            std::ffi::CString::new(dir.join(".git/HEAD").as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: NUL 終端のパスを渡すだけ
-        assert_eq!(unsafe { libc::mkfifo(head.as_ptr(), 0o644) }, 0);
-        std::fs::write(dir.join("f.txt"), "x\n").unwrap();
+        let repo = tako_core::hung_git::HungGitRepo::new("tako-2150-fifo");
+        let dir = repo.path().to_path_buf();
         let mut host = MockHost::new();
         let root = host.root_pane();
         host.previews.insert(
@@ -44343,12 +44327,10 @@ mod tests {
         else {
             panic!("畳んでいる行は展開になる");
         };
-        let start = std::time::Instant::now();
         let landing = job.run(std::time::Duration::from_millis(500));
-        let waited = start.elapsed();
+        // 上限で返ったことは失敗の型と文で見る（所要は測らない。#3167）。上限が効かない形
+        // （`TAKO_1503_LEGACY=1`）では git が先に放され、失敗ではなく空の結果で返る
         let err = preview_changelog_diff_land(&mut host, landing).expect_err("上限で失敗");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(waited < std::time::Duration::from_secs(5), "{waited:?}");
         let msg = err.to_string();
         let timed_out = tako_core::git::HistoryTimedOut {
             step: "diff",
