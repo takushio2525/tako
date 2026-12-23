@@ -399,8 +399,60 @@ pub fn os_error_name(e: &io::Error) -> String {
 ///   ソケットでない同期ハンドル（読み待ちのパイプ等）で I/O の錠を待って固まりうる。送り出しは書き手を
 ///   別スレッドへ出して進みを見張り（`remote_ws_feed::forward`）、相手の Close は次の書き込みの失敗で知る
 /// - UDS: 相手の名前が無く 4 つ組で引き当てられないので、呼び手が呼ばない
-pub fn adopt_upgraded_socket(local: SocketAddr, peer: SocketAddr) -> Option<TcpStream> {
-    imp::adopt_upgraded_socket(local, peer)
+///
+/// 返すのは閉じ方を決めた包み（[`AdoptedSocket`]。#3162）。包むのは走査の札を放した後なので、札を持ったまま
+/// 包みを手放す道は無い
+pub fn adopt_upgraded_socket(local: SocketAddr, peer: SocketAddr) -> Option<AdoptedSocket> {
+    imp::adopt_upgraded_socket(local, peer).map(AdoptedSocket::new)
+}
+
+/// #3162 の A/B の env（`1` = 修正前の形 = 引き当てた複製を、走査が終わるのを待たずに閉じる）
+pub const ISSUE3162_LEGACY_ENV: &str = "TAKO_3162_LEGACY";
+
+/// #3162 の A/B が立っているか（**門はここ 1 か所**。検証プロセスの外では常に false = 本番では効かない）
+pub fn issue3162_legacy() -> bool {
+    tako_core::paths::is_verification_process()
+        && matches!(
+            std::env::var(ISSUE3162_LEGACY_ENV).ok().as_deref(),
+            Some("1" | "true" | "on")
+        )
+}
+
+/// 引き当てた接続のソケットの複製（[`adopt_upgraded_socket`]）。`TcpStream` として使い、手放すと、開いている fd の
+/// 走査が終わるのを待ってから閉じる（#3162）。
+///
+/// 待つ理由: macOS は、閉じる fd の上で別のスレッドが syscall の途中だと、複製と共有しているソケット本体を排出中に
+/// して二度と戻さない（#3147 の待ち受けと同じ仕組み）。複製の番号は開いている fd の一覧に載るので、ほかのワーカーの
+/// 引き当て・受信の見張りの列挙が当たる。重なると tiny_http が持つ元の接続の待つ読みが EBADF で返り、
+/// keep-alive の次の要求を待てずに接続が切れた。
+///
+/// `try_clone` で増やさない（増えた方は待たずに閉じる）。境界の中の走査（`imp::FdScan` を持つ関数）では作らない・
+/// 手放さない（走査が終わるのを自分で待って止まる）
+pub struct AdoptedSocket {
+    sock: std::mem::ManuallyDrop<TcpStream>,
+}
+
+impl AdoptedSocket {
+    fn new(sock: TcpStream) -> Self {
+        Self {
+            sock: std::mem::ManuallyDrop::new(sock),
+        }
+    }
+}
+
+impl std::ops::Deref for AdoptedSocket {
+    type Target = TcpStream;
+
+    fn deref(&self) -> &TcpStream {
+        &self.sock
+    }
+}
+
+impl Drop for AdoptedSocket {
+    fn drop(&mut self) {
+        // SAFETY: 取り出すのはここの 1 回だけで、この後 `self.sock` には触れない
+        imp::close_adopted(unsafe { std::mem::ManuallyDrop::take(&mut self.sock) });
+    }
 }
 
 // --- 受け入れた接続の列挙と畳み（#3068）------------------------------------------
@@ -460,7 +512,7 @@ pub fn shutdown_accepted(
 ) -> io::Result<()> {
     match slot {
         Some(slot) => imp::shutdown_via_slot(&slot.inner, &conn.inner, local),
-        None => match imp::adopt_upgraded_socket(local, conn.peer()) {
+        None => match adopt_upgraded_socket(local, conn.peer()) {
             Some(sock) => sock.shutdown(std::net::Shutdown::Both),
             None => Err(io::Error::from(io::ErrorKind::NotFound)),
         },
@@ -910,11 +962,25 @@ mod imp {
             let sock = unsafe { TcpStream::from_raw_fd(dup) };
             // 突き合わせてから複製するまでの間に、別のスレッドがその fd 番号を閉じて別のものを開き直しうる
             // （HTTP ワーカーは要求ごとに引くので #3056 で回数が増えた）。複製で確かめ直し、違えば次の fd を見る
+            // （違った複製はここで閉じる = 札の内側。返す複製は呼び手が包んで `close_adopted` で閉じる）
             if sock.local_addr().ok() == Some(local) && sock.peer_addr().ok() == Some(peer) {
                 return Some(sock);
             }
         }
         None
+    }
+
+    /// 引き当てた複製を閉じる（#3162。説明は呼び手 `AdoptedSocket`）。札を取る = 走査が終わるのを待ち、閉じ終えるまで
+    /// 次の走査を始めさせない
+    pub fn close_adopted(sock: TcpStream) {
+        let scan = if super::issue3162_legacy() {
+            FdScan::ungated()
+        } else {
+            FdScan::begin()
+        };
+        // 札を放すより前に閉じる（引数は局所変数より後に手放されるので、明示しないと札の外で閉じる）
+        drop(sock);
+        drop(scan);
     }
 
     /// 待ち受けの持ち手（#3060。説明は呼び手 `ListenerKeeper`）
@@ -1056,9 +1122,13 @@ mod imp {
     /// 抜けて fd を閉じる瞬間に走査が重なると、張り直した受け入れのスレッドも暇な後の最初の相手で ECONNABORTED を
     /// 返して抜ける。札を持つ間は受け入れのスレッドが閉じるのを待つ（`tiny_http::hold_listeners_open`）ので重ならない。
     ///
+    /// 引き当てた複製（`AdoptedSocket`）を閉じるのも同じ札を取る（[`close_adopted`]。#3162）。受け入れた接続の
+    /// ソケット本体は tiny_http の側の fd と共有しているので、重なると接続の側が同じく排出中になる。
+    ///
     /// 番号で待ち受けの fd を飛ばす形にしないのは、飛ばすかを決めてから当てるまでに閉じられうるのと、閉じた直後に
     /// 同じ番号が受け入れた接続へ使い回されると、その接続を引き当て損ねるため。札は 1 枚なので走査どうしも重ならない
-    /// （走査の中で開いた複製を閉じるのも重ならない）。持ったままもう 1 枚取らない（自分を待つ）
+    /// （走査の中で開いた複製を閉じるのも重ならない）。持ったままもう 1 枚取らない（自分を待つ）= 札を持つ関数の中で
+    /// `AdoptedSocket` を作らない・手放さない
     struct FdScan {
         _listeners: Option<tiny_http::ListenersOpen>,
     }
@@ -1074,7 +1144,7 @@ mod imp {
             }
         }
 
-        /// 札を取らない（修正前の形。#3147 の A/B の旧アームだけ）
+        /// 札を取らない（修正前の形。#3147 / #3162 の A/B の旧アームだけ）
         fn ungated() -> Self {
             Self { _listeners: None }
         }
@@ -1430,6 +1500,11 @@ mod imp {
         None
     }
 
+    /// 引き当てないので呼ばれない（走査も札も無い = ふつうに閉じる）
+    pub fn close_adopted(sock: TcpStream) {
+        drop(sock);
+    }
+
     /// Windows は待ち受けの持ち手を作らない（#3060。呼び手は `rebind_same` で同じポートへ張り直す）
     pub enum Keeper {}
 
@@ -1565,6 +1640,95 @@ mod tests {
         // 無い 4 つ組は None
         let nowhere = SocketAddr::from((LOOPBACK, 1));
         assert!(adopt_upgraded_socket(local, nowhere).is_none());
+    }
+
+    /// 引き当てた複製を別のスレッドの列挙が掴んでいる間に手放した後、受け入れた接続の**待つ読み**が返す誤りの番号
+    /// （読みの期限は 300 ms・相手は何も送らない）
+    #[cfg(target_os = "macos")]
+    fn read_error_after_overlapped_drop() -> Option<i32> {
+        use std::io::Read as _;
+        use std::os::unix::io::AsRawFd as _;
+        let listener = std::net::TcpListener::bind(SocketAddr::from((LOOPBACK, 0))).expect("bind");
+        let local = listener.local_addr().expect("addr");
+        let _client = TcpStream::connect(local).expect("connect");
+        let (mut accepted, peer) = listener.accept().expect("accept");
+        accepted
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .expect("読みの期限");
+        let dup = adopt_upgraded_socket(local, peer).expect("引き当てる");
+        let fd = dup.as_raw_fd();
+        stretch::arm(&[fd], Duration::from_secs(3));
+        let scan = std::thread::spawn(move || accepted_conns(local).len());
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while stretch::held() != [fd] {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "列挙が複製の fd に当たらない（注入が効いていない）"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // 掴む者が syscall に入り切るまで
+        std::thread::sleep(Duration::from_millis(300));
+        drop(dup);
+        let e = accepted
+            .read(&mut [0u8; 1])
+            .expect_err("相手は何も送らず、閉じてもいない");
+        scan.join().expect("列挙");
+        e.raw_os_error()
+    }
+
+    /// #3162: 引き当てた複製は、開いている fd の走査が終わってから閉じる = 受け入れた接続の待つ読みは期限まで待てる
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn issue3162_列挙が掴んでいる間に複製を手放しても接続の待つ読みは期限まで待つ() {
+        if tako_core::run_alone!(issue3162_列挙が掴んでいる間に複製を手放しても接続の待つ読みは期限まで待つ)
+        {
+            return;
+        }
+        assert_eq!(read_error_after_overlapped_drop(), Some(libc::EAGAIN));
+    }
+
+    /// A/B（#3162 の旧アーム = 修正前の形）: 走査が重なると接続のソケットが排出中になり、待つ読みは EBADF で返る
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn issue3162_ab_の旧アームは接続の待つ読みがebadfで返る() {
+        if tako_core::run_alone!(issue3162_ab_の旧アームは接続の待つ読みがebadfで返る)
+        {
+            return;
+        }
+        std::env::set_var(ISSUE3162_LEGACY_ENV, "1");
+        assert_eq!(read_error_after_overlapped_drop(), Some(libc::EBADF));
+    }
+
+    /// #3162: 引き当て損ね・相手が切った接続の引き当て・手放した後のどれでも札を残さない（残すと、次の走査も
+    /// 受け入れのスレッドの後始末も止まる）
+    #[cfg(unix)]
+    #[test]
+    fn issue3162_引き当て損ねても相手が切っていても札を残さない() {
+        let listener = std::net::TcpListener::bind(SocketAddr::from((LOOPBACK, 0))).expect("bind");
+        let local = listener.local_addr().expect("addr");
+        let client = TcpStream::connect(local).expect("connect");
+        let (accepted, peer) = listener.accept().expect("accept");
+        let (tx, rx) = std::sync::mpsc::channel();
+        // 止まった形をハングではなく FAILED にするため、別のスレッドで通して上限つきで待つ
+        std::thread::spawn(move || {
+            let nowhere = SocketAddr::from((LOOPBACK, 1));
+            assert!(adopt_upgraded_socket(local, nowhere).is_none());
+            let kept = adopt_upgraded_socket(local, peer).expect("引き当てる");
+            drop(client);
+            // 複製を 1 本持ったまま、もう 1 本を引き当てて手放す（相手が切った後は引き当たらないこともある）
+            drop(adopt_upgraded_socket(local, peer));
+            drop(accepted);
+            // 複製が最後の 1 本でも同じ
+            drop(kept);
+            assert!(adopt_upgraded_socket(local, peer).is_none());
+            let _ = tx.send(accepted_conns(local).len());
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(30)),
+            Ok(0),
+            "札を持ったまま複製を手放して止まった"
+        );
     }
 
     /// #3068: Windows は待ち受けに当てた受信の期限を、受け入れた接続が受け継ぐ（受け入れた接続を列挙できない

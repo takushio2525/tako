@@ -14970,3 +14970,8 @@ mod transfer_encoding_tests;
 /// fd の soft 上限と `/dev/null` で fd 表を埋める注入が unix の形なので、モジュールごと unix だけで組む
 #[cfg(all(test, unix))]
 mod accept_tests;
+
+/// #3162 の引き当てた複製の閉じ方のテスト（複製を閉じる瞬間に開いている fd の走査を重ね、同じ接続の次の要求に
+/// 答えることを、本番と同じ組み立ての daemon で確かめる）。macOS のソケットだけの形なので macOS でだけ組む
+#[cfg(all(test, target_os = "macos"))]
+mod adopted_close_tests;
