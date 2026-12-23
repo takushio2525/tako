@@ -22,6 +22,9 @@
 //! 5. 閾値と比べるのは `judged`（#3144。自動圧縮の窓に対する割合を含む値）: 比べる 5 か所
 //!    （[`JUDGED`]）がそれを使う。1 か所だけ `ctx_percent` へ戻っても、窓が 100 万のセッションでは
 //!    同じ答えになるので、窓の狭いセッションが圧縮されるまで気づけない
+//! 6. 画面の値の突き合わせは `compare_screen` の 1 本（#3164。モデルの窓と圧縮の窓の近いほうと比べる）:
+//!    差を出す 2 か所（[`COMPARED`]）がそれを通る。直に引き算へ戻すと、窓の狭いセッションだけ
+//!    「ずれています」の誤報が毎回載る
 //!
 //! # 見逃す側へ倒れないための作り
 //!
@@ -41,6 +44,7 @@ fn workspace_root() -> PathBuf {
 const DISPATCH: &str = "crates/tako-control/src/dispatch.rs";
 const CLAUDE_CTX: &str = "crates/tako-control/src/claude_ctx.rs";
 const LIMIT_STOP: &str = "crates/tako-control/src/limit_stop.rs";
+const CTX_USAGE: &str = "crates/tako-core/src/ctx_usage.rs";
 const MAIN: &str = "crates/tako-app/src/main.rs";
 const CHAT_VIEW: &str = "crates/tako-app/src/chat_view.rs";
 const CORE_MOD: &str = "crates/tako-core/src/claude_mod.rs";
@@ -191,6 +195,12 @@ const JUDGED: &[(&str, &str, &str, &str, &str)] = &[
     ),
 ];
 
+/// 画面の値の突き合わせをする所（名前・関数の始まり。#3164）
+const COMPARED: &[(&str, &str)] = &[
+    ("画面と mod の報告", "fn resolve_source("),
+    ("画面と会話記録", "fn resolve_with_window("),
+];
+
 struct Sources {
     files: Vec<(&'static str, String)>,
     /// `fresh_report(` / A/B の env を探す対象（パス, 中身）
@@ -231,10 +241,12 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn current() -> Sources {
-    let files = [DISPATCH, CLAUDE_CTX, LIMIT_STOP, MAIN, CHAT_VIEW, CORE_MOD]
-        .into_iter()
-        .map(|f| (f, read(f)))
-        .collect();
+    let files = [
+        DISPATCH, CLAUDE_CTX, LIMIT_STOP, MAIN, CHAT_VIEW, CORE_MOD, CTX_USAGE,
+    ]
+    .into_iter()
+    .map(|f| (f, read(f)))
+    .collect();
     let root = workspace_root();
     let mut paths = Vec::new();
     for dir in SOURCE_DIRS {
@@ -389,9 +401,33 @@ fn scan_judged(s: &Sources) -> Vec<String> {
     out
 }
 
+fn scan_compared(s: &Sources) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, open) in COMPARED {
+        match window(s.get(CTX_USAGE), open, "}") {
+            None => out.push(report(
+                CTX_USAGE,
+                0,
+                &format!("{name}を比べる関数（{open}）が見つからない"),
+            )),
+            Some((_, body)) if body.contains("compare_screen(") => {}
+            Some((line, _)) => out.push(report(
+                CTX_USAGE,
+                line,
+                &format!(
+                    "{name}の差が `compare_screen` を通っていない。圧縮の窓が狭いセッションで\
+                     「ずれています」の誤報が毎回載る（#3164）"
+                ),
+            )),
+        }
+    }
+    out
+}
+
 fn all(s: &Sources) -> Vec<String> {
     let mut out = scan_routes(s);
     out.extend(scan_judged(s));
+    out.extend(scan_compared(s));
     out.extend(scan_tree(s));
     out.extend(scan_limit_stop(s));
     out
@@ -519,6 +555,15 @@ fn 逆戻りを名指しできる() {
             *src = src.replacen(&body, &body.replace(needle, "ctx_percent"), 1);
         });
         assert_named(&found, file, name);
+    }
+    // 6. 画面の値の突き合わせを 1 つずつ引き算へ戻す
+    for (name, open) in COMPARED {
+        let found = mutate(&|s| {
+            let src = s.get_mut(CTX_USAGE);
+            let (_, body) = window(src, open, "}").expect("比べる関数の窓が採れる");
+            *src = src.replacen(&body, &body.replace("compare_screen(", "subtract("), 1);
+        });
+        assert_named(&found, CTX_USAGE, name);
     }
     // 注入の前の状態は綺麗（上の名指しは注入が原因）
     assert!(all(&base).is_empty());

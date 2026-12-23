@@ -42,7 +42,8 @@
 //!
 //! 両方あるときは**突き合わせて差を申告する**（`screen_delta`）。上流が窓の決め方を
 //! 変えたら差として現れるので、静かに嘘をつくのではなく気づける（#1011 の
-//! 「自己検証つきの内部レイアウト利用」と同じ型）。
+//! 「自己検証つきの内部レイアウト利用」と同じ型）。窓は 2 つあるので、比べる相手は
+//! 2 つの割合の**近いほう**（#3164。下の節）。
 //!
 //! ## 窓の宣言表の根拠
 //!
@@ -76,6 +77,23 @@
 //! `context_high`・帯の警告は [`CtxResolution::judged`]（2 つの割合の大きいほう）と比べる。
 //! 圧縮の窓が分からないときは推測せず、画面が大きい値を出していればそれを、無ければ今までどおり
 //! `percent` を使う（[`judge`]）。
+//!
+//! ## 画面の値はどちらの窓の割合か（#3164）
+//!
+//! statusLine の `used_percentage` は圧縮の窓に対する割合なので、圧縮の窓がモデルの窓より狭い
+//! セッションでは `percent` と必ず離れる。どちらも正しい値で、ずれではない。突き合わせは
+//! [`compare_screen`] の 1 本で、モデルの窓に対する割合と圧縮の窓に対する割合の近いほうとの差を取り、
+//! 相手を [`ScreenAgainst`] に残す。
+//!
+//! - 圧縮の窓が分からない（mod が居ない・窓を答えない版）ときは比べられない。差は窓の違いかもしれないので、
+//!   警告はどちらかを疑えと言い切らない（[`ScreenAgainst::CompactUnknown`]）
+//! - mod がまだ使用量を答えていない間は「画面 → transcript」へ落ちる。画面の値が圧縮の窓に対する割合の
+//!   ほうに近ければ、`percent` には transcript の側（モデルの窓に対する割合）を入れる。画面の値を
+//!   そのまま入れると、mod が答え始めた途端に 34% → 19% と下がって見える。閾値と比べる `judged` は
+//!   画面の値のまま動かさない。±1 で合うことまでは求めない: 走っている間は画面が数ポイント先へ進む
+//!   （2026-12-23 の本番の実測で最大 4 ポイント。窓が狭いほど同じトークン数が大きな差に見える）
+//! - 画面がモデルの窓に対する割合を出している構成もある（同じ日に、圧縮の窓が 40 万のセッションで実測）
+//!   ので、「画面 = 圧縮の窓の割合」と決めつけず毎回近いほうを選ぶ
 
 /// ctx% の取得元（応答の `ctx_source`）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +205,9 @@ pub enum CompactReport {
     On(CompactWindow),
 }
 
+/// 自動圧縮の窓についての答え（mod の答えか、mod を使えない理由のコード。#3144）
+type CompactAnswer = Result<CompactReport, &'static str>;
+
 /// 報告は新鮮だが自動圧縮の窓が載っていないときの `compact_reason`（#3144）
 pub const MOD_NO_COMPACT_WINDOW: &str = "mod_no_compact_window";
 /// 自動圧縮が切られているときの `compact_reason`（#3144。圧縮されないので割合を出さない）
@@ -201,8 +222,46 @@ pub enum CtxJudgedBy {
     CtxPercent,
     /// 自動圧縮の窓に対する割合（応答の `ctx_compact_percent`）
     CompactWindow,
-    /// 画面の値（圧縮の窓が分からず、画面のほうが大きい値を出しているとき）
+    /// 画面の値（圧縮の窓に対する割合を計算できず、画面のほうが大きい値を出しているとき）
     Screen,
+}
+
+/// 画面の値を何と比べたか（#3164。`CtxResolution::screen_delta` の相手）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenAgainst {
+    /// モデルの窓に対する割合（こちらのほうが近い、または比べる窓がこれしか無い）
+    ModelWindow,
+    /// 自動圧縮の窓（`window` トークン）に対する割合 `percent`
+    CompactWindow { window: u64, percent: u32 },
+    /// モデルの窓に対する割合。圧縮の窓が分からないので、差は窓の違いかもしれない
+    CompactUnknown,
+}
+
+/// 修正前の挙動へ戻す A/B の腕（検証プロセスだけ。既定は両方 false = 今の挙動）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CtxLegacy {
+    /// [`issue3144_legacy`]
+    pub issue3144: bool,
+    /// [`issue3164_legacy`]
+    pub issue3164: bool,
+}
+
+impl CtxLegacy {
+    fn from_env() -> Self {
+        Self {
+            issue3144: issue3144_legacy(),
+            issue3164: issue3164_legacy(),
+        }
+    }
+
+    /// 画面の値の突き合わせに使う圧縮の窓（#3164）。腕が立っていれば「比べる窓はモデルの窓だけ」として
+    /// 扱う = 修正前と同じ差・同じ文（#3144 の前は圧縮の窓を知らなかったので、そちらの腕も同じ）
+    fn compact_to_compare(self, compact: CompactAnswer) -> CompactAnswer {
+        if self.issue3144 || self.issue3164 {
+            return Ok(CompactReport::Off);
+        }
+        compact
+    }
 }
 
 impl CtxJudgedBy {
@@ -245,9 +304,12 @@ pub struct CtxResolution {
     pub window: Option<u64>,
     /// `source == None` のときの理由
     pub reason: Option<CtxUnavailable>,
-    /// 画面と比べ先（mod か transcript）の両方が数値を出したときの差（画面 − 比べ先）。
+    /// 画面と比べ先（mod か transcript）の両方が数値を出したときの差（画面 − 比べ先）。比べ先は
+    /// モデルの窓に対する割合と圧縮の窓に対する割合の**近いほう**（#3164）。
     /// 丸め誤差の範囲（±1）を超えたら、どちらかが実態とずれている合図
     pub screen_delta: Option<i32>,
+    /// `screen_delta` の比べ先（#3164。差が無ければ `None`）
+    pub screen_against: Option<ScreenAgainst>,
     /// mod を使わなかった理由（#1880。`None` = mod を使った、または mod の段を通らない呼び出し）
     pub mod_reason: Option<&'static str>,
     /// 自動圧縮の窓（#3144。`None` なら理由が `compact_reason` に入る）
@@ -269,6 +331,7 @@ impl CtxResolution {
             window: None,
             reason: Some(reason),
             screen_delta: None,
+            screen_against: None,
             mod_reason: None,
             compact: None,
             compact_percent: None,
@@ -287,10 +350,10 @@ impl CtxResolution {
     /// それを圧縮の窓で割ると「圧縮したばかりなのに 90%」になる
     fn with_compact(
         mut self,
-        compact: Result<CompactReport, &'static str>,
+        compact: CompactAnswer,
         tokens: Option<u64>,
         screen_percent: Option<u32>,
-        legacy: bool,
+        legacy: CtxLegacy,
     ) -> Self {
         (self.compact, self.compact_percent, self.compact_reason) = match compact {
             Ok(CompactReport::On(w)) => match tokens.and_then(|t| used_percent(t, w.window)) {
@@ -301,22 +364,61 @@ impl CtxResolution {
             Ok(CompactReport::NotReported) => (None, None, Some(MOD_NO_COMPACT_WINDOW)),
             Err(why) => (None, None, Some(why)),
         };
-        // 画面で補うのは圧縮の窓が分からないときだけ（分かっていれば claude の答えで足りる =
-        // 画面の読み違いで早まった引き継ぎを起こさない）
+        // 画面で補うのは圧縮の窓が分からないときと、画面の値を `percent` から外したとき（#3164。画面が
+        // 値を出しているのに transcript を採った = 圧縮の窓に対する割合と見た値。外す前と同じ値で比べる）
+        // だけ。ほかは claude の答えで足りる = 画面の読み違いで早まった引き継ぎを起こさない
         let unknown = !matches!(compact, Ok(CompactReport::On(_) | CompactReport::Off));
+        let set_aside = self.source == CtxSource::Transcript;
         self.judged = judge(
             self.percent,
             self.compact_percent,
-            screen_percent.filter(|_| unknown),
-            legacy,
+            screen_percent.filter(|_| unknown || set_aside),
+            legacy.issue3144,
         );
         self
     }
 
-    /// 画面と transcript の差が丸め誤差（±1）を超えているか。
+    /// 画面と比べ先の差が丸め誤差（±1）を超えているか。
     /// 超えていれば窓の宣言が実態と食い違っている（申告して気づけるようにする）
     pub fn window_looks_wrong(&self) -> bool {
         self.screen_delta.is_some_and(|d| d.abs() > 1)
+    }
+}
+
+/// 画面の値と突き合わせる（#3164。純関数）。返すのは（画面 − 比べ先, 比べ先）。
+///
+/// 比べ先は、モデルの窓に対する割合 `model_percent` と、自動圧縮の窓に対する割合（`tokens` ÷ 圧縮の窓）の
+/// 近いほうで、並べば前者。圧縮の窓がモデルの窓より狭くなければ前者だけ: 同じ大きさなら答えは 1 つで
+/// （mod の `percent` は claude の丸めなので、こちらで割った値が 1 違っても動かさない）、広ければ
+/// 圧縮はモデルの窓の中で起きるので意味が無い
+fn compare_screen(
+    screen: u32,
+    model_percent: u32,
+    model_window: Option<u64>,
+    compact: CompactAnswer,
+    tokens: Option<u64>,
+) -> (i32, ScreenAgainst) {
+    let delta = |base: u32| i64::from(screen) as i32 - i64::from(base) as i32;
+    let to_model = delta(model_percent);
+    let w = match compact {
+        Ok(CompactReport::Off) => return (to_model, ScreenAgainst::ModelWindow),
+        Ok(CompactReport::On(w)) if model_window.is_some_and(|m| w.window >= m) => {
+            return (to_model, ScreenAgainst::ModelWindow)
+        }
+        Ok(CompactReport::On(w)) => w,
+        Ok(CompactReport::NotReported) | Err(_) => {
+            return (to_model, ScreenAgainst::CompactUnknown)
+        }
+    };
+    let Some(percent) = tokens.and_then(|t| used_percent(t, w.window)) else {
+        return (to_model, ScreenAgainst::CompactUnknown);
+    };
+    let to_compact = delta(percent);
+    if to_compact.abs() < to_model.abs() {
+        let window = w.window;
+        (to_compact, ScreenAgainst::CompactWindow { window, percent })
+    } else {
+        (to_model, ScreenAgainst::ModelWindow)
     }
 }
 
@@ -372,6 +474,18 @@ pub fn issue3144_legacy() -> bool {
     })
 }
 
+/// #3164 の A/B の env（`1` = 修正前の突き合わせ = 画面の値をモデルの窓に対する割合とだけ比べる）
+pub const ISSUE3164_LEGACY_ENV: &str = "TAKO_3164_LEGACY";
+
+/// #3164 の A/B が立っているか（検証プロセスの外では常に false = 本番では効かない）
+pub fn issue3164_legacy() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        crate::paths::is_verification_process()
+            && std::env::var(ISSUE3164_LEGACY_ENV).ok().as_deref() == Some("1")
+    })
+}
+
 /// 画面の使用率と実トークン数から文脈窓を逆算する（自己検証用）。
 /// 画面の % は整数へ丸められているので、**候補のどれかへ収まるか**だけを見る
 pub fn implied_window(total_input_tokens: u64, percent: u32) -> Option<u64> {
@@ -418,20 +532,24 @@ pub fn declared_context_window(model_id: &str) -> Option<u64> {
 /// **画面を先に見る**のは、画面の数値が claude 自身の計算結果であり文脈窓の推定を
 /// 一切要らないため。transcript は式は厳密だが窓の解決が推定を含む
 pub fn resolve(screen: Option<&ScreenCtx>, transcript: Option<&TranscriptCtx>) -> CtxResolution {
-    resolve_with_window(screen, transcript, None).with_compact(
-        Err(COMPACT_NOT_ASKED),
+    let compact = Err(COMPACT_NOT_ASKED);
+    let legacy = CtxLegacy::from_env();
+    let to_compare = legacy.compact_to_compare(compact);
+    resolve_with_window(screen, transcript, None, to_compare).with_compact(
+        compact,
         None,
         screen.and_then(|s| s.percent),
-        issue3144_legacy(),
+        legacy,
     )
 }
 
 /// mod → 画面 → transcript → none の優先順で解決する（#1880。**4 経路はこれを通る**）。
 ///
 /// - mod の報告が新鮮で `percent` があればそれを採る（`source = Mod`。窓も mod の値）。
-///   画面も数値を出していれば差を `screen_delta` に出す（自己検証）
+///   画面も数値を出していれば差を `screen_delta` に出す（自己検証。比べ先は [`compare_screen`]）
 /// - 新鮮だが `percent` が欠ける（最初の API 応答の前）なら落ちるが、**窓は mod の値**を
-///   transcript の計算に使う（`declared_context_window` の推測より確か）
+///   transcript の計算に使う（`declared_context_window` の推測より確か）。画面の値が圧縮の窓に対する
+///   割合のほうに近ければ transcript の側を採る（#3164。`percent` の意味を保つ）
 /// - どちらでもなければ [`resolve`] と同じ。落ちた理由は `mod_reason` に残す
 /// - どの段で答えても、圧縮の窓と閾値と比べる値（`judged`）は mod の報告から埋める（#3144）
 pub fn resolve_full(
@@ -439,42 +557,45 @@ pub fn resolve_full(
     screen: Option<&ScreenCtx>,
     transcript: Option<&TranscriptCtx>,
 ) -> CtxResolution {
-    resolve_full_with(mod_ctx, screen, transcript, issue3144_legacy())
+    resolve_full_with(mod_ctx, screen, transcript, CtxLegacy::from_env())
 }
 
-/// [`resolve_full`] の #3144 の A/B を引数で受ける版（テストが env を触らないため）
+/// [`resolve_full`] の A/B を引数で受ける版（テストが env を触らないため）
 pub fn resolve_full_with(
     mod_ctx: &ModCtxInput,
     screen: Option<&ScreenCtx>,
     transcript: Option<&TranscriptCtx>,
-    legacy_3144: bool,
+    legacy: CtxLegacy,
 ) -> CtxResolution {
     let (compact, tokens) = match mod_ctx {
         ModCtxInput::Fresh(c) => (Ok(c.compact), c.tokens),
         ModCtxInput::Unavailable(why) => (Err(*why), None),
     };
-    resolve_source(mod_ctx, screen, transcript).with_compact(
+    let to_compare = legacy.compact_to_compare(compact);
+    resolve_source(mod_ctx, screen, transcript, to_compare).with_compact(
         compact,
         tokens,
         screen.and_then(|s| s.percent),
-        legacy_3144,
+        legacy,
     )
 }
 
-/// [`resolve_full`] の `percent` の段（mod → 画面 → transcript → none）
+/// [`resolve_full`] の `percent` の段（mod → 画面 → transcript → none）。`compact` は画面の値の
+/// 突き合わせにだけ使う（#3164）
 fn resolve_source(
     mod_ctx: &ModCtxInput,
     screen: Option<&ScreenCtx>,
     transcript: Option<&TranscriptCtx>,
+    compact: CompactAnswer,
 ) -> CtxResolution {
     let fresh = match mod_ctx {
         ModCtxInput::Fresh(c) => Some(c),
         ModCtxInput::Unavailable(_) => None,
     };
     if let Some((c, p)) = fresh.and_then(|c| c.percent.map(|p| (c, p))) {
-        let screen_delta = screen
+        let check = screen
             .and_then(|s| s.percent)
-            .map(|s| i64::from(s) as i32 - i64::from(p) as i32);
+            .map(|s| compare_screen(s, p, c.window, compact, c.tokens));
         return CtxResolution {
             percent: Some(p),
             source: CtxSource::Mod,
@@ -485,7 +606,8 @@ fn resolve_source(
                 .or_else(|| screen.and_then(|s| s.model.clone())),
             window: c.window,
             reason: None,
-            screen_delta,
+            screen_delta: check.map(|(delta, _)| delta),
+            screen_against: check.map(|(_, against)| against),
             mod_reason: None,
             compact: None,
             compact_percent: None,
@@ -493,7 +615,8 @@ fn resolve_source(
             judged: None,
         };
     }
-    let mut r = resolve_with_window(screen, transcript, fresh.and_then(|c| c.window));
+    let known_window = fresh.and_then(|c| c.window);
+    let mut r = resolve_with_window(screen, transcript, known_window, compact);
     r.mod_reason = Some(match mod_ctx {
         ModCtxInput::Fresh(_) => MOD_NO_USAGE,
         ModCtxInput::Unavailable(code) => code,
@@ -505,11 +628,12 @@ fn resolve_source(
 }
 
 /// [`resolve`] の本体。`known_window` は claude 自身が答えた窓（mod。#1880）で、
-/// あれば画面からの逆算・宣言表より先に使う
+/// あれば画面からの逆算・宣言表より先に使う。`compact` は画面の値の突き合わせにだけ使う（#3164）
 fn resolve_with_window(
     screen: Option<&ScreenCtx>,
     transcript: Option<&TranscriptCtx>,
     known_window: Option<u64>,
+    compact: CompactAnswer,
 ) -> CtxResolution {
     let screen_percent = screen.and_then(|s| s.percent);
     let screen_model = screen.and_then(|s| s.model.clone());
@@ -539,12 +663,24 @@ fn resolve_with_window(
     // モデル名は画面の表示名を優先し、無ければ transcript のモデル id
     let model = screen_model.or_else(|| transcript.and_then(|t| t.model.clone()));
 
-    let screen_delta = match (screen_percent, transcript_percent) {
-        (Some(s), Some(t)) => Some(i64::from(s) as i32 - i64::from(t) as i32),
+    let check = match (screen_percent, transcript_percent) {
+        (Some(s), Some(t)) => Some(compare_screen(
+            s,
+            t,
+            window,
+            compact,
+            transcript.map(|t| t.total_input_tokens),
+        )),
         _ => None,
     };
+    let screen_delta = check.map(|(delta, _)| delta);
+    let screen_against = check.map(|(_, against)| against);
+    // 画面の値は圧縮の窓に対する割合: `percent` はモデルの窓に対する割合なので transcript の側を採る
+    // （#3164。画面の値は `judged` が拾う）。圧縮の直後に transcript に残る圧縮前の値はここへ来ない =
+    // 小さくなった画面の値は、2 つの割合の小さいほう（モデルの窓の側）に近い
+    let screen_is_compact = matches!(screen_against, Some(ScreenAgainst::CompactWindow { .. }));
 
-    if let Some(p) = screen_percent {
+    if let Some(p) = screen_percent.filter(|_| !screen_is_compact) {
         return CtxResolution {
             percent: Some(p),
             source: CtxSource::Screen,
@@ -552,6 +688,7 @@ fn resolve_with_window(
             window,
             reason: None,
             screen_delta,
+            screen_against,
             mod_reason: None,
             compact: None,
             compact_percent: None,
@@ -566,7 +703,8 @@ fn resolve_with_window(
             model,
             window,
             reason: None,
-            screen_delta: None,
+            screen_delta,
+            screen_against,
             mod_reason: None,
             compact: None,
             compact_percent: None,
@@ -917,11 +1055,16 @@ mod tests {
         })
     }
 
+    const BEFORE_3144: CtxLegacy = CtxLegacy {
+        issue3144: true,
+        issue3164: false,
+    };
+
     /// 新しい判定と、#3144 前の判定（A/B の腕）を同じ材料で出す
     fn both(m: &ModCtxInput, screen: Option<&ScreenCtx>) -> (CtxResolution, CtxResolution) {
         (
-            resolve_full_with(m, screen, None, false),
-            resolve_full_with(m, screen, None, true),
+            resolve_full_with(m, screen, None, CtxLegacy::default()),
+            resolve_full_with(m, screen, None, BEFORE_3144),
         )
     }
 
@@ -967,10 +1110,234 @@ mod tests {
         }
     }
 
+    // --- #3164: 画面の値はどちらの窓の割合か ---
+
+    /// 修正前の突き合わせ（画面の値をモデルの窓に対する割合とだけ比べる）
+    const BEFORE_3164: CtxLegacy = CtxLegacy {
+        issue3144: false,
+        issue3164: true,
+    };
+
+    fn on_screen(percent: u32) -> ScreenCtx {
+        ScreenCtx {
+            percent: Some(percent),
+            model: None,
+        }
+    }
+
+    fn transcript(total_input_tokens: u64) -> TranscriptCtx {
+        TranscriptCtx {
+            total_input_tokens,
+            model: Some("claude-opus-5-6".into()),
+        }
+    }
+
+    /// 修正後と修正前（A/B の腕）を同じ材料で出す
+    fn both_3164(
+        m: &ModCtxInput,
+        screen: Option<u32>,
+        t: Option<u64>,
+    ) -> (CtxResolution, CtxResolution) {
+        let (screen, t) = (screen.map(on_screen), t.map(transcript));
+        (
+            resolve_full_with(m, screen.as_ref(), t.as_ref(), CtxLegacy::default()),
+            resolve_full_with(m, screen.as_ref(), t.as_ref(), BEFORE_3164),
+        )
+    }
+
+    /// 受け入れ 1 (a): Issue の表の A / B（2026-12-23 の本番の割合）と、#3144 の表の A
+    #[test]
+    fn issue3164_画面が圧縮の窓の割合ならmodとのずれと言わない() {
+        for (tokens, percent, screen) in [(284_000, 28, 71), (132_000, 13, 33), (347_304, 35, 87)] {
+            let m = fresh_3144(Some(tokens), on(400_000));
+            let (new, old) = both_3164(&m, Some(screen), None);
+            assert_eq!((new.percent, new.source), (Some(percent), CtxSource::Mod));
+            assert_eq!(new.screen_delta, Some(0), "{tokens}");
+            assert!(!new.window_looks_wrong(), "{tokens}");
+            assert_eq!(old.screen_delta, Some(screen as i32 - percent as i32));
+            assert!(old.window_looks_wrong(), "修正前は誤報になる: {tokens}");
+            // 画面がモデルの窓の割合を出す構成（本番に実在）も、そちらと合えばずれではない
+            let (new, _) = both_3164(&m, Some(percent), None);
+            assert_eq!(new.screen_delta, Some(0));
+            assert_eq!(new.screen_against, Some(ScreenAgainst::ModelWindow));
+        }
+    }
+
+    /// 受け入れ 1 (b): mod がまだ使用量を答えていない間の、画面と会話記録の比較
+    #[test]
+    fn issue3164_初回応答の前も圧縮の窓と比べctx_percentはモデルの窓の割合にする() {
+        let m = fresh_3144(None, on(400_000));
+        // 136,000 トークン = モデルの窓の 14% / 圧縮の窓の 34%
+        let (new, old) = both_3164(&m, Some(34), Some(136_000));
+        assert_eq!(new.screen_delta, Some(0));
+        assert!(!new.window_looks_wrong());
+        assert_eq!(
+            (old.percent, old.source, old.screen_delta),
+            (Some(34), CtxSource::Screen, Some(20))
+        );
+        assert!(old.window_looks_wrong(), "修正前は誤報になる");
+        assert_eq!((new.percent, new.source), (Some(14), CtxSource::Transcript));
+        assert_eq!(new.window, Some(1_000_000), "ctx_percent の分母と同じ窓");
+        assert_eq!(new.mod_reason, Some(MOD_NO_USAGE));
+        assert_eq!(
+            (new.compact_percent, new.compact_reason),
+            (None, Some(MOD_NO_USAGE)),
+            "transcript は圧縮の窓の割合の欄へは入れない（#3144）"
+        );
+        // 閾値と比べる値は動かさない
+        let judged = |r: &CtxResolution| r.judged.map(|j| (j.percent, j.by));
+        assert_eq!(judged(&new), Some((34, CtxJudgedBy::Screen)));
+        assert_eq!(judged(&old), Some((34, CtxJudgedBy::CtxPercent)));
+
+        // Issue のコメントの実例（画面 34・会話記録 12%）: 走っている間は画面が先へ進むので ±1 では合わない。
+        // それでも ctx_percent はモデルの窓の割合で、差は近いほうと取る
+        let (new, old) = both_3164(&m, Some(34), Some(120_000));
+        assert_eq!((new.percent, new.screen_delta), (Some(12), Some(4)));
+        assert_eq!((old.percent, old.screen_delta), (Some(34), Some(22)));
+        assert_eq!(new.judged.map(|j| j.percent), Some(34));
+        // 圧縮の直後: 会話記録に残る圧縮前の値を採らない（修正前と同じ）
+        let (new, old) = both_3164(&m, Some(5), Some(367_623));
+        assert_eq!(new, old);
+        assert_eq!((new.percent, new.source), (Some(5), CtxSource::Screen));
+    }
+
+    /// 受け入れ 2 と境界: ±1 は丸め・±2 からずれ。どちらとも合わなければ近いほうとの差を出す
+    #[test]
+    fn issue3164_どちらの窓とも合わなければ近いほうとの差で警告する() {
+        // 200,000 トークン = モデルの窓の 20% / 圧縮の窓の 50%
+        let m = fresh_3144(Some(200_000), on(400_000));
+        let compact = ScreenAgainst::CompactWindow {
+            window: 400_000,
+            percent: 50,
+        };
+        let model = ScreenAgainst::ModelWindow;
+        for (screen, delta, against, wrong) in [
+            (50, 0, compact, false),
+            (51, 1, compact, false),
+            (49, -1, compact, false),
+            (52, 2, compact, true),
+            (48, -2, compact, true),
+            (21, 1, model, false),
+            (22, 2, model, true),
+            (18, -2, model, true),
+            // 真ん中はモデルの窓の側（修正前と同じ差）
+            (35, 15, model, true),
+            (36, -14, compact, true),
+            (90, 40, compact, true),
+            (100, 50, compact, true),
+            (0, -20, model, true),
+        ] {
+            let (new, _) = both_3164(&m, Some(screen), None);
+            assert_eq!(
+                (new.screen_delta, new.screen_against),
+                (Some(delta), Some(against)),
+                "画面 {screen}"
+            );
+            assert_eq!(new.window_looks_wrong(), wrong, "画面 {screen}");
+            assert_eq!(
+                new.percent,
+                Some(20),
+                "mod が答えたら ctx_percent は mod の値"
+            );
+        }
+        // 画面の値が無ければ差も相手も無い
+        let (new, old) = both_3164(&m, None, None);
+        assert_eq!((new.screen_delta, new.screen_against), (None, None));
+        assert_eq!(new, old);
+        // 使用が圧縮の窓を超えても 100% で止まる（画面も 100 で止まる）
+        let (new, _) = both_3164(&fresh_3144(Some(450_000), on(400_000)), Some(100), None);
+        assert_eq!(new.screen_delta, Some(0));
+    }
+
+    /// 受け入れ 3: 圧縮の窓が分からなければ「窓の違いかもしれない」と型に残す
+    #[test]
+    fn issue3164_圧縮の窓が分からないときは比べられないことを残す() {
+        let against = |m: &ModCtxInput, screen, t| both_3164(m, Some(screen), t).0.screen_against;
+        let unknown = Some(ScreenAgainst::CompactUnknown);
+        let t = Some(200_000);
+        // 窓を答えない版の mod・mod が居ない・答えたが分子が無い・窓が 0
+        let old_mod = fresh_3144(t, CompactReport::NotReported);
+        assert_eq!(against(&old_mod, 50, None), unknown);
+        assert_eq!(
+            against(&ModCtxInput::Unavailable("mod_absent"), 50, t),
+            unknown
+        );
+        let no_tokens = ModCtxInput::Fresh(ModCtx {
+            percent: Some(20),
+            window: Some(1_000_000),
+            compact: on(400_000),
+            ..ModCtx::default()
+        });
+        assert_eq!(against(&no_tokens, 50, None), unknown);
+        assert_eq!(against(&fresh_3144(t, on_zero()), 50, None), unknown);
+        assert_eq!(
+            against(&fresh_3144(None, on_zero()), 50, t),
+            unknown,
+            "会話記録の側も同じ"
+        );
+        // 自動圧縮が切られていれば比べる窓はモデルの窓だけと分かっている
+        let off = fresh_3144(t, CompactReport::Off);
+        assert_eq!(against(&off, 50, None), Some(ScreenAgainst::ModelWindow));
+    }
+
+    /// 受け入れ 4 / 6: 修正前と総当たりで比べる。閾値と比べる値は修正前と同じ（遅くならない）で、
+    /// 圧縮の窓がモデルの窓より狭くないセッションは解決の結果が丸ごと同じ
+    #[test]
+    fn issue3164_閾値と比べる値は動かず窓が同じなら結果も同じ() {
+        let (mut cases, mut changed) = (0, 0);
+        let screens = || std::iter::once(None).chain((0..=100).step_by(3).map(Some));
+        let compacts = [150_000, 400_000, 726_098, 1_000_000, 1_200_000]
+            .map(on)
+            .into_iter()
+            .chain([on_zero(), CompactReport::Off, CompactReport::NotReported]);
+        for compact in compacts {
+            for tokens in (0..=1_100_000).step_by(27_500) {
+                for screen in screens() {
+                    for (m, t) in [
+                        (fresh_3144(Some(tokens), compact), None),
+                        (fresh_3144(None, compact), Some(tokens)),
+                        (fresh_3144(None, compact), None),
+                        (ModCtxInput::Unavailable("mod_stale"), Some(tokens)),
+                    ] {
+                        let (new, old) = both_3164(&m, screen, t);
+                        let at = format!("{compact:?} / {tokens} / 画面 {screen:?} / {m:?}");
+                        cases += 1;
+                        assert_eq!(
+                            new.judged.map(|j| j.percent),
+                            old.judged.map(|j| j.percent),
+                            "{at}"
+                        );
+                        for threshold in [50, 55, 60] {
+                            assert_eq!(
+                                new.over_threshold(threshold),
+                                old.over_threshold(threshold),
+                                "{at}"
+                            );
+                        }
+                        let narrower =
+                            matches!(compact, CompactReport::On(w) if w.window < 1_000_000);
+                        if compact == CompactReport::Off || !narrower {
+                            // 相手の印のほかは同じ（圧縮の窓が分からないときだけ印が違う）
+                            let mut new = new.clone();
+                            if new.screen_against == Some(ScreenAgainst::CompactUnknown) {
+                                new.screen_against = old.screen_against;
+                            }
+                            assert_eq!(new, old, "{at}");
+                        } else if new != old {
+                            changed += 1;
+                        }
+                    }
+                }
+            }
+        }
+        println!("{cases} 通り・結果が変わったのは {changed} 通り（閾値と比べる値は全て同じ）");
+        assert!(cases > 40_000 && changed > 1_000, "{cases} / {changed}");
+    }
+
     /// 受け入れの目安 1 / 2: 会話が伸びて自動圧縮が走るまでに、判定が true になる（修正前はならない）
     #[test]
     fn issue3144_窓が40万でも自動圧縮の前に閾値を超える() {
-        let first_over = |window: u64, legacy: bool| {
+        let first_over = |window: u64, legacy: CtxLegacy| {
             let CompactReport::On(w) = on(window) else {
                 unreachable!()
             };
@@ -981,24 +1348,26 @@ mod tests {
             })
         };
         // 四捨五入なので 59.5% から 60%（修正前と同じ丸め）
-        assert_eq!(first_over(400_000, false), Some(238_000));
+        let now = CtxLegacy::default();
+        assert_eq!(first_over(400_000, now), Some(238_000));
         assert_eq!(
-            first_over(400_000, true),
+            first_over(400_000, BEFORE_3144),
             None,
             "修正前は 1 度も超えずに圧縮される"
         );
         // 100 万の窓は修正前と同じところで超える
-        assert_eq!(first_over(1_000_000, false), Some(595_000));
-        assert_eq!(first_over(1_000_000, true), Some(595_000));
+        assert_eq!(first_over(1_000_000, now), Some(595_000));
+        assert_eq!(first_over(1_000_000, BEFORE_3144), Some(595_000));
         // 決め打ちしない: 実測で出た半端な窓（72.6 万）でも割合で動く
-        assert_eq!(first_over(726_098, false), Some(433_000));
+        assert_eq!(first_over(726_098, now), Some(433_000));
     }
 
     /// 受け入れの目安 3: 窓は報告ごとの値だけを使う（前の報告の分母・分子を持ち越さない）
     #[test]
     fn issue3144_窓の変更と圧縮の直後に古い値で比べない() {
+        let now = CtxLegacy::default();
         let judged = |tokens, compact| {
-            resolve_full_with(&fresh_3144(tokens, compact), None, None, false)
+            resolve_full_with(&fresh_3144(tokens, compact), None, None, now)
                 .judged
                 .map(|j| (j.percent, j.by))
         };
@@ -1024,14 +1393,14 @@ mod tests {
             total_input_tokens: 367_623,
             model: Some("claude-opus-5-6".into()),
         };
-        let r = resolve_full_with(&fresh_3144(None, on(400_000)), None, Some(&before), false);
+        let r = resolve_full_with(&fresh_3144(None, on(400_000)), None, Some(&before), now);
         assert_eq!(r.compact.map(|c| c.window), Some(400_000));
         assert_eq!(
             (r.compact_percent, r.compact_reason),
             (None, Some(MOD_NO_USAGE))
         );
         assert_eq!(r.over_threshold(THRESHOLD), Some(false), "{r:?}");
-        let r = resolve_full_with(&fresh_3144(None, on(400_000)), None, None, false);
+        let r = resolve_full_with(&fresh_3144(None, on(400_000)), None, None, now);
         assert_eq!(
             r.over_threshold(THRESHOLD),
             None,

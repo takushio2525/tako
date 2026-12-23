@@ -55,6 +55,7 @@
 //! stdout の JSON（`serve_generation.detail` / `starting.detail` / `degraded` / `warnings`）は日本語のまま。
 //! 自動復帰の失敗の理由と daemon が自己検査で書く理由は中身が外から来る文なので、そのまま載せる
 
+use tako_core::ctx_usage::ScreenAgainst;
 use tako_core::handoff::{HANDOFF_PROJECTS_DIR, PROFILE_MEMO_SOFT_LIMIT_LINES};
 use tako_core::i18n::Lang;
 use tako_core::platform::support::Note;
@@ -341,11 +342,19 @@ pub enum ReplyNote {
     /// 採用先 `<target>` の system prompt が起動時の `<launched_as>` と違う（`decide_adopt`）
     AdoptPromptDiffers { target: String, launched_as: String },
     /// ctx% の画面と mod の報告が `<delta>` ポイントずれている（mod の値 `<percent>`% を採用。
-    /// `claude_ctx::window_warning`）
-    CtxModDrift { delta: i32, percent: u32 },
+    /// `against` は差を取った相手 = #3164。`claude_ctx::window_warning`）
+    CtxModDrift {
+        delta: i32,
+        percent: u32,
+        against: ScreenAgainst,
+    },
     /// ctx% の画面と transcript が `<delta>` ポイントずれている（transcript 側の文脈窓 `<window>`。
-    /// `claude_ctx::window_warning`）
-    CtxTranscriptDrift { delta: i32, window: u64 },
+    /// `against` は差を取った相手 = #3164。`claude_ctx::window_warning`）
+    CtxTranscriptDrift {
+        delta: i32,
+        window: u64,
+        against: ScreenAgainst,
+    },
     /// 会話の再開: `<kind>` プロファイル `<name>` が無いので既定プロファイルで組んだ（`resume_launch`）
     ResumeProfileMissing { kind: ProfileKind, name: String },
     /// 会話の再開: worker のアカウント `<name>` を引けないのでプロファイルの env だけで組んだ
@@ -1897,26 +1906,124 @@ impl ReplyNote {
                  conversation cannot be replaced, so to switch the prompt to '{target}' as well, \
                  restart with tako orchestrator handoff"
             ),
-            (Self::CtxModDrift { delta, percent }, Ja) => format!(
-                "ctx% の画面と mod の報告が {delta} ポイントずれています\
-                 （mod の値 {percent}% を採用。statusLine の更新待ちなら次のターンで揃います。\
-                 揃わなければ画面の読み取りか mod の報告を疑う）"
-            ),
-            (Self::CtxModDrift { delta, percent }, En) => format!(
-                "the ctx% on screen and the one reported by mod differ by {delta} points (using \
-                 mod's {percent}%. If the statusLine has not refreshed yet, they match from the \
-                 next turn; if they still differ, suspect the screen reading or the mod report)"
-            ),
-            (Self::CtxTranscriptDrift { delta, window }, Ja) => format!(
-                "ctx% の画面と transcript が {delta} ポイントずれています\
-                 （transcript 側で使った文脈窓 {window}。上流が窓の決め方を変えた合図。\
-                 画面の値を採用しています）"
-            ),
-            (Self::CtxTranscriptDrift { delta, window }, En) => format!(
-                "the ctx% on screen and the transcript differ by {delta} points (the transcript \
-                 used a context window of {window}, a sign that upstream changed how the window \
-                 is chosen; using the on-screen value)"
-            ),
+            (
+                Self::CtxModDrift {
+                    delta,
+                    percent,
+                    against,
+                },
+                Ja,
+            ) => match against {
+                ScreenAgainst::ModelWindow => format!(
+                    "ctx% の画面と mod の報告が {delta} ポイントずれています\
+                     （mod の値 {percent}% を採用。statusLine の更新待ちなら次のターンで揃います。\
+                     揃わなければ画面の読み取りか mod の報告を疑う）"
+                ),
+                ScreenAgainst::CompactWindow {
+                    window,
+                    percent: compact,
+                } => format!(
+                    "ctx% の画面と mod の報告が {delta} ポイントずれています\
+                     （mod の値 {percent}% を採用。差は自動圧縮の窓 {window} に対する {compact}% と\
+                     比べたもの。どちらかの更新待ちなら次のターンで揃います。\
+                     揃わなければ画面の読み取りか mod の報告を疑う）"
+                ),
+                ScreenAgainst::CompactUnknown => format!(
+                    "ctx% の画面と mod の報告が {delta} ポイントずれています\
+                     （mod の値 {percent}% を採用。自動圧縮の窓が分からないので、画面がその窓に対する\
+                     割合を出しているだけかもしれません = その場合はどちらの値も正しい。\
+                     どちらかの更新待ちなら次のターンで揃います）"
+                ),
+            },
+            (
+                Self::CtxModDrift {
+                    delta,
+                    percent,
+                    against,
+                },
+                En,
+            ) => match against {
+                ScreenAgainst::ModelWindow => format!(
+                    "the ctx% on screen and the one reported by mod differ by {delta} points (using \
+                     mod's {percent}%. If the statusLine has not refreshed yet, they match from the \
+                     next turn; if they still differ, suspect the screen reading or the mod report)"
+                ),
+                ScreenAgainst::CompactWindow {
+                    window,
+                    percent: compact,
+                } => format!(
+                    "the ctx% on screen and the one reported by mod differ by {delta} points (using \
+                     mod's {percent}%. The difference is measured from {compact}% of the auto-compact \
+                     window of {window}. If either one has not refreshed yet, they match from the next \
+                     turn; if they still differ, suspect the screen reading or the mod report)"
+                ),
+                ScreenAgainst::CompactUnknown => format!(
+                    "the ctx% on screen and the one reported by mod differ by {delta} points (using \
+                     mod's {percent}%. The auto-compact window is unknown, so the screen may just be \
+                     showing a percentage of that window, in which case both values are right. If \
+                     either one has not refreshed yet, they match from the next turn)"
+                ),
+            },
+            (
+                Self::CtxTranscriptDrift {
+                    delta,
+                    window,
+                    against,
+                },
+                Ja,
+            ) => match against {
+                ScreenAgainst::ModelWindow => format!(
+                    "ctx% の画面と transcript が {delta} ポイントずれています\
+                     （transcript 側で使った文脈窓 {window}。上流が窓の決め方を変えた合図。\
+                     画面の値を採用しています）"
+                ),
+                ScreenAgainst::CompactWindow {
+                    window: compact_window,
+                    percent: compact,
+                } => format!(
+                    "ctx% の画面と transcript が {delta} ポイントずれています\
+                     （差は自動圧縮の窓 {compact_window} に対する {compact}% と比べたもの。\
+                     どちらかの更新待ちなら次のターンで揃います。揃わなければ上流が窓の決め方を変えた合図。\
+                     文脈窓 {window} に対する transcript の値を採用しています）"
+                ),
+                ScreenAgainst::CompactUnknown => format!(
+                    "ctx% の画面と transcript が {delta} ポイントずれています\
+                     （transcript 側で使った文脈窓 {window}。自動圧縮の窓が分からないので、画面が\
+                     その窓に対する割合を出しているだけかもしれません = その場合はどちらの値も正しい。\
+                     そうでなければ上流が窓の決め方を変えた合図。画面の値を採用しています）"
+                ),
+            },
+            (
+                Self::CtxTranscriptDrift {
+                    delta,
+                    window,
+                    against,
+                },
+                En,
+            ) => match against {
+                ScreenAgainst::ModelWindow => format!(
+                    "the ctx% on screen and the transcript differ by {delta} points (the transcript \
+                     used a context window of {window}, a sign that upstream changed how the window \
+                     is chosen; using the on-screen value)"
+                ),
+                ScreenAgainst::CompactWindow {
+                    window: compact_window,
+                    percent: compact,
+                } => format!(
+                    "the ctx% on screen and the transcript differ by {delta} points (the difference is \
+                     measured from {compact}% of the auto-compact window of {compact_window}. If either \
+                     one has not refreshed yet, they match from the next turn; if they still differ, it \
+                     is a sign that upstream changed how the window is chosen. Using the transcript's \
+                     value against the context window of {window})"
+                ),
+                ScreenAgainst::CompactUnknown => format!(
+                    "the ctx% on screen and the transcript differ by {delta} points (the transcript \
+                     used a context window of {window}. The auto-compact window is unknown, so the \
+                     screen may just be showing a percentage of that window, in which case both values \
+                     are right; otherwise it is a sign that upstream changed how the window is chosen. \
+                     Using the on-screen value)"
+                ),
+            },
             (Self::ResumeProfileMissing { kind, name }, Ja) => format!(
                 "{} プロファイル '{name}' が見つからないので既定プロファイルの設定で再開した\
                  （`{} {name}` のようにラベルだけで起動した master と同じ組み立て）",

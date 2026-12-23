@@ -46795,6 +46795,33 @@ mod tests {
         assert_eq!(high(&v), None, "{v}");
     }
 
+    /// #3164: statusLine が圧縮の窓に対する割合を出していても、mod の報告とのずれとは言わない
+    #[test]
+    fn issue3164_worker_statusは窓の違いをずれと言わない() {
+        let status = |screen: u32, compact: Value| {
+            let tail = format!("done\n❯ \n  [Opus 5.6 · MAX]  worker\n  ctx  {screen}% ███░░░░░░░");
+            let snapshot = mod_snapshot_3144(284_000, 28, compact);
+            finish_worker_status(mod_ctx_1880(&tail, snapshot), None, None).unwrap()
+        };
+        let narrow = json!({"enabled": true, "window": 400000, "at": 367000});
+        let v = status(71, narrow.clone());
+        assert_eq!(v["ctx_percent"], 28);
+        assert_eq!(v["ctx_compact_percent"], 71);
+        assert_eq!(v["warnings"], json!([]), "{v}");
+        // worker_status に差の欄（`ctx_screen_delta`）は無いので、警告の文で確かめる（数字は日英で同じ）
+        let only_warning = |v: &Value| {
+            let warnings = v["warnings"].as_array().unwrap();
+            assert_eq!(warnings.len(), 1, "{v}");
+            warnings[0].as_str().unwrap().to_string()
+        };
+        // どちらの窓の割合とも合わなければ、近いほうとの差で今までどおり載る
+        let w = only_warning(&status(80, narrow));
+        assert!(w.contains(" 9 ") && w.contains("400000"), "{w}");
+        // 窓を答えない版の mod: モデルの窓の割合との差が載る（窓の違いかもしれないと言う）
+        let w = only_warning(&status(71, Value::Null));
+        assert!(w.contains(" 43 ") && !w.contains("400000"), "{w}");
+    }
+
     /// #3144: `orchestrator self`（CLI も MCP もこの dispatch を通る）の閾値の判定が、自動圧縮の前に
     /// true になる。同じ会話の窓が変わったら、次の報告から新しい窓で比べる
     #[test]

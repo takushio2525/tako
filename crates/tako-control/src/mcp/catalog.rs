@@ -2093,8 +2093,9 @@ pub fn tools() -> Vec<Value> {
                 （プロファイル → config.yaml → 60。出どころは ctx_threshold_source）、\
                 ctx_over_threshold = 閾値超え。比べるのは ctx_judged_percent = ctx_percent（モデルの窓）と \
                 ctx_compact_percent（自動圧縮の窓 ctx_compact_window。圧縮は ctx_compact_at トークンで走る。\
-                不明なら null + ctx_compact_reason）の大きいほう。ctx_source = mod（tako mod の報告）/ screen / \
-                transcript / none、mod を使えなかった理由は ctx_mod_reason（mod_absent / mod_stale 等）。\
+                不明なら null + ctx_compact_reason）の大きいほう。ctx_source = mod（tako mod の報告）/ screen\
+                （ctx_percent は画面の値のまま）/ transcript / none、\
+                ctx_screen_delta = 画面 − 近いほうの窓の割合、mod を使えなかった理由は ctx_mod_reason（mod_absent / mod_stale 等）。\
                 mod_turn はターン状態（idle / busy / permission / question）、rate_limits は \
                 5h / 7d の used_percent と解除時刻（アカウント単位）。\
                 **ctx_over_threshold が true になったら、ユーザーの許可を待たずに**引き継ぎファイル\

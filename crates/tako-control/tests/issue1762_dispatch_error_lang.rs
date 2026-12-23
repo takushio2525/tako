@@ -18676,6 +18676,8 @@ fn gui側の呼び手の番犬の境界() {
 //     `error:` の行）に日本語の固定文が無い（まだ移していない関数は [`CLI_REFUSAL_DEFERRED`] に理由つき）
 // を見る
 
+use tako_core::ctx_usage::ScreenAgainst;
+
 const REPLY_NOTE_SRC: &str = include_str!("../src/reply_note.rs");
 const REPLY_NOTE_PATH: &str = "crates/tako-control/src/reply_note.rs";
 
@@ -19598,6 +19600,7 @@ fn reply_note_table() -> Vec<(ReplyNote, String)> {
             ReplyNote::CtxModDrift {
                 delta: 6,
                 percent: 6,
+                against: ScreenAgainst::ModelWindow,
             },
             "ctx% の画面と mod の報告が 6 ポイントずれています\
              （mod の値 6% を採用。statusLine の更新待ちなら次のターンで揃います。\
@@ -19608,10 +19611,66 @@ fn reply_note_table() -> Vec<(ReplyNote, String)> {
             ReplyNote::CtxTranscriptDrift {
                 delta: -26,
                 window: 1_000_000,
+                against: ScreenAgainst::ModelWindow,
             },
             "ctx% の画面と transcript が -26 ポイントずれています\
              （transcript 側で使った文脈窓 1000000。上流が窓の決め方を変えた合図。\
              画面の値を採用しています）"
+                .into(),
+        ),
+        // #3164 で足した文（差を圧縮の窓の割合と取ったとき・圧縮の窓が分からないとき）
+        (
+            ReplyNote::CtxModDrift {
+                delta: 3,
+                percent: 19,
+                against: ScreenAgainst::CompactWindow {
+                    window: 400_000,
+                    percent: 48,
+                },
+            },
+            "ctx% の画面と mod の報告が 3 ポイントずれています\
+             （mod の値 19% を採用。差は自動圧縮の窓 400000 に対する 48% と比べたもの。\
+             どちらかの更新待ちなら次のターンで揃います。\
+             揃わなければ画面の読み取りか mod の報告を疑う）"
+                .into(),
+        ),
+        (
+            ReplyNote::CtxModDrift {
+                delta: 43,
+                percent: 28,
+                against: ScreenAgainst::CompactUnknown,
+            },
+            "ctx% の画面と mod の報告が 43 ポイントずれています\
+             （mod の値 28% を採用。自動圧縮の窓が分からないので、画面がその窓に対する\
+             割合を出しているだけかもしれません = その場合はどちらの値も正しい。\
+             どちらかの更新待ちなら次のターンで揃います）"
+                .into(),
+        ),
+        (
+            ReplyNote::CtxTranscriptDrift {
+                delta: 4,
+                window: 1_000_000,
+                against: ScreenAgainst::CompactWindow {
+                    window: 400_000,
+                    percent: 30,
+                },
+            },
+            "ctx% の画面と transcript が 4 ポイントずれています\
+             （差は自動圧縮の窓 400000 に対する 30% と比べたもの。\
+             どちらかの更新待ちなら次のターンで揃います。揃わなければ上流が窓の決め方を変えた合図。\
+             文脈窓 1000000 に対する transcript の値を採用しています）"
+                .into(),
+        ),
+        (
+            ReplyNote::CtxTranscriptDrift {
+                delta: 22,
+                window: 1_000_000,
+                against: ScreenAgainst::CompactUnknown,
+            },
+            "ctx% の画面と transcript が 22 ポイントずれています\
+             （transcript 側で使った文脈窓 1000000。自動圧縮の窓が分からないので、画面が\
+             その窓に対する割合を出しているだけかもしれません = その場合はどちらの値も正しい。\
+             そうでなければ上流が窓の決め方を変えた合図。画面の値を採用しています）"
                 .into(),
         ),
         (
@@ -21972,8 +22031,8 @@ fn 他モジュールが組む注記の口へ日本語の固定文を戻すと�
             CLAUDE_CTX_PATH,
             CLAUDE_CTX_SRC,
             "pub fn window_warning(",
-            "Some(crate::ReplyNote::CtxTranscriptDrift { delta, window })",
-            "Some(format!(\"ctx% の画面と transcript が {delta} ポイントずれています\"))",
+            "Some(crate::ReplyNote::CtxTranscriptDrift {",
+            "Some(format!(\"ctx% の画面と transcript が {delta} ポイントずれています\")) { {",
         ),
         (
             RESUME_LAUNCH_PATH,
