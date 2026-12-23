@@ -167,7 +167,7 @@ const ABSOLUTE_BUDGET_ALLOWLIST: &[(&str, &str, &str)] = &[
         "crates/tako-control/src/ipc.rs",
         "issue2360_誰も受けない残骸は繋ぎ直した後に残骸と読む",
         "下限 350ms / 正常は眠り 50 + 100 + 200ms の和以上（sleep は短くならず、負荷では延びるだけ）・\
-         回帰（間を置かない）は connect 4 回ぶんの 1ms 未満",
+         回帰（間を置かない）は判定 1 回ぶんの数十 ms まで（注入で実測 24ms）",
     ),
 ];
 
