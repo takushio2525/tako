@@ -399,6 +399,89 @@ async fn vt3189_settled(
     );
 }
 
+/// ⑧ の 1 回分（プレビューは 1 枚を使い回すので、`from` の表示は差し替わる）
+async fn vt3189_stale(
+    any: AnyWindowHandle,
+    window: WindowHandle<TakoApp>,
+    cx: &mut AsyncApp,
+    fake: &Vt3189Fake,
+    from: PaneId,
+    how: Vt3189How,
+) {
+    let name = format!("stale-{how:?}.txt").to_lowercase();
+    let path = format!("{REMOTE_DIR}/{name}");
+    let step = format!("⑧ {how:?}");
+    fake.write(&name, "base\n");
+    let p = vt3189_open_remote(any, window, cx, from, &name).await;
+    fake.flag("fail-put", Some("1"));
+    vt3189_edit(window, cx, p, "unsent ");
+    vt3189_save(any, window, cx, p, how, &step);
+    vt3189_settled(any, window, cx, p, &step).await;
+    // 開き直すと、前の起動の退避を見つけたときと同じ状態になる（`set_preview_remote_origin`）
+    let p = vt3189_open_remote(any, window, cx, from, &name).await;
+    let opened = vt3189_seen(window, cx, p);
+    check(
+        opened.push == "pending" && vt3189_text(window, cx, p) == "base\n",
+        &format!("visual-test {LABEL} {step}: 退避が残るファイルの本文は SSH 先の版（素材の前提。{opened:?}）"),
+    );
+    // 断られても退避は残り、もう一度押せる
+    vt3189_save(any, window, cx, p, how, &step);
+    vt3189_settled(any, window, cx, p, &step).await;
+    let refused = vt3189_seen(window, cx, p);
+    vt3189_dump(any, cx, &format!("save-button-3189-8-stale-{how:?}.png"));
+    check(
+        refused.push == "pending"
+            && tako_core::remote_fs::pending_body(HOST, &path).as_deref() == Some(b"unsent base\n"),
+        &format!("visual-test {LABEL} {step}: 送り直しを断られても退避は残る（{refused:?}）"),
+    );
+    fake.flag("fail-put", None);
+    vt3189_save(any, window, cx, p, how, &step);
+    vt3189_settled(any, window, cx, p, &step).await;
+    println!(
+        "TAKO_VISUAL_PIXEL: {LABEL} {step} body={:?} seen={:?}",
+        fake.body(&name),
+        vt3189_seen(window, cx, p)
+    );
+    check(
+        fake.body(&name) == "unsent base\n" && !tako_core::remote_fs::has_pending(HOST, &path),
+        &format!(
+            "visual-test {LABEL} {step}: 送れなかった編集が SSH 先に載る（SSH 先 = {:?}）",
+            fake.body(&name)
+        ),
+    );
+    let shown = wait_for_drawn_state(
+        window,
+        any,
+        cx,
+        &format!("visual-test {LABEL} {step}: 送った中身が画面に出る"),
+        state_wait_budget(Duration::from_secs(20), machine_busy()),
+        move |app| {
+            app.preview_edits
+                .get(&p)
+                .is_some_and(|e| e.buffer.text() == "unsent base\n")
+        },
+    )
+    .await;
+    check(
+        shown,
+        &format!(
+            "visual-test {LABEL} {step}: 送った中身が画面に出る（本文 = {:?}）",
+            vt3189_text(window, cx, p)
+        ),
+    );
+    // 続けて編集して保存しても、送り直した編集が残る
+    vt3189_edit(window, cx, p, "more ");
+    vt3189_save(any, window, cx, p, how, &step);
+    vt3189_settled(any, window, cx, p, &step).await;
+    check(
+        fake.body(&name) == "more unsent base\n",
+        &format!(
+            "visual-test {LABEL} {step}: 続けて保存しても送り直した編集が消えない（SSH 先 = {:?}）",
+            fake.body(&name)
+        ),
+    );
+}
+
 fn vt3189_dump(any: AnyWindowHandle, cx: &mut AsyncApp, name: &str) {
     if let Ok(dir) = std::env::var("TAKO_VISUAL_DUMP_DIR") {
         if let Some((frame, _)) = capture_frame(any, cx) {
@@ -516,15 +599,24 @@ pub(super) async fn save_button_3189_visual(
             &format!("visual-test {LABEL} {step}: 書きたかった内容が退避される（{kept:?}）"),
         );
         failures.push(seen);
-        // 次の回の前に送れるようにして保存し、退避を片付ける
+        // #3200: 未保存の印は解けているが、送れていない間は見出しのボタンが残る。編集を足さずに押し直すと送れる
+        check(
+            vt3189_button(any, window, cx, f).is_some(),
+            &format!("visual-test {LABEL} {step}: 送れなかった後も見出しから送り直せる（#3200）"),
+        );
+        vt3189_dump(any, cx, &format!("save-button-3189-2-unsent-{how:?}.png"));
         fake.flag("fail-put", None);
-        vt3189_edit(window, cx, f, "y");
         vt3189_save(any, window, cx, f, how, &step);
         vt3189_settled(any, window, cx, f, &step).await;
         check(
             fake.body("fail.txt") == vt3189_text(window, cx, f)
-                && !tako_core::remote_fs::has_pending(HOST, &path),
+                && !tako_core::remote_fs::has_pending(HOST, &path)
+                && vt3189_seen(window, cx, f).push == "saved",
             &format!("visual-test {LABEL} {step}: 送れるようになれば書けて、退避が消える"),
+        );
+        check(
+            vt3189_button(any, window, cx, f).is_none(),
+            &format!("visual-test {LABEL} {step}: 送れたらボタンは消える（#3200）"),
         );
     }
     check(
@@ -660,6 +752,12 @@ pub(super) async fn save_button_3189_visual(
         ),
     );
     check(
+        [&first, &second, &by_key].iter().all(|s| s.message.is_none()),
+        &format!(
+            "visual-test {LABEL} ⑤: 競合が解けていない間は「保存しました」を出さない（#3200。{first:?} / {second:?} / {by_key:?}）"
+        ),
+    );
+    check(
         second == by_key,
         &format!(
             "visual-test {LABEL} ⑤: 競合中に押した見え方が ⌘S と同じ（ボタン = {second:?} / ⌘S = {by_key:?}）"
@@ -691,6 +789,14 @@ pub(super) async fn save_button_3189_visual(
             "visual-test {LABEL} ⑤: 帯の「上書き保存」は SSH 先まで上書きして競合が解ける（{seen:?}）"
         ),
     );
+
+    // ⑧ 前の起動で送れなかった保存（#3200）: 開き直した本文は SSH 先の版で、送れなかった編集は退避にしか無い。
+    // 編集せずにボタン / ⌘S を押すと、本文ではなく退避を送り、送った中身が画面に出る
+    for how in [Vt3189How::Button, Vt3189How::CmdS] {
+        vt3189_stale(any, window, cx, &fake, b, how).await;
+    }
+    // プレビューは 1 枚を使い回すので、⑥ の相手を開き直す
+    let b = vt3189_open_remote(any, window, cx, b, "busy.txt").await;
 
     // ⑥ フォーカスが別のペインにあっても、押したペインのファイルが保存される（ローカルの対照も兼ねる）
     let plain = tmp.join("plain.txt");

@@ -3032,6 +3032,17 @@ pub fn push_pending(host: &str, path: &str, force: bool) -> Result<SaveReport, R
     }
 }
 
+/// 送り直した退避の中身を、手元の写しにも書く（#3200。送れた直後に呼ぶ = 基準がその中身になっている）。
+///
+/// 前の起動の退避が残るファイルの写しは **SSH 先の版**で、送れなかった編集は退避にしか無い。送り直しは基準だけを
+/// 進めるので、写しを放っておくと画面に古い版が残り、そこから編集して保存すると競合にならずに、いま送った編集を消す
+pub fn refresh_copy_after_push(host: &str, path: &str) -> std::io::Result<()> {
+    let (Some(dir), Some(sent)) = (cache_dir(), read_baseline(host, path)) else {
+        return Err(std::io::Error::other("送った中身の記録が無い"));
+    };
+    std::fs::write(local_cache_path(&dir, host, path), sent)
+}
+
 fn no_pending(host: &str, path: &str) -> RemoteError {
     RemoteError::new(
         RemoteErrorKind::NotFound,

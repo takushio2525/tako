@@ -1992,6 +1992,12 @@ impl TakoApp {
         // #1944: 言語サーバの状態（取得中 / 起動中 / 読み込み中 / 動作中）と、未導入・失敗の帯
         let lsp_badge = self.lsp_status_badge(pane_id);
         let lsp_badge_shown = lsp_badge.is_some();
+        // #3200: SSH 先への保存の状態（送れていない / 途中 / 送れた / 読み取り専用。ローカルのファイルは None）
+        let remote_save = self.preview_remote_save_badge(pane_id, dirty);
+        let remote_save_shown = remote_save.is_some();
+        let remote_unsent = remote_save
+            .as_ref()
+            .is_some_and(|badge| badge.tone == crate::remote_save_ui::Tone::Unsent);
         let lsp_bar = self.render_lsp_status_bar(pane_id, f32::from(area.size.height), &theme, cx);
         // #1686: 名前の変更の欄（右クリックメニューの「名前の変更…」で開く）
         let rename_bar = self.render_lsp_rename_bar(pane_id, &theme, cx);
@@ -3160,7 +3166,10 @@ impl TakoApp {
                                         .min_w(px(0.0))
                                         // #1944: 言語サーバの状態が出ているときはファイル名を縮めない
                                         // （1 px でも縮むと省略記号が付く。状態とパスが先に譲る）
-                                        .when(lsp_badge_shown, |d| d.flex_shrink_0())
+                                        // #3200: SSH 先への保存の状態が出ていれば、それが先に読めるよう縮める
+                                        .when(lsp_badge_shown && !remote_save_shown, |d| {
+                                            d.flex_shrink_0()
+                                        })
                                         .overflow_hidden()
                                         .text_ellipsis()
                                         .whitespace_nowrap()
@@ -3197,13 +3206,22 @@ impl TakoApp {
                                         })),
                                 )
                             })
+                            .children(remote_save.into_iter().flat_map(|badge| {
+                                crate::remote_save_ui::render_remote_save_badge(
+                                    badge, pane_id, preview_w, &theme,
+                                )
+                            }))
                             .when(phv.path_label, |d| {
                                 d.child(
                                     div()
                                         .min_w(px(0.0))
                                         // #1944: 言語サーバの状態が出ているときはパスから先に譲る
                                         // （ファイル名 > 状態 > パス の順で残す）
-                                        .flex_shrink(if lsp_badge_shown { 50.0 } else { 1.0 })
+                                        .flex_shrink(if lsp_badge_shown || remote_save_shown {
+                                            50.0
+                                        } else {
+                                            1.0
+                                        })
                                         .overflow_hidden()
                                         .text_ellipsis()
                                         .whitespace_nowrap()
@@ -3820,7 +3838,11 @@ impl TakoApp {
                                         )),
                                 )
                             })
-                            .when(phv.save_button && dirty && !autosave, |d| {
+                            // #3200: SSH 先へ送れていない間は、未保存でなくても送り直せる
+                            .when(phv.save_button && (remote_unsent || (dirty && !autosave)), |d| {
+                                let key = tako_core::platform::keys::save_preview(
+                                    tako_core::platform::support::Platform::current(),
+                                );
                                 d.child(
                                     div()
                                         .id(("preview-save", pane_id.as_u64()))
@@ -3844,11 +3866,11 @@ impl TakoApp {
                                                 this.save_preview_from_gui(pane_id, false, cx);
                                             }
                                         }))
-                                        .child(crate::ui_text::preview::save_with_key(
-                                            tako_core::platform::keys::save_preview(
-                                                tako_core::platform::support::Platform::current(),
-                                            ),
-                                        ))
+                                        .child(if dirty {
+                                            crate::ui_text::preview::save_with_key(key)
+                                        } else {
+                                            crate::ui_text::remote_folder::preview_resend_with_key(key)
+                                        })
                                         // #3189: visual-test が実マウスで押す実矩形
                                         .child(crate::tab_shape::probe_canvas(
                                             self.panel_click_probe_bounds.clone(),

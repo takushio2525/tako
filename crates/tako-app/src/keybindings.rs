@@ -2525,6 +2525,8 @@ mod tests {
             keys::command_palette(platform).to_string(),
             // プレビューの保存ボタン
             crate::ui_text::preview::save_with_key(keys::save_preview(platform)),
+            // SSH 先へ送れていない間の「送り直す」ボタン（#3200）
+            crate::ui_text::remote_folder::preview_resend_with_key(keys::save_preview(platform)),
             // git パネルのコミット入力欄
             crate::ui_text::panel::git_commit_placeholder("main", &keys::modifier_enter(platform)),
             // 設定の「settings.json 直接編集」
