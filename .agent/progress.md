@@ -20,50 +20,6 @@
 
 ---
 
-## 2026-12-08（#3106・PR #3117: スマホの操作セッションの区切りと接続の通知の猶予・貼り付けの確認の免除をスリープをまたいで測り、朝の入力で通知と session_start を出す）
-- A/B `TAKO_3106_LEGACY=1`・番犬 `issue3106_session_clock_watchdog`・受け口のテスト `remote::session_clock_tests`（修正後 session_start 2 行・通知あり / A/B 1 行・通知なし）
-
-## 2026-12-08（#3084・PR #3097: CLI も MCP も相対パスを素通ししていた欄を呼び出し元の cwd で解き、remote shortcuts の remove は相対を断る）
-- A/B `TAKO_3084_LEGACY=1`・番犬は #3076 の表・実経路 `scripts/test-relative-path-3084.sh`（58 PASS）・カタログ +278 B
-
-## 2026-12-08（#3071・PR #3102: テストのプロセス共有の accounts.yaml へ書く 9 本を run_alone! の子へ移し、親からの書き込みを書く前に名指す）
-- 注入の A/B で #2663 × #2413 と master_account × #761 が修正前 3/3 → 修正後 0/3。別件 #3099（profiles/）・#3100（CLAUDE_CONFIG_DIR）を起票
-
-## 2026-12-08（#3112・PR #3118: tako remote stop が「起動していた」の記録を消せなければ成功と言わず断る）
-- A/B `TAKO_3112_LEGACY=1`・番犬と挙動 `issue3112_remote_stop_intent`・実経路 `issue3112_remote_stop_intent_cli` / `scripts/test-remote-stop-intent-3112.sh`（PASS 33）。修正前は終了コード 0 + `stopped: true` で記録が残った
-
-## 2026-12-08（#3119・PR #3124: git の出力のパスを core.quotepath の 8 進の引用のまま使わず、日本語名のファイルをステージ・色付け・差分で正しく扱う）
-- A/B `TAKO_3119_LEGACY=1`・番犬 `issue3119_git_quoted_path_watchdog`
-
-## 2026-12-08（#3109・PR #3114: ペインを閉じたときの器の kill の失敗を「既に無い」と区別し、結果の記録・1 回の再試行・閉じたのに残っている器の印を残して次の起動で回収する）
-- A/B `TAKO_3109_LEGACY=1`・`tako tmux list` の `left_after_close`・実経路 `scripts/test-close-kill-3109.sh`
-
-## 2026-12-08（#3099・PR #3137: テストのプロセス共有の profiles/ へ書く 34 本を run_alone! の子へ移し、親からの書き込みを型の書き口の番と番犬で名指す）
-- 注入の A/B で diagnostics × #1453 / #1140 / 種まきが修正前 3/3 → 修正後 0/3。#3028 の間欠も #3102 前の木で同じ型と確認（3/3 → 0/3）
-
-## 2026-12-22（#3125・PR #3136: 立て直した直後に溜まった接続を一度に受け入れても要求を積み残さないよう、tiny_http の写しの TaskPool::spawn へ上流 PR #291 の差分を当てる）
-- テストの記録の口（ファイルと配列を同じ錠で）と #3098 の下ごしらえ（止めた後の待ち行列の残りを閉じる）も直した。番犬 `issue3125_tiny_http_task_pool_watchdog`
-
-## 2026-12-22（#3142・PR #3143: 蓋を閉じて外部ディスプレイで使っている間は画面を消さず、検証プロセスは本物の pmset displaysleepnow を打たない）
-- A/B `TAKO_3142_LEGACY=1`・番犬 `issue3142_lid_display_sleep`・FR-4.10.9。`sleep-guard status` に `display_sleep_skip`
-
-## 2026-12-22（#3126・PR #3128: CI の macOS ジョブを build + test と lint + スクリプトの検査の 2 本に分けて並走させ、rust-cache は main の push でだけ保存する）
-- 分ける前 79〜87 分（3 本が上限 90 分で打ち切り）→ 分けた後 `macos` 31.4 分・`macos-checks` 51.8 分（コールド）。テスト名は前の集合をすべて含む。起票 #3129〜#3134・#3140
-
-## 2026-12-22（#3139・PR #3141: 利用者の git 設定で差分・ログ・ブランチを読み違えないよう、出力の形を固定して起こす）
-- A/B `TAKO_3139_LEGACY=1`・番犬 `issue3139_git_output_config_watchdog`・実経路 `scripts/test-git-output-config-3139.sh` 20 PASS。LANG は再現せず（shortstat は英語のまま）
-
-## 2026-12-22（#3110・PR #3127: remote daemon と GUI 内蔵の MCP HTTP の入口で Transfer-Encoding 付きの要求を断る）
-- A/B `TAKO_3110_LEGACY=1`・番犬 `issue3110_transfer_encoding_watchdog`。実経路で修正前は読み残しの要求にも答え、修正後は 411 の 1 本だけ。別 Issue #3123（audit の要求元）
-
-## 2026-12-23（#3140・PR #3146: #3098 のテストの下ごしらえが、止まりかけの受け入れのスレッドが閉じる fd へ見張りを当ててソケットを排出中にしないようにする）
-- 旧い止め方は注入ありで 755 行・843 行の型が決まって落ち、直した後は通る。`drain_queue`（#3136）は外し、待ち行列が空なことの検査に替えた
-
-## 2026-12-23（#3120 / #3121 / #3122・PR #3135: スマホ（PWA）の送信の失敗で入力を戻し、ペインの閉鎖・端末の削除でつなぎ直しを止め、遡り中の init で最下段へ飛ばない）
-- e2e `send-failure-3120` / `pane-gone-3121` / `init-scroll-3122` が修正前に落ち修正後に通る。`/api/me` に `lang`・`/api/v2/panes` に `app_connected`。FR-6.39〜6.41
-
-## 2026-12-23（#3148・PR #3152: claude が信頼の鍵を 2 本書く版でも、短い形の作業 dir の実走検査が製品の鍵との重なりで判定するようにする）
-
 ## 2026-12-23（#3151・PR #3153: Claude Code 2.1.323 以降の帯で tako の行を他の mod の行の下へ戻し、mod のテストと validate --strict を通す）
 - 帯の並びは 2.1.294〜2.1.353 の実画面で確認。元の 2 本は注入で落ちる
 
@@ -78,3 +34,48 @@
 
 ## 2026-12-23（#3154・PR #3156: 夜間の tako mod の検査の不合格を tako todo の 1 件へ載せ、続く晩は同じ 1 件を書き換える）
 - 閉じた後は 7 晩目か新しい項目で載せ直す。落ちた項目の名前と通知の成否もログへ。載せる処理は `scripts/lib/nightly_todo.py`（footprint の見張りと共通）
+
+## 2026-12-23（#3134・PR #3160: CI の Windows の全数のテストを別ジョブ `windows-tests` へ分けて並走させ、遅いランナーでも上限の 75% に収める）
+- 番犬 `ci_windows_test_compile`。実測 `windows` 23.5〜34.3 分・`windows-tests` 54.0〜56.5 分。キャッシュは `windows` のものを読むだけ
+
+## 2026-12-23（#3147・PR #3163: 受け入れのスレッドが抜ける瞬間に見張りや fd の走査が待ち受けの fd へ重ならないようにし、macOS で張り直しが効かなくなる穴を塞ぐ）
+- 見張りはスレッドの印（写しの tiny_http の `AcceptThread`）・fd の走査は札 `hold_listeners_open` の内側だけ。A/B `TAKO_3147_LEGACY=1`・番犬 `issue3147_listener_fd_watchdog`
+
+## 2026-12-23（#3158・PR #3165: 更新の取得の上限（#3023）のテスト 2 本を、配る側と受け手の遅れで落ちないようにする）
+- 0.7 秒と 4.5 秒の遅れの注入で直す前は落ち、直した後は通る。上限なし（`TAKO_3023_LEGACY=1`）では落ちる
+
+## 2026-12-23（#3164・PR #3166: ctx% の画面の値をモデルの窓と圧縮の窓の近いほうと比べ、窓の違いを「ずれています」と言わない）
+- `ctx_usage::compare_screen`・A/B `TAKO_3164_LEGACY=1`・実経路 `ONLY=window scripts/test-mod-primary-1880.sh`。本番の実測で ±1 超えが 1,122 / 1,173 回 → 8 回
+
+## 2026-12-23（#3162・PR #3169: 引き当てた接続の複製を fd の走査が終わってから閉じ、macOS で使い回しの接続が切れる穴を塞ぐ）
+- 包み `local_endpoint::AdoptedSocket`・A/B `TAKO_3162_LEGACY=1`・テスト `remote::adopted_close_tests`
+
+## 2026-12-23（#3167・PR #3170: 時間の番犬の絶対予算の検査が、別の名前へ束縛した実時間（`let waited = started.elapsed()`）も数えるようにする）
+- 当たった 9 か所のうち 8 か所を返り方・順序で判定する形へ、1 か所は宣言。返らない git は `tako_core::hung_git`
+
+## 2026-12-23（#3168・PR #3173: 圧縮の後に応答が無いセッションで、圧縮前の使用量と比べて「ずれています」と言わない）
+- A/B `TAKO_3168_LEGACY=1`・実経路 `ONLY=boundary scripts/test-mod-primary-1880.sh`。install 後の本番で警告は 66 本中 15 本 → 67 本中 1 本
+
+## 2026-12-24（#3171・PR #3174: tiny_http が接続の fd を閉じるのも fd の走査が終わるのを待たせ、macOS で大きな応答が途中で切れる穴を塞ぐ）
+- A/B `TAKO_3171_LEGACY=1`・番犬 `issue3147_listener_fd_watchdog`。1 つの接続を指す fd が 2 本以上になる所の表は `.agent/architecture.md`
+
+## 2026-12-24（#3172・PR #3175: ソケットファイルを消された後の drop のテストを、所要 2 秒ではなく待つ口へ入った回数で判定する）
+- #2002 から `wake_accept` を通っていなかった穴も、実体を控えられなかった受け口を足して塞いだ
+
+## 2026-12-24（#3129・PR #3176: 番犬の呼び出しグラフ（`tests/common/call_graph.rs`）が同じ値を何度も組み直さないようにする）
+- #2956 の番犬の user 時間 47.2 → 3.8 秒。戻り値は `crates/` の全ソースで前後一致
+
+## 2026-12-24（#3130・PR #3177: パレットと Web の入力欄の IME の番犬が、窓を引くたびに `main.rs` を割り直さないようにする）
+- CI の macOS で 56.6 → 6.6 秒。同じ形の番犬が他に 47 本（起票は未判断）
+
+## 2026-12-24（#3131・PR #3178: setup のシェル統合のテストから、全数と重複する `cargo test` 3 本を外す）
+- CI の段 203〜231 → 4 秒。51 項目は前後で同じ。`macos-checks` のスクリプトから全数に含まれる `cargo test` を回さない決まりを `.agent/conventions.md` へ
+
+## 2026-12-24（#3133・PR #3180: CI 完了待ちのモックテストを、仮想の時計と 3 組の並走で走らせる）
+- CI の段 222 → 34 秒。検査の行は前後で一致。確認用の注入 `classify` が効いていないのを見つけて #3181 を起票
+
+## 2026-12-24（#2666 段 2・PR #3179: 画面構成の変更の近くで固まったとき、止まっている関数の並びと描き終わりまでの長さを perf.log に残す）
+- 境界 B40 `platform::main_stack`・A/B `TAKO_2666_LEGACY=1`・実経路 `scripts/test-stall-stack-2666.sh`。直し方は本番の 1 件を見て決める
+
+## 2026-12-24（#3132・PR #3182: PTY の応答役が打ち切りの目印を見落とし、setup の依存導入のテストが毎回 120 秒待つのを直す）
+- CI の段 128 → 9 秒。時間切れ（124）を PASS にしない。CI の間欠 #3183 を起票

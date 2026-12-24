@@ -81,6 +81,10 @@ Nightly patch release (automated). Changes since v0.8.48:
   Fixed a rare case where the phone-access daemon and the GUI's built-in MCP HTTP endpoint (`TAKO_MCP_URL`) cut a
   large response, or a download longer than 30 seconds, short when another request or a monitoring check landed in
   a very brief window. There is no record of it happening in practice (#3171)
+- Claude Code 2.1.323 以降で、入力欄の上の帯を描く他の mod と一緒に使うと、tako の行が他の mod の行より上に
+  出ていた問題を修正。これまでどおり他の mod の行の下に出る (#3151)
+  Fixed tako's row appearing above other mods' rows in the band over the prompt on Claude Code 2.1.323 and later.
+  It is drawn below them again (#3151)
 
 ## [0.8.48] - 2026-12-23
 
@@ -102,10 +106,6 @@ Nightly patch release (automated). Changes since v0.8.47:
   Fixed the screen turning off and locking while a Mac is used with its lid closed on an external display.
   tako no longer turns displays off while a physical external display is connected, and
   `tako sleep-guard status` shows why (#3142)
-- Claude Code 2.1.323 以降で、入力欄の上の帯を描く他の mod と一緒に使うと、tako の行が他の mod の行より上に
-  出ていた問題を修正。これまでどおり他の mod の行の下に出る (#3151)
-  Fixed tako's row appearing above other mods' rows in the band over the prompt on Claude Code 2.1.323 and later.
-  It is drawn below them again (#3151)
 
 ## [0.8.47] - 2026-12-09
 
