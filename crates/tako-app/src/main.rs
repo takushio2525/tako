@@ -4722,8 +4722,9 @@ enum RemotePush {
     /// 押し出し中（ローカルへは書けている）
     Uploading,
     /// **前のセッション**で押し出せなかった保存が退避に残っている
-    /// （このセッションではまだ保存していない。開いたときに 1 回だけ確認する）
-    Stale,
+    /// （このセッションではまだ保存していない。開いたときに 1 回だけ確認する）。
+    /// `error` = このセッションで送り直して断られた理由（#3200）
+    Stale { error: Option<String> },
     /// 押し出せた（`bytes` バイト。競合検知でリモートの内容を突き合わせたか）
     Done { bytes: u64, verified: bool },
     /// 押し出せなかった。**内容は退避されている**ので `push` で再試行できる
@@ -4734,7 +4735,7 @@ impl RemotePush {
     fn as_str(&self) -> &'static str {
         match self {
             RemotePush::Uploading => "uploading",
-            RemotePush::Stale => "pending",
+            RemotePush::Stale { .. } => "pending",
             RemotePush::Done { .. } => "saved",
             RemotePush::Failed { .. } => "failed",
         }
@@ -17798,6 +17799,9 @@ impl TakoApp {
                 out["kind"] = serde_json::json!(kind);
                 out["error"] = serde_json::json!(message);
             }
+            Some(RemotePush::Stale { error: Some(error) }) => {
+                out["error"] = serde_json::json!(error);
+            }
             _ => {}
         }
         Some(out)
@@ -17816,6 +17820,11 @@ impl TakoApp {
     /// GUI のハンドラから [`Self::save_preview_local`] を直接呼ばない: 手元の写しへ書くだけの口なので、
     /// SSH 先のファイルは「保存しました」と出るのに書かれない（番犬 `issue3189_gui_save_watchdog`）
     fn save_preview_from_gui(&mut self, pane_id: PaneId, force: bool, cx: &mut Context<Self>) {
+        // #3200: 前の起動で送れなかった保存が残り、本文に編集が無い。本文は SSH 先の版なので、保存すると
+        // 送れなかった編集（退避）が消える。送るのは退避の側
+        if !force && self.resend_stale_push(pane_id, cx) {
+            return;
+        }
         // #1683: 保存時整形が ON なら整形してから保存する（CLI `tako edit save` と同じ 3 段。
         // 整形を挟まない条件なら従来どおり下で保存する。上書き保存では挟まない）
         if !force && self.save_with_format(pane_id, cx) {
@@ -17835,7 +17844,11 @@ impl TakoApp {
         if !preview::save_button_legacy() {
             return false;
         }
-        let _ = self.save_preview_local(pane_id, false);
+        let saved = self.save_preview_local(pane_id, false);
+        // 修正前は SSH 先のファイルでもここで「保存しました」と出していた（#3200 で外した文）
+        if let (Ok(()), Some(edit)) = (saved, self.preview_edits.get_mut(&pane_id)) {
+            edit.message = Some(crate::ui_text::preview::saved_message().into());
+        }
         cx.notify();
         true
     }
@@ -28745,7 +28758,8 @@ impl UiStateHost for TakoApp {
         self.preview_remote_push.remove(&pane);
         if let Some(r) = self.preview_remote_origins.get(&pane) {
             if tako_core::remote_fs::has_pending(&r.host, &r.path) {
-                self.preview_remote_push.insert(pane, RemotePush::Stale);
+                self.preview_remote_push
+                    .insert(pane, RemotePush::Stale { error: None });
             }
         }
     }

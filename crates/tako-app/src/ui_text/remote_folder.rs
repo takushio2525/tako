@@ -205,6 +205,19 @@ pub fn preview_unsent_short() -> &'static str {
     tr!("送れていません", "Not sent")
 }
 
+/// 送れていない間、「保存」ボタンの場所に出す（未保存でなくても、もう一度送れる）。`key` は保存と同じ打鍵
+pub fn preview_resend_with_key(key: &str) -> String {
+    tr!(format!("送り直す {key}"), format!("Resend {key}"))
+}
+
+/// 送り直している間に本文が編集されたので、送った版の上へ黙って重ねない（競合の詳細）
+pub fn preview_edited_while_resending() -> &'static str {
+    tr!(
+        "前に送れなかった保存を送り直している間に、本文が編集された",
+        "The text was edited while the earlier unsent save was being resent"
+    )
+}
+
 pub fn preview_unsent_hint() -> &'static str {
     tr!(
         "送れなかった編集はローカルに残っています。`tako remote-folder push` で再試行",
@@ -285,6 +298,8 @@ mod tests {
                 preview_unsent().into(),
                 preview_unsent_short().into(),
                 preview_unsent_hint().into(),
+                preview_resend_with_key("⌘S"),
+                preview_edited_while_resending().into(),
                 preview_origin("host:/srv/app"),
                 // #1010: 進行状況の可視化
                 file_loading().into(),

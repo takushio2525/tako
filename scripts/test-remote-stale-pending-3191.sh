@@ -573,6 +573,7 @@ phase() {
   check_eq "$phase: D: 復帰の前のプレビューの状態" "failed/true" "$(preview_state "$pane_d")"
   check_screen "$phase: 復帰の前: C（前の起動の退避）に送れていないと出る" "$phase-2-before" "$pane_c" "送れていません" 1
   check_screen "$phase: 復帰の前: D に送れていないと出る" "$phase-2-before" "$pane_d" "リモートへ送れていません" 1
+  check_screen "$phase: 復帰の前: D は見出しから送り直せる" "$phase-2-before" "$pane_d" "送り直す" 1
   check_screen "$phase: 復帰の前: E に送れていないと出る" "$phase-2-before" "$pane_e" "送れていません" 1
   check_screen "$phase: 復帰の前: F は狭くても読み取り専用だと読める" "$phase-2-before" "$pane_f" "読み取り専用" 1
   recover "$phase"
@@ -586,6 +587,7 @@ phase() {
   fi
   check_screen "$phase: 復帰の後: D は保存できたと出る" "$phase-3-after" "$pane_d" "リモートへ保存しました" 1
   check_screen "$phase: 復帰の後: D の送れていない印は消える" "$phase-3-after" "$pane_d" "送れていません" 0
+  check_screen "$phase: 復帰の後: D の送り直すは消える" "$phase-3-after" "$pane_d" "送り直す" 0
   check_screen "$phase: 復帰の後: E は競合の帯に変わる" "$phase-3-after" "$pane_e" "書き戻していません" 1
   check_screen "$phase: 復帰の後: E は送れていないと出たまま" "$phase-3-after" "$pane_e" "送れていません" 1
 

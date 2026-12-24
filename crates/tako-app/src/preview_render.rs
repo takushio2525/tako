@@ -1995,6 +1995,9 @@ impl TakoApp {
         // #3200: SSH 先への保存の状態（送れていない / 途中 / 送れた / 読み取り専用。ローカルのファイルは None）
         let remote_save = self.preview_remote_save_badge(pane_id, dirty);
         let remote_save_shown = remote_save.is_some();
+        let remote_unsent = remote_save
+            .as_ref()
+            .is_some_and(|badge| badge.tone == crate::remote_save_ui::Tone::Unsent);
         let lsp_bar = self.render_lsp_status_bar(pane_id, f32::from(area.size.height), &theme, cx);
         // #1686: 名前の変更の欄（右クリックメニューの「名前の変更…」で開く）
         let rename_bar = self.render_lsp_rename_bar(pane_id, &theme, cx);
@@ -3835,7 +3838,11 @@ impl TakoApp {
                                         )),
                                 )
                             })
-                            .when(phv.save_button && dirty && !autosave, |d| {
+                            // #3200: SSH 先へ送れていない間は、未保存でなくても送り直せる
+                            .when(phv.save_button && (remote_unsent || (dirty && !autosave)), |d| {
+                                let key = tako_core::platform::keys::save_preview(
+                                    tako_core::platform::support::Platform::current(),
+                                );
                                 d.child(
                                     div()
                                         .id(("preview-save", pane_id.as_u64()))
@@ -3859,11 +3866,11 @@ impl TakoApp {
                                                 this.save_preview_from_gui(pane_id, false, cx);
                                             }
                                         }))
-                                        .child(crate::ui_text::preview::save_with_key(
-                                            tako_core::platform::keys::save_preview(
-                                                tako_core::platform::support::Platform::current(),
-                                            ),
-                                        ))
+                                        .child(if dirty {
+                                            crate::ui_text::preview::save_with_key(key)
+                                        } else {
+                                            crate::ui_text::remote_folder::preview_resend_with_key(key)
+                                        })
                                         // #3189: visual-test が実マウスで押す実矩形
                                         .child(crate::tab_shape::probe_canvas(
                                             self.panel_click_probe_bounds.clone(),

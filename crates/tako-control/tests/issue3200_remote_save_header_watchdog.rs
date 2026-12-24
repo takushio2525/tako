@@ -13,7 +13,9 @@
 //!    （狭いペインでは後ろの要素から切れる）
 //! 2. ターミナルのペインの見出し（`render_pane_header`）は SSH 先への保存の状態を読まない（描かれない所に戻さない）
 //! 3. 状態の文は `remote_save_ui.rs` の 1 か所だけが使う
-//! 4. 手元の写しへ書けただけの所（`save_preview_local`）は SSH 先のファイルで「保存しました」と言わない。
+//! 4. 送れていない間は、未保存でなくても「保存」ボタンが出る。押した先（`save_preview_from_gui`）は、前の起動の
+//!    退避が残っていれば本文の保存より**先に**退避を送る（本文は SSH 先の版なので、保存すると退避ごと編集が消える）
+//! 5. 手元の写しへ書けただけの所（`save_preview_local`）は SSH 先のファイルで「保存しました」と言わない。
 //!    書き戻しの結果（`apply_remote_push_result`）は、成功と同じ色で出る一時の知らせ（`edit.message`）へ書かない
 //!
 //! 状態と文の対応は `remote_save_ui` の単体テスト、実際の画面は `scripts/test-remote-stale-pending-3191.sh`
@@ -34,6 +36,7 @@ const TEXTS: &[&str] = &[
     "preview_pushed",
     "preview_pushed_short",
     "preview_read_only_short",
+    "preview_edited_while_resending",
 ];
 
 // 本番コードの範囲取りは 1 実装（#1420）。切らずにテスト領域だけを潰すので行番号はずれない
@@ -161,6 +164,41 @@ fn check_preview_header(src: &Source, found: &mut Vec<String>) {
             line(bar)
         )),
     }
+    let gate = at("(\"preview-save\", pane_id.as_u64())").and_then(|button| {
+        let when = body[..button].rfind(".when(")?;
+        Some((when, body[when..button].contains("remote_unsent ||")))
+    });
+    match gate {
+        Some((_, true)) => {}
+        Some((when, false)) => found.push(format!(
+            "{}:{} SSH 先へ送れていない間（`remote_unsent`）に「保存」ボタンが出ない = 見出しから送り直せない",
+            src.rel,
+            line(when)
+        )),
+        None => found.push(format!(
+            "{}:{} 「保存」ボタン（`preview-save`）が見出しに無い（走査の空振り）",
+            src.rel,
+            line(bar)
+        )),
+    }
+}
+
+/// 4. 退避の送り直しが、本文の保存より先に来る
+fn check_resend_first(main: &Source, found: &mut Vec<String>) {
+    let (start, end) = match body_of(main, "fn save_preview_from_gui(") {
+        Ok(range) => range,
+        Err(e) => return found.push(e),
+    };
+    let body = &main.code[start..end];
+    let resend = body.find("self.resend_stale_push(pane_id, cx)");
+    let rest = ["self.save_with_format(", "self.save_preview_local("];
+    if resend.is_none_or(|r| rest.iter().any(|c| body.find(c).is_some_and(|i| i < r))) {
+        found.push(format!(
+            "{}:{} 前の起動の退避を送る（`resend_stale_push`）より先に本文を保存する = 送れなかった編集が消える",
+            main.rel,
+            line_at(&main.code, start)
+        ));
+    }
 }
 
 /// `sig` の本体に `needle` があれば、その行を `why` で名指す
@@ -183,6 +221,7 @@ fn forbid(src: &Source, sig: &str, needles: &[&str], why: &str, found: &mut Vec<
 fn scan(main: &Source, preview: &Source, others: &[Source]) -> Vec<String> {
     let mut found = Vec::new();
     check_preview_header(preview, &mut found);
+    check_resend_first(main, &mut found);
     forbid(
         main,
         "fn render_pane_header(",
@@ -328,5 +367,35 @@ fn issue3200_注入_文をほかで使うと名指す() {
         head,
         &format!("{head} let _ = crate::ui_text::remote_folder::preview_pushed();"),
         "`preview_pushed` を使うのは",
+    );
+}
+
+#[test]
+fn issue3200_注入_見出しから送り直せない形を名指す() {
+    assert_named(
+        PREVIEW,
+        "(remote_unsent || (dirty && !autosave))",
+        "dirty && !autosave",
+        "見出しから送り直せない",
+    );
+}
+
+#[test]
+fn issue3200_注入_退避より先に本文を保存すると名指す() {
+    let resend = "!force && self.resend_stale_push(pane_id, cx)";
+    assert_named(MAIN, resend, "false", "送れなかった編集が消える");
+    // 本文の保存の後ろへ回しても落ちる
+    let save = "if self.save_preview_local(pane_id, force).is_ok() {";
+    let mut main = source(MAIN);
+    assert!(main.code.contains(save), "注入の当て先が無い");
+    main.code = main.code.replacen(resend, "false", 1).replacen(
+        save,
+        &format!("{save} self.resend_stale_push(pane_id, cx);"),
+        1,
+    );
+    let found = scan(&main, &source(PREVIEW), &[]);
+    assert!(
+        found.iter().any(|f| f.contains("送れなかった編集が消える")),
+        "{found:#?}"
     );
 }

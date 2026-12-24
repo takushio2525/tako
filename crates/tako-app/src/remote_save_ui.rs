@@ -8,7 +8,8 @@
 //! プレビューの見出しから外れたら番犬 `issue3200_remote_save_header_watchdog` が落ちる。
 
 use gpui::prelude::*;
-use gpui::{div, px, svg, AnyElement, SharedString};
+use gpui::{div, px, svg, AnyElement, Context, SharedString};
+use tako_core::remote_fs::{self, RemoteError, RemoteErrorKind, RemoteRef, SaveReport};
 use tako_core::theme::Theme;
 use tako_core::PaneId;
 
@@ -67,10 +68,17 @@ pub(crate) fn remote_save_badge(
         // 競合は帯が理由と抜け方を出すので、見出しでは繰り返さない（#1833）
         Some(RemotePush::Failed { kind, message }) => Some(unsent(
             Some(message),
-            (kind != tako_core::remote_fs::RemoteErrorKind::Conflict.as_str())
-                .then(|| message.replace('\n', " ")),
+            (kind != RemoteErrorKind::Conflict.as_str()).then(|| message.replace('\n', " ")),
         )),
-        Some(RemotePush::Stale) => Some(unsent(None, Some(text::preview_unsent_hint().into()))),
+        Some(RemotePush::Stale { error }) => Some(unsent(
+            error.as_deref(),
+            Some(
+                error
+                    .as_deref()
+                    .unwrap_or(text::preview_unsent_hint())
+                    .replace('\n', " "),
+            ),
+        )),
         Some(RemotePush::Uploading) => Some(RemoteSaveBadge {
             tone: Tone::Quiet,
             full: text::preview_pushing(),
@@ -110,6 +118,88 @@ impl TakoApp {
             dirty,
             &remote.label(),
         )
+    }
+
+    /// 前の起動で送れなかった保存（退避）を送り直す（#3200）。始めたら `true`。
+    ///
+    /// 本文に編集があれば何もしない（新しい編集を保存するほうが勝つ = #3191。呼び手が普通に保存する）
+    pub(crate) fn resend_stale_push(&mut self, pane_id: PaneId, cx: &mut Context<Self>) -> bool {
+        let stale = matches!(
+            self.preview_remote_push.get(&pane_id),
+            Some(RemotePush::Stale { .. })
+        );
+        let Some(remote) = self.preview_remote_ref(pane_id) else {
+            return false;
+        };
+        if !stale || self.preview_edited(pane_id) || Self::remote_edit_legacy() {
+            return false;
+        }
+        self.preview_remote_push
+            .insert(pane_id, RemotePush::Uploading);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let target = remote.clone();
+            let result = cx
+                .background_spawn(async move {
+                    remote_fs::push_pending(&target.host, &target.path, false)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.land_stale_resend(pane_id, &remote, result, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        true
+    }
+
+    fn preview_edited(&self, pane_id: PaneId) -> bool {
+        self.preview_edits.get(&pane_id).is_some_and(|e| e.dirty())
+    }
+
+    /// 送り直しの着地
+    fn land_stale_resend(
+        &mut self,
+        pane_id: PaneId,
+        remote: &RemoteRef,
+        result: Result<SaveReport, RemoteError>,
+        cx: &mut Context<Self>,
+    ) {
+        // 送っている間に保存した（押し出しは終わるまで待たせてある）
+        let saved_meanwhile = self.remote_push_again.remove(&pane_id);
+        if self.preview_remote_origins.get(&pane_id) != Some(remote) {
+            // 送っている間に閉じられた・別のファイルへ差し替わった
+            return;
+        }
+        let landed = match result {
+            // 退避は残っている。本文は送ろうとした中身ではないので `Failed`（= 本文を保存し直す）にはしない
+            Err(e) => {
+                let error = Some(tako_control::RemotePreviewPushed::failure_message(&e));
+                self.preview_remote_push
+                    .insert(pane_id, RemotePush::Stale { error });
+                if saved_meanwhile {
+                    self.push_preview_remote_async(pane_id, false, cx);
+                }
+                return;
+            }
+            // いま送った版を知らずに書いた編集を、その上へ黙って重ねない
+            Ok(_) if saved_meanwhile || self.preview_edited(pane_id) => Err(RemoteError::new(
+                RemoteErrorKind::Conflict,
+                remote.label(),
+                text::preview_edited_while_resending(),
+            )),
+            Ok(report) => {
+                // 写しが変わるとファイルの監視がこのペインを読み直す（送った中身が画面に出る）
+                if let Err(e) = remote_fs::refresh_copy_after_push(&remote.host, &remote.path) {
+                    tako_control::diag::persist_log(&format!(
+                        "送り直した中身を手元の写しへ書けない: {e}"
+                    ));
+                }
+                Ok(report)
+            }
+        };
+        let _ = self.apply_remote_push_result(pane_id, remote, landed);
     }
 }
 
@@ -205,7 +295,16 @@ mod tests {
     /// 理由が分かっていればツールチップの全文に入れる
     #[test]
     fn 送れていない形はどれも注意の色で同じ文を出す() {
-        for push in [failed("unreachable"), failed("conflict"), RemotePush::Stale] {
+        let _guard = crate::ui_text::tests_support::lang_guard();
+        let refused = RemotePush::Stale {
+            error: Some("host: 断られた / 確認する".into()),
+        };
+        for push in [
+            failed("unreachable"),
+            failed("conflict"),
+            RemotePush::Stale { error: None },
+            refused,
+        ] {
             // 読み取り専用・未保存でも隠れない
             for (read_only, dirty) in [(false, false), (true, false), (false, true)] {
                 let badge = remote_save_badge(Some(&push), read_only, dirty, LABEL)
@@ -215,7 +314,11 @@ mod tests {
                 assert_eq!(badge.short, text::preview_unsent_short(), "{push:?}");
                 assert!(badge.tooltip.starts_with(text::preview_unsent()));
                 assert!(badge.tooltip.ends_with(text::preview_unsent_hint()));
-                if let RemotePush::Failed { message, .. } = &push {
+                if let RemotePush::Failed { message, .. }
+                | RemotePush::Stale {
+                    error: Some(message),
+                } = &push
+                {
                     assert!(badge.tooltip.contains(message.as_str()), "{push:?}");
                 }
             }
@@ -225,6 +328,7 @@ mod tests {
     /// 競合の理由は帯が出すので、見出しの補足では繰り返さない
     #[test]
     fn 競合の理由は見出しで繰り返さない() {
+        let _guard = crate::ui_text::tests_support::lang_guard();
         let detail = |push| {
             remote_save_badge(Some(&push), false, false, LABEL)
                 .unwrap()
@@ -236,6 +340,7 @@ mod tests {
 
     #[test]
     fn 途中と読み取り専用は控えめに出す() {
+        let _guard = crate::ui_text::tests_support::lang_guard();
         let uploading =
             remote_save_badge(Some(&RemotePush::Uploading), false, true, LABEL).unwrap();
         assert_eq!(
@@ -253,6 +358,7 @@ mod tests {
     /// 送れた後に打って未保存になったら「保存しました」を残さない
     #[test]
     fn 送れた印は未保存の間は出さない() {
+        let _guard = crate::ui_text::tests_support::lang_guard();
         let saved = remote_save_badge(Some(&done()), false, false, LABEL).unwrap();
         assert_eq!(
             (saved.tone, saved.full),
