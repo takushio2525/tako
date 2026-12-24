@@ -2394,7 +2394,9 @@ lid-guard.json が使う）:
   写しなら付ける（ジャンプ履歴の戻る / 進むは写しのパスを `OpenFile` で開くだけなので、消すだけの作りだと保存が手元の写しで
   終わる）。同じ SSH 先のままなら書き戻しの状態に触らない。`previews` へ中身を入れるほかの口は同じパスの描き直し・読み直しと
   起動時の復元だけ。書き戻しの途中の 2 回目の保存（`remote_push_again`）は、ペインの番号ではなく写し終えた押し出し
-  （`RemotePreviewPush` = 中身・宛先・札）を持つので、差し替わっても保存した中身が元の SSH 先へ届く。背景の書き戻し
+  （`RemotePreviewPush` = 中身・宛先・札）を持つので、差し替わっても保存した中身が元の SSH 先へ届く。**ペインを閉じても
+  捨てない**（`drop_preview_pane_state` は触らない。1 回目の着地が拾って送り、送れなければ退避と通知欄に残る。捨てると
+  「保存しました」と言った中身がどこにも残らない）。触ってよいのは入れる・着地で拾う・流すの 3 つの関数だけ。背景の書き戻し
   （`start_remote_push`）の着地は CLI / MCP と同じ `land_preview_push` で、ペインが同じ SSH 先を映していなければ反映しない
   （失敗は通知欄へ）。表はプロセスの中だけで、起動時の復元には付かない。番犬 `issue3205_remote_origin_carryover_watchdog`・
   実経路 `scripts/test-remote-origin-carryover-3205.sh`（隔離 GUI 2 つ・偽の ssh / sftp）・A/B `TAKO_3205_LEGACY=1`

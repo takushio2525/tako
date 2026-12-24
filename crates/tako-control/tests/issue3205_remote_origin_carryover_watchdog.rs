@@ -17,6 +17,9 @@
 //!    手元の写しで終わる）
 //! 4. 書き戻しの結果をペインへ反映するのは、そのペインがまだ同じ SSH 先を映しているときだけ。背景の書き戻し
 //!    （⌘S・ボタン・自動保存）も同じ着地（`land_preview_push`）を通る
+//! 5. 書き戻しの途中に入った 2 回目の保存（`remote_push_again` → `remote_repush_pending`）に触るのは、入れる・着地で拾う・
+//!    流すの 3 つ（[`WAITING_SAVE_TOUCHERS`]）だけ。ペインを閉じる片付けで捨てると、「保存しました」と言った中身が
+//!    送られず、退避にも残らない
 //!
 //! 動きそのものは `scripts/test-remote-origin-carryover-3205.sh`（隔離 GUI・偽の ssh / sftp）が見る
 
@@ -77,6 +80,17 @@ const RESULT_CALLERS: &[(&str, &str)] = &[
     ("crates/tako-app/src/ssh_folders.rs", "apply_resent_pending"),
 ];
 
+/// 送り終えるのを待っている 2 回目の保存に触ってよい関数
+const WAITING_SAVE_TOUCHERS: &[(&str, &str)] = &[
+    // 入れる（同じペイン・同じ宛先の前の待ちは、後の保存が置き換える）
+    (MAIN, "push_preview_remote_async"),
+    // 1 回目の着地で拾う（ペインが閉じた・別のファイルへ移った後でも）
+    (MAIN, "land_preview_push"),
+    // 流す
+    (MAIN, "drain_remote_repush"),
+];
+const WAITING_SAVES: &[&str] = &[".remote_push_again", ".remote_repush_pending"];
+
 // 本番コードの範囲取りは 1 実装（#1420）。切らずにテスト領域だけを潰すので行番号はずれない
 #[path = "common/production_range.rs"]
 mod production_range;
@@ -124,6 +138,8 @@ fn app_sources() -> &'static [Source] {
                     "previews.insert(",
                     "previews\n",
                     "apply_remote_push_result(",
+                    WAITING_SAVES[0],
+                    WAITING_SAVES[1],
                 ]
                 .iter()
                 .any(|n| src.contains(n))
@@ -225,6 +241,14 @@ fn require_order(out: &mut Vec<String>, src: &Source, name: &str, needles: &[&st
     }
 }
 
+/// 待っている 2 回目の保存に触る所
+fn waiting_save_touches(src: &str) -> Vec<usize> {
+    WAITING_SAVES
+        .iter()
+        .flat_map(|field| src.match_indices(field).map(|(at, _)| at))
+        .collect()
+}
+
 fn scan(sources: &[Source]) -> Vec<String> {
     let mut out = Vec::new();
     for src in sources {
@@ -248,6 +272,17 @@ fn scan(sources: &[Source]) -> Vec<String> {
                 out.push(format!(
                     "{}:{} `{name}` が書き戻しの結果を直接ペインへ反映している。`land_preview_push` を通す（待つ間に別の\
                      ファイルへ差し替わっていると、そのファイルの結果として出る。#3205）",
+                    src.rel,
+                    line_at(&src.code, at)
+                ));
+            }
+        }
+        for at in waiting_save_touches(&src.code) {
+            let name = enclosing_fn(&src.code, at);
+            if !WAITING_SAVE_TOUCHERS.contains(&(src.rel.as_str(), name)) {
+                out.push(format!(
+                    "{}:{} `{name}` が、送り終えるのを待っている 2 回目の保存に触っている。捨てると「保存しました」と言った\
+                     中身が送られず、退避にも残らない（ペインを閉じても着地が送る。#3205）",
                     src.rel,
                     line_at(&src.code, at)
                 ));
@@ -301,11 +336,13 @@ fn scan(sources: &[Source]) -> Vec<String> {
         main,
         "land_preview_push",
         &[
+            ".remote_push_again",
+            "remote_repush_pending.extend(again)",
             "if !self.pane_shows_remote(pane, &pushed.remote)",
             "return",
             "apply_remote_push_result(",
         ],
-        "まだ同じ SSH 先を映しているかを確かめずに、結果をペインへ反映している",
+        "待たせた 2 回目の保存を先に拾っていないか、まだ同じ SSH 先を映しているかを確かめずに結果を反映している",
     );
     require_order(
         &mut out,
@@ -346,6 +383,15 @@ fn issue3205_走査が空振りしていない() {
                 .match_indices(".apply_remote_push_result(")
                 .any(|(at, _)| enclosing_fn(&src.code, at) == *name),
             "表の `{name}`（{rel}）が結果を反映していない（消えたなら表からも外す）"
+        );
+    }
+    for (rel, name) in WAITING_SAVE_TOUCHERS {
+        let src = app_sources().iter().find(|s| s.rel == *rel).unwrap();
+        assert!(
+            waiting_save_touches(&src.code)
+                .into_iter()
+                .any(|at| enclosing_fn(&src.code, at) == *name),
+            "表の `{name}`（{rel}）が待っている保存に触っていない（消えたなら表からも外す）"
         );
     }
     // 折り返した形も拾い、別の名前の尻尾は数えない
@@ -400,6 +446,28 @@ fn issue3205_注入_背景の書き戻しが結果を直接反映すると名指
     let direct =
         "this.apply_remote_push_result(pushed.pane, &pushed.remote, pushed.result.clone())";
     assert_named(MAIN, "this.land_preview_push(&pushed)", direct, direct);
+}
+
+#[test]
+fn issue3205_注入_ペインを閉じる片付けで待っている保存を捨てると名指す() {
+    let mut sources = app_sources().to_vec();
+    // 片付けの関数を持つファイルは、直した後は待ちに触らないので走査の対象に居ない。修正前の形を足して見る
+    let rel = "crates/tako-app/src/preview_render.rs";
+    let dropped = "self.remote_push_again.retain(|(pane, _), _| *pane != pane_id);";
+    sources.retain(|s| s.rel != rel);
+    sources.push(Source {
+        rel: rel.into(),
+        code: format!(
+            "impl TakoApp {{\n    pub(crate) fn drop_preview_pane_state(&mut self, pane_id: PaneId) {{\n        {dropped}\n    }}\n}}\n"
+        ),
+    });
+    let found = scan(&sources);
+    assert!(
+        found
+            .iter()
+            .any(|f| f.starts_with(&format!("{rel}:3 `drop_preview_pane_state` "))),
+        "注入を名指しできていない: {found:#?}"
+    );
 }
 
 #[test]

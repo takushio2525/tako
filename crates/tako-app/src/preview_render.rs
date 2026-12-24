@@ -4546,11 +4546,11 @@ impl TakoApp {
         // #919: リモート由来の記録（ヘッダ表示と保存先の切り替えに使う）
         self.preview_remote_origins.remove(&pane_id);
         // #966: 書き戻しの進行状態。**退避（pending）は消さない**
-        // （閉じても「押し出せていない保存」は残り、`push` で再試行できる）
+        // （閉じても「押し出せていない保存」は残り、`push` で再試行できる）。書き戻しの途中に入った 2 回目の保存
+        // （`remote_push_again`）も捨てない: 保存した時点で「保存しました」と言っているので、1 回目の着地が拾って
+        // 送り、送れなければ退避と通知欄に残る（#3205）
         self.preview_remote_read_only.remove(&pane_id);
         self.preview_remote_push.remove(&pane_id);
-        self.remote_push_again
-            .retain(|(pane, _), _| *pane != pane_id);
         self.preview_pdf_char_bounds.remove(&pane_id);
         self.preview_pdf_highlight_paint_count.remove(&pane_id);
         self.preview_pdf_page_image_bounds.remove(&pane_id);

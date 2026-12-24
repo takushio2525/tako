@@ -9,7 +9,7 @@
 #   ② 別の SSH 先の C（同じホスト・別のホストの同じパス）
 #   ③ 同じ A の開き直し（行の指定・表示の切り替え・外部変更の読み直し・ジャンプ履歴の戻る / 進む・閉じた後の戻る）
 #   ④ 「読み取り専用」「送れていません」を持ち越さない・送れなかった保存の退避が残る
-#   ⑤ 書き戻しの途中の差し替え（自動保存の 1 回目と 2 回目・CLI の保存・失敗）
+#   ⑤ 書き戻しの途中の差し替え（自動保存の 1 回目と 2 回目・CLI の保存・失敗）と、途中でペインを閉じた場合
 #   ⑥ 端の場合（画像 / PDF / 無いファイル / 未保存の変更がある A）
 # ⌘S と見出しの「保存」ボタンは自動保存と同じ `push_preview_remote_async` で書き戻す（ボタンを実マウスで押すのは
 # `scripts/test-remote-save-button-3189.sh`）。
@@ -286,6 +286,20 @@ edit_save() {
   t edit apply "$2" --pane "$1" > /dev/null && t edit save --pane "$1" > "$D/save.json"
 }
 
+# 1 回目（$2）の書き戻しの途中に 2 回目（$3）の自動保存を入れる（2 回目は手元に書けて、送るのは待っている）
+save_twice_midway() {
+  t edit start --pane "$1" > /dev/null
+  t edit autosave true --pane "$1" > /dev/null
+  echo 3 > "$FAKE_DIR/slow-put"
+  t edit apply "$2" --pane "$1" > /dev/null
+  until_true putting || fail "1 回目の自動保存が書き戻しを始めない"
+  t edit apply "$3" --pane "$1" > /dev/null
+  until_true file_is "$(cached)" "$(printf %s "$3" | perl -0pe 's/\n/\\n/g')" || fail "2 回目の自動保存が手元へ書かれない"
+  putting || fail "2 回目の保存が 1 回目の書き戻しの途中に入らなかった（段取りの失敗）"
+}
+pending_body() { one_line "$(find "$TAKO_DATA_DIR/remote-cache/pending" -name '*.body' | head -n 1)"; }
+pending_is() { [ "$(pending_body)" = "$1" ]; }
+
 HOST_HDR="fake-3205.tailfake.ts.net"
 api() {
   local method="$1" path="$2" body="${3:-}"
@@ -452,10 +466,10 @@ scenario() {
   open_local "$b" > /dev/null
   check_arm "差し替えた B に「送れていない」が残らない" "-" failed "$(state_of "$p")"
   check_eq "送れなかった A の中身は退避に残っている" 'A unsent\n' \
-    "$(one_line "$(find "$TAKO_DATA_DIR/remote-cache/pending" -name '*.body' | head -n 1)")"
+    "$(pending_body)"
   edit_save "$p" $'B while pending\n' || true
   check_arm "B を保存しても退避は A の中身のまま" 'A unsent\n' 'B while pending\n' \
-    "$(one_line "$(find "$TAKO_DATA_DIR/remote-cache/pending" -name '*.body' | head -n 1)")"
+    "$(pending_body)"
   rm -f "${FAKE_DIR:?}/fail-put"
   t edit stop --pane "$p" > /dev/null
   if [ "$ARM" = fixed ]; then
@@ -471,14 +485,7 @@ scenario() {
   echo "== ⑤ 書き戻しの途中で差し替える"
   reset
   p="$(open_remote h1 a.txt)"
-  t edit start --pane "$p" > /dev/null
-  t edit autosave true --pane "$p" > /dev/null
-  echo 3 > "$FAKE_DIR/slow-put"
-  t edit apply $'A v1\n' --pane "$p" > /dev/null
-  until_true putting || fail "1 回目の自動保存が書き戻しを始めない"
-  t edit apply $'A v2\n' --pane "$p" > /dev/null
-  until_true file_is "$(cached)" 'A v2\n' || fail "2 回目の自動保存が手元へ書かれない"
-  putting || fail "2 回目の保存が 1 回目の書き戻しの途中に入らなかった（段取りの失敗）"
+  save_twice_midway "$p" $'A v1\n' $'A v2\n'
   q="$(open_local "$b")"
   check_eq "途中でも同じペインが B に差し替わる" "$p" "$q"
   t edit start --pane "$p" > /dev/null
@@ -517,8 +524,33 @@ scenario() {
   sleep 1
   check_arm "途中で差し替えた後の失敗が B に付かない" "-" failed "$(state_of "$p")"
   check_eq "失敗した A の中身は退避に残る" 'A fails later\n' \
-    "$(one_line "$(find "$TAKO_DATA_DIR/remote-cache/pending" -name '*.body' | head -n 1)")"
+    "$(pending_body)"
   rm -f "${TAKO_DATA_DIR:?}"/remote-cache/pending/*
+
+  echo "== ⑤' 書き戻しの途中に 2 回目を保存して、ペインを閉じる"
+  reset
+  p="$(open_remote h1 a.txt)"
+  save_twice_midway "$p" $'A v1\n' $'A v2\n'
+  t close --pane "$p" > /dev/null || fail "書き戻しの途中のペインを閉じられない"
+  # 修正前は 1 回目が届いたところで終わる（2 回目が来ないことを 2 秒見る）
+  if [ "$ARM" = legacy ]; then until_true puts_are 1; sleep 2; else until_true remote_is h1 a.txt 'A v2\n'; fi
+  check_arm "閉じても 2 回目の保存が A へ届く" 'A v2\n' 'A v1\n' "$(one_line "$a")"
+  check_eq "届いたので退避は残らない" '' "$(pending_body)"
+  rm -f "${FAKE_DIR:?}/slow-put"
+  open_remote h1 a.txt > /dev/null
+  check_arm "次に A を開くと 2 回目の中身が出る" 'A v2\n' 'A v1\n' "$(one_line "$(cached)")"
+
+  reset
+  p="$(open_remote h1 a.txt)"
+  save_twice_midway "$p" $'A v1\n' $'A v2\n'
+  : > "$FAKE_DIR/fail-put"
+  t close --pane "$p" > /dev/null || fail "書き戻しの途中のペインを閉じられない"
+  if [ "$ARM" = legacy ]; then until_true pending_is 'A v1\n'; sleep 2; else until_true pending_is 'A v2\n'; fi
+  check_arm "閉じた後に送れなければ 2 回目の中身が退避に残る" 'A v2\n' 'A v1\n' "$(pending_body)"
+  check_eq "送れなかった A は変わらない" 'A1\nA2\nA3\n' "$(one_line "$a")"
+  rm -f "${FAKE_DIR:?}/slow-put" "${FAKE_DIR:?}/fail-put"
+  t remote-folder push h1 "$R/a.txt" > /dev/null
+  check_arm "送り直すと 2 回目の中身が A に届く" 'A v2\n' 'A v1\n' "$(one_line "$a")"
 
   echo "== ⑥ 端の場合"
   reset
