@@ -5178,7 +5178,10 @@ CI 完了前に merge され（merge 04:24:10 / Windows 完了 04:48:24）、過
   開始と終了の時刻、偽 gh の 1 回ごとの呼ばれ方 = 時刻・終了コード・引数、応答ファイルの一覧。
   t39merge の間欠の 1 回は腕の出力が残らず原因を名指せなかった）。待ちは仮想の時計で進む（#3133）ので、
   手掛かりの時刻は「経過」より短い。確認用の注入は
-  `TAKO_2690_INJECT=merge-rc|classify`。**CI の macOS の runner の `bash` は同梱の 3.2**
+  `TAKO_2690_INJECT=merge-rc|classify`（どちらも t39merge の 2 件が FAIL・終了コード 1）。
+  **注入は「最初の 1 回」ではなく読ませる中身で当てる所を選び、当たったかも検査する**（#3181。`classify` は
+  #2883 が足した「PR を引く口」の判定で先に使い切られ、11/11 から FAIL 0 のまま緑で終わっていた。今は
+  使われないか 2 件が落ちなければ FAIL・知らない値は 1 で終わる）。**CI の macOS の runner の `bash` は同梱の 3.2**
   （Homebrew の bash が無い）なので、手元で CI と同じ形に回すときは PATH の先頭の `bash` を `/bin/bash` にする
 - **緑を見た後に main が進んだら、取り込んで回し直す**。PR の CI が検査しているのは
   ブランチ head ではなく **merge 結果**（`actions/checkout` の既定が `refs/pull/<PR>/merge`。

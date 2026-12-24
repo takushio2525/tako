@@ -39,9 +39,11 @@
 #   TAKO_2690_INJECT=<merge-rc|classify> を付けると、Test 39 の t39merge の腕の 1 回だけ、CI で出た
 #   「5 のはずが 1・到達性の名指しが無い」と同じ 2 件の FAIL を起こす（手掛かりが出ることの確認用）:
 #     merge-rc = 偽 gh が merge.rc を読めず、gh pr merge が 0 で終わったことになる
-#     classify = merge-pr.sh の接続エラーの判定（grep）が 1 回だけ一致しない
+#     classify = merge-pr.sh が gh pr merge の言い分を読む接続エラーの判定（grep）が 1 回だけ一致しない
 #   TAKO_2690_T41_RUNS=<回数>（既定 3）= Test 41（いつも満杯の FIFO）の腕ごとの回数。
 #   TAKO_2690_SLOWPIPE_WIDE_US=<マイクロ秒> = Test 41 の詰め物を書く前の待ち（窓を広げても落ちないことを見る）
+#   どれも、効かなかったときに PASS のまま終わらない（#3181）: 知らない値は何も走らせずに 1 で終わり、
+#   注入が使われないか狙った 2 件が落ちなければ、そのことを FAIL にする。空文字は付けないのと同じ
 set -uo pipefail
 cd "$(dirname "$0")/.."
 REPO_ROOT="$PWD"
@@ -49,6 +51,17 @@ REPO_ROOT="$PWD"
 unset TAKO_WAIT_PR_CHECKS_TIMEOUT TAKO_2047_LEGACY TAKO_1704_LEGACY TAKO_GH_RETRY_ATTEMPTS
 # gh のやり直しの待ち（既定 1, 2, 4, 8 秒）を 0 へ縮める。既定の値そのものは Test 40 が関数で見る
 export TAKO_GH_RETRY_BASE=0
+# 確認用の口（先頭の「使い方」）の知らない値を、何もしないまま PASS にしない（#3181）
+bad_knob() {
+  echo "FAIL: $1" >&2
+  exit 1
+}
+case "${TAKO_2690_INJECT:-}" in
+  "" | merge-rc | classify) ;;
+  *) bad_knob "TAKO_2690_INJECT は merge-rc か classify: ${TAKO_2690_INJECT}" ;;
+esac
+[[ "${TAKO_2690_T41_RUNS:-3}" =~ ^[1-9][0-9]*$ ]] || bad_knob "TAKO_2690_T41_RUNS は 1 以上の整数: ${TAKO_2690_T41_RUNS}"
+[[ "${TAKO_2690_SLOWPIPE_WIDE_US:-0}" =~ ^[0-9]+$ ]] || bad_knob "TAKO_2690_SLOWPIPE_WIDE_US は 0 以上の整数: ${TAKO_2690_SLOWPIPE_WIDE_US}"
 WAIT_SH="${REPO_ROOT}/scripts/wait-pr-checks.sh"
 MERGE_SH="${REPO_ROOT}/scripts/merge-pr.sh"
 # shellcheck source=lib/fake-exec.sh
@@ -1310,20 +1323,45 @@ printf 'error connecting to api.github.com\ncheck your internet connection or ht
   > "${TAKO_GH_MOCK_DIR}/merge.err"
 # 注入（#2690。手掛かりが出ることの確認用）: CI で出た 2 件の FAIL をこの腕の 1 回だけ起こす
 t39_path="${PATH}"
+t39_fail="${FAIL}"
 case "${TAKO_2690_INJECT:-}" in
   merge-rc) chmod 000 "${TAKO_GH_MOCK_DIR}/merge.rc" ;;
   classify)
-    # 接続エラーの判定の grep（引数に判定の式が入る）だけを 1 回落とし、他の grep は本物へ渡す
+    # 接続エラーの判定の grep（引数に判定の式が入る）のうち、gh pr merge の言い分を読ませた 1 回だけを落とす。
+    # 「最初の 1 回」で選ばない: 同じ判定は待ち側（wait-pr-checks.sh の gh_retry）も通り、#2883 から先に来る（#3181）
     mkdir -p "${CASE_DIR}/inject"
-    printf '#!/bin/sh\ncase "$*" in *"error connecting to|"*)\n  [ -f "%s/used" ] || { : > "%s/used"; exit 1; } ;;\nesac\nexec "%s" "$@"\n' \
-      "${CASE_DIR}/inject" "${CASE_DIR}/inject" "$(command -v grep)" > "${CASE_DIR}/inject/grep"
+    cat > "${CASE_DIR}/inject/grep" <<'INJECT_EOF'
+#!/bin/sh
+case "$*" in
+  *"error connecting to|"*) ;;
+  *) exec "${TAKO_MOCK_REAL_GREP}" "$@" ;;
+esac
+used="${0%/*}/used"
+said="$(cat)"
+case "${said}" in
+  *"error connecting to api.github.com"*) [ -f "${used}" ] || { : > "${used}"; exit 1; } ;;
+esac
+printf '%s\n' "${said}" | "${TAKO_MOCK_REAL_GREP}" "$@"
+INJECT_EOF
     chmod +x "${CASE_DIR}/inject/grep"
+    TAKO_MOCK_REAL_GREP="$(command -v grep)"
+    export TAKO_MOCK_REAL_GREP
     t39_path="${CASE_DIR}/inject:${PATH}"
     ;;
 esac
 out="$(PATH="${t39_path}" run_merge 1669 --timeout 20 --interval 1)"
 assert_eq "gh pr merge が届かず merge されていなければ 5" "$?" "5"
 assert_has "merge しない理由に到達性を名指しする" "merge しない: gh pr merge が GitHub API に届かなかった" "${out}"
+# 注入が狙った所に当たったか（#3181）。使われた跡は merge-rc = 偽 gh の merge が 0 で終わった記録、classify = 印。
+# 別の判定で使い切ると跡は残っても結果が変わらないので、落ちた件数も見る
+if [[ -n "${TAKO_2690_INJECT:-}" ]]; then
+  t39_fail=$((FAIL - t39_fail))
+  t39_used="使われなかった"
+  if grep -q ' rc=0 gh pr merge ' "${TAKO_GH_MOCK_DIR}/trace.log" || [[ -f "${CASE_DIR}/inject/used" ]]; then t39_used="使われた"; fi
+  if [[ "${t39_used}" != "使われた" || ${t39_fail} -ne 2 ]]; then
+    ng "注入 ${TAKO_2690_INJECT} が t39merge の 2 件を落とす" "注入は${t39_used} / 落ちたのは ${t39_fail} 件"
+  fi
+fi
 
 new_case t39mergefail
 printf '%s\n' "${VIEW_OK}" > "${TAKO_GH_MOCK_DIR}/view.json"
@@ -1387,7 +1425,6 @@ SLOWPIPE="${REPO_ROOT}/scripts/lib/slowpipe.pl"
 run_wait_slow() { (cd "${CASE_DIR}/repo" && record_run perl "${SLOWPIPE}" "${TMP}" bash "${WAIT_SH}" "$@"); }
 run_merge_slow() { (cd "${CASE_DIR}/repo" && record_run perl "${SLOWPIPE}" "${TMP}" bash "${MERGE_SH}" "$@"); }
 T41_RUNS="${TAKO_2690_T41_RUNS:-3}"
-[[ "${T41_RUNS}" =~ ^[1-9][0-9]*$ ]] || T41_RUNS=3
 t41=0
 while [[ ${t41} -lt ${T41_RUNS} ]]; do
   t41=$((t41 + 1))
