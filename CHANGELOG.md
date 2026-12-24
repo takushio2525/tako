@@ -67,6 +67,17 @@ change-type tag. Entries without a platform tag apply to every platform.
   it to the host (⌘S did write it). The button now saves exactly like ⌘S: if the file cannot be sent, tako shows
   why and keeps your content locally. With "Format on save" turned on, the button also formats before saving
   (#3189)
+- 改行が CRLF のファイル（Windows で作ったソースや `.bat`・`.csv` など）をスマホで少し直して保存すると、触っていない
+  行も含めてファイル全体の改行が LF に変わる問題を修正。触っていない行の改行はそのまま残り、直した行と足した行は
+  そのファイルで一番多い改行になる。SSH 先のファイルでも同じ。1 文字打って消しただけで「保存」が押せることも
+  無くなった。BOM 付きのファイルは、スマホで先頭に文字を打っても BOM が文の途中へずれず、続けて 2 回目の保存を
+  断られることもない。保存時整形で中身が変わったときは、スマホの画面も整形後の内容になる (#3192)
+  Fixed saving from the phone turning every line ending in a CRLF file (sources made on Windows, `.bat`, `.csv`, and
+  so on) into LF, including lines you had not touched. Untouched lines now keep their line endings, and lines you
+  changed or added use the most common line ending in that file. This also applies to files on SSH hosts. Typing a
+  character and deleting it no longer enables Save. In files that start with a BOM, typing at the very start on the
+  phone no longer pushes the BOM into the middle of the text, and saving a second time in a row is no longer
+  refused. When format on save changes the file, the phone now shows the formatted text (#3192)
 
 ## [0.8.49] - 2026-12-24
 

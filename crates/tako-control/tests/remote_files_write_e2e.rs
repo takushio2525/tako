@@ -14,6 +14,10 @@
 //! - `PreviewEdit { enabled: Some(false) }` は dirty でなければセッションを捨てる
 //! - SSH 先は `open-file` の取得で**基準が進み**、押し出せなければ退避される（#966）
 //!
+//! 編集セッションの中身（全文の差し替え・BOM・基準との突き合わせ・書き込み）は app と同じ
+//! `TextBuffer` をそのまま使う（#3192。文字列で模すと、BOM の付け直しのように app が本文へ
+//! 手を入れるところで daemon の見込みとずれても気づけない）。
+//!
 //! 模していないのは GUI の見た目と実 SFTP。「Mac 側のプレビューに実際に反映されるか」は
 //! 隔離 GUI + 実 dispatch で別に確かめる（この e2e の役目は
 //! **daemon 側の認可と競合判定の回帰を CI で止めること**）。
@@ -25,6 +29,7 @@ use std::sync::{Arc, Mutex};
 
 use tako_control::protocol::Request;
 use tako_control::remote_files;
+use tako_core::text_edit::TextBuffer;
 
 // ---------------------------------------------------------------------------
 // tako app のスタブ
@@ -37,9 +42,8 @@ struct FakePane {
     path: PathBuf,
     mode: String,
     editing: bool,
-    /// 編集セッションの基準（`Some` = セッションあり）
-    baseline: Option<Vec<u8>>,
-    buffer: Option<String>,
+    /// 編集セッション（app と同じ編集バッファ）
+    edit: Option<TextBuffer>,
     /// SSH 由来なら (host, リモートの絶対パス)
     remote: Option<(String, String)>,
     read_only: bool,
@@ -47,10 +51,7 @@ struct FakePane {
 
 impl FakePane {
     fn dirty(&self) -> bool {
-        match (&self.buffer, &self.baseline) {
-            (Some(b), Some(base)) => b.as_bytes() != base.as_slice(),
-            _ => false,
-        }
+        self.edit.as_ref().is_some_and(TextBuffer::dirty)
     }
 }
 
@@ -71,6 +72,8 @@ struct FakeAppState {
     remote_files: std::collections::HashMap<String, Vec<u8>>,
     /// `open-file` で取り込んだ時点の内容（#966 の baseline）
     remote_baseline: std::collections::HashMap<String, Vec<u8>>,
+    /// 保存時整形が ON（連続する空白 2 つを 1 つへ縮める整形として模す）
+    format_on_save: bool,
     /// 記録用: 呼ばれた Request の action 名
     calls: Vec<String>,
 }
@@ -174,8 +177,7 @@ impl FakeApp {
             path: path.to_path_buf(),
             mode: mode.clone(),
             editing: false,
-            baseline: None,
-            buffer: None,
+            edit: None,
             remote,
             read_only,
         });
@@ -247,22 +249,15 @@ impl FakeApp {
                         if p.read_only {
                             return Err("リモート側が読み取り専用".into());
                         }
-                        if p.baseline.is_none() {
-                            let bytes =
-                                std::fs::read(&p.path).map_err(|e| format!("読み込めない: {e}"))?;
-                            let text = String::from_utf8(bytes.clone()).map_err(|_| {
-                                "UTF-8 テキストではないため編集できない".to_string()
-                            })?;
-                            p.baseline = Some(bytes);
-                            p.buffer = Some(text);
+                        if p.edit.is_none() {
+                            p.edit = Some(TextBuffer::open(&p.path).map_err(|e| e.to_string())?);
                         }
                         p.editing = true;
                     }
                     Some(false) => {
                         p.editing = false;
                         if !p.dirty() {
-                            p.baseline = None;
-                            p.buffer = None;
+                            p.edit = None;
                         }
                     }
                     None => {}
@@ -282,10 +277,10 @@ impl FakeApp {
                     .iter_mut()
                     .find(|p| p.id == pane)
                     .ok_or("プレビューペインではない")?;
-                if p.baseline.is_none() {
-                    return Err("編集モードを開始していない".into());
-                }
-                p.buffer = Some(text);
+                p.edit
+                    .as_mut()
+                    .ok_or("編集モードを開始していない")?
+                    .set_text(text);
                 Ok(json!({ "pane": p.id, "editing": p.editing, "dirty": p.dirty() }))
             }
             Request::PreviewSave { pane, force } => {
@@ -293,32 +288,34 @@ impl FakeApp {
                 assert!(!force, "スマホからの保存が force を立てた");
                 self.state.lock().unwrap().calls.push("preview_save".into());
                 let pane = pane.ok_or("pane が要る")?;
-                // ローカルの写しへ書くところ（`TextBuffer::save` 相当）
-                let (path, body, remote) = {
-                    let st = self.state.lock().unwrap();
+                // ローカルのファイル（SSH 先は写し）へ書くところ
+                let (body, remote, formatted) = {
+                    let mut st = self.state.lock().unwrap();
+                    let format_on_save = st.format_on_save;
                     let p = st
                         .panes
-                        .iter()
+                        .iter_mut()
                         .find(|p| p.id == pane)
                         .ok_or("プレビューペインではない")?;
-                    let base = p.baseline.clone().ok_or("編集モードを開始していない")?;
-                    let body = p.buffer.clone().unwrap_or_default();
-                    let current = std::fs::read(&p.path).map_err(|e| format!("{e}"))?;
-                    if current != base {
-                        return Err("ファイルが外部で変更されたため保存しなかった".into());
-                    }
-                    (p.path.clone(), body, p.remote.clone())
+                    let remote = p.remote.clone();
+                    let edit = p.edit.as_mut().ok_or("編集モードを開始していない")?;
+                    // 保存時整形（#1683）。app は SSH 先のファイルでは挟まない
+                    let formatted = (format_on_save && remote.is_none()).then(|| {
+                        let tidy = edit.text().replace("  ", " ");
+                        let changed = tidy != edit.text();
+                        edit.set_text(tidy);
+                        changed
+                    });
+                    edit.save().map_err(|e| e.to_string())?;
+                    (edit.file_text().into_owned(), remote, formatted)
                 };
-                std::fs::write(&path, body.as_bytes()).map_err(|e| format!("{e}"))?;
-                {
-                    let mut st = self.state.lock().unwrap();
-                    if let Some(p) = st.panes.iter_mut().find(|p| p.id == pane) {
-                        p.baseline = Some(body.as_bytes().to_vec());
-                    }
-                }
                 // #966: リモート由来なら**リモートへ書けるまでが保存**
                 let mut out =
                     json!({ "pane": pane, "editing": true, "dirty": false, "saved": true });
+                if let Some(changed) = formatted {
+                    let status = if changed { "formatted" } else { "unchanged" };
+                    out["format"] = json!({ "status": status });
+                }
                 if let Some((host, rpath)) = remote {
                     self.push_remote(&host, &rpath, body.as_bytes())?;
                     out["remote"] = json!({
@@ -878,7 +875,8 @@ fn mac側に未保存の編集があれば踏み潰さない() {
     // Mac 側の書きかけが残っている
     let st = h.app.state.lock().unwrap();
     let p = st.panes.iter().find(|p| p.id == pane).expect("ペイン");
-    assert_eq!(p.buffer.as_deref(), Some("Mac で書きかけ\n"));
+    let edit = p.edit.as_ref().expect("編集セッション");
+    assert_eq!(edit.text(), "Mac で書きかけ\n");
     drop(st);
 }
 
@@ -1272,4 +1270,342 @@ fn 取得に失敗しても押し出しが通れば成功と言う() {
             .unwrap_or(false),
         "成功したので退避しない: {pending}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// #3192: 触っていない行の改行と先頭の BOM を変えない・応答の検証子で続けて保存できる
+// ---------------------------------------------------------------------------
+
+/// `<textarea>` の `value` が返す形（CRLF と単独の CR を LF へ直す。HTML の仕様）
+fn textarea_value(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// 保存先（ローカル / SSH 先）。同じ手順を両方で回す
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Site {
+    Local,
+    Ssh,
+}
+
+impl Site {
+    const ALL: [Site; 2] = [Site::Local, Site::Ssh];
+
+    fn url(self, h: &Harness) -> String {
+        match self {
+            Site::Local => format!("/api/files/content?root={}&path=eol.txt", h.root_id),
+            Site::Ssh => format!(
+                "/api/files/content?root={}&path=eol.txt",
+                h.ssh_root_id("linuxbox")
+            ),
+        }
+    }
+
+    /// ファイルの中身を据える（スマホの外で書かれた、と同じ）
+    fn place(self, h: &Harness, bytes: &str) {
+        match self {
+            Site::Local => {
+                std::fs::write(h.dir.join("workspace").join("eol.txt"), bytes).expect("据える")
+            }
+            Site::Ssh => {
+                h.app.state.lock().unwrap().remote_files.insert(
+                    "linuxbox:/srv/app/eol.txt".into(),
+                    bytes.as_bytes().to_vec(),
+                );
+            }
+        }
+    }
+
+    /// 保存先にいまある中身
+    fn stored(self, h: &Harness) -> String {
+        match self {
+            Site::Local => h.disk("eol.txt"),
+            Site::Ssh => String::from_utf8(
+                h.app.state.lock().unwrap().remote_files["linuxbox:/srv/app/eol.txt"].clone(),
+            )
+            .expect("UTF-8"),
+        }
+    }
+
+    /// 開く。(検証子, 編集欄に出る本文) を返す
+    fn open(self, h: &Harness) -> (String, String) {
+        let (status, body) = h.get(&self.url(h));
+        assert_eq!(status, 200, "{self:?} の読み出し: {body}");
+        (
+            body["etag"].as_str().expect("検証子").to_string(),
+            textarea_value(body["text"].as_str().expect("本文")),
+        )
+    }
+
+    fn put(self, h: &Harness, text: &str, etag: &str) -> (u16, Value) {
+        h.json(
+            "PUT",
+            &self.url(h),
+            Some(&json!({ "text": text, "etag": etag }).to_string()),
+        )
+    }
+}
+
+/// 1 件の保存: 元の中身・編集欄での直し方（置き換え前, 後）・期待する中身
+struct Edit {
+    name: &'static str,
+    file: &'static str,
+    /// 編集欄の本文のうち書き換える所（空なら先頭へ挿す）
+    from: &'static str,
+    to: &'static str,
+    want: &'static str,
+}
+
+const EDITS: &[Edit] = &[
+    Edit {
+        name: "CRLF の 1 行",
+        file: "a\r\nb\r\nc\r\n",
+        from: "",
+        to: "X",
+        want: "Xa\r\nb\r\nc\r\n",
+    },
+    Edit {
+        name: "CRLF・末尾に改行が無い",
+        file: "a\r\nb\r\nc",
+        from: "b",
+        to: "bX",
+        want: "a\r\nbX\r\nc",
+    },
+    Edit {
+        name: "CRLF へ行を足す",
+        file: "a\r\nb\r\n",
+        from: "a\n",
+        to: "a\nnew\n",
+        want: "a\r\nnew\r\nb\r\n",
+    },
+    Edit {
+        name: "CRLF の行を消す",
+        file: "a\r\nb\r\nc\r\n",
+        from: "b\n",
+        to: "",
+        want: "a\r\nc\r\n",
+    },
+    Edit {
+        name: "CRLF を全部書き換える",
+        file: "a\r\nb\r\n",
+        from: "a\nb\n",
+        to: "x\ny\nz\n",
+        want: "x\r\ny\r\nz\r\n",
+    },
+    Edit {
+        name: "混在（多数派は CRLF）の 1 行",
+        file: "a\r\nb\nc\rd\r\ne\r\n",
+        from: "d",
+        to: "dX",
+        want: "a\r\nb\nc\rdX\r\ne\r\n",
+    },
+    Edit {
+        name: "混在（多数派は LF）の CRLF の行",
+        file: "a\nb\r\nc\rd\ne\n",
+        from: "b",
+        to: "bX",
+        want: "a\nbX\nc\rd\ne\n",
+    },
+    Edit {
+        name: "混在へ行を足す",
+        file: "a\r\nb\nc\r\nd\r",
+        from: "c\n",
+        to: "c\nnew\n",
+        want: "a\r\nb\nc\r\nnew\r\nd\r",
+    },
+    Edit {
+        name: "単独の CR だけ",
+        file: "a\rb\rc\r",
+        from: "b",
+        to: "bX",
+        want: "a\rbX\rc\r",
+    },
+    Edit {
+        name: "LF だけ",
+        file: "a\nb\nc",
+        from: "b",
+        to: "bX",
+        want: "a\nbX\nc",
+    },
+    Edit {
+        name: "空のファイル",
+        file: "",
+        from: "",
+        to: "x\ny",
+        want: "x\ny",
+    },
+    Edit {
+        name: "BOM 付き",
+        file: "\u{feff}a\nb\n",
+        from: "b",
+        to: "bX",
+        want: "\u{feff}a\nbX\n",
+    },
+    Edit {
+        name: "BOM と CRLF",
+        file: "\u{feff}a\r\nb\r\n",
+        from: "b",
+        to: "bX",
+        want: "\u{feff}a\r\nbX\r\n",
+    },
+    Edit {
+        name: "BOM を消す",
+        file: "\u{feff}a\nb\n",
+        from: "\u{feff}a",
+        to: "aX",
+        want: "\u{feff}aX\nb\n",
+    },
+    Edit {
+        name: "BOM の前に打つ",
+        file: "\u{feff}a\r\nb\r\n",
+        from: "",
+        to: "X",
+        want: "\u{feff}Xa\r\nb\r\n",
+    },
+];
+
+/// 編集欄で直す
+fn edited(value: &str, edit: &Edit) -> String {
+    if edit.from.is_empty() {
+        format!("{}{value}", edit.to)
+    } else {
+        assert!(value.contains(edit.from), "{}: {value:?}", edit.name);
+        value.replacen(edit.from, edit.to, 1)
+    }
+}
+
+/// 受け入れ 1〜3・5: 触っていない行が変わらず、応答の検証子のまま 2 回目も保存できる
+#[test]
+fn 触っていない行の改行を変えず続けて保存できる() {
+    let mut failed = Vec::new();
+    for site in Site::ALL {
+        let h = Harness::new(&format!("eol-{site:?}"));
+        for edit in EDITS {
+            site.place(&h, edit.file);
+            let (etag, value) = site.open(&h);
+            let draft = edited(&value, edit);
+            let (status, body) = site.put(&h, &draft, &etag);
+            assert_eq!(status, 200, "{site:?} {}: {body}", edit.name);
+            let stored = site.stored(&h);
+            // 並べて示す（直す前と後の比べ物。`--nocapture` で読む）
+            println!("{site:?} {}: {:?} → {stored:?}", edit.name, edit.file);
+            if stored != edit.want {
+                failed.push(format!(
+                    "{site:?} {}: 期待 {:?} / 実際 {stored:?}",
+                    edit.name, edit.want
+                ));
+            }
+            if body["etag"] != json!(remote_files::content_etag(stored.as_bytes()))
+                || body["size"] != json!(stored.len())
+            {
+                failed.push(format!(
+                    "{site:?} {}: 応答の検証子が書いた中身のものでない: {body}",
+                    edit.name
+                ));
+            }
+
+            // 読み直さずに 2 回目（画面は 1 回目に送った本文のまま、末尾へ足す）
+            let second = format!("{draft}2");
+            let (status, body) = site.put(&h, &second, body["etag"].as_str().expect("検証子"));
+            let stored = site.stored(&h);
+            if status != 200 || stored != format!("{}2", edit.want) {
+                failed.push(format!(
+                    "{site:?} {}: 2 回目の保存 {status} {}: {stored:?}",
+                    edit.name, body["kind"]
+                ));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "\n{}", failed.join("\n"));
+}
+
+/// 受け入れ 6: 改行だけが外で変わったファイルも、他人の変更として断る
+#[test]
+fn 改行だけの外部変更も競合として断る() {
+    for site in Site::ALL {
+        let h = Harness::new(&format!("eol-conflict-{site:?}"));
+        site.place(&h, "a\r\nb\r\n");
+        let (etag, value) = site.open(&h);
+        for theirs in ["a\nb\n", "a\r\nb\r\nc\r\n", "\u{feff}a\r\nb\r\n"] {
+            site.place(&h, theirs);
+            let (status, body) = site.put(&h, &format!("X{value}"), &etag);
+            assert_eq!(status, 409, "{site:?} {theirs:?}: {body}");
+            assert_eq!(body["kind"].as_str(), Some("conflict"));
+            assert_eq!(site.stored(&h), theirs, "{site:?}: 踏み潰していない");
+        }
+        // 1 回保存した後に他人が変えたときも断る（応答の検証子が今の中身を指しているだけではない）
+        site.place(&h, "a\r\nb\r\n");
+        let (status, body) = site.put(&h, &format!("X{value}"), &etag);
+        assert_eq!(status, 200, "{site:?}: {body}");
+        site.place(&h, "Xa\nb\n");
+        let (status, body) = site.put(
+            &h,
+            &format!("XY{value}"),
+            body["etag"].as_str().expect("検証子"),
+        );
+        assert_eq!(status, 409, "{site:?}: {body}");
+        assert_eq!(site.stored(&h), "Xa\nb\n");
+    }
+}
+
+/// 切断中の保存（退避）も同じ口を通る。復帰の後に届く中身の改行が残る
+#[test]
+fn 切断中の保存の退避でも改行が残る() {
+    let h = Harness::new("eol-offline");
+    let site = Site::Ssh;
+    site.place(&h, "\u{feff}a\r\nb\r\n");
+    let (etag, value) = site.open(&h);
+    h.app.state.lock().unwrap().disconnected = true;
+    let (status, body) = site.put(&h, &value.replacen('b', "bX", 1), &etag);
+    assert_eq!(status, 502, "{body}");
+    assert_eq!(body["kind"].as_str(), Some("remote_pending"));
+    h.app.state.lock().unwrap().disconnected = false;
+    let id = h.ssh_root_id("linuxbox");
+    let (status, body) = h.json(
+        "POST",
+        &format!("/api/files/push?root={id}&path=eol.txt"),
+        Some("{}"),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(site.stored(&h), "\u{feff}a\r\nbX\r\n");
+}
+
+/// 保存時整形が本文を変えたら、応答の検証子と本文は整形した後のもの（続けて保存できる）
+#[test]
+fn 保存時整形が変えた中身の検証子と本文を返す() {
+    let h = Harness::new("eol-format");
+    h.app.state.lock().unwrap().format_on_save = true;
+    let site = Site::Local;
+    site.place(&h, "a\r\nb\r\n");
+    let (etag, value) = site.open(&h);
+
+    let (status, body) = site.put(&h, &value.replacen('b', "b  b", 1), &etag);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(site.stored(&h), "a\r\nb b\r\n");
+    assert_eq!(body["text"].as_str(), Some("a\r\nb b\r\n"), "{body}");
+
+    // 整形が何も変えなければ本文は載せない（画面の本文がそのまま正しい）
+    let shown = textarea_value(body["text"].as_str().unwrap());
+    let (status, body) = site.put(
+        &h,
+        &format!("X{shown}"),
+        body["etag"].as_str().expect("検証子"),
+    );
+    assert_eq!(status, 200, "続けて保存できる: {body}");
+    assert_eq!(site.stored(&h), "Xa\r\nb b\r\n");
+    assert!(body["text"].is_null(), "{body}");
+}
+
+/// 改行を戻すと上限を超える保存は、書かずに断る（書けてもスマホから二度と開けない大きさになる）
+#[test]
+fn 改行を戻して上限を超えるなら書かずに断る() {
+    let max = remote_files::MAX_TEXT_BYTES as usize;
+    let h = Harness::new("eol-limit");
+    let site = Site::Local;
+    site.place(&h, "a\r\nb\r\n");
+    let (etag, _) = site.open(&h);
+    // LF のままなら上限ちょうど・CRLF へ戻すと 2 倍
+    let (status, body) = site.put(&h, &"\n".repeat(max), &etag);
+    assert_eq!(status, 413, "{body}");
+    assert_eq!(site.stored(&h), "a\r\nb\r\n", "書いていない");
 }
