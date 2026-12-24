@@ -201,7 +201,7 @@ pub use terminal::{
     TermEvent, TerminalSession,
 };
 pub use text_edit::{
-    CursorMovement, DeleteMotion, DiskDiff, DiskState, IndentUnit, LineEnding, SearchHit,
+    CursorMovement, DeleteMotion, DiskDiff, DiskRead, DiskState, IndentUnit, LineEnding, SearchHit,
     SearchOptions, TextBuffer, TextEditError,
 };
 pub use theme::{Rgb, Theme};

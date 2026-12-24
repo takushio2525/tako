@@ -1282,6 +1282,11 @@ client_tty = backend セッションの pane_tty）ため、backend を先に見
   UI 側は 300ms デバウンスと対象スナップショット作成のみ、読み込み・syntect・
   pulldown-cmark・画像バイト・PDF ラスタライズは background executor で完了させる。
   世代照合に成功した結果だけを差し替え、`PreviewImageCache` をその時点で無効化する。
+  **世代は変更通知が UI スレッドへ届いて初めて進む**ので、自分の保存の通知が届く前に着地した古い読みは
+  世代では落とせない。編集中のペインは読み始める前に基準の印を `tako_core::DiskRead` へ控え、着地で
+  `is_stale` なら捨てて読み直す（#3187。保存・着地・印の更新はすべて UI スレッドなので前後が決まる。
+  基準を書き換える口は `TextBuffer::set_baseline` の 1 つ）。編集中に要るのは突き合わせる中身だけなので
+  syntect は回さない。
   重量読み込みは `(pane, path)` 単位の single-flight とし、実行中の変更は最新世代 1 件だけを
   完了後に再実行する。入力イベント数に比例して全ページラスタライズを並行させない（#258）。
   `preview_views` / `preview_scroll_handles` / mode は触らず #234 の状態を保持する。監視同期は
