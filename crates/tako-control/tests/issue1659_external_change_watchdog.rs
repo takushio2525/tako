@@ -343,9 +343,14 @@ fn 上書きと読み直しはcoreの口を通る() {
     // 帯のボタンが同じ口を呼ぶ
     let render = source("crates/tako-app/src/preview_render.rs");
     let bar = render.require("render_conflict_bar");
+    // #3189: ⌘S・見出しのボタンと同じ 1 実装へ、上書きの指定つきで渡す
     bar.must_contain(
-        "save_preview_local(pane_id, true)",
+        "save_preview_from_gui(pane_id, true, cx)",
         "帯の「上書き保存」が上書きの口を呼んでいない",
+    );
+    app.require("save_preview_from_gui").must_contain(
+        "save_preview_local(pane_id, force)",
+        "GUI の保存が上書きの指定を写しの保存へ渡していない",
     );
     bar.must_contain(
         "revert_preview_local(pane_id)",

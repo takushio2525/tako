@@ -560,6 +560,17 @@ pub fn reload_undo_legacy() -> bool {
     *LEGACY.get_or_init(|| std::env::var_os("TAKO_1833_LEGACY").is_some())
 }
 
+/// `TAKO_3189_LEGACY=1` で **#3189 前の挙動**へ戻す（同一バイナリで A/B を取る入口）:
+/// 見出しの「保存」ボタンが手元の写しへ書いて終わる（SSH 先へ送らない・保存時整形も通らない）。
+/// 検証プロセスの門の内側でだけ読む = 本番の GUI では効かない
+pub fn save_button_legacy() -> bool {
+    tako_core::paths::is_verification_process()
+        && matches!(
+            std::env::var("TAKO_3189_LEGACY").ok().as_deref(),
+            Some("1" | "true" | "on")
+        )
+}
+
 /// `TAKO_1661_LEGACY=1` で **#1661 前の挙動**へ戻す（同一バイナリで A/B を取る入口）:
 /// Markdown を編集して抜けてもコード表示のまま（目次も空のまま）・編集中の目次は出ない・
 /// レイアウトにも編集中の表示モード（`code`）を書く
