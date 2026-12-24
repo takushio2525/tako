@@ -63,7 +63,7 @@ without asking, and delegate the other half explicitly instead of stalling on it
 | open the folder as a workspace | `tako_remote_folder` action `open` |
 | read or change a remote file | action `open-file`, then `tako_preview_save` |
 | a shell on the host | `tako_open_remote` |
-| saves that could not be pushed | action `pending`, then action `push` |
+| saves that could not be pushed | action `pending`, then action `push` (`force=true` if `kind` is `conflict` and your version should win) |
 | why a host did not appear by itself | action `auto` |
 
 `open` also brings up a pane that is already logged in and `cd`-ed into that folder,
@@ -97,7 +97,8 @@ need back.
    it returns the failure classified, which tells you whether the next move is yours
    or the user's.
 3. Open with action `open` (add `terminal: false` if you only want the tree).
-4. Edit in the preview and save; check `pending` if the link was down.
+4. Edit in the preview and save; check `pending` if the link was down. Reconnecting resends a kept
+   save only if the remote file is unchanged since you edited it; `auto_resend=false` waits for `push`.
 
 ### 5. Failures arrive classified — read the class, do not guess
 

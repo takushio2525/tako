@@ -17628,12 +17628,11 @@ impl TakoApp {
     }
 
     /// 押し出しの結果をペインへ反映する（成功 / 失敗の両方）。
-    /// 失敗は**内容を退避してから**記録するので、無言で失われない
+    /// 書きたかった内容の退避と、要らなくなった退避の後始末は `PushTicket::save` が済ませている（#3191）
     fn apply_remote_push_result(
         &mut self,
         pane_id: PaneId,
         remote: &tako_core::remote_fs::RemoteRef,
-        bytes: &[u8],
         result: Result<tako_core::remote_fs::SaveReport, tako_core::remote_fs::RemoteError>,
     ) -> Result<(), String> {
         match result {
@@ -17653,16 +17652,10 @@ impl TakoApp {
                         &remote.label(),
                     ));
                 }
+                self.drop_stale_remote_push(remote);
                 Ok(())
             }
             Err(e) => {
-                // **ここが「切断中の保存が無言で消えない」の実体**:
-                // 書きたかった内容をローカルへ退避し、`push` で再試行できる形にする
-                if let Err(io) =
-                    tako_core::remote_fs::record_pending(&remote.host, &remote.path, bytes, &e)
-                {
-                    eprintln!("warning: 退避できない {}: {io}", remote.label());
-                }
                 let message = tako_control::RemotePreviewPushed::failure_message(&e);
                 self.preview_remote_push.insert(
                     pane_id,
@@ -17705,8 +17698,9 @@ impl TakoApp {
         };
         self.preview_remote_push
             .insert(pane_id, RemotePush::Uploading);
-        let result = tako_core::remote_fs::save_file(&remote.host, &remote.path, &bytes, force);
-        self.apply_remote_push_result(pane_id, &remote, &bytes, result)
+        let result =
+            tako_core::remote_fs::save_without_turn(&remote.host, &remote.path, &bytes, force);
+        self.apply_remote_push_result(pane_id, &remote, result)
     }
 
     /// リモートへの押し出しの写し（#3026。CLI / MCP の保存と実行の前の保存の UI の段）。押し出す本文・宛先を写し、
@@ -17763,23 +17757,15 @@ impl TakoApp {
         self.preview_remote_push
             .insert(pane_id, RemotePush::Uploading);
         let target = remote.clone();
-        // 押し出す内容は最大 8MiB。背景ジョブと結果反映で 2 重に持たないよう Arc で渡す
-        let payload = std::sync::Arc::new(bytes);
         // #3026: 同じファイルへの書き戻しは札の順（= 本文を写した順）に 1 本ずつ。CLI / MCP の保存（背景の段）と
         // 重なっても、古い本文が後から被さらない。札は本文を写したここ（UI スレッド）で取る
         let ticket = tako_core::remote_fs::push_ticket(&remote.host, &remote.path);
         cx.spawn(async move |this, cx| {
-            let host = target.host.clone();
-            let path = target.path.clone();
-            let body = payload.clone();
             let result = cx
-                .background_spawn(async move {
-                    ticket.wait_turn()?;
-                    tako_core::remote_fs::save_file(&host, &path, &body, force)
-                })
+                .background_spawn(async move { ticket.save(&bytes, force) })
                 .await;
             this.update(cx, |this, cx| {
-                let _ = this.apply_remote_push_result(pane_id, &target, &payload, result);
+                let _ = this.apply_remote_push_result(pane_id, &target, result);
                 if this.remote_push_again.remove(&pane_id) {
                     // 進行中に入った保存を 1 回だけ拾う
                     this.push_preview_remote_async(pane_id, false, cx);
@@ -29773,7 +29759,7 @@ impl PreviewHost for TakoApp {
         self.save_preview_local(pane, force)?;
         // #966: リモート由来なら**リモートへ書けるまでが保存**。
         // ローカルの写しへ書けただけで Ok を返すと「保存できた気になる」に戻る。
-        // `force`（#1659）はリモートの競合検知にもそのまま渡す（`remote_fs::save_file`）
+        // `force`（#1659）はリモートの競合検知にもそのまま渡す（`remote_fs::save_without_turn`）
         self.push_preview_remote_sync(pane, force)
     }
 
@@ -29790,7 +29776,7 @@ impl PreviewHost for TakoApp {
 
     /// #3026: 押し出しの着地。同じペインが同じリモートファイルを映していれば、同期の保存の後半と
     /// 同じ口（`apply_remote_push_result`）で反映する。転送の間に閉じられた・別のファイルへ差し替わったなら
-    /// ペインへは触らず、失敗なら書きたかった内容だけを退避する（保存が無言で消えない = #966 の約束）
+    /// ペインへは触らない（書けなかった内容は押し出しの本体が退避済み = 保存が無言で消えない #966 の約束）
     fn land_preview_push(
         &mut self,
         pushed: &tako_control::RemotePreviewPushed,
@@ -29799,24 +29785,9 @@ impl PreviewHost for TakoApp {
         let same_file = self.previews.contains_key(&pane)
             && self.preview_remote_origins.get(&pane) == Some(&pushed.remote);
         if !same_file {
-            if let Err(e) = &pushed.result {
-                if let Err(io) = tako_core::remote_fs::record_pending(
-                    &pushed.remote.host,
-                    &pushed.remote.path,
-                    &pushed.bytes,
-                    e,
-                ) {
-                    eprintln!("warning: 退避できない {}: {io}", pushed.remote.label());
-                }
-            }
             return tako_control::PreviewPushLanding::Gone;
         }
-        let applied = self.apply_remote_push_result(
-            pane,
-            &pushed.remote,
-            &pushed.bytes,
-            pushed.result.clone(),
-        );
+        let applied = self.apply_remote_push_result(pane, &pushed.remote, pushed.result.clone());
         // 押し出しの最中に GUI の保存（⌘S・自動保存）が来ていれば、最新の本文でもう 1 回押し出す（後処理で流す）
         if self.remote_push_again.remove(&pane) {
             self.remote_repush_pending.insert(pane);

@@ -445,6 +445,18 @@ pub fn pending_pushed(lang: Lang, host: &str, count: usize) -> String {
     }
 }
 
+/// 復帰時に送らずに残した保留中の保存があるときの通知（#3191。SSH 先が先に変わっていた等）
+pub fn pending_kept(lang: Lang, host: &str, count: usize) -> String {
+    match lang {
+        Lang::Ja => format!(
+            "{host} へ送れていない保存が {count} 件残っています（`tako remote-folder pending` で理由を確認）"
+        ),
+        Lang::En => format!(
+            "{count} save(s) not sent to {host} yet (see why: `tako remote-folder pending`)"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -718,6 +730,7 @@ mod tests {
                 cancelled_label(lang, "win"),
                 folder_restored(lang, "win"),
                 pending_pushed(lang, "win", 3),
+                pending_kept(lang, "win", 2),
             ] {
                 assert!(!s.trim().is_empty());
                 assert!(s.contains("win"), "ホスト名が無い: {s}");

@@ -971,7 +971,7 @@ pub struct PreviewConflict {
 pub struct RemotePreviewPush {
     pub pane: PaneId,
     pub remote: tako_core::remote_fs::RemoteRef,
-    /// 押し出す本文（編集バッファの写し。最大 8 MiB なので着地まで 1 つを共有する）
+    /// 押し出す本文（編集バッファの写し。最大 8 MiB）
     pub bytes: std::sync::Arc<Vec<u8>>,
     /// 競合を承知で上書きする（`tako edit save --force` / MCP の `action=overwrite`。#1659 / #1833）
     pub force: bool,
@@ -979,7 +979,8 @@ pub struct RemotePreviewPush {
 }
 
 impl RemotePreviewPush {
-    /// 自分の番を待ってから書き戻す（**UI スレッドで呼ばない**。上限は `remote_fs` の各バッチ = #2973）
+    /// 自分の番を待ってから書き戻し、退避の後始末まで済ませる（[`tako_core::remote_fs::PushTicket::save`]。
+    /// **UI スレッドで呼ばない**。上限は `remote_fs` の各バッチ = #2973）
     pub fn run(self) -> RemotePreviewPushed {
         let Self {
             pane,
@@ -988,15 +989,11 @@ impl RemotePreviewPush {
             force,
             ticket,
         } = self;
-        let result = ticket.wait_turn().and_then(|()| {
-            tako_core::remote_fs::save_file(&remote.host, &remote.path, &bytes, force)
-        });
-        // 書き終えたらすぐ次の札の番にする（着地 = UI スレッドへの往復を後ろの書き戻しに待たせない）
-        drop(ticket);
+        // 札はこの中で落ちる（着地 = UI スレッドへの往復を後ろの書き戻しに待たせない）
+        let result = ticket.save(&bytes, force);
         RemotePreviewPushed {
             pane,
             remote,
-            bytes,
             result,
         }
     }
@@ -1007,7 +1004,6 @@ impl RemotePreviewPush {
 pub struct RemotePreviewPushed {
     pub pane: PaneId,
     pub remote: tako_core::remote_fs::RemoteRef,
-    pub bytes: std::sync::Arc<Vec<u8>>,
     pub result: Result<tako_core::remote_fs::SaveReport, tako_core::remote_fs::RemoteError>,
 }
 
