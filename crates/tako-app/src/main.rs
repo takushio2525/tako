@@ -17803,19 +17803,41 @@ impl TakoApp {
         Some(out)
     }
 
+    /// ⌘S（Windows は Ctrl+Shift+S）・メニューの「保存」: フォーカスのあるペインを保存する
     fn save_focused_preview(&mut self, cx: &mut Context<Self>) {
-        let pane_id = self.focused_pane();
+        self.save_preview_from_gui(self.focused_pane(), false, cx);
+    }
+
+    /// GUI の明示の保存の 1 実装（⌘S・見出しの「保存」ボタン・競合の帯の「上書き保存」。#3189）。
+    ///
+    /// 相手は**渡されたペイン**（ボタンは押したペインで、フォーカスのあるペインとは限らない）。
+    /// `force` は外で変わっていても上書きする（帯の「上書き保存」= `tako edit save --force`）。
+    ///
+    /// GUI のハンドラから [`Self::save_preview_local`] を直接呼ばない: 手元の写しへ書くだけの口なので、
+    /// SSH 先のファイルは「保存しました」と出るのに書かれない（番犬 `issue3189_gui_save_watchdog`）
+    fn save_preview_from_gui(&mut self, pane_id: PaneId, force: bool, cx: &mut Context<Self>) {
         // #1683: 保存時整形が ON なら整形してから保存する（CLI `tako edit save` と同じ 3 段。
-        // 整形を挟まない条件なら従来どおり下で保存する）
-        if self.save_with_format(pane_id, cx) {
+        // 整形を挟まない条件なら従来どおり下で保存する。上書き保存では挟まない）
+        if !force && self.save_with_format(pane_id, cx) {
             return;
         }
         // ローカルの写しへ書くところまでは同期（速い・確実に残る）。
         // リモートへの押し出しは背景（UI スレッドで待たない）
-        if self.save_preview_local(pane_id, false).is_ok() {
-            self.push_preview_remote_async(pane_id, false, cx);
+        if self.save_preview_local(pane_id, force).is_ok() {
+            self.push_preview_remote_async(pane_id, force, cx);
         }
         cx.notify();
+    }
+
+    /// 見出しの「保存」ボタンの修正前の動き（#3189 の A/B。手元の写しへ書いて終わる）。
+    /// 走らせたら true。検証プロセスの外では何もしない
+    fn save_button_legacy_arm(&mut self, pane_id: PaneId, cx: &mut Context<Self>) -> bool {
+        if !preview::save_button_legacy() {
+            return false;
+        }
+        let _ = self.save_preview_local(pane_id, false);
+        cx.notify();
+        true
     }
 
     fn preview_undo_local(&mut self, pane_id: PaneId) -> Result<bool, String> {
@@ -34496,6 +34518,12 @@ mod self_test {
     mod reveal_nested_3014;
     #[cfg(feature = "visual-test")]
     use reveal_nested_3014::reveal_nested_visual;
+    /// #3189: 見出しの「保存」ボタンを実マウスで押し、⌘S と同じ保存（SSH 先への書き戻し・失敗の表示と退避・
+    /// 保存時整形・押したペインが相手）になるか（visual-test `save-button-3189`）
+    #[cfg(feature = "visual-test")]
+    mod save_button_3189;
+    #[cfg(feature = "visual-test")]
+    use save_button_3189::save_button_3189_visual;
     /// #1956: 検出表の第 2 波を実のサーバで起こし、波線とホバーのカードを撮る（visual-test `lsp-servers`）
     #[cfg(feature = "visual-test")]
     mod lsp_servers_1956;
@@ -51341,6 +51369,11 @@ mod self_test {
                     reveal_nested_visual(any, window, cx).await;
                     visual_exit(0);
                 }
+                // #3189: 見出しの「保存」ボタンが ⌘S と同じ保存か（偽の ssh / sftp が要るので全節実行には載せない）
+                "save-button-3189" => {
+                    save_button_3189_visual(any, window, cx).await;
+                    visual_exit(0);
+                }
                 // #1684: 実の rust-analyzer で右クリック → 項目 → 定義へ移動（無ければ SKIPPED）
                 "lsp-context-menu-real" => {
                     lsp_context_menu_real_visual(any, window, cx).await;
@@ -51590,7 +51623,7 @@ mod self_test {
                          background-drawer / show-command-caller / tasks-input / preview-memory / \
                          workspace-search-1694 / workspace-replace-2045 / paste-guard / bracket-match / enter-1759 / \
                          changelog-offload / changelog-expand / tasks-launch-2182 / palette-alias / preview-reveal-2247 / \
-                         reveal-nested-3014）"
+                         reveal-nested-3014 / save-button-3189）"
                     );
                     // 窓とペインはもう開いている = 成功の出口と同じ後片付けを通す（#2491）
                     visual_exit(1);

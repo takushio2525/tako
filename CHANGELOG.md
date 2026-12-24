@@ -68,6 +68,13 @@ change-type tag. Entries without a platform tag apply to every platform.
   `tako remote-folder pending`, overwrite with `push --force`). Copies left by earlier versions do not record
   what they were based on, so tako no longer resends them automatically; send them with
   `tako remote-folder push` (#3191)
+- SSH 先のファイルをプレビューで編集し、ペインの上の「保存」ボタンを押すと「保存しました」と出るのに、SSH 先の
+  ファイルには書かれていなかった問題を修正（⌘S では書かれていた）。ボタンは ⌘S と同じ保存になり、送れなかったときは
+  理由を出して内容を手元に残す。「保存時に整形」が ON なら、ボタンでも整形してから保存する (#3189)
+  Fixed the "Save" button at the top of a preview pane showing "Saved" for a file on an SSH host without writing
+  it to the host (⌘S did write it). The button now saves exactly like ⌘S: if the file cannot be sent, tako shows
+  why and keeps your content locally. With "Format on save" turned on, the button also formats before saving
+  (#3189)
 
 ## [0.8.49] - 2026-12-24
 
