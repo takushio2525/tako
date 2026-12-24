@@ -227,11 +227,13 @@ fail() { echo "  [NG] $1"; }
 check_eq() {
   if [ "$2" = "$3" ]; then pass "$1"; else fail "$1（期待 '${2}' / 実際 '${3}'）"; fi
 }
-# 腕ごとの期待（$2 = fixed / $3 = legacy）
+# 腕ごとの期待（$2 = fixed / $3 = legacy）。legacy の腕の OK は「修正前の壊れ方がそのまま出た」なので、値を添える
 check_arm() {
-  local want="$2"
-  [ "$ARM" = legacy ] && want="$3"
-  check_eq "$1" "$want" "$4"
+  if [ "$ARM" = legacy ]; then
+    check_eq "$1 → 修正前は '${3}'" "$3" "$4"
+  else
+    check_eq "$1" "$2" "$4"
+  fi
 }
 # 条件が成り立つまで待つ（最大 15 秒。合否は続く check が決める）
 until_true() {
