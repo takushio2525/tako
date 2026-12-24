@@ -18,6 +18,9 @@
 //! 2. ソースの形: tako-app が起動時に登録し・コールバックが記録の口を通り・合成が本物のコールバックの
 //!    関数を通る / diag の記録が畳み・既定の経路が遅延の間の再構成で分類し・分類に新しい腕があり・
 //!    end の後の猶予まで窓を延ばし・監視スレッドが行を取り出し・注入の口が検証プロセスの門の内側にある
+//! 3. 段 2 の配線（実経路は `issue2666_stall_stack` と `scripts/test-stall-stack-2666.sh`）: 監視ループが期限を
+//!    見せ・監視スレッドが採る口を回し・採る条件（A/B・0.5 秒・再構成の重なり・1 回・回数の上限）がそろい・
+//!    主スレッドを止めている間に割り当て / 錠 / 出力をせず・パスを落とし・`render` の頭から `present` の後までを測る
 //!
 //! # 見逃す側へ倒れないための作り
 //!
@@ -34,6 +37,8 @@ mod production_range;
 const DIAG: &str = "crates/tako-control/src/diag.rs";
 const MAIN: &str = "crates/tako-app/src/main.rs";
 const PLAT: &str = "crates/tako-app/src/platform/display_reconfig.rs";
+const STACK: &str = "crates/tako-control/src/stall_stack.rs";
+const SHOT: &str = "crates/tako-control/src/platform/main_stack.rs";
 
 // ===== 1. 実経路（本物の perf_span・記録の口・監視ループの 1 周の判定） =====
 
@@ -342,6 +347,44 @@ fn scan_diag(src: &str) -> Vec<Offender> {
         "take_reconfig_reports()",
         "監視スレッドが終わった画面構成の変更を perf.log の行にしていない",
     );
+    // 段 2
+    require(
+        &mut out,
+        DIAG,
+        &lines,
+        ("", "pub fn spawn_stall_watchdog("),
+        "stack.tick()",
+        "監視スレッドが塞がりの最中のスタックを採る口を回していない",
+    );
+    require(
+        &mut out,
+        DIAG,
+        &lines,
+        ("", "pub fn mark_main_thread("),
+        "main_stack::register_current_thread();",
+        "主スレッドをスタックを採る相手として登録していない",
+    );
+    for (func, needle, why) in [
+        (
+            "fn report(",
+            "took < FRAME_REPORT_OVER",
+            "描き終わりまでの区間が、普段のフレームでも行を書く",
+        ),
+        (
+            "pub fn presented(",
+            "issue2666_legacy()",
+            "描き終わりまでの区間が A/B（`TAKO_2666_LEGACY=1`）で外れない",
+        ),
+    ] {
+        require(
+            &mut out,
+            DIAG,
+            &lines,
+            ("impl FrameClock {", func),
+            needle,
+            why,
+        );
+    }
     // 注入の口は検証プロセスの門の内側（本番の GUI は env があっても UI スレッドを止めない）
     match fn_window(&lines, "impl Issue2666Inject {", "pub fn for_request(") {
         None => out.push(Offender {
@@ -402,6 +445,37 @@ fn scan_main(src: &str) -> Vec<Offender> {
                 .into(),
         });
     }
+    // 段 2: 監視ループが期限を監視スレッドへ見せる
+    let arm = code_at("let armed = tako_control::diag::arm_stall_timer(period);");
+    if !arm
+        .iter()
+        .any(|&a| loop_at.iter().any(|&l| a < l && l - a <= 4))
+    {
+        out.push(Offender {
+            file: MAIN,
+            line: loop_at.first().map_or(0, |l| l + 1),
+            why: "UI ストールの監視ループがタイマーの期限を監視スレッドへ見せていない \
+                  （`diag::arm_stall_timer(period)`。塞がりの最中のスタックが採れない。#2666）"
+                .into(),
+        });
+    }
+    // 段 2: `render` の頭で始め、`defer`（draw → present の後）で終える
+    let render = code_at("tako_control::diag::perf_span(\"render\")");
+    let start = code_at("let frame = tako_control::diag::FrameClock::start();");
+    let done = code_at("cx.defer(move |_| frame.presented());");
+    if !render.iter().any(|&r| {
+        start
+            .iter()
+            .any(|&s| r < s && s - r <= 6 && done.contains(&(s + 1)))
+    }) {
+        out.push(Offender {
+            file: MAIN,
+            line: render.first().map_or(0, |r| r + 1),
+            why: "`render` の頭から `present` の終わりまでを測っていない \
+                  （`FrameClock::start()` と `cx.defer(move |_| frame.presented())`。#2666）"
+                .into(),
+        });
+    }
     // 注入の口: `ipc_turn` の前（#2665 の外の塞ぎの手前）で合成する
     let run = code_at(".run(crate::platform::display_reconfig::synthesize);");
     let outside = code_at("inject_2665.block_out_of_span()");
@@ -420,16 +494,123 @@ fn scan_main(src: &str) -> Vec<Offender> {
     out
 }
 
-fn all_offenders(diag_src: &str, main_src: &str, plat_src: &str) -> Vec<Offender> {
-    let mut v = scan_diag(diag_src);
-    v.extend(scan_main(main_src));
-    v.extend(scan_plat(plat_src));
+fn scan_stack(src: &str) -> Vec<Offender> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut out = Vec::new();
+    for (func, needle, why) in [
+        (
+            "pub fn tick(",
+            "diag::issue2666_legacy()",
+            "スタックの採取が A/B（`TAKO_2666_LEGACY=1`）で外れない",
+        ),
+        (
+            "pub fn tick(",
+            "diag::reconfig_overlapping_since(deadline)",
+            "画面構成の変更と関係の無い塞がりでもスタックを採る（分類と同じ重なりを見ていない）",
+        ),
+        (
+            "fn step(",
+            "< diag::STALL_REPORT_OVER",
+            "期限を 0.5 秒過ぎる前にスタックを採る",
+        ),
+        (
+            "fn step(",
+            "self.judged = Some(timer.seq);",
+            "同じ塞がりで何度もスタックを採る",
+        ),
+        (
+            "fn step(",
+            "self.budget.take(now)",
+            "採取の間隔と 1 日の上限を見ていない",
+        ),
+    ] {
+        require(&mut out, STACK, &lines, ("impl Watch {", func), needle, why);
+    }
+    out
+}
+
+/// 主スレッドを止めている間に書いてはいけないもの（割り当て・錠・出力 = 主スレッドが同じ錠を
+/// 持ったまま止まっていると、監視スレッドも止まって二度と動かない）
+const FORBIDDEN_WHILE_HELD: &[&str] = &[
+    "format!",
+    "vec!",
+    "Vec",
+    "to_vec",
+    "to_string",
+    "String",
+    "Box",
+    "lock(",
+    "print",
+    "perf_log",
+    "dladdr",
+    "Instant::now",
+];
+
+fn scan_shot(src: &str) -> Vec<Offender> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut out = Vec::new();
+    let missing = |why: &str| Offender {
+        file: SHOT,
+        line: 0,
+        why: format!("{why}（走査が空振り）"),
+    };
+    let mut held: Vec<(usize, &str)> = Vec::new();
+    match fn_window(&lines, "mod imp {", "unsafe fn walk(") {
+        Some((at, w)) => held.extend(w.iter().enumerate().map(|(i, l)| (at + i, *l))),
+        None => out.push(missing("`walk` が見つからない")),
+    }
+    match fn_window(&lines, "mod imp {", "pub(super) fn capture(") {
+        Some((at, w)) => {
+            let find = |n: &str| w.iter().position(|l| !is_comment(l) && l.contains(n));
+            match (
+                find("thread_suspend(target.thread)"),
+                find("resume(target.thread)"),
+            ) {
+                (Some(s), Some(r)) if s < r => {
+                    held.extend((s..=r).map(|i| (at + i, w[i])));
+                }
+                _ => out.push(missing("`capture` の止める所と動かす所が見つからない")),
+            }
+        }
+        None => out.push(missing("`capture` が見つからない")),
+    }
+    for (at, l) in held {
+        if is_comment(l) {
+            continue;
+        }
+        if let Some(word) = FORBIDDEN_WHILE_HELD.iter().find(|w| l.contains(**w)) {
+            out.push(Offender {
+                file: SHOT,
+                line: at + 1,
+                why: format!(
+                    "主スレッドを止めている間に `{word}` を使う（同じ錠を主スレッドが持っていると固まる。#2666）"
+                ),
+            });
+        }
+    }
+    require(
+        &mut out,
+        SHOT,
+        &lines,
+        ("impl Frame {", "pub(crate) fn new("),
+        r"image.rsplit(['/', '\\']).next()",
+        "モジュールのパスをファイル名へ切り詰めていない（perf.log へ置き場が出る）",
+    );
+    out
+}
+
+fn all_offenders(src: impl Fn(&'static str) -> String) -> Vec<Offender> {
+    let mut v = scan_diag(&src(DIAG));
+    v.extend(scan_main(&src(MAIN)));
+    v.extend(scan_plat(&src(PLAT)));
+    v.extend(scan_stack(&src(STACK)));
+    v.extend(scan_shot(&src(SHOT)));
     v
 }
 
 #[test]
 fn ソースの形が画面構成の変更を名指す形を守っている() {
-    let offenders = all_offenders(&read(DIAG), &read(MAIN), &read(PLAT));
+    let offenders = all_offenders(read);
     let list: Vec<String> = offenders.iter().map(Offender::report).collect();
     assert!(
         list.is_empty(),
@@ -540,41 +721,116 @@ const INJECTIONS: &[Injection] = &[
         to: "                ;\n",
         expect: "synthesize",
     },
+    Injection {
+        name: "段 2: 監視スレッドがスタックの口を回さない",
+        file: DIAG,
+        from: "if let Some(line) = stack.tick() {",
+        to: "if let Some(line) = None::<String> {",
+        expect: "stack.tick()",
+    },
+    Injection {
+        name: "段 2: 監視ループが期限を見せない",
+        file: MAIN,
+        from: "let armed = tako_control::diag::arm_stall_timer(period);",
+        to: "let armed = std::time::Instant::now();",
+        expect: "arm_stall_timer",
+    },
+    Injection {
+        name: "段 2: 主スレッドを登録しない",
+        file: DIAG,
+        from: "    crate::platform::main_stack::register_current_thread();\n",
+        to: "",
+        expect: "register_current_thread",
+    },
+    Injection {
+        name: "段 2: 再構成と関係の無い塞がりでも採る",
+        file: STACK,
+        from: "|deadline| diag::reconfig_overlapping_since(deadline).map(|r| r.synthetic),",
+        to: "|_| Some(false),",
+        expect: "reconfig_overlapping_since",
+    },
+    Injection {
+        name: "段 2: 0.5 秒を待たない",
+        file: STACK,
+        from: "< diag::STALL_REPORT_OVER",
+        to: "< Duration::ZERO",
+        expect: "STALL_REPORT_OVER",
+    },
+    Injection {
+        name: "段 2: 同じ塞がりで何度も採る",
+        file: STACK,
+        from: "        self.judged = Some(timer.seq);\n",
+        to: "",
+        expect: "self.judged",
+    },
+    Injection {
+        name: "段 2: 間隔と上限を見ない",
+        file: STACK,
+        from: "self.budget.take(now)",
+        to: "Ok::<(), Refusal>(())",
+        expect: "self.budget.take",
+    },
+    Injection {
+        name: "段 2: 止めている間に割り当てる",
+        file: SHOT,
+        from: "        let walked = unsafe { walk(target, get_state, &mut state, &mut buf) };\n",
+        to: "        let walked = unsafe { walk(target, get_state, &mut state, &mut buf) };\n        let _copy = buf.to_vec();\n",
+        expect: "to_vec",
+    },
+    Injection {
+        name: "段 2: モジュールのパスをそのまま書く",
+        file: SHOT,
+        from: r"image.rsplit(['/', '\\']).next().unwrap_or_default()",
+        to: "image",
+        expect: "rsplit",
+    },
+    Injection {
+        name: "段 2: 描き終わりまでを測らない（render の終わりで止める）",
+        file: MAIN,
+        from: "        cx.defer(move |_| frame.presented());\n",
+        to: "",
+        expect: "frame.presented",
+    },
+    Injection {
+        name: "段 2: 普段のフレームでも行を書く",
+        file: DIAG,
+        from: "took < FRAME_REPORT_OVER",
+        to: "took.is_zero()",
+        expect: "FRAME_REPORT_OVER",
+    },
 ];
 
 #[test]
 fn 逆戻りを名指しできる() {
-    let diag_src = read(DIAG);
-    let main_src = read(MAIN);
-    let plat_src = read(PLAT);
+    let sources: Vec<(&str, String)> = [DIAG, MAIN, PLAT, STACK, SHOT]
+        .into_iter()
+        .map(|f| (f, read(f)))
+        .collect();
+    let source = |file: &str| -> &String {
+        &sources
+            .iter()
+            .find(|(f, _)| *f == file)
+            .expect("走査するファイル")
+            .1
+    };
     assert!(
-        all_offenders(&diag_src, &main_src, &plat_src).is_empty(),
+        all_offenders(|f| source(f).clone()).is_empty(),
         "注入の前提: 現在のソースは緑"
     );
     for inj in INJECTIONS {
-        let target = match inj.file {
-            DIAG => &diag_src,
-            MAIN => &main_src,
-            _ => &plat_src,
-        };
         assert_eq!(
-            target.matches(inj.from).count(),
+            source(inj.file).matches(inj.from).count(),
             1,
             "注入「{}」の置換元がちょうど 1 か所ある",
             inj.name
         );
-        let swap = |file: &str, src: &String| {
-            if file == inj.file {
-                src.replacen(inj.from, inj.to, 1)
+        let offenders = all_offenders(|f| {
+            if f == inj.file {
+                source(f).replacen(inj.from, inj.to, 1)
             } else {
-                src.clone()
+                source(f).clone()
             }
-        };
-        let offenders = all_offenders(
-            &swap(DIAG, &diag_src),
-            &swap(MAIN, &main_src),
-            &swap(PLAT, &plat_src),
-        );
+        });
         let hit = offenders
             .iter()
             .find(|o| o.file == inj.file && o.line > 0 && o.why.contains(inj.expect));

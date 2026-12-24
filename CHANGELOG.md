@@ -10,6 +10,18 @@ change-type tag. Entries without a platform tag apply to every platform.
 
 ## [Unreleased]
 
+### Changed
+
+- [macOS] 蓋の開閉・画面のスリープ・外部ディスプレイの抜き差しの近くで画面が 0.5 秒以上固まったとき、固まっている間に
+  動いていた関数の名前を perf.log へ 1 行残すようにした（1 日 10 回まで）。描き終わりまでに 0.25 秒以上かかった
+  フレームも、描画のどこで時間がかかったかの内訳を残す。どちらも原因を調べるための記録で、書くのは関数名と
+  時間だけ（ファイルの場所・ペインの中身は書かない） (#2666)
+  When the window freezes for half a second or more around opening/closing the lid, display sleep, or plugging
+  and unplugging an external display, tako now writes one line to perf.log naming the functions that were running
+  during the freeze (at most 10 times a day). Frames that take 0.25 seconds or more to finish drawing also get a
+  line showing which part of drawing was slow. Both are diagnostics only and contain just function names and
+  timings, never file paths or pane contents (#2666)
+
 ## [0.8.49] - 2026-12-24
 
 Nightly patch release (automated). Changes since v0.8.48:

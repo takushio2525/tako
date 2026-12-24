@@ -7041,8 +7041,9 @@ impl TakoApp {
         // 分類が名指せるよう、OS の通知の時刻を diag へ渡す（登録はプロセスで 1 回・メインスレッドで）
         crate::platform::display_reconfig::watch();
         cx.spawn(async move |this, cx| loop {
-            let armed = std::time::Instant::now();
+            // #2666 段 2: 期限は監視スレッドからも見える（塞がりの最中にスタックを写す合図）
             let period = Duration::from_secs(1);
+            let armed = tako_control::diag::arm_stall_timer(period);
             cx.background_executor().timer(period).await;
             if let Some(line) = tako_control::diag::stall_line(armed, period) {
                 tako_control::diag::perf_log(&line);
@@ -31842,6 +31843,11 @@ impl Render for TakoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Issue #168: フレーム構築（element tree 生成）のメインスレッド専有を計測
         let _span = tako_control::diag::perf_span("render");
+        // #2666 段 2: 描き終わり（`present` の終わり）までを測る。`defer` はこの更新の最後 =
+        // `draw` と `present` の後に走る（時刻を取るだけ。長いときだけ perf.log へ 1 行）
+        let frame = tako_control::diag::FrameClock::start();
+        cx.defer(move |_| frame.presented());
+        let _render_part = frame.render_part();
         // #945: 「操作していないのにフレームが要求され続けていないか」の実測用
         self.root_renders = self.root_renders.saturating_add(1);
         // #1660: 編集の経路（打鍵・CLI / MCP）が積んだ全文の塗りを background で起こす
