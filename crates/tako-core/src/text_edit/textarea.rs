@@ -321,7 +321,7 @@ mod tests {
                 }
             }
             let mut posted = edited.join("\n");
-            if next(&mut seed) % 2 == 0 {
+            if next(&mut seed).is_multiple_of(2) {
                 posted.push('\n');
             }
             let file = joined(&lines);
@@ -351,7 +351,7 @@ mod tests {
         let two = |i: usize| i == 1 || i == count - 2;
         assert!(restore_file(&file, &write(&two, true)) == write(&two, false));
         // 目印（1 回だけ出る行）で割れるので、2 行に 1 行を書き換えても残りは元のまま
-        let half = |i: usize| i % 2 == 0;
+        let half = |i: usize| i.is_multiple_of(2);
         assert!(restore_file(&file, &write(&half, true)) == write(&half, false));
         // 同じ行ばかりで目印が無く、書き換えが上限を超える: 多数派へ落ちるが、中身は届いたとおり
         let file: String = (0..count)
