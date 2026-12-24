@@ -198,9 +198,11 @@ fn ask(c: &mut TcpStream, path: &str) {
     let _ = c.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes());
 }
 
-/// 応答を 1 つだけ読んで本文を返す（接続は開いたまま）。途中で切れたら None
+/// 応答を 1 つだけ読んで本文を返す（接続は開いたまま）。途中で切れたら None。
+///
+/// 読みの期限はここで入れ直さない（[`Daemon::connect`] が入れた [`BUDGET`] で読む）。切れた接続へ [`ask`] で書くと
+/// RST が返り、届いた後は送受信の両方が閉じるので、macOS は期限の setsockopt を EINVAL で断る（#3183）
 fn answer(c: &mut TcpStream) -> Option<String> {
-    c.set_read_timeout(Some(BUDGET)).expect("読みの期限");
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
@@ -217,17 +219,22 @@ fn answer(c: &mut TcpStream) -> Option<String> {
     Some(String::from_utf8_lossy(&body).into_owned())
 }
 
-/// 何も送らずに `limit` まで読み、相手（daemon）が接続を切ったか
+/// 何も送らずに `limit` まで読み、相手（daemon）が接続を切ったか。切れていなければ、読みの期限を [`BUDGET`] へ
+/// 戻してから返す（次の [`ask`] の後では入れ直せないことがある。[`answer`] の説明）
 fn cut_within(c: &mut TcpStream, limit: Duration) -> bool {
     c.set_read_timeout(Some(limit)).expect("読みの期限");
-    match c.read(&mut [0u8; 1]) {
+    let cut = match c.read(&mut [0u8; 1]) {
         Ok(0) => true,
         Ok(_) => panic!("応答の後ろに余分なバイト列が届いた"),
         Err(e) => !matches!(
             e.kind(),
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
         ),
+    };
+    if !cut {
+        c.set_read_timeout(Some(BUDGET)).expect("読みの期限");
     }
+    cut
 }
 
 /// 複製を閉じる瞬間に走査を重ねた後の、同じ接続のようす
@@ -357,4 +364,37 @@ fn issue3162_応答が期限で見切られても接続を畳んでワーカー�
     let _ = c.read_to_end(&mut got);
     assert!(got.len() < BIG, "見切ったのに最後まで届いた");
     d.assert_answers();
+}
+
+/// 切れた接続の読み方（#3183）: 相手が閉じただけ・閉じた相手へ書いて RST が届いた後・応答の途中で切れた、の
+/// どれでも [`answer`] は落ちずに None を返す
+#[test]
+fn issue3183_切れた接続の応答は落ちずにnoneになる() {
+    // 受け入れて `sent` だけ書いて閉じる相手へ繋いだ接続（読みの期限は `Daemon::connect` と同じ）
+    let cut_after = |sent: &[u8]| {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("待ち受け");
+        let c = TcpStream::connect(listener.local_addr().expect("名前")).expect("繋がる");
+        c.set_read_timeout(Some(BUDGET)).expect("読みの期限");
+        let (mut peer, _) = listener.accept().expect("受け入れる");
+        peer.write_all(sent).expect("書ける");
+        c
+    };
+
+    let mut closed = cut_after(b"");
+    assert_eq!(answer(&mut closed), None, "相手が閉じただけ（FIN）");
+
+    let mut reset = cut_after(b"");
+    assert!(cut_within(&mut reset, BUDGET), "相手が閉じた");
+    ask(&mut reset, "/plain");
+    // RST が届くまで待つ = 期限を入れ直せなくなった状態を毎回作る（#3183 は RST が先に届いた回だけ落ちていた）
+    assert!(
+        wait_until(|| reset
+            .set_read_timeout(Some(BUDGET))
+            .is_err_and(|e| e.raw_os_error() == Some(libc::EINVAL))),
+        "RST が届いた接続の期限を入れ直せる（macOS の返し方が変わった）"
+    );
+    assert_eq!(answer(&mut reset), None, "書いた後に RST が届いた");
+
+    let mut half = cut_after(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nok");
+    assert_eq!(answer(&mut half), None, "応答の途中で切れた");
 }
