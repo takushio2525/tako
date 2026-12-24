@@ -593,45 +593,41 @@ pub(crate) struct RemoteRecoveryOutcome {
     pub connected: bool,
     /// 戻らなかった理由（`connected == false` のとき）
     pub reason: Option<String>,
-    /// 押し出せた保留中の保存の件数（#966 の pending）
-    pub pushed: usize,
+    /// 保留中の保存（#966 の pending）を送り直した結果
+    pub resent: tako_core::remote_fs::ResendReport,
 }
 
 /// background 専用。接続を試し、戻っていたら保留中の書き戻しも押し出す（#1040 要件 3）。
 ///
 /// **ネットワーク I/O をここに閉じ込める**（UI スレッドで待たせない = #212 / #772 の教訓）。
-/// `push` は #966 の 1 実装をそのまま呼ぶので、競合の扱い（`conflict`）も同じ
+/// 送ってよいかの判定（元にした中身から SSH 先が変わっていないか）と順番は `remote_fs` の 1 実装が持つ（#3191）
 pub(crate) fn probe_and_push(host: &str) -> RemoteRecoveryOutcome {
     if let Err(e) = tako_core::remote_fs::connect(host) {
         return RemoteRecoveryOutcome {
             host: host.to_string(),
             connected: false,
             reason: Some(format!("{} / {}", e.summary(), e.next_step())),
-            pushed: 0,
+            resent: Default::default(),
         };
     }
     // 切断中の保存は消えていない（#966）。戻った合図で自分から押し出す。
     // **force はしない**: 相手が変わっていたら `conflict` として残す（既存の分類に従う）
-    let mut pushed = 0usize;
-    for entry in tako_core::remote_fs::list_pending()
-        .into_iter()
-        .filter(|e| e.host == host)
-    {
-        match tako_core::remote_fs::push_pending(&entry.host, &entry.path, false) {
-            Ok(_) => pushed += 1,
-            Err(e) => tako_control::diag::persist_log(&format!(
-                "保留中の書き戻しを復帰時に押し出せない: {}:{} （{}）",
-                entry.host,
-                entry.path,
-                e.summary()
-            )),
-        }
+    let resent = tako_core::remote_fs::resend_pending(host);
+    for kept in &resent.kept {
+        let why = kept.error.as_ref().map_or_else(
+            || "競合したか元の中身が分からないので、自動では送らない".to_string(),
+            |e| e.summary().to_string(),
+        );
+        tako_control::diag::persist_log(&format!(
+            "保留中の書き戻しを復帰時に押し出せない: {} （{why}）",
+            kept.remote.label(),
+        ));
     }
     RemoteRecoveryOutcome {
         host: host.to_string(),
         connected: true,
         reason: None,
-        pushed,
+        resent,
     }
 }
 
@@ -677,7 +673,7 @@ impl TakoApp {
                 }
             }
             for host in restored {
-                self.finish_remote_recovery(&host, 0);
+                self.finish_remote_recovery(&host, &Default::default());
             }
             self.start_remote_recovery_probes(jobs, cx);
             return;
@@ -726,7 +722,7 @@ impl TakoApp {
         ) {
             RecoveryStep::Probe => self.start_remote_recovery_probes(vec![host.to_string()], cx),
             RecoveryStep::Restored => {
-                self.finish_remote_recovery(host, 0);
+                self.finish_remote_recovery(host, &Default::default());
                 cx.notify();
             }
             RecoveryStep::Idle => {}
@@ -783,12 +779,66 @@ impl TakoApp {
             return;
         }
         self.remote_recovery.remove(&outcome.host);
-        self.finish_remote_recovery(&outcome.host, outcome.pushed);
+        self.apply_resent_pending(&outcome.resent);
+        self.finish_remote_recovery(&outcome.host, &outcome.resent);
         cx.notify();
     }
 
+    /// 自動の送り直しの結果を、そのファイルを映しているペインの「送れていない」の表示へ反映する（#3191）
+    fn apply_resent_pending(&mut self, resent: &tako_core::remote_fs::ResendReport) {
+        for (remote, saved) in &resent.sent {
+            for pane in self.panes_with_unsent(remote) {
+                let _ = self.apply_remote_push_result(pane, remote, Ok(saved.clone()));
+            }
+            self.drop_stale_remote_push(remote);
+        }
+        for kept in &resent.kept {
+            // 理由が変わったら出し直す（切断で送れなかったものが競合だった = 競合の帯から上書きで抜けられる）
+            let Some(error) = &kept.error else { continue };
+            for pane in self.panes_with_unsent(&kept.remote) {
+                let _ = self.apply_remote_push_result(pane, &kept.remote, Err(error.clone()));
+            }
+        }
+    }
+
+    /// `remote` を映していて、自分の保存が送れていないペイン
+    fn panes_with_unsent(
+        &self,
+        remote: &tako_core::remote_fs::RemoteRef,
+    ) -> Vec<tako_core::PaneId> {
+        self.panes_of_remote(remote, |push| {
+            matches!(push, crate::RemotePush::Failed { .. })
+        })
+    }
+
+    fn panes_of_remote(
+        &self,
+        remote: &tako_core::remote_fs::RemoteRef,
+        state: impl Fn(&crate::RemotePush) -> bool,
+    ) -> Vec<tako_core::PaneId> {
+        self.preview_remote_origins
+            .iter()
+            .filter(|(pane, origin)| {
+                *origin == remote && self.preview_remote_push.get(pane).is_some_and(&state)
+            })
+            .map(|(pane, _)| *pane)
+            .collect()
+    }
+
+    /// 退避がもう無いファイルを映しているペインから「前の保存が送れていない」の印を外す（#3191）。
+    /// 外すのは印だけ（そのペインの本文は送った中身ではないので「保存しました」とは言わない）
+    pub(crate) fn drop_stale_remote_push(&mut self, remote: &tako_core::remote_fs::RemoteRef) {
+        let stale = self.panes_of_remote(remote, |push| *push == crate::RemotePush::Stale);
+        if stale.is_empty() || tako_core::remote_fs::has_pending(&remote.host, &remote.path) {
+            return;
+        }
+        for pane in stale {
+            self.preview_remote_push.remove(&pane);
+        }
+    }
+
     /// 接続が戻ったホストのツリーを読み直し、結果を通知する（#1040）
-    fn finish_remote_recovery(&mut self, host: &str, pushed: usize) {
+    fn finish_remote_recovery(&mut self, host: &str, resent: &tako_core::remote_fs::ResendReport) {
         let roots: Vec<tako_core::remote_fs::RemoteRef> = self
             .workspace
             .tabs()
@@ -803,18 +853,32 @@ impl TakoApp {
             self.filetree.invalidate_remote(root);
         }
         tako_control::diag::persist_log(&format!(
-            "リモートフォルダを自動復帰: {host}（{} 件・保留 push {pushed} 件）",
-            roots.len()
+            "リモートフォルダを自動復帰: {host}（{} 件・保留 push {} 件・送れずに残した {} 件）",
+            roots.len(),
+            resent.sent.len(),
+            resent.kept.len()
         ));
         let lang = tako_core::i18n::lang();
         let mut note = tako_core::ssh_reconnect::folder_restored(lang, host);
-        if pushed > 0 {
+        if !resent.sent.is_empty() {
             note.push_str(" / ");
             note.push_str(&tako_core::ssh_reconnect::pending_pushed(
-                lang, host, pushed,
+                lang,
+                host,
+                resent.sent.len(),
             ));
         }
-        self.set_remote_notice(note, false);
+        if !resent.kept.is_empty() {
+            note.push_str(" / ");
+            note.push_str(&tako_core::ssh_reconnect::pending_kept(
+                lang,
+                host,
+                resent.kept.len(),
+            ));
+        }
+        // 送れない理由が新しく分かった回だけ、消えない通知にする（同じ理由で残り続けているものは
+        // 接続が戻るたびに強く言い直さない。一覧は `tako remote-folder pending`）
+        self.set_remote_notice(note, resent.kept.iter().any(|k| k.news));
     }
 }
 

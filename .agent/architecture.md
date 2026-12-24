@@ -2370,6 +2370,16 @@ lid-guard.json が使う）:
   （読み手 12 か所の本体が 1 実装を通る・打ち切る形を持たない）・実経路と計測 `scripts/test-transcript-nonutf8-3050.sh`（FR-2.14.38）
 - **MCP の登録とリモートフォルダの外部コマンドは上限つきで待つ**（#2967 / #2973）: #2961 で UI スレッドからは出したが、background の待ち自体に上限が無かった（返らない CLI で応答と setup の書き込みの錠が止まる）。エージェント CLI の書き込み（`claude mcp remove` / `add`・`codex mcp list` / `add`・`agy mcp add`）は門番 `agent_probe::command_with_timeout`（組み立て済みの `Command` = cwd を持てる・名札を呼び手が決める = 実体のパスを載せない。上限 `probe_timeout`・孫まで止める）、ssh / sftp は `remote_fs::spawn_capture` が `probe::wait_with_timeout` で待つ（上限は `remote_timeout` 30 秒・`ssh -O` 5 秒・転送は大きさから）。打ち切りは `SetupRefusal::ClaudeMcpTimedOut` / `AgentMcpError::TimedOut` / `RemoteErrorKind::NoResponse` で理由と次の一手を返す。番犬 `issue2967_unbounded_cli_wait_watchdog.rs` が入口から辿って上限なしの `.output()` / `.wait_with_output()` を名指す（FR-2.14.30）
 - **リモートフォルダの自動復帰の見張りも UI スレッドで ssh を待たない**（#2976）: 定期の tick の `drive_remote_recovery` は積み込みだけ（判定の最中の印の無いホストを選び、ホストごとの背景の仕事を切り離して投げる）。生死の判定 `remote_fs::liveness`（ログインシェルで ssh を引き `ssh -O check`）は背景の `judge_remote_host`、着地 `land_remote_liveness` が修正前と同じ判断の 1 実装 `advance_recovery` で進める。同じホストの判定は重ねない。tako-app の着地なので番犬 #2956 の `TAKO_APP_UI_LANDINGS` が本文で見る（FR-2.14.31）
+- **SSH 先へ送れなかった保存（退避）の後始末は、札を持っている間に `remote_fs` の 1 か所で済ませる**（#3191）: 保存は全部
+  `PushTicket::save`（番を待つ → `save_file_against` → 書けたら `settle_pending_after_save`・書けなければ `stash_pending`）を通る
+  （GUI の ⌘S = `push_preview_remote_async`・CLI / MCP / スマホ = `RemotePreviewPush::run`。UI スレッドの同期の腕だけは番を待たない
+  `save_without_turn`）。UI の着地は退避に触らない: 札を落とした後に退避すると、先に失敗した古い保存の着地が、後から成功した
+  新しい保存の後に古い退避を作る。新旧は `order`（本文を写した順 = UNIX ナノ秒・プロセス内で単調）で比べる（札の `seq` は行列が
+  空になると 0 へ戻るので使えない。無い退避は `.body` の更新時刻）。送り直しも同じ札を取り、**番が来てから**退避を読み、SSH 先を
+  退避の `base` と比べる（人の `push_pending` / 復帰の `resend_pending`）。書こうとしている中身がもう載っていれば競合にしない
+  （置き換えた直後に切れた保存）。いちど競合になった退避は、復帰では送らず人の `push` を待つ（中身の比べだけだと、相手が元へ
+  戻したときに「変わっていない」に見える）。番犬 `issue3191_pending_settle_watchdog`・実経路 `tests/issue3191_stale_pending.rs`（偽の
+  ssh / sftp・プロセスをまたぐ）（FR-3.24.2 / FR-3.24.4）
 - **残骸の掃除・設定の移行・ペインログの一覧と読みも UI スレッドでディスクを走査・削除しない**（#3029）: MCP `tako_test_residue` / `tako_migrate` と `tako logs list` / `show`（MCP `tako_logs` の list / read）は `prepare_offload` の腕（A/B の門 `disk_scan_offload_legacy`）が `OffloadJob::TestResidue` / `Migrate` / `LogsScan` にし、background が同期の腕と同じ `test_residue_reply` / `migrate_reply` / `logs_scan_reply` で答える。UI スレッドで写すのはログの読みのライブのペインの現行ファイルの名前だけ（`logs_scan_prepare`）。並ぶ掃除・移行は錠 `TEST_RESIDUE_SERIAL` / `MIGRATE_SERIAL` で 1 本ずつ（UI スレッドの直列と同じ結果）。番犬 #2956 の 5 節（`DISK_TARGETS`）が UI スレッドで回る段からディスクの走査・削除へ届く行を名指す（FR-2.14.35）
 - **照会 1 回の中では `ps` / `tmux list-panes -a` を 1 回だけ起こす**（#1968）: 状態照会は
   `has_running_children` と claude / codex / agy の会話 ID 解決が**それぞれ** `ps` と

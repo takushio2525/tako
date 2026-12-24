@@ -18,6 +18,7 @@ CodexUsage: input, cached, cache_write, output, reasoning, total
 ColorsUi: accent, warn, dim
 CompactedMonth: size, daily
 CompactedState: months, maintained_at
+ContentMark: size, sha256
 ControlInfo: version, pid, socket, token, mcp_url
 CopyText: label, text
 CursorRow: file, dev, ino, offset, last, ids, at, codex
@@ -46,6 +47,7 @@ NodeLayout: Pane, Split, axis, ratio, first, second
 OrchestratorConfig: auto_close, auto_push
 PaneLayout: id, session, title, title_source, role, origin, cwd, claude_session_id, agent_resume, logged_history, preview, webview, origin_tab, origin_tab_title, limit_autoresume, ssh, spawned_by, limit_seen, queue_priority
 PendingSpawn: tmux_session, kind, label, project, agent, model, effort, issues, prompt_head, cwd, tab, pane, recorded_at
+PendingWrite: host, path, kind, error, at, attempts, size, base, order
 Place: Auto, Mod, Tako
 Policy: mode, allow, disabled_rules
 PreviewLayout: path, mode

@@ -33,6 +33,18 @@ change-type tag. Entries without a platform tag apply to every platform.
   the file. The reload that follows each autosave could overwrite your text with the contents from before the next
   autosave; larger files were affected more often. tako also no longer re-highlights the whole file after every
   autosave while you are editing (#3187)
+- SSH 先のファイルの保存に一度失敗すると、後から保存した新しい内容が、次に接続が戻ったときに手元に残っていた
+  古い内容で上書きされることがある問題を修正。保存できたら、それより前に送れなかった分は消す。接続が戻ったときの
+  自動の送り直しは、編集を始めたときの内容から SSH 先が変わっていないファイルだけに行い、変わっていれば送らずに
+  残して知らせる（`tako remote-folder pending` で理由を確認し、`push --force` で上書き）。前の版が残した保存は、
+  元の内容が分からないので自動では送らず、`tako remote-folder push` で送る (#3191)
+  Fixed an issue where, after one failed save to a file on an SSH host, content you saved later could be
+  overwritten by the older kept copy the next time the connection came back. A successful save now discards
+  earlier unsent copies of that file. Automatic resending on reconnect only happens when the remote file is
+  unchanged since you started editing; otherwise tako keeps your copy and tells you (see why with
+  `tako remote-folder pending`, overwrite with `push --force`). Copies left by earlier versions do not record
+  what they were based on, so tako no longer resends them automatically; send them with
+  `tako remote-folder push` (#3191)
 
 ## [0.8.49] - 2026-12-24
 

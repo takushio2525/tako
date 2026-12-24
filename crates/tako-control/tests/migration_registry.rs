@@ -191,6 +191,16 @@ fn fingerprint() -> BTreeMap<String, Vec<String>> {
             &["LimitSettings"],
         ),
         (
+            // #3191: `PendingWrite` は SSH 先へ送れなかった保存の記録
+            // （`remote-cache/pending/<id>.json`）へ直に serde される永続構造体なのに、この表から漏れて
+            // いた。`base`（`ContentMark`）と `order` を足した。**移行は要らない**: 2 欄は `Option` +
+            // serde の default なので旧い記録がそのまま読める（remote_fs の単体テスト
+            // `issue3191_前の版の退避の記録が読める`）。無い値は後から復元できないので埋めず、
+            // 「元が分からない = 自動では送らない」として扱う
+            "crates/tako-core/src/remote_fs.rs",
+            &["PendingWrite", "ContentMark"],
+        ),
+        (
             // #2050: `Policy` は `Settings.paste_guard_policy` として settings.json へ直に serde される
             // 永続構造体（貼り付けの確認の段・許可リスト・無効にした規則）。`AllowEntry` はその許可リストの行
             "crates/tako-core/src/paste_guard.rs",

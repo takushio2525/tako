@@ -20608,6 +20608,8 @@ fn remote_folder_inline(
                         "at": e.at,
                         "attempts": e.attempts,
                         "size": e.size,
+                        // 接続が戻ったときに自動で送るか（#3191。偽 = 人の `push` を待っている）
+                        "auto_resend": e.resends_on_reconnect(),
                     })
                 })
                 .collect();
@@ -71599,7 +71601,6 @@ tako | pane 2 [ compact ]       [-]
                     let pushed = crate::host::RemotePreviewPushed {
                         pane: push.pane,
                         remote: push.remote.clone(),
-                        bytes: push.bytes.clone(),
                         result: result.clone(),
                     };
                     let pane = push.pane;

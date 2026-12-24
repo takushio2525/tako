@@ -1587,6 +1587,8 @@ tako remote-folder open myhost --no-terminal # ツリーへ開くだけ
 tako remote-folder list                      # 開いているリモートフォルダ
 tako remote-folder ls myhost /srv            # ツリーを開かずに覗く
 tako remote-folder close myhost              # 閉じる（省略で全ホスト）
+tako remote-folder pending                   # SSH 先へ送れていない保存と、その理由
+tako remote-folder push myhost               # 送れていない保存を送り直す（競合を上書きするなら --force）
 ```
 
 Tailscale が未セットアップの場合、`tako remote start` は不足項目を列挙して `tako remote setup` を案内します。ステータスバーのリモートチップからも同じ起動ができます。

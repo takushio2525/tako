@@ -3737,7 +3737,7 @@ pub fn tools() -> Vec<Value> {
                 list = 開いているもの（読み込み状態・ツリーの並び順。origin = explicit / auto、\
                 placement = leading / trailing）/ ls = ツリーを開かずに一覧 / \
                 open-file = プレビューで開く（read_only / size / mode / mtime。保存は tako_preview_save）/ \
-                ssh-pane = そのフォルダで SSH ペイン / pending = 切断中で押し出せていない保存 / \
+                ssh-pane = そのフォルダで SSH ペイン / pending = 押し出せていない保存（auto_resend=true は再接続で自動送信） / \
                 push = その再試行（失敗は failed[] の kind / error / next_step → next_step に従う）/ \
                 auto = ペインで `ssh <host>` に入るとホームをツリーへ自動で並べる機能の状態\
                 （enabled で切替。検知した接続の生死・見送った理由も返る）。",

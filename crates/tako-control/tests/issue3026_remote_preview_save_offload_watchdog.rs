@@ -22,11 +22,13 @@
 //!    （`remote_save_drive(` = 押し出しをその場で待つ）を使わない
 //! 4. dispatch の `host.save_preview(` は同期の腕の 2 か所（`preview_save` / `save_previews_before_run`）だけ。
 //!    保存時整形の準備は SSH 先のプレビューを外す（外すと整形の着地 → `preview_save` で同期に押し出す）
-//! 5. 押し出しの本体（host.rs の `RemotePreviewPush::run`）は順番札の番を待ってから書き戻す
+//! 5. 押し出しの本体（host.rs の `RemotePreviewPush::run`）は順番札の口（`ticket.save(` = 番を待ってから書き戻し、
+//!    退避の後始末まで済ませる。中身の並びは `issue3191_pending_settle_watchdog.rs` が見る）を通す
 //! 6. GUI の host（`impl PreviewHost for TakoApp`）の `save_preview_place` は同期の押し出し
 //!    （`push_preview_remote_sync` / `save_file(`）を呼ばず、写し（`preview_remote_push_place(`）を返す。写しは札を取る。
 //!    `land_preview_push` は同期の保存の後半と同じ `apply_remote_push_result(` で反映する
-//! 7. GUI の背景の押し出し（`push_preview_remote_async`）も札を取り、番を待ってから書き戻す（重なった保存の順序）
+//! 7. GUI の背景の押し出し（`push_preview_remote_async`）も札を取り、同じ口（`ticket.save(`）で書き戻す
+//!    （重なった保存の順序）
 //! 8. GUI の再生ボタン（`run_preview_file`）の `Run` は IPC の受け口と同じ `dispatch_off_ui(` を通る
 //!    （同期の `tako_control::dispatch(` を直に呼ぶと、実行の前の保存が SSH 先のプレビューを UI スレッドで押し出す）
 //!
@@ -190,6 +192,13 @@ fn require_in_fn(out: &mut Vec<String>, src: &str, rel: &str, name: &str, needle
             line_at(src, start)
         ));
     }
+}
+
+/// 札の番を待たない書き戻しの口を呼んでいるか
+fn skips_ticket(body: &str) -> bool {
+    ["save_file(", "save_without_turn("]
+        .iter()
+        .any(|needle| body.contains(needle))
 }
 
 fn scan(s: &Sources) -> Vec<String> {
@@ -360,18 +369,16 @@ fn scan(s: &Sources) -> Vec<String> {
         "保存時整形が SSH 先のプレビューを外していない = 整形の着地の `preview_save` が UI スレッドで押し出す",
     );
 
-    // 5. 押し出しの本体は札の番を待つ
+    // 5. 押し出しの本体は札の番を待つ口を通す
     match span(&s.host, "impl RemotePreviewPush {") {
         None => out.push(format!(
             "{HOST}:1 `impl RemotePreviewPush` が無い（走査の空振り）"
         )),
         Some((start, end)) => {
             let body = &s.host[start..end];
-            let wait = body.find("wait_turn()");
-            let save = body.find("save_file(");
-            if !matches!((wait, save), (Some(w), Some(s)) if w < s) {
+            if !body.contains("ticket.save(") || skips_ticket(body) {
                 out.push(format!(
-                    "{HOST}:{} `RemotePreviewPush::run` が順番札の番（`wait_turn()`）を待ってから書き戻して（`save_file(`）\
+                    "{HOST}:{} `RemotePreviewPush::run` が順番札の口（`ticket.save(` = 番を待ってから書き戻す）を通して\
                      いない = 同じファイルへの保存が重なると古い本文が後から被さる（#3026）",
                     line_at(&s.host, start)
                 ));
@@ -452,12 +459,11 @@ fn scan(s: &Sources) -> Vec<String> {
         Some((start, end)) => {
             let body = &s.main[start..end];
             let ticket = body.find("push_ticket(");
-            let wait = body.find("wait_turn()?;");
-            let save = body.find("save_file(");
-            if !matches!((ticket, wait, save), (Some(t), Some(w), Some(s)) if t < w && w < s) {
+            let save = body.find("ticket.save(");
+            if !matches!((ticket, save), (Some(t), Some(s)) if t < s) || skips_ticket(body) {
                 out.push(format!(
-                    "{MAIN}:{} `push_preview_remote_async` が札（`push_ticket(`）を取って番（`wait_turn()?;`）を待ってから\
-                     書き戻して（`save_file(`）いない = CLI / MCP の保存と重なると古い本文が後から被さる（#3026）",
+                    "{MAIN}:{} `push_preview_remote_async` が札（`push_ticket(`）を取って札の口（`ticket.save(` = 番を待って\
+                     から書き戻す）を通していない = CLI / MCP の保存と重なると古い本文が後から被さる（#3026）",
                     line_at(&s.main, start)
                 ));
             }
@@ -677,8 +683,8 @@ fn issue3026_注入_guiの背景の押し出しが札を待たないと名指す
     let s = sources();
     let main = inject(
         &s.main,
-        "                    ticket.wait_turn()?;\n",
-        "                    drop(ticket);\n",
+        "ticket.save(&bytes, force)",
+        "tako_core::remote_fs::save_without_turn(&remote.host, &remote.path, &bytes, force)",
         "GUI の背景の押し出しが札を待たない",
     );
     let (start, _) = fn_span(&main, "push_preview_remote_async").unwrap();
@@ -696,8 +702,8 @@ fn issue3026_注入_押し出しの本体が札を待たないと名指す() {
     let s = sources();
     let host = inject(
         &s.host,
-        "let result = ticket.wait_turn().and_then(|()| {",
-        "let result = Ok::<(), tako_core::remote_fs::RemoteError>(()).and_then(|()| {",
+        "let result = ticket.save(&bytes, force);",
+        "let result = tako_core::remote_fs::save_file(&remote.host, &remote.path, &bytes, force);",
         "押し出しの本体が札を待たない",
     );
     let (start, _) = span(&host, "impl RemotePreviewPush {").unwrap();

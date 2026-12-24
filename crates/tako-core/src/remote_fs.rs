@@ -2042,8 +2042,8 @@ pub fn fetch_file(
 // 2. **競合検知**: 「開いた時点の内容」を [`baseline_path`] に持ち、書く前に
 //    リモートの実体と突き合わせる。**サイズと mtime ではなく内容そのもの**を見る
 //    （`ls -la` の日時は分の分解能しかなく、同じ分・同じサイズの書き換えを見逃す）
-// 3. **失われない失敗**: 押し出しに失敗したら [`record_pending`] で
-//    「書きたかった内容」をローカルへ退避し、[`push_pending`] で再試行できる。
+// 3. **失われない失敗**: 押し出しに失敗したら「書きたかった内容」をローカルへ退避し
+//    （[`PushTicket::save`]）、[`push_pending`] で再試行できる。
 //    切断中の保存が無言で消えないのはこれ
 //
 // # mode を戻すのはなぜか
@@ -2138,15 +2138,41 @@ pub fn temp_remote_path(path: &str) -> String {
 /// 競合の説明（純粋関数）。同じなら None。
 /// **何がどう変わったか**を出す（「変わりました」だけだと次の一手を選べない）
 pub fn conflict_detail(baseline: &[u8], current: &[u8]) -> Option<String> {
-    if baseline == current {
-        return None;
+    ContentMark::of(baseline).conflict_detail(current)
+}
+
+/// 中身の印（大きさと SHA-256）。競合の検知が「元にした中身」と SSH 先を比べる材料（#3191）。
+///
+/// 退避（[`PendingWrite`]）は中身ではなく印を持つ。中身を 3 つ目のファイルに置くと、書いている途中で
+/// 落ちた退避が「新しい基準 + 古い本文」になりえて、比べても競合にならない組が残る。印なら `.json` の
+/// 1 回の置き換えで、本文より後に決まる
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ContentMark {
+    pub size: u64,
+    pub sha256: String,
+}
+
+impl ContentMark {
+    pub fn of(bytes: &[u8]) -> Self {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(bytes);
+        Self {
+            size: bytes.len() as u64,
+            sha256: digest.iter().map(|b| format!("{b:02x}")).collect(),
+        }
     }
-    let b = baseline.len();
-    let c = current.len();
-    if b == c {
-        Some(format!("サイズは同じ（{c} バイト）だが内容が違う"))
-    } else {
-        Some(format!("開いた時点 {b} バイト → 現在 {c} バイト"))
+
+    /// 元にした中身と `current` の違いの説明。同じなら None
+    pub fn conflict_detail(&self, current: &[u8]) -> Option<String> {
+        let now = Self::of(current);
+        if *self == now {
+            return None;
+        }
+        Some(if self.size == now.size {
+            format!("サイズは同じ（{} バイト）だが内容が違う", now.size)
+        } else {
+            format!("開いた時点 {} バイト → 現在 {} バイト", self.size, now.size)
+        })
     }
 }
 
@@ -2245,7 +2271,10 @@ pub fn parse_stat(stdout: &str) -> Option<RemoteStat> {
 /// 3. 一時ファイルへ `put` → `rename` で被せる → POSIX mode なら `chmod` で戻す →
 ///    `ls -la` で書けたことを確かめる
 ///
-/// 成功したら開いた時点の記録を**書いた内容へ更新する**（次の保存の基準になる）。
+/// 成功したら開いた時点の記録を**書いた内容へ更新し**（次の保存の基準になる）、これより前に
+/// 送れなかった退避を消す（[`settle_pending_after_save`]。#3191）。
+///
+/// 製品の保存はこれを直に呼ばず [`PushTicket::save`] を通す（順番と、失敗したときの退避がそこにある）。
 ///
 /// **UI スレッドで呼ばないこと**（ネットワーク I/O。GUI は背景へ投げる）
 pub fn save_file(
@@ -2253,6 +2282,23 @@ pub fn save_file(
     path: &str,
     bytes: &[u8],
     force: bool,
+) -> Result<SaveReport, RemoteError> {
+    let base = read_baseline(host, path).map(|b| ContentMark::of(&b));
+    save_file_against(host, path, bytes, force, base.as_ref(), capture_order())
+}
+
+/// [`save_file`] の本体。`base` = 書く中身が元にした中身（SSH 先がこれと違えば競合。`None` = 分からない）・
+/// `order` = 書く中身を写した順番（[`capture_order`]）。
+///
+/// 送り直しは `base` に**退避が持っている印**を渡す。いまの基準（[`baseline_path`]）は開き直しと保存の
+/// たびに進むので、それと比べると「元にした後で SSH 先が変わった」ことが見えない（#3191）
+fn save_file_against(
+    host: &str,
+    path: &str,
+    bytes: &[u8],
+    force: bool,
+    base: Option<&ContentMark>,
+    order: u64,
 ) -> Result<SaveReport, RemoteError> {
     let target = format!("{host}:{path}");
     ensure_master(host)?;
@@ -2269,8 +2315,8 @@ pub fn save_file(
 
     // (2) 競合検知
     let mut verified = false;
-    match read_baseline(host, path) {
-        Some(baseline) => {
+    match base {
+        Some(base) => {
             if stat.size > MAX_PREVIEW_BYTES {
                 // 開いた時点は上限以下だったので、上限超えは変わった証拠
                 if !force {
@@ -2295,8 +2341,11 @@ pub fn save_file(
                     )
                 })?;
                 verified = true;
-                if let Some(detail) = conflict_detail(&baseline, &current) {
-                    if !force {
+                if let Some(detail) = base.conflict_detail(&current) {
+                    // 書こうとしている中身がもう載っている（置き換えた直後に回線が切れた保存の送り直し）
+                    // なら、相手の変更ではない（#3191）
+                    let already_there = current == bytes && !issue3191_legacy();
+                    if !force && !already_there {
                         return Err(RemoteError::new(RemoteErrorKind::Conflict, target, detail));
                     }
                 }
@@ -2362,6 +2411,7 @@ pub fn save_file(
         // 「開いた時点が分からない」になるだけなので、握り潰さず detail へ出す
         tracing::warn!("開いた時点の記録を更新できない {target}: {e}");
     }
+    settle_pending_after_save(host, path, order);
     Ok(SaveReport {
         bytes: bytes.len() as u64,
         atomic: true,
@@ -2380,6 +2430,10 @@ pub fn save_file(
 //
 // そこで同じ（ホスト, パス）への書き戻しは**札の順に 1 本ずつ**走らせる。札は押し出す本文を写したのと
 // 同じ時点（UI スレッド）で取るので、札の順 = 本文の新しさの順。最後に書かれるのは常に最後に写した本文になる
+//
+// 退避の書き込みと後始末も札を持っている間に済ませる（[`PushTicket::save`]。#3191）。札を落としてから
+// 退避すると、先に失敗した古い本文が、後から成功した新しい本文の後に退避として残る。退避の送り直しも
+// 同じ札を取る（[`push_pending`] / [`resend_pending`]）
 
 /// 前の札が 1 歩も進まないまま、ここまで待ったら諦める（漏れた札で後ろが永久に待たないための保険）。
 /// 前の書き戻し 1 本の上限（接続・素性・取得・転送・後片付けのバッチ）の和なので、正常な前の札では届かない
@@ -2413,6 +2467,8 @@ fn push_lanes() -> &'static PushLanes {
 pub struct PushTicket {
     key: (String, String),
     seq: u64,
+    /// 本文を写した順番（退避と保存の成功のどちらが新しいかを比べる。[`capture_order`]）
+    order: u64,
 }
 
 /// 札を取る（**UI スレッドで、押し出す本文を写すのと同じ時点で**呼ぶ。待たない・I/O しない）
@@ -2425,7 +2481,27 @@ pub fn push_ticket(host: &str, path: &str) -> PushTicket {
     let lane = lanes.entry(key.clone()).or_default();
     let seq = lane.next;
     lane.next += 1;
-    PushTicket { key, seq }
+    // 行列の錠の中で決める = 同じファイルの札の番号と順番が食い違わない
+    let order = capture_order();
+    PushTicket { key, seq, order }
+}
+
+/// 本文を写した順番（UNIX ナノ秒。同じプロセスの中では必ず増える）。
+///
+/// 札の番号（`seq`）は行列が空になると 0 へ戻り、tako を起動し直しても 0 へ戻るので、ファイルに残る退避とは
+/// 比べられない。時計が戻ったぶんは [`is_newer_than_save`] が見る
+fn capture_order() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = unix_nanos(std::time::SystemTime::now());
+    let mut last = LAST.load(Ordering::Relaxed);
+    loop {
+        let next = now.max(last.saturating_add(1));
+        match LAST.compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(seen) => last = seen,
+        }
+    }
 }
 
 impl PushTicket {
@@ -2473,6 +2549,113 @@ impl PushTicket {
                 .0;
         }
     }
+
+    /// 自分の番を待って書き戻し、**退避の後始末まで済ませる**（#3191。UI スレッドで呼ばない）。
+    ///
+    /// GUI の ⌘S・自動保存・帯の上書き保存も、CLI / MCP とスマホの保存も、ここを通る 1 か所:
+    ///
+    /// - 書けたら、これより前に送れなかった退避を消す（[`settle_pending_after_save`]）
+    /// - 書けなければ、書きたかった中身と**元にした中身の印**を退避する（切断中の保存が無言で消えない = #966）
+    ///
+    /// 札は後始末まで持ったままなので、次の札の保存は後始末の済んだ退避を見る
+    pub fn save(self, bytes: &[u8], force: bool) -> Result<SaveReport, RemoteError> {
+        self.save_within(bytes, force, push_turn_stall_budget())
+    }
+
+    /// [`Self::save`] の、番を待つ上限を呼び手が決める形（テストが短い上限で「後から取った札が先に諦める」
+    /// 順番を作る）
+    pub fn save_within(
+        self,
+        bytes: &[u8],
+        force: bool,
+        stall: Duration,
+    ) -> Result<SaveReport, RemoteError> {
+        let turn = self.wait_turn_within(stall);
+        save_or_stash(&self.key.0, &self.key.1, bytes, force, turn, self.order)
+    }
+
+    /// 自分の番を待って、退避 1 件を送る（[`push_pending`] / [`resend_pending`] の本体。#3191）
+    fn push_pending(self, by: PushBy) -> Result<Pushed, RemoteError> {
+        let (host, path) = (self.key.0.as_str(), self.key.1.as_str());
+        let turn = self.wait_turn();
+        // 退避は**番が来てから**読む（待っている間の保存が置き換えたり消したりする）
+        let Some((entry, bytes, order)) = load_pending(host, path) else {
+            return turn.map(|()| Pushed::Gone);
+        };
+        if matches!(by, PushBy::Reconnect) && !entry.resends_on_reconnect() {
+            return Ok(Pushed::LeftToHand);
+        }
+        let (force, base) = match (by, entry.base) {
+            (PushBy::Reconnect, base) => (false, base),
+            (PushBy::Hand { force }, Some(base)) => (force, Some(base)),
+            // 元にした中身を持たない退避を人が送るときは、#3191 より前と同じくいまの基準と比べる
+            (PushBy::Hand { force }, None) => (
+                force,
+                read_baseline(host, path).map(|b| ContentMark::of(&b)),
+            ),
+        };
+        let result =
+            turn.and_then(|()| save_file_against(host, path, &bytes, force, base.as_ref(), order));
+        if let Err(e) = &result {
+            // 失敗しても退避は残す（試行回数と理由だけ進める）
+            note_pending_failure(host, path, e, order);
+        }
+        result.map(Pushed::Sent)
+    }
+}
+
+/// 番を待たずに書き戻す（同期の保存 = UI スレッドで走る腕だけ。後始末は [`PushTicket::save`] と同じ）。
+///
+/// 先に取られた札の持ち主は、UI スレッドが次に空くまで走り出さないことがある（GUI の ⌘S は foreground の
+/// 仕事から background へ出る）。UI スレッドで番を待つと、進まない札を上限まで待って画面が止まる
+pub fn save_without_turn(
+    host: &str,
+    path: &str,
+    bytes: &[u8],
+    force: bool,
+) -> Result<SaveReport, RemoteError> {
+    save_or_stash(host, path, bytes, force, Ok(()), capture_order())
+}
+
+/// 書き戻し、書けなければ退避する（保存の後始末の 1 実装。#3191）
+fn save_or_stash(
+    host: &str,
+    path: &str,
+    bytes: &[u8],
+    force: bool,
+    turn: Result<(), RemoteError>,
+    order: u64,
+) -> Result<SaveReport, RemoteError> {
+    // 転送の前に読む（転送の間にファイルを開き直されると基準が進み、退避が「元にしていない版」を持つ）
+    let base = read_baseline(host, path).map(|b| ContentMark::of(&b));
+    let result =
+        turn.and_then(|()| save_file_against(host, path, bytes, force, base.as_ref(), order));
+    if let Err(e) = &result {
+        // **ここが「切断中の保存が無言で消えない」の実体**（#966）
+        if let Err(io) = stash_pending(host, path, bytes, e, base, order) {
+            eprintln!("warning: 退避できない {host}:{path}: {io}");
+        }
+    }
+    result
+}
+
+/// 退避を送るきっかけ
+#[derive(Debug, Clone, Copy)]
+enum PushBy {
+    /// 接続が戻った（自動）。元にした中身と比べられる退避だけを、競合を踏み潰さずに送る
+    Reconnect,
+    /// 人・AI が頼んだ（`tako remote-folder push`・スマホの「送り直す」）
+    Hand { force: bool },
+}
+
+/// 退避 1 件を送ろうとした結末（SSH 先へ書けなかったときは `Err`）
+enum Pushed {
+    Sent(SaveReport),
+    /// 退避がもう無い（番を待っている間に、より新しい保存が書けた・別の送り直しが送った）
+    Gone,
+    /// 人が決める退避なので、自動では送らなかった（[`PendingWrite::resends_on_reconnect`]。
+    /// 退避には触っていない）
+    LeftToHand,
 }
 
 impl Drop for PushTicket {
@@ -2583,12 +2766,46 @@ pub struct PendingWrite {
     /// 書きたい内容のバイト数
     #[serde(default)]
     pub size: u64,
+    /// 元にした中身の印（#3191。送り直しはこれと SSH 先を比べる）。
+    /// 無い = #3191 より前の版が書いた退避。自動では送らず、人の `push` に任せる
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<ContentMark>,
+    /// 書きたい中身を写した順番（#3191。[`capture_order`]）。無ければ `.body` の更新時刻で代える
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<u64>,
 }
 
 impl PendingWrite {
     pub fn label(&self) -> String {
         format!("{}:{}", self.host, self.path)
     }
+
+    /// 接続が戻ったときに自動で送るか（#3191）。送らないのは、元にした中身と比べられない退避と、
+    /// いちど競合になった退避。後者は SSH 先が元と同じ中身へ戻っていても送らない（中身の比べだけだと、
+    /// 相手が自分の変更を取り消した後に、人が採らないと決めた版が載る）
+    pub fn resends_on_reconnect(&self) -> bool {
+        (self.base.is_some() && self.kind != RemoteErrorKind::Conflict.as_str())
+            || issue3191_legacy()
+    }
+}
+
+/// #3191 の A/B の env（`1` = 修正前の形 = 保存の成功が退避を残し、送り直しが元にした中身を見ず、
+/// 札も取らない）
+pub const ISSUE3191_LEGACY_ENV: &str = "TAKO_3191_LEGACY";
+
+/// #3191 の A/B が立っているか（検証プロセスの外では常に false = 本番の GUI では効かない）
+pub fn issue3191_legacy() -> bool {
+    crate::paths::is_verification_process()
+        && std::env::var(ISSUE3191_LEGACY_ENV).ok().as_deref() == Some("1")
+}
+
+/// 退避のファイルを読み書きする間の錠（`.body` と `.json` の組が別のスレッドの書き込みと混ざらない）。
+/// 持ったまま ssh / sftp を待たない
+fn pending_files() -> std::sync::MutexGuard<'static, ()> {
+    static FILES: Mutex<()> = Mutex::new(());
+    FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// 退避の置き場（`<data_dir>/remote-cache/pending/`）
@@ -2601,19 +2818,44 @@ pub fn pending_id(host: &str, path: &str) -> String {
     format!("{}-{}", short_hash(host), short_hash(path))
 }
 
-/// 押し出せなかった保存を退避する。**ここが「無言で消えない」の実体**
+/// 押し出せなかった保存を退避する（いま写した中身・いまの基準として）。
+///
+/// 製品の保存は [`PushTicket::save`] が自分で退避するので、これは呼ばない（退避そのものを作るテストの口）
 pub fn record_pending(
     host: &str,
     path: &str,
     bytes: &[u8],
     error: &RemoteError,
 ) -> std::io::Result<()> {
+    let base = read_baseline(host, path).map(|b| ContentMark::of(&b));
+    stash_pending(host, path, bytes, error, base, capture_order())
+}
+
+/// 押し出せなかった保存を退避する。**ここが「無言で消えない」の実体**。
+///
+/// 同じファイルの退避は 1 件で、後から写した中身が置き換える。**もっと新しい中身がもう退避されていれば
+/// 置き換えない**（番を待つのを諦めた新しい保存の後で、前の札の古い保存が失敗する順番がある。#3191）
+fn stash_pending(
+    host: &str,
+    path: &str,
+    bytes: &[u8],
+    error: &RemoteError,
+    base: Option<ContentMark>,
+    order: u64,
+) -> std::io::Result<()> {
     let Some(dir) = pending_dir() else {
         return Err(std::io::Error::other("data_dir を解決できない"));
     };
     std::fs::create_dir_all(&dir)?;
     let id = pending_id(host, path);
-    std::fs::write(dir.join(format!("{id}.body")), bytes)?;
+    let legacy = issue3191_legacy();
+    let _files = pending_files();
+    if !legacy && pending_order(&dir, &id).is_some_and(|kept| is_newer_than_save(kept, order)) {
+        return Ok(());
+    }
+    // 本文 → 記録の順に置き換える。間で落ちても「新しい本文 + 前の記録」で、前の記録の印は
+    // 新しい本文の元より古いので、送り直しは競合の側へ倒れる
+    crate::platform::fs_meta::save_replacing(&dir.join(format!("{id}.body")), bytes)?;
     let attempts = read_pending(&dir, &id).map(|p| p.attempts).unwrap_or(0) + 1;
     let entry = PendingWrite {
         host: host.to_string(),
@@ -2623,17 +2865,103 @@ pub fn record_pending(
         at: unix_secs(),
         attempts,
         size: bytes.len() as u64,
+        base: base.filter(|_| !legacy),
+        order: (!legacy).then_some(order),
     };
-    let json = serde_json::to_vec_pretty(&entry).map_err(std::io::Error::other)?;
-    std::fs::write(dir.join(format!("{id}.json")), json)
+    write_pending(&dir, &id, &entry)
+}
+
+fn write_pending(dir: &Path, id: &str, entry: &PendingWrite) -> std::io::Result<()> {
+    let json = serde_json::to_vec_pretty(entry).map_err(std::io::Error::other)?;
+    crate::platform::fs_meta::save_replacing(&dir.join(format!("{id}.json")), &json)
+}
+
+/// 送り直しの失敗を記録する（理由・時刻・試行回数だけを進める。本文・元にした中身の印・順番は変えない）。
+/// 送っている間に別の中身へ置き換わっていたら触らない
+fn note_pending_failure(host: &str, path: &str, error: &RemoteError, order: u64) {
+    let Some(dir) = pending_dir() else { return };
+    let id = pending_id(host, path);
+    let _files = pending_files();
+    if pending_order(&dir, &id) != Some(order) {
+        return;
+    }
+    let Some(mut entry) = read_pending(&dir, &id) else {
+        return;
+    };
+    entry.kind = error.kind.as_str().to_string();
+    entry.error = format!("{} / {}", error.summary(), error.next_step());
+    entry.at = unix_secs();
+    entry.attempts += 1;
+    if let Err(e) = write_pending(&dir, &id, &entry) {
+        tracing::warn!("退避の理由を更新できない {}: {e}", entry.label());
+    }
 }
 
 /// 退避を捨てる（押し出せた・ユーザーが要らないと言った）
 pub fn clear_pending(host: &str, path: &str) {
     let Some(dir) = pending_dir() else { return };
-    let id = pending_id(host, path);
+    let _files = pending_files();
+    remove_pending(&dir, &pending_id(host, path));
+}
+
+fn remove_pending(dir: &Path, id: &str) {
     let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
     let _ = std::fs::remove_file(dir.join(format!("{id}.body")));
+}
+
+/// 保存が SSH 先へ書けたので、**それより前に送れなかった退避**を消す（#3191。後始末はここ 1 か所）。
+///
+/// 残すと、次に接続が戻ったとき自動の送り直しが古い中身を送る。`order`（書けた中身を写した順番）より
+/// 新しい退避は残す: 番を待つのを諦めた新しい保存の退避を、前の札の古い保存の成功が消さない
+fn settle_pending_after_save(host: &str, path: &str, order: u64) {
+    if issue3191_legacy() {
+        return;
+    }
+    let Some(dir) = pending_dir() else { return };
+    let id = pending_id(host, path);
+    let _files = pending_files();
+    if pending_order(&dir, &id).is_some_and(|kept| !is_newer_than_save(kept, order)) {
+        remove_pending(&dir, &id);
+    }
+}
+
+/// 退避の中身を写した順番。順番を持たない退避（#3191 より前の版・読めない記録）は本文の更新時刻で代え、
+/// 本文が無ければ（記録だけが残った）いちばん古い扱い。退避が無ければ None
+fn pending_order(dir: &Path, id: &str) -> Option<u64> {
+    if let Some(order) = read_pending(dir, id).and_then(|p| p.order) {
+        return Some(order);
+    }
+    match std::fs::metadata(dir.join(format!("{id}.body"))).and_then(|m| m.modified()) {
+        Ok(at) => Some(unix_nanos(at)),
+        Err(_) => dir.join(format!("{id}.json")).exists().then_some(0),
+    }
+}
+
+/// 退避（`kept`）が、`saved` に写した保存より新しいか。
+/// いまより先の順番は時計が戻った跡（前に動いていた tako が書いた）なので、新しいとは読まない
+fn is_newer_than_save(kept: u64, saved: u64) -> bool {
+    kept > saved && kept <= capture_order()
+}
+
+/// 退避 1 件の記録・本文・順番（本文が無ければ None）
+fn load_pending(host: &str, path: &str) -> Option<(PendingWrite, Vec<u8>, u64)> {
+    let dir = pending_dir()?;
+    let id = pending_id(host, path);
+    let _files = pending_files();
+    let bytes = std::fs::read(dir.join(format!("{id}.body"))).ok()?;
+    let order = pending_order(&dir, &id)?;
+    let entry = read_pending(&dir, &id).unwrap_or_else(|| PendingWrite {
+        host: host.to_string(),
+        path: path.to_string(),
+        kind: RemoteErrorKind::Other.as_str().to_string(),
+        error: String::new(),
+        at: 0,
+        attempts: 0,
+        size: bytes.len() as u64,
+        base: None,
+        order: None,
+    });
+    Some((entry, bytes, order))
 }
 
 /// 退避の一覧（新しいものが先）。**読めない断片は落とさず error として出す**
@@ -2645,6 +2973,7 @@ pub fn list_pending() -> Vec<PendingWrite> {
         return Vec::new();
     };
     let mut out: Vec<PendingWrite> = Vec::new();
+    let _files = pending_files();
     for e in entries.flatten() {
         let p = e.path();
         if p.extension().and_then(|s| s.to_str()) != Some("json") {
@@ -2663,6 +2992,8 @@ pub fn list_pending() -> Vec<PendingWrite> {
                 at: 0,
                 attempts: 0,
                 size: 0,
+                base: None,
+                order: None,
             }),
         }
     }
@@ -2688,33 +3019,105 @@ fn read_pending(dir: &Path, id: &str) -> Option<PendingWrite> {
     serde_json::from_str(&text).ok()
 }
 
-/// 退避 1 件を押し出す（再試行）。押し出せたら退避を捨てる
+/// 退避 1 件を押し出す（人・AI が頼んだ再試行）。押し出せたら退避を捨てる。
+///
+/// 比べる相手は退避が持つ**元にした中身**で、同じファイルの保存と同じ札の順に走る（#3191）
 pub fn push_pending(host: &str, path: &str, force: bool) -> Result<SaveReport, RemoteError> {
-    let target = format!("{host}:{path}");
-    let Some(bytes) = pending_body(host, path) else {
-        return Err(RemoteError::new(
-            RemoteErrorKind::NotFound,
-            target,
-            "退避された内容が無い（すでに押し出したか、退避を捨てた）",
-        ));
-    };
-    match save_file(host, path, &bytes, force) {
-        Ok(report) => {
-            clear_pending(host, path);
-            Ok(report)
-        }
+    if issue3191_legacy() {
+        return push_pending_before_3191(host, path, force);
+    }
+    match push_ticket(host, path).push_pending(PushBy::Hand { force })? {
+        Pushed::Sent(report) => Ok(report),
+        Pushed::Gone | Pushed::LeftToHand => Err(no_pending(host, path)),
+    }
+}
+
+fn no_pending(host: &str, path: &str) -> RemoteError {
+    RemoteError::new(
+        RemoteErrorKind::NotFound,
+        format!("{host}:{path}"),
+        "退避された内容が無い（すでに押し出したか、退避を捨てた）",
+    )
+}
+
+/// 修正前の送り直し（A/B の `TAKO_3191_LEGACY=1`）: いまの基準と比べ、札を取らない
+fn push_pending_before_3191(
+    host: &str,
+    path: &str,
+    force: bool,
+) -> Result<SaveReport, RemoteError> {
+    let bytes = pending_body(host, path).ok_or_else(|| no_pending(host, path))?;
+    let result = save_file(host, path, &bytes, force);
+    match &result {
+        Ok(_) => clear_pending(host, path),
         Err(e) => {
-            // 失敗しても退避は残す（試行回数と理由だけ進める）
-            let _ = record_pending(host, path, &bytes, &e);
-            Err(e)
+            let _ = record_pending(host, path, &bytes, e);
         }
     }
+    result
+}
+
+/// 自動の送り直しで送れずに残った 1 件（#3191）
+#[derive(Debug, Clone)]
+pub struct KeptPending {
+    pub remote: RemoteRef,
+    /// 送れなかった理由。`None` = 人が決める退避なので、送ろうとしていない
+    /// （[`PendingWrite::resends_on_reconnect`]）
+    pub error: Option<RemoteError>,
+    /// 前に記録した理由と違うか（切断で退避したものが、送ってみたら競合だった等）。
+    /// 同じ理由で残り続けているものを、接続が戻るたびに強く知らせ直さないため
+    pub news: bool,
+}
+
+/// 接続が戻ったホストの退避を自動で送り直した結果（#3191）
+#[derive(Debug, Clone, Default)]
+pub struct ResendReport {
+    pub sent: Vec<(RemoteRef, SaveReport)>,
+    pub kept: Vec<KeptPending>,
+}
+
+/// 接続が戻ったホストの退避を、自動で送り直す（#1040 / #3191。**UI スレッドで呼ばない**）。
+///
+/// 送るのは、元にした中身から SSH 先が変わっていないものだけ。変わっていれば `conflict` として残す。
+/// いちど競合になった退避と、元にした中身を持たない退避は触らずに残す。どれも [`list_pending`] と
+/// `push` で人が扱える
+pub fn resend_pending(host: &str) -> ResendReport {
+    let mut report = ResendReport::default();
+    for entry in list_pending().into_iter().filter(|e| e.host == host) {
+        let remote = RemoteRef::new(entry.host.clone(), entry.path.clone());
+        let result = if issue3191_legacy() {
+            push_pending(&entry.host, &entry.path, false).map(Pushed::Sent)
+        } else {
+            push_ticket(&entry.host, &entry.path).push_pending(PushBy::Reconnect)
+        };
+        match result {
+            Ok(Pushed::Sent(saved)) => report.sent.push((remote, saved)),
+            Ok(Pushed::Gone) => {}
+            Ok(Pushed::LeftToHand) => report.kept.push(KeptPending {
+                remote,
+                error: None,
+                news: false,
+            }),
+            Err(error) => report.kept.push(KeptPending {
+                remote,
+                news: entry.kind != error.kind.as_str(),
+                error: Some(error),
+            }),
+        }
+    }
+    report
 }
 
 fn unix_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn unix_nanos(at: std::time::SystemTime) -> u64 {
+    at.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
 
@@ -4319,5 +4722,145 @@ drwx******    1 -        -           49152 Aug 23 22:34 dev
         drop(next);
         drop(stuck);
         assert_eq!(lane_len(host, path), None);
+    }
+
+    /// 退避の置き場を使い捨ての data dir にする（`run_alone!` の子の中だけで呼ぶ）
+    fn pending_sandbox(tag: &str) -> crate::test_residue::ScratchDir {
+        crate::test_child::assert_alone("pending_sandbox");
+        let dir = crate::test_residue::ScratchDir::new(tag);
+        std::env::set_var("TAKO_DATA_DIR", dir.path());
+        std::env::remove_var(ISSUE3191_LEGACY_ENV);
+        dir
+    }
+
+    fn cut() -> RemoteError {
+        RemoteError::new(RemoteErrorKind::NoResponse, "h:/a.txt", "切れた")
+    }
+
+    fn stash(body: &str, order: u64) {
+        let base = Some(ContentMark::of(b"v0"));
+        stash_pending("h", "/a.txt", body.as_bytes(), &cut(), base, order).unwrap();
+    }
+
+    fn kept_body() -> Option<String> {
+        pending_body("h", "/a.txt").map(|b| String::from_utf8(b).unwrap())
+    }
+
+    /// #3191: 退避を消す・置き換えるのは、それより新しい中身だけ（順番を注入して両方向を見る）
+    #[test]
+    fn issue3191_退避は写した順で新しいものだけが残る() {
+        if crate::run_alone!(issue3191_退避は写した順で新しいものだけが残る) {
+            return;
+        }
+        let _dir = pending_sandbox("issue3191-order");
+        let (first, second, third) = (capture_order(), capture_order(), capture_order());
+        assert!(first < second && second < third);
+
+        // 新しい中身（2 番目）が先に退避された後で、古い中身（1 番目）が失敗・成功しても残る
+        stash("v2", second);
+        stash("v1", first);
+        assert_eq!(kept_body().as_deref(), Some("v2"), "古い失敗が置き換えた");
+        settle_pending_after_save("h", "/a.txt", first);
+        assert_eq!(kept_body().as_deref(), Some("v2"), "古い成功が消した");
+        // 後の失敗は置き換え、試行回数を引き継ぐ
+        stash("v3", third);
+        assert_eq!(kept_body().as_deref(), Some("v3"));
+        assert_eq!(list_pending()[0].attempts, 2);
+        // 別のファイル・別のホストの保存の成功では消えない
+        settle_pending_after_save("h", "/b.txt", capture_order());
+        settle_pending_after_save("other", "/a.txt", capture_order());
+        assert!(has_pending("h", "/a.txt"));
+        // 同じ中身（送り直しの成功）か、それより新しい保存の成功で消える
+        settle_pending_after_save("h", "/a.txt", third);
+        assert!(!has_pending("h", "/a.txt") && list_pending().is_empty());
+    }
+
+    /// #3191: 時計が戻った・記録が読めない退避でも、いま書けた / 書けなかった中身を取り違えない
+    #[test]
+    fn issue3191_時計が戻った跡と読めない記録の退避() {
+        if crate::run_alone!(issue3191_時計が戻った跡と読めない記録の退避) {
+            return;
+        }
+        let dir = pending_sandbox("issue3191-clock");
+        let year = 365 * 24 * 60 * 60 * 1_000_000_000u64;
+        // 前に動いていた tako が、進んだ時計で書いた退避。いまの失敗は捨てずに置き換える
+        stash("before", capture_order() + year);
+        stash("now", capture_order());
+        assert_eq!(kept_body().as_deref(), Some("now"));
+        // いまの成功では片付く
+        stash("before", capture_order() + year);
+        settle_pending_after_save("h", "/a.txt", capture_order());
+        assert!(!has_pending("h", "/a.txt"));
+
+        // 記録（.json）が壊れた退避: 本文は残り、自動では送らず、後の保存の成功で片付く
+        stash("kept", capture_order());
+        let json = dir
+            .path()
+            .join("remote-cache/pending")
+            .join(format!("{}.json", pending_id("h", "/a.txt")));
+        std::fs::write(&json, "{ 途中で切れた").unwrap();
+        let (entry, body, _) = load_pending("h", "/a.txt").expect("本文は読める");
+        assert_eq!(body, b"kept");
+        assert!(!entry.resends_on_reconnect());
+        settle_pending_after_save("h", "/a.txt", capture_order());
+        assert!(!json.exists() && !has_pending("h", "/a.txt"));
+    }
+
+    /// #3191: 送り直しの失敗は理由だけを進める（元にした中身の印と順番を、いまの基準で書き換えない）
+    #[test]
+    fn issue3191_送り直しの失敗は元にした中身の印を変えない() {
+        if crate::run_alone!(issue3191_送り直しの失敗は元にした中身の印を変えない)
+        {
+            return;
+        }
+        let _dir = pending_sandbox("issue3191-note");
+        let order = capture_order();
+        stash("v1", order);
+        let before = list_pending().remove(0);
+        // 開き直しで基準が進んでいても
+        write_baseline("h", "/a.txt", b"other").unwrap();
+        let conflict = RemoteError::new(RemoteErrorKind::Conflict, "h:/a.txt", "違う");
+        note_pending_failure("h", "/a.txt", &conflict, order);
+        let after = list_pending().remove(0);
+        assert_eq!((after.kind.as_str(), after.attempts), ("conflict", 2));
+        assert!(
+            before.resends_on_reconnect() && !after.resends_on_reconnect(),
+            "競合になった退避は人が決める"
+        );
+        assert_eq!((&after.base, after.order), (&before.base, before.order));
+        assert_eq!(after.base, Some(ContentMark::of(b"v0")));
+        // 送っている間に別の中身へ置き換わっていたら、古い送り直しの理由を付けない
+        stash("v2", capture_order());
+        note_pending_failure("h", "/a.txt", &conflict, order);
+        assert_eq!(list_pending()[0].kind, "no_response");
+    }
+
+    /// #3191: 前の版が書いた記録（2 欄が無い）がそのまま読め、書いた記録は前の版の欄を全部持つ
+    #[test]
+    fn issue3191_前の版の退避の記録が読める() {
+        let old = r#"{ "host": "h", "path": "/a.txt", "kind": "timeout", "error": "e",
+                       "at": 1700000000, "attempts": 3, "size": 2 }"#;
+        let entry: PendingWrite = serde_json::from_str(old).expect("読める");
+        assert_eq!((entry.attempts, entry.size), (3, 2));
+        assert!(entry.base.is_none() && entry.order.is_none());
+        assert!(
+            !entry.resends_on_reconnect(),
+            "元が分からないものは自動で送らない"
+        );
+        // 欄が無いまま書き直しても、前の版と同じ欄の組
+        let v = serde_json::to_value(&entry).unwrap();
+        assert_eq!(v, serde_json::from_str::<serde_json::Value>(old).unwrap());
+    }
+
+    #[test]
+    fn issue3191_中身の印は大きさとsha256() {
+        let empty = ContentMark::of(b"");
+        assert_eq!(empty.size, 0);
+        assert_eq!(
+            empty.sha256,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(empty.conflict_detail(b""), None);
+        assert!(empty.conflict_detail(b"x").is_some());
     }
 }
