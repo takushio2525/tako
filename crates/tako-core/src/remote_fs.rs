@@ -2608,6 +2608,12 @@ impl PushTicket {
         save_or_stash(&self.key.0, &self.key.1, bytes, force, turn, self.order)
     }
 
+    /// 書き戻さずに退避だけする（#3205）。待っている間に SSH 先が自分の別の版へ進み、送るとそれを黙って消すと
+    /// 分かっている中身に使う。元にした中身は記録しない = 接続が戻っても自動では送らず、人が送るまで残る
+    pub fn stash(self, bytes: &[u8], error: &RemoteError) -> std::io::Result<()> {
+        stash_pending(&self.key.0, &self.key.1, bytes, error, None, self.order)
+    }
+
     /// 自分の番を待って、退避 1 件を送る（[`push_pending`] / [`resend_pending`] の本体。#3191）
     fn push_pending(self, by: PushBy) -> Result<Pushed, RemoteError> {
         let (host, path) = (self.key.0.as_str(), self.key.1.as_str());
@@ -3064,6 +3070,17 @@ pub fn push_pending(host: &str, path: &str, force: bool) -> Result<SaveReport, R
         Pushed::Sent(report) => Ok(report),
         Pushed::Gone | Pushed::LeftToHand => Err(no_pending(host, path)),
     }
+}
+
+/// 送り直した退避の中身を、手元の写しにも書く（#3200。送れた直後に呼ぶ = 基準がその中身になっている）。
+///
+/// 前の起動の退避が残るファイルの写しは **SSH 先の版**で、送れなかった編集は退避にしか無い。送り直しは基準だけを
+/// 進めるので、写しを放っておくと画面に古い版が残り、そこから編集して保存すると競合にならずに、いま送った編集を消す
+pub fn refresh_copy_after_push(host: &str, path: &str) -> std::io::Result<()> {
+    let (Some(dir), Some(sent)) = (cache_dir(), read_baseline(host, path)) else {
+        return Err(std::io::Error::other("送った中身の記録が無い"));
+    };
+    std::fs::write(local_cache_path(&dir, host, path), sent)
 }
 
 fn no_pending(host: &str, path: &str) -> RemoteError {
@@ -4810,6 +4827,26 @@ drwx******    1 -        -           49152 Aug 23 22:34 dev
 
     fn kept_body() -> Option<String> {
         pending_body("h", "/a.txt").map(|b| String::from_utf8(b).unwrap())
+    }
+
+    /// #3205: 送らずに退避だけした中身は、前の退避を置き換えて残り、接続が戻っても自動では送らない。札も返す
+    #[test]
+    fn issue3205_送らずに退避だけした中身は人が送るまで残る() {
+        if crate::run_alone!(issue3205_送らずに退避だけした中身は人が送るまで残る)
+        {
+            return;
+        }
+        let _dir = pending_sandbox("issue3205-stash");
+        stash("v1", capture_order());
+        assert!(list_pending()[0].resends_on_reconnect(), "素材の前提");
+        let ticket = push_ticket("h", "/a.txt");
+        let conflict = RemoteError::new(RemoteErrorKind::Conflict, "h:/a.txt", "編集された");
+        ticket.stash(b"v2", &conflict).unwrap();
+        assert_eq!(kept_body().as_deref(), Some("v2"));
+        let kept = &list_pending()[0];
+        assert_eq!(kept.kind, RemoteErrorKind::Conflict.as_str());
+        assert!(!kept.resends_on_reconnect());
+        assert_eq!(lane_len("h", "/a.txt"), None, "札が残ると次の保存が待つ");
     }
 
     /// #3191: 退避を消す・置き換えるのは、それより新しい中身だけ（順番を注入して両方向を見る）

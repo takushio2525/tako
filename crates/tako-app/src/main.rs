@@ -67,6 +67,7 @@ mod preview_render;
 mod preview_watch;
 mod references_panel;
 mod remote_panel;
+mod remote_save_ui;
 mod resource_panes;
 mod resources_panel;
 mod right_panel;
@@ -4727,8 +4728,9 @@ enum RemotePush {
     /// 押し出し中（ローカルへは書けている）
     Uploading,
     /// **前のセッション**で押し出せなかった保存が退避に残っている
-    /// （このセッションではまだ保存していない。開いたときに 1 回だけ確認する）
-    Stale,
+    /// （このセッションではまだ保存していない。開いたときに 1 回だけ確認する）。
+    /// `error` = このセッションで送り直して断られた理由（#3200）
+    Stale { error: Option<String> },
     /// 押し出せた（`bytes` バイト。競合検知でリモートの内容を突き合わせたか）
     Done { bytes: u64, verified: bool },
     /// 押し出せなかった。**内容は退避されている**ので `push` で再試行できる
@@ -4739,7 +4741,7 @@ impl RemotePush {
     fn as_str(&self) -> &'static str {
         match self {
             RemotePush::Uploading => "uploading",
-            RemotePush::Stale => "pending",
+            RemotePush::Stale { .. } => "pending",
             RemotePush::Done { .. } => "saved",
             RemotePush::Failed { .. } => "failed",
         }
@@ -17550,7 +17552,9 @@ impl TakoApp {
         match result {
             Ok(()) => {
                 edit.clear_conflict();
-                edit.message = Some(crate::ui_text::preview::saved_message().into());
+                // SSH 先のファイルはまだ手元の写しへ書けただけ。送れたかは見出しの状態の表示が言う（#3200）
+                edit.message = (!self.preview_remote_origins.contains_key(&pane_id))
+                    .then(|| crate::ui_text::preview::saved_message().into());
                 self.refresh_preview_from_editor(pane_id);
                 Ok(())
             }
@@ -17652,9 +17656,6 @@ impl TakoApp {
                     // #1833: 書き戻せた = リモートの競合は解けた（上書き保存で抜けた回）
                     edit.clear_remote_conflict();
                     edit.save_status = Some(preview::SaveStatus::Saved);
-                    edit.message = Some(crate::ui_text::remote_folder::preview_pushed(
-                        &remote.label(),
-                    ));
                 }
                 self.drop_stale_remote_push(remote);
                 Ok(())
@@ -17672,11 +17673,11 @@ impl TakoApp {
                     if e.kind == tako_core::remote_fs::RemoteErrorKind::Conflict {
                         // #1833: ローカルの競合と同じ口で記録する（帯・`conflict` の応答・回数・
                         // 自動保存の停止）。修正前はヘッダの表示だけが「競合」で、帯にも応答にも
-                        // 載らなかった。帯が文面を持つのでヘッダへは書かない
+                        // 載らなかった
                         edit.note_remote_conflict();
                     } else {
+                        // 文は見出しの状態の表示（`remote_save_ui`）が `preview_remote_push` から出す（#3200）
                         edit.save_status = Some(preview::SaveStatus::Error(message.clone()));
-                        edit.message = Some(message.clone());
                     }
                 }
                 Err(message)
@@ -17774,14 +17775,8 @@ impl TakoApp {
             this.update(cx, |this, cx| {
                 let landed = this.land_preview_push(&pushed);
                 if let (tako_control::PreviewPushLanding::Gone, Err(e)) = (landed, &pushed.result) {
-                    // 送れなかったことを出す見出しがもう無い（CLI / MCP の保存は応答が言う）
-                    this.set_remote_notice(
-                        crate::ui_text::remote_folder::push_failed_after_leaving(
-                            &pushed.remote.label(),
-                            &tako_control::RemotePreviewPushed::failure_message(e),
-                        ),
-                        true,
-                    );
+                    // CLI / MCP の保存は応答が言う
+                    this.note_unsent_after_leaving(&pushed.remote, e);
                 }
                 this.drain_remote_repush(cx);
                 cx.notify();
@@ -17789,6 +17784,21 @@ impl TakoApp {
             .ok();
         })
         .detach();
+    }
+
+    /// 送れなかったことを出す見出しがもう無い（閉じた・別のファイルへ移った）ので、通知欄に出す
+    fn note_unsent_after_leaving(
+        &mut self,
+        remote: &tako_core::remote_fs::RemoteRef,
+        error: &tako_core::remote_fs::RemoteError,
+    ) {
+        self.set_remote_notice(
+            crate::ui_text::remote_folder::push_failed_after_leaving(
+                &remote.label(),
+                &tako_control::RemotePreviewPushed::failure_message(error),
+            ),
+            true,
+        );
     }
 
     /// 着地で拾った 2 回目の保存を流す
@@ -17858,6 +17868,9 @@ impl TakoApp {
                 out["kind"] = serde_json::json!(kind);
                 out["error"] = serde_json::json!(message);
             }
+            Some(RemotePush::Stale { error: Some(error) }) => {
+                out["error"] = serde_json::json!(error);
+            }
             _ => {}
         }
         Some(out)
@@ -17876,6 +17889,11 @@ impl TakoApp {
     /// GUI のハンドラから [`Self::save_preview_local`] を直接呼ばない: 手元の写しへ書くだけの口なので、
     /// SSH 先のファイルは「保存しました」と出るのに書かれない（番犬 `issue3189_gui_save_watchdog`）
     fn save_preview_from_gui(&mut self, pane_id: PaneId, force: bool, cx: &mut Context<Self>) {
+        // #3200: 前の起動で送れなかった保存が残り、本文に編集が無い。本文は SSH 先の版なので、保存すると
+        // 送れなかった編集（退避）が消える。送るのは退避の側
+        if !force && self.resend_stale_push(pane_id, cx) {
+            return;
+        }
         // #1683: 保存時整形が ON なら整形してから保存する（CLI `tako edit save` と同じ 3 段。
         // 整形を挟まない条件なら従来どおり下で保存する。上書き保存では挟まない）
         if !force && self.save_with_format(pane_id, cx) {
@@ -17895,7 +17913,11 @@ impl TakoApp {
         if !preview::save_button_legacy() {
             return false;
         }
-        let _ = self.save_preview_local(pane_id, false);
+        let saved = self.save_preview_local(pane_id, false);
+        // 修正前は SSH 先のファイルでもここで「保存しました」と出していた（#3200 で外した文）
+        if let (Ok(()), Some(edit)) = (saved, self.preview_edits.get_mut(&pane_id)) {
+            edit.message = Some(crate::ui_text::preview::saved_message().into());
+        }
         cx.notify();
         true
     }
@@ -25776,43 +25798,6 @@ impl TakoApp {
                     st.status() == tako_core::backend_reattach::Status::GaveUp,
                 ))
             });
-        // #966: リモートへの書き戻しの状態チップ。cwd チップは 28 文字で切るので、
-        // 「ローカルへは書けたがリモートはまだ」を**別のチップ**として出す
-        // （ここを出さないと、切断中の保存がユーザーから見て「保存できた」になる）
-        let remote_save_chip: Option<(String, bool)> = self
-            .preview_remote_origins
-            .get(&pane_id)
-            .map(|remote| {
-                if self.preview_remote_read_only.contains(&pane_id) {
-                    return (
-                        crate::ui_text::remote_folder::preview_read_only().to_string(),
-                        false,
-                    );
-                }
-                match self.preview_remote_push.get(&pane_id) {
-                    Some(RemotePush::Uploading) => (
-                        crate::ui_text::remote_folder::preview_pushing().to_string(),
-                        false,
-                    ),
-                    Some(RemotePush::Stale) => (
-                        crate::ui_text::remote_folder::preview_push_pending().to_string(),
-                        true,
-                    ),
-                    Some(RemotePush::Done { .. }) => (
-                        crate::ui_text::remote_folder::preview_pushed(&remote.label()),
-                        false,
-                    ),
-                    Some(RemotePush::Failed { message, .. }) => (
-                        format!(
-                            "{} {message}",
-                            crate::ui_text::remote_folder::preview_push_pending()
-                        ),
-                        true,
-                    ),
-                    None => (String::new(), false),
-                }
-            })
-            .filter(|(text, _)| !text.is_empty());
         // master: 子ワーカー一覧（spawned_by チェーン。全タブ走査）
         let workers: Vec<WorkerRow> = if is_master {
             self.collect_worker_rows(pane_id)
@@ -26357,47 +26342,6 @@ impl TakoApp {
                                     )
                                 })
                                 .child(SharedString::from(truncate_chars(&text, 72)))
-                        }))
-                    })
-                    // #966: リモートへの書き戻しの状態（読み取り専用 / 送信中 /
-                    // 送れていない）。**失敗は赤で、消さずに残す**
-                    .when(hv.cwd_chip, |d| {
-                        d.children(remote_save_chip.map(|(text, is_error)| {
-                            div()
-                                .flex()
-                                .flex_none()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.0))
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(rgba(theme.chip_surface))
-                                .border_1()
-                                .border_color(hsla(if is_error {
-                                    theme.red
-                                } else {
-                                    theme.border_subtle
-                                }))
-                                .font_family(theme.font_family.clone())
-                                .text_size(px(10.5))
-                                .text_color(hsla(if is_error {
-                                    theme.red
-                                } else {
-                                    theme.text_muted
-                                }))
-                                .child(
-                                    svg()
-                                        .path(crate::file_icons::ui_icon::REMOTE)
-                                        .w(px(10.0))
-                                        .h(px(10.0))
-                                        .text_color(hsla(if is_error {
-                                            theme.red
-                                        } else {
-                                            theme.text_muted
-                                        })),
-                                )
-                                .child(SharedString::from(truncate_chars(&text, 64)))
                         }))
                     })
                     // ターミナル情報（シェル名 · cols x rows）
@@ -28887,7 +28831,8 @@ impl UiStateHost for TakoApp {
         self.preview_remote_push.remove(&pane);
         if let Some(r) = self.preview_remote_origins.get(&pane) {
             if tako_core::remote_fs::has_pending(&r.host, &r.path) {
-                self.preview_remote_push.insert(pane, RemotePush::Stale);
+                self.preview_remote_push
+                    .insert(pane, RemotePush::Stale { error: None });
             }
         }
     }

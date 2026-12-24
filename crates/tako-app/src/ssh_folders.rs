@@ -828,7 +828,9 @@ impl TakoApp {
     /// 退避がもう無いファイルを映しているペインから「前の保存が送れていない」の印を外す（#3191）。
     /// 外すのは印だけ（そのペインの本文は送った中身ではないので「保存しました」とは言わない）
     pub(crate) fn drop_stale_remote_push(&mut self, remote: &tako_core::remote_fs::RemoteRef) {
-        let stale = self.panes_of_remote(remote, |push| *push == crate::RemotePush::Stale);
+        let stale = self.panes_of_remote(remote, |push| {
+            matches!(push, crate::RemotePush::Stale { .. })
+        });
         if stale.is_empty() || tako_core::remote_fs::has_pending(&remote.host, &remote.path) {
             return;
         }

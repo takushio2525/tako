@@ -18,7 +18,7 @@
 //! 4. 書き戻しの結果をペインへ反映するのは、そのペインがまだ同じ SSH 先を映しているときだけ。背景の書き戻し
 //!    （⌘S・ボタン・自動保存）も同じ着地（`land_preview_push`）を通る
 //! 5. 書き戻しの途中に入った 2 回目の保存（`remote_push_again` → `remote_repush_pending`）に触るのは、入れる・着地で拾う・
-//!    流すの 3 つ（[`WAITING_SAVE_TOUCHERS`]）だけ。ペインを閉じる片付けで捨てると、「保存しました」と言った中身が
+//!    流す関数（[`WAITING_SAVE_TOUCHERS`]）だけ。前の起動の退避の送り直しの着地（#3200）は、拾った保存を送るか退避する。ペインを閉じる片付けで捨てると、「保存しました」と言った中身が
 //!    送られず、退避にも残らない
 //!
 //! 動きそのものは `scripts/test-remote-origin-carryover-3205.sh`（隔離 GUI・偽の ssh / sftp）が見る
@@ -28,6 +28,7 @@ use std::sync::OnceLock;
 
 const MAIN: &str = "crates/tako-app/src/main.rs";
 const APP_DIR: &str = "crates/tako-app/src";
+const SAVE_UI: &str = "crates/tako-app/src/remote_save_ui.rs";
 
 /// ペインへ中身を入れてよい関数（ファイル・関数・別のファイルへ替わりうるか・替わらない理由）
 const INSERTS: &[(&str, &str, bool, &str)] = &[
@@ -78,6 +79,8 @@ const RESULT_CALLERS: &[(&str, &str)] = &[
     (MAIN, "push_preview_remote_sync"),
     // 送り直しの結果（宛先を映しているペインだけを `panes_with_unsent` で選ぶ）
     ("crates/tako-app/src/ssh_folders.rs", "apply_resent_pending"),
+    // 前の起動の退避の送り直しの着地（#3200）。映しているファイルを確かめてから
+    (SAVE_UI, "land_stale_resend"),
 ];
 
 /// 送り終えるのを待っている 2 回目の保存に触ってよい関数
@@ -88,6 +91,8 @@ const WAITING_SAVE_TOUCHERS: &[(&str, &str)] = &[
     (MAIN, "land_preview_push"),
     // 流す
     (MAIN, "drain_remote_repush"),
+    // 前の起動の退避を送り直している間に入った保存を拾う（#3200）
+    (SAVE_UI, "land_stale_resend"),
 ];
 const WAITING_SAVES: &[&str] = &[".remote_push_again", ".remote_repush_pending"];
 
@@ -351,6 +356,24 @@ fn scan(sources: &[Source]) -> Vec<String> {
         &["push.run()", "land_preview_push(&pushed)"],
         "背景の書き戻しの結果が、CLI / MCP と同じ着地を通っていない",
     );
+    let Some(save_ui) = sources.iter().find(|s| s.rel == SAVE_UI) else {
+        out.push(format!("{SAVE_UI}:1 が読めない（走査の空振り）"));
+        return out;
+    };
+    require_order(
+        &mut out,
+        save_ui,
+        "land_stale_resend",
+        &[
+            ".remote_push_again",
+            "pane_shows_remote(pane_id, remote)",
+            "start_remote_push(push, cx)",
+            "push.ticket.stash(",
+            "if here",
+            "apply_remote_push_result(",
+        ],
+        "送り直しの間に入った保存を送りも退避もしていないか、まだ同じ SSH 先を映しているかを確かめずに結果を反映している",
+    );
     out
 }
 
@@ -468,6 +491,29 @@ fn issue3205_注入_ペインを閉じる片付けで待っている保存を捨
             .any(|f| f.starts_with(&format!("{rel}:3 `drop_preview_pane_state` "))),
         "注入を名指しできていない: {found:#?}"
     );
+}
+
+#[test]
+fn issue3205_注入_送り直しの間に入った保存を捨てると名指す() {
+    for (kept, dropped) in [
+        ("self.start_remote_push(push, cx);", "drop(push);"),
+        (
+            "push.ticket.stash(&push.bytes, &error)",
+            "Ok::<(), String>(())",
+        ),
+    ] {
+        let mut sources = app_sources().to_vec();
+        let ui = sources.iter_mut().find(|s| s.rel == SAVE_UI).unwrap();
+        assert!(ui.code.contains(kept), "注入の当て先が無い: {kept}");
+        ui.code = ui.code.replacen(kept, dropped, 1);
+        let (start, _) = body_of(ui, "land_stale_resend").unwrap();
+        let want = format!("{SAVE_UI}:{} ", line_at(&ui.code, start));
+        let found = scan(&sources);
+        assert!(
+            found.iter().any(|f| f.starts_with(&want)),
+            "注入を名指しできていない（期待 {want}）: {found:#?}"
+        );
+    }
 }
 
 #[test]

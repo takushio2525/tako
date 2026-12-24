@@ -11,6 +11,17 @@ change-type tag. Entries without a platform tag apply to every platform.
 ## [Unreleased]
 
 ### Fixed
+- SSH 先のファイルを保存しても送れていないとき、プレビューの見出しにそう出るようにした。これまでは、切断中の
+  保存の失敗が成功と同じ緑の文で途中まで出るだけで、前に送れなかった保存が残っているファイルを開いても何も
+  出なかった。「リモートへ送れていません」と赤で出し、理由はその後ろとツールチップに出す。送っている途中・
+  読み取り専用・送れたことも同じ所に出る。送れていない間は、見出しの「送り直す」か ⌘S でもう一度送れる。
+  SSH 先の競合が解けていないのに「保存しました」と出ることも無くなった (#3200)
+  When a save to a file on an SSH host has not been sent, the preview header now says so. Previously a save that
+  failed while disconnected only showed a cut-off message in the same green as a successful save, and opening a
+  file with an older unsent save showed nothing at all. The header now shows "Not sent to the remote host" in red,
+  with the reason after it and in the tooltip. Sending, read-only, and saved states appear in the same place. While a
+  save is unsent, "Resend" in the header (or ⌘S) sends it again, and "Saved" no longer appears while a conflict with
+  the remote file is unresolved (#3200)
 - SSH 先のファイルを開いたプレビューで続けて手元のファイルを開いて保存すると、その中身が前に開いていた SSH 先の
   ファイルにも書かれ、元の中身が失われていた問題を修正（ボタン・⌘S・自動保存・`tako edit save`・スマホのどれでも
   起きていた）。保存は、いま開いているファイルにだけ書く。前のファイルの「読み取り専用」や「送れていません」も

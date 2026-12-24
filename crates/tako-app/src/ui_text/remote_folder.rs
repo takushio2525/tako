@@ -170,6 +170,11 @@ pub fn preview_read_only() -> &'static str {
     )
 }
 
+/// 上の、見出し用の短い文（全文はツールチップへ）
+pub fn preview_read_only_short() -> &'static str {
+    tr!("読み取り専用", "Read-only")
+}
+
 // --- 書き戻し（#966） -------------------------------------------------------
 
 /// リモートへ押し出し中（ローカルの写しへは書けている）
@@ -177,19 +182,46 @@ pub fn preview_pushing() -> &'static str {
     tr!("リモートへ保存しています…", "Saving to the remote host…")
 }
 
+/// 上の、狭い見出し用の短い文（以下 `_short` は同じ）
+pub fn preview_pushing_short() -> &'static str {
+    tr!("保存中…", "Saving…")
+}
+
 /// リモートへ書けた
-pub fn preview_pushed(label: &str) -> String {
+pub fn preview_pushed() -> &'static str {
+    tr!("リモートへ保存しました", "Saved to the remote host")
+}
+
+pub fn preview_pushed_short() -> &'static str {
+    tr!("保存しました", "Saved")
+}
+
+/// 押し出せず退避した（無言で消えないことを伝える。#3200 で「何が起きたか」と「どうするか」を分けた）
+pub fn preview_unsent() -> &'static str {
+    tr!("リモートへ送れていません", "Not sent to the remote host")
+}
+
+pub fn preview_unsent_short() -> &'static str {
+    tr!("送れていません", "Not sent")
+}
+
+/// 送れていない間、「保存」ボタンの場所に出す（未保存でなくても、もう一度送れる）。`key` は保存と同じ打鍵
+pub fn preview_resend_with_key(key: &str) -> String {
+    tr!(format!("送り直す {key}"), format!("Resend {key}"))
+}
+
+/// 送り直している間に本文が編集されたので、送った版の上へ黙って重ねない（競合の詳細）
+pub fn preview_edited_while_resending() -> &'static str {
     tr!(
-        format!("リモートへ保存しました: {label}"),
-        format!("Saved to the remote host: {label}")
+        "前に送れなかった保存を送り直している間に、本文が編集された",
+        "The text was edited while the earlier unsent save was being resent"
     )
 }
 
-/// 押し出せず退避した（無言で消えないことを伝える）
-pub fn preview_push_pending() -> &'static str {
+pub fn preview_unsent_hint() -> &'static str {
     tr!(
-        "リモートへ送れていません（編集内容はローカルに残っています。`tako remote-folder push` で再試行）",
-        "Not sent to the remote host yet (your edit is kept locally; retry with `tako remote-folder push`)"
+        "送れなかった編集はローカルに残っています。`tako remote-folder push` で再試行",
+        "The unsent edit is kept locally; retry with `tako remote-folder push`"
     )
 }
 
@@ -267,9 +299,18 @@ mod tests {
                 menu_reload().into(),
                 menu_close_remote_root().into(),
                 preview_read_only().into(),
+                preview_read_only_short().into(),
                 preview_pushing().into(),
-                preview_pushed("host:/srv/app"),
-                preview_push_pending().into(),
+                preview_pushing_short().into(),
+                preview_pushed().into(),
+                preview_pushed_short().into(),
+                preview_unsent().into(),
+                preview_unsent_short().into(),
+                preview_unsent_hint().into(),
+                preview_resend_with_key(tako_core::platform::keys::save_preview(
+                    tako_core::platform::support::Platform::current(),
+                )),
+                preview_edited_while_resending().into(),
                 preview_origin("host:/srv/app"),
                 // #1010: 進行状況の可視化
                 file_loading().into(),
