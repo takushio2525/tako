@@ -67,6 +67,7 @@ mod preview_render;
 mod preview_watch;
 mod references_panel;
 mod remote_panel;
+mod remote_save_ui;
 mod resource_panes;
 mod resources_panel;
 mod right_panel;
@@ -17546,7 +17547,9 @@ impl TakoApp {
         match result {
             Ok(()) => {
                 edit.clear_conflict();
-                edit.message = Some(crate::ui_text::preview::saved_message().into());
+                // SSH 先のファイルはまだ手元の写しへ書けただけ。送れたかは見出しの状態の表示が言う（#3200）
+                edit.message = (!self.preview_remote_origins.contains_key(&pane_id))
+                    .then(|| crate::ui_text::preview::saved_message().into());
                 self.refresh_preview_from_editor(pane_id);
                 Ok(())
             }
@@ -17648,9 +17651,6 @@ impl TakoApp {
                     // #1833: 書き戻せた = リモートの競合は解けた（上書き保存で抜けた回）
                     edit.clear_remote_conflict();
                     edit.save_status = Some(preview::SaveStatus::Saved);
-                    edit.message = Some(crate::ui_text::remote_folder::preview_pushed(
-                        &remote.label(),
-                    ));
                 }
                 self.drop_stale_remote_push(remote);
                 Ok(())
@@ -17668,11 +17668,11 @@ impl TakoApp {
                     if e.kind == tako_core::remote_fs::RemoteErrorKind::Conflict {
                         // #1833: ローカルの競合と同じ口で記録する（帯・`conflict` の応答・回数・
                         // 自動保存の停止）。修正前はヘッダの表示だけが「競合」で、帯にも応答にも
-                        // 載らなかった。帯が文面を持つのでヘッダへは書かない
+                        // 載らなかった
                         edit.note_remote_conflict();
                     } else {
+                        // 文は見出しの状態の表示（`remote_save_ui`）が `preview_remote_push` から出す（#3200）
                         edit.save_status = Some(preview::SaveStatus::Error(message.clone()));
-                        edit.message = Some(message.clone());
                     }
                 }
                 Err(message)
@@ -25694,43 +25694,6 @@ impl TakoApp {
                     st.status() == tako_core::backend_reattach::Status::GaveUp,
                 ))
             });
-        // #966: リモートへの書き戻しの状態チップ。cwd チップは 28 文字で切るので、
-        // 「ローカルへは書けたがリモートはまだ」を**別のチップ**として出す
-        // （ここを出さないと、切断中の保存がユーザーから見て「保存できた」になる）
-        let remote_save_chip: Option<(String, bool)> = self
-            .preview_remote_origins
-            .get(&pane_id)
-            .map(|remote| {
-                if self.preview_remote_read_only.contains(&pane_id) {
-                    return (
-                        crate::ui_text::remote_folder::preview_read_only().to_string(),
-                        false,
-                    );
-                }
-                match self.preview_remote_push.get(&pane_id) {
-                    Some(RemotePush::Uploading) => (
-                        crate::ui_text::remote_folder::preview_pushing().to_string(),
-                        false,
-                    ),
-                    Some(RemotePush::Stale) => (
-                        crate::ui_text::remote_folder::preview_push_pending().to_string(),
-                        true,
-                    ),
-                    Some(RemotePush::Done { .. }) => (
-                        crate::ui_text::remote_folder::preview_pushed(&remote.label()),
-                        false,
-                    ),
-                    Some(RemotePush::Failed { message, .. }) => (
-                        format!(
-                            "{} {message}",
-                            crate::ui_text::remote_folder::preview_push_pending()
-                        ),
-                        true,
-                    ),
-                    None => (String::new(), false),
-                }
-            })
-            .filter(|(text, _)| !text.is_empty());
         // master: 子ワーカー一覧（spawned_by チェーン。全タブ走査）
         let workers: Vec<WorkerRow> = if is_master {
             self.collect_worker_rows(pane_id)
@@ -26275,47 +26238,6 @@ impl TakoApp {
                                     )
                                 })
                                 .child(SharedString::from(truncate_chars(&text, 72)))
-                        }))
-                    })
-                    // #966: リモートへの書き戻しの状態（読み取り専用 / 送信中 /
-                    // 送れていない）。**失敗は赤で、消さずに残す**
-                    .when(hv.cwd_chip, |d| {
-                        d.children(remote_save_chip.map(|(text, is_error)| {
-                            div()
-                                .flex()
-                                .flex_none()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.0))
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(rgba(theme.chip_surface))
-                                .border_1()
-                                .border_color(hsla(if is_error {
-                                    theme.red
-                                } else {
-                                    theme.border_subtle
-                                }))
-                                .font_family(theme.font_family.clone())
-                                .text_size(px(10.5))
-                                .text_color(hsla(if is_error {
-                                    theme.red
-                                } else {
-                                    theme.text_muted
-                                }))
-                                .child(
-                                    svg()
-                                        .path(crate::file_icons::ui_icon::REMOTE)
-                                        .w(px(10.0))
-                                        .h(px(10.0))
-                                        .text_color(hsla(if is_error {
-                                            theme.red
-                                        } else {
-                                            theme.text_muted
-                                        })),
-                                )
-                                .child(SharedString::from(truncate_chars(&text, 64)))
                         }))
                     })
                     // ターミナル情報（シェル名 · cols x rows）

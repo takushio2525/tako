@@ -10,6 +10,7 @@
 #   C. 競合で開き直し、相手の版を採る
 #   D. 切断中に 1 回だけ保存した中身は、復帰で自動的に送られる（#1040 の動きのまま）
 #   E. 切断中に保存した間に SSH 先が変わっていたら、送らずに競合として残す
+#   F. 書き込み権限の無いファイル（読み取り専用）
 # fixed の段は A / B / C とも新しい中身が残り、legacy の段（`TAKO_3191_LEGACY=1`）は 3 つとも古い中身へ戻る。
 #
 # **本物の ssh 先・本物の `~/.ssh`・本番の tako に触らない**: HOME / data / discovery は mktemp 配下。落とすのは
@@ -20,7 +21,8 @@
 # 選んで回す: ONLY=fixed|legacy（既定は両方）。画面の見た目も確かめる: SHOT_DIR=<dir>（窓だけを撮って文字を読む。
 # 画面収録の権限が要る。渡さなければ CLI で読める状態だけを見る）。CI には登録しない（GUI が要る）。GUI の要らない所の担保は
 # `crates/tako-control/tests/issue3191_stale_pending.rs`（同じ 3 つの形 + 端の場合）と番犬
-# `issue3191_pending_settle_watchdog.rs`。
+# `issue3191_pending_settle_watchdog.rs`。プレビューの見出しの表示（#3200）は SHOT_DIR を渡した回だけが見る
+# （コードの側は番犬 `issue3200_remote_save_header_watchdog.rs`）。
 #
 # 使い方: [SHOT_DIR=<dir>] bash scripts/test-remote-stale-pending-3191.sh
 set -uo pipefail
@@ -153,7 +155,9 @@ sub row {
   my ($path, $name) = @_;
   my $dir = -d $path;
   my $size = $dir ? 96 : (-s $path || 0);
-  return sprintf("%s    1 fake     staff    %8d Nov 17 10:00 %s\n", $dir ? 'drwxr-xr-x' : '-rw-r--r--', $size, $name);
+  # f.txt は書き込み権限の無いファイル（読み取り専用の表示を見る）
+  my $mode = $dir ? 'drwxr-xr-x' : $name eq 'f.txt' ? '-r--r--r--' : '-rw-r--r--';
+  return sprintf("%s    1 fake     staff    %8d Nov 17 10:00 %s\n", $mode, $size, $name);
 }
 my $rc = 0;
 $| = 1;
@@ -186,6 +190,8 @@ for my $line (@lines) {
     copy("$root$r", $loc) or do { print STDERR "File \"$r\" not found.\n"; $ok = 0 };
   } elsif ($cmd eq 'put') {
     my ($loc, $r) = @a;
+    # `put-hold` がある間は書かずに待つ（送っている途中の表示を見る。上限 20 秒）
+    for (1 .. 200) { last unless mark('put-hold'); select(undef, undef, undef, 0.1) }
     copy($loc, "$root$r") or $ok = 0;
   } elsif ($cmd eq 'rename') {
     rename("$root$a[0]", "$root$a[1]") or $ok = 0;
@@ -339,6 +345,19 @@ type_save() {
   cli "$phase-$name-save" edit save ${@+"$@"} --pane "$PANE"
   check_eq "$phase: 保存（${name}）の終了コード" "$expect" "$RC"
 }
+# 送っている途中の見出しを見ながら保存する（偽の sftp の put を待たせておき、読めたら進める）
+type_save_held() {
+  local phase="$1" name="$2" text="$3" expect="$4" saver
+  : > "$FAKE_DIR/put-hold"
+  cli "$phase-$name-type" edit type "$text" --pane "$PANE"
+  ( cli "$phase-$name-save" edit save --pane "$PANE"; exit "$RC" ) &
+  saver=$!
+  check_screen "$phase: 送っている途中だと出る" "$phase-2-uploading" "$PANE" "リモートへ保存しています" 1
+  rm -f "${FAKE_DIR:?}/put-hold"
+  RC=0
+  wait "$saver" || RC=$?
+  check_eq "$phase: 保存（${name}）の終了コード" "$expect" "$RC"
+}
 # <ファイル> の退避を「種別:自動で送るか」で言う（無ければ none）
 pending_of() {
   cli "pending" remote-folder pending
@@ -380,8 +399,9 @@ park_pane() {
   cli park tab move-pane --new --pane "$1"
   [ "$RC" = 0 ] || fail "ペイン $1 を別のタブへ移せない: $(cat "$TMP/out/park.err")"
 }
-place_below() {
-  cli place tab move-pane --target "$2" --down --pane "$1"
+#   place_pane <ペイン> <相手> <--down|--right>
+place_pane() {
+  cli place tab move-pane --target "$2" "$3" --pane "$1"
   [ "$RC" = 0 ] || fail "ペイン $1 を戻せない: $(cat "$TMP/out/place.err")"
 }
 
@@ -462,10 +482,22 @@ phase() {
   local phase="$1" want_a="$2" want_b="$3" want_c="$4" f
   shift 4
   net_up
-  for f in a b c d e; do set_remote "$f" v0; done
+  for f in a b c d e f; do set_remote "$f" v0; done
 
   echo "== ${phase}: 1 回目の起動（B・C の競合と、A の切断中の保存）"
   start_app "$phase" ${@+"$@"} || return
+
+  # ローカルのファイルの見出しは今までどおり（SSH 先の状態は出ない。出ていれば「リモート」の字が混ざる）
+  printf 'local\n' > "$HOME_DIR/local.txt"
+  cli list list
+  cli "$phase-local-open" open "$HOME_DIR/local.txt" --pane "$(jf tabs/0/panes/0/id < "$TMP/out/list.out")"
+  PANE="$(jf pane < "$TMP/out/$phase-local-open.out")"
+  cli "$phase-local-edit" edit start --pane "$PANE"
+  check_eq "$phase: ローカルのファイルの編集を始めた（終了コード）" "0" "$RC"
+  cli "$phase-local-autosave" edit autosave false --pane "$PANE"
+  type_save "$phase" local 1 0
+  check_screen "$phase: ローカル: 保存しましたと出る" "$phase-1-local" "$PANE" "保存しました" 1
+  check_screen "$phase: ローカル: SSH 先の状態は出ない" "$phase-1-local" "$PANE" "リモート" 0
   open_folder "$phase"
 
   # B: 競合 → 上書き保存 → 編集を続けて保存
@@ -484,6 +516,12 @@ phase() {
   check_eq "$phase: C: 競合で断られた後のプレビューの状態" "failed/true" "$(preview_state "$PANE")"
   check_eq "$phase: C: 断られた理由" "conflict" "$(jf kind < "$TMP/out/status.out")"
   check_screen "$phase: C: 競合と、書き戻していないことが帯に出る" "$phase-1-c-conflict" "$PANE" "書き戻していません" 1
+  check_screen "$phase: C: 見出しに送れていないと出る" "$phase-1-c-conflict" "$PANE" "リモートへ送れていません" 1
+  # 競合が解けないままもう一度保存しても、手元の写しへ書けただけを「保存しました」と言わない（#3200）
+  type_save "$phase" c1-again "" 1
+  check_eq "$phase: C: もう一度保存しても SSH 先は相手の版のまま" "other" "$(remote_body c)"
+  check_screen "$phase: C: もう一度保存しても送れていないと出たまま" "$phase-1-c-again" "$PANE" "リモートへ送れていません" 1
+  check_screen "$phase: C: もう一度保存しても保存しましたとは出ない" "$phase-1-c-again" "$PANE" "保存しました" 0
   open_edit "$phase" c || return
 
   # A: 切断中に保存（退避される）。戻る前に tako を終える
@@ -498,13 +536,14 @@ phase() {
   start_app "$phase" ${@+"$@"} || return
   open_folder "$phase"
   open_edit "$phase" a || return
-  type_save "$phase" a2 2 0
+  type_save_held "$phase" a2 2 0
   check_eq "$phase: A: 保存し直した中身が載った" "2v0" "$(remote_body a)"
   local pane_a="$PANE"
   if [ "$phase" = fixed ]; then
     check_eq "$phase: A: 保存し直した後のプレビューの状態" "saved/false" "$(preview_state "$pane_a")"
     check_eq "$phase: A: 保存し直した後の退避" "none" "$(pending_of a)"
   fi
+  check_screen "$phase: A: 保存し直したら、保存できたと出る" "$phase-2-saved" "$pane_a" "リモートへ保存しました" 1
   # C: 前の起動で採った相手の版を開いておく（復帰の後の表示を見る）
   open_edit "$phase" c || return
   local pane_c="$PANE"
@@ -514,31 +553,41 @@ phase() {
   open_edit "$phase" e || return
   local pane_e="$PANE"
   park_pane "$pane_e"
+  # F: 読み取り専用
+  cli "$phase-f-open" remote-folder open-file "$FAKE_HOST" "$(remote_path f)"
+  local pane_f
+  pane_f="$(jf pane < "$TMP/out/$phase-f-open.out")"
+  check_screen "$phase: F: 読み取り専用だと出る" "$phase-2-readonly" "$pane_f" "読み取り専用" 1
+  park_pane "$pane_f"
   open_edit "$phase" d || return
   local pane_d="$PANE"
-  place_below "$pane_c" "$pane_d"
-  place_below "$pane_e" "$pane_c"
+  # D は広いまま・その下に C（半分の幅）と E・F（4 分の 1 の幅）を並べる = 狭い見出しでも読めるかを見る
+  place_pane "$pane_c" "$pane_d" --down
+  place_pane "$pane_e" "$pane_c" --right
+  place_pane "$pane_f" "$pane_e" --right
   drop_and_notice "$phase"
   type_save "$phase" d1 1 1
   PANE="$pane_e"
   type_save "$phase" e1 1 1
   set_remote e other
   check_eq "$phase: D: 復帰の前のプレビューの状態" "failed/true" "$(preview_state "$pane_d")"
-  check_screen "$phase: 復帰の前: C（前の起動の退避）に送れていないと出る" "$phase-2-before" "$pane_c" "リモートへ送れていません" 1
+  check_screen "$phase: 復帰の前: C（前の起動の退避）に送れていないと出る" "$phase-2-before" "$pane_c" "送れていません" 1
   check_screen "$phase: 復帰の前: D に送れていないと出る" "$phase-2-before" "$pane_d" "リモートへ送れていません" 1
-  check_screen "$phase: 復帰の前: E に送れていないと出る" "$phase-2-before" "$pane_e" "リモートへ送れていません" 1
+  check_screen "$phase: 復帰の前: E に送れていないと出る" "$phase-2-before" "$pane_e" "送れていません" 1
+  check_screen "$phase: 復帰の前: F は狭くても読み取り専用だと読める" "$phase-2-before" "$pane_f" "読み取り専用" 1
   recover "$phase"
   if [ "$phase" = fixed ]; then
     check_screen "$phase: 通知に、送った件数（D）が出る" "$phase-3-after" side "保留していた保存1件を送りました" 1
     check_screen "$phase: 通知に、送れずに残った件数（C・E）が出る" "$phase-3-after" side "送れていない保存が2件残っています" 1
-    check_screen "$phase: 復帰の後: C には送れていないと出たまま" "$phase-3-after" "$pane_c" "リモートへ送れていません" 1
+    check_screen "$phase: 復帰の後: C には送れていないと出たまま" "$phase-3-after" "$pane_c" "送れていません" 1
   else
     check_screen "$phase: 古い退避 3 件（A・B・C）も送ってしまう" "$phase-3-after" side "保留していた保存4件を送りました" 1
-    check_screen "$phase: 復帰の後: C の送れていない印は消える" "$phase-3-after" "$pane_c" "リモートへ送れていません" 0
+    check_screen "$phase: 復帰の後: C の送れていない印は消える" "$phase-3-after" "$pane_c" "送れていません" 0
   fi
   check_screen "$phase: 復帰の後: D は保存できたと出る" "$phase-3-after" "$pane_d" "リモートへ保存しました" 1
-  check_screen "$phase: 復帰の後: D の送れていない印は消える" "$phase-3-after" "$pane_d" "リモートへ送れていません" 0
+  check_screen "$phase: 復帰の後: D の送れていない印は消える" "$phase-3-after" "$pane_d" "送れていません" 0
   check_screen "$phase: 復帰の後: E は競合の帯に変わる" "$phase-3-after" "$pane_e" "書き戻していません" 1
+  check_screen "$phase: 復帰の後: E は送れていないと出たまま" "$phase-3-after" "$pane_e" "送れていません" 1
 
   echo "    SSH 先: a=$(remote_body a) b=$(remote_body b) c=$(remote_body c) d=$(remote_body d) e=$(remote_body e)"
   check_eq "$phase: A: 復帰の後の SSH 先" "$want_a" "$(remote_body a)"
