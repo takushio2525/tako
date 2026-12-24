@@ -30,7 +30,7 @@ use super::TextBuffer;
 /// #3190 の A/B の env（`1` = 修正前と同じく、BOM を本文の 1 文字目として持つ）
 pub const ISSUE3190_LEGACY_ENV: &str = "TAKO_3190_LEGACY";
 
-const BOM: &str = "\u{feff}";
+pub(super) const BOM: &str = "\u{feff}";
 
 /// #3190 の直しを使わず修正前へ戻すか（**門はここ 1 か所**）。
 /// 検証プロセスでなければ常に偽（本番の GUI では env を読まない）
@@ -60,7 +60,7 @@ pub(super) fn split(file: &str) -> (bool, &str) {
 }
 
 /// 本文に印を付け直して、ファイルの全文にする
-fn join(bom: bool, body: &str) -> Cow<'_, str> {
+pub(super) fn join(bom: bool, body: &str) -> Cow<'_, str> {
     if bom {
         Cow::Owned([BOM, body].concat())
     } else {

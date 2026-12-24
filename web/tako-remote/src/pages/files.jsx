@@ -632,6 +632,11 @@ function SshBadge({ host, connected }) {
   );
 }
 
+// 編集欄（textarea）の value は CRLF と単独の CR を LF に直して返すので、改行を揃えて比べる。
+// 揃えないと、CRLF のファイルは 1 文字打って消しただけで「変更あり」になる（#3192）
+const lf = text => text.replace(/\r\n?/g, '\n');
+const sameText = (a, b) => a === b || lf(a) === lf(b);
+
 function FileView({ file, root, path, onReload }) {
   const name = (path || '').split('/').pop();
   const downloadUrl = `${base()}${filesUrl('/api/files/download', root, path)}`;
@@ -663,7 +668,7 @@ function FileView({ file, root, path, onReload }) {
     setPendingWrite(file.pending_write === true);
   }, [root, path, file]);
 
-  const dirty = editing && draft !== shown;
+  const dirty = editing && !sameText(draft, shown);
 
   async function save() {
     setBusy(true);
@@ -678,7 +683,14 @@ function FileView({ file, root, path, onReload }) {
       setPendingWrite(false);
       setResult({ ok: true, remote: out.remote });
       setEditing(false);
-      setShown(draft);
+      if (typeof out.text === 'string') {
+        // 保存時整形で中身が変わった。検証子は整形後の中身のものなので、本文も揃える
+        // （保存を待つ間に打った文字があれば、下書きはそのまま残す）
+        setShown(out.text);
+        setDraft(d => (d === draft ? out.text : d));
+      } else {
+        setShown(draft);
+      }
     } catch (e) {
       setResult({ ok: false, message: e.message, kind: e.kind, pending: e.pending });
       if (e.pending) setPendingWrite(true);

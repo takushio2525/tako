@@ -1636,6 +1636,20 @@ fn apply_and_save(
     result
 }
 
+/// 届いた本文 `posted` から、ファイルへ書く全文を作る（#3192）。
+///
+/// スマホの編集欄は CRLF と単独の CR を LF に直して返すので、改行と先頭の BOM を `current`
+/// （検証子で「スマホが読んだもの」と確かめた今の全文）へ合わせ直す。応答の `size` と `etag` も
+/// **ここで返した中身から作る**（届いた本文から作ると、続けて保存したときに競合と言って断ってしまう）
+fn content_to_write(current: &str, posted: &str) -> Result<String, WriteFailure> {
+    let text = tako_core::text_edit::restore_file(current, posted);
+    if text.len() as u64 > MAX_TEXT_BYTES {
+        // 改行を戻した分で上限を超えるなら書かない（書くと次から開けなくなる）
+        return Err(WriteFailure::too_large(MAX_TEXT_BYTES));
+    }
+    Ok(text)
+}
+
 /// ローカルのファイルへ書く（#1084）
 fn write_local(
     deps: &FilesDeps,
@@ -1658,6 +1672,7 @@ fn write_local(
     if content_etag(current_text.as_bytes()) != etag {
         return Err(WriteFailure::conflict(""));
     }
+    let text = content_to_write(current_text, text)?;
 
     // (2) 書き先のプレビューペインを用意する
     let abs = resolved.path.display().to_string();
@@ -1670,17 +1685,30 @@ fn write_local(
     }
 
     // (3) PC 側の編集経路で保存する
-    let result = apply_and_save(deps, &target, text);
+    let result = apply_and_save(deps, &target, &text);
     match result {
-        Ok(out) => Ok(json!({
-            "saved": true,
-            "pane": target.pane,
-            "path": resolved.rel,
-            "root": resolved.root_id,
-            "size": text.len(),
-            "etag": content_etag(text.as_bytes()),
-            "dirty": out["dirty"].as_bool().unwrap_or(false),
-        })),
+        Ok(out) => {
+            // 保存時整形（#1683）が中身を変えたら、書かれたのは渡した全文ではない。読み直した本文と
+            // その検証子を**対で**返し、画面の本文を差し替えさせる（検証子だけ新しくすると、画面に無い
+            // 変更の上へ次の保存が黙って書く）
+            let formatted = (out["format"]["status"] == "formatted")
+                .then(|| read_content(resolved).ok()?.text)
+                .flatten();
+            let written = formatted.as_deref().unwrap_or(&text);
+            let mut body = json!({
+                "saved": true,
+                "pane": target.pane,
+                "path": resolved.rel,
+                "root": resolved.root_id,
+                "size": written.len(),
+                "etag": content_etag(written.as_bytes()),
+                "dirty": out["dirty"].as_bool().unwrap_or(false),
+            });
+            if let Some(formatted) = &formatted {
+                body["text"] = json!(formatted);
+            }
+            Ok(body)
+        }
         // 適用してから書くまでの窓で変わっていた場合。**事実で分類する**
         // （app のエラー文言に依存しない: 文言は i18n で変わりうる）
         Err(failure) => Err(match read_content(resolved) {
@@ -1770,6 +1798,7 @@ fn write_ssh(
     if content_etag(current.as_bytes()) != etag {
         return Err(WriteFailure::conflict(""));
     }
+    let text = content_to_write(&current, text)?;
     let mode = preview_mode_of_pane(deps, pane).unwrap_or_default();
     if !mode_is_text(&mode) {
         return Err(WriteFailure::not_text());
@@ -1786,8 +1815,8 @@ fn write_ssh(
         was_editing,
         dirty,
     };
-    match apply_and_save(deps, &target_pane, text) {
-        Ok(out) => Ok(write_success(target, text, pane, &out)),
+    match apply_and_save(deps, &target_pane, &text) {
+        Ok(out) => Ok(write_success(target, &text, pane, &out)),
         // 押し出せなかったときは **内容が退避されている**（#966）。
         // 種別は退避の記録から取る = app のエラー文言に依存しない
         Err(failure) => Err(classify_ssh_write_failure(deps, target, failure)),
@@ -1820,6 +1849,7 @@ fn stash_offline_write(
     if content_etag(current.as_bytes()) != etag {
         return Err(WriteFailure::conflict(""));
     }
+    let text = content_to_write(&current, text)?;
     if !mode_is_text(&mode) {
         return Err(WriteFailure::not_text());
     }
@@ -1833,16 +1863,17 @@ fn stash_offline_write(
         was_editing,
         dirty,
     };
-    match apply_and_save(deps, &pane_target, text) {
+    match apply_and_save(deps, &pane_target, &text) {
         // 取り直しには失敗したが押し出しは通った（その隙に回線が戻った）。
         // #966 の `save_file` が baseline とリモートを突き合わせた上で書いているので、
         // **これは本物の成功**。失敗と言うと利用者に再送させてしまう
-        Ok(out) => Ok(write_success(target, text, pane, &out)),
+        Ok(out) => Ok(write_success(target, &text, pane, &out)),
         Err(failure) => Err(classify_ssh_write_failure(deps, target, failure)),
     }
 }
 
-/// SSH 先への書き込みが通ったときの応答（`write_ssh` と `stash_offline_write` で共用）
+/// SSH 先への書き込みが通ったときの応答（`write_ssh` と `stash_offline_write` で共用）。
+/// `text` は実際に書いた全文（[`content_to_write`]。SSH 先の保存に保存時整形は挟まらない）
 fn write_success(target: &SshResolved, text: &str, pane: u64, out: &Value) -> Value {
     json!({
         "saved": true,

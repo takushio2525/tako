@@ -79,6 +79,10 @@ pub use disk_read::{issue3187_legacy, DiskRead, ISSUE3187_LEGACY_ENV};
 mod bom;
 pub use bom::{file_body, ISSUE3190_LEGACY_ENV};
 
+// ブラウザの編集欄から戻ってきた本文を、元のファイルの改行と BOM へ合わせ直す（#3192）
+mod textarea;
+pub use textarea::{restore_file, ISSUE3192_LEGACY_ENV};
+
 /// 改行コード（#1650）。
 ///
 /// tako が行区切りとして扱うのは `\n` と `\r\n` の 2 つだけ。単独の `\r`
