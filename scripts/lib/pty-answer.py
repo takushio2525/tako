@@ -21,6 +21,8 @@
 `--stop-after` は「観たいものが出たので、その先の対話は別の検証の担当」という
 ときに使う（例: `tako setup --review` は依存の段より後ろでも聞くので、
 指定しないと**時間切れに頼る**形になる）。打ち切りは終了コード 0。
+目印が出なければ時間切れ（124）になるので、**呼び出し側は終了コードも確かめる**
+（出力の文字列だけを見ると、止まったまま時間切れになっても通る。#3132）。
 """
 
 import argparse
@@ -85,11 +87,14 @@ def main() -> int:
         out.write(text)
         out.flush()
         if args.stop_after:
-            # 突き合わせに要る長さだけ持つ（長い出力で際限なく伸ばさない）
-            seen = (seen + text)[-2 * len(args.stop_after) :]
+            # **探してから**切り詰める。先に切り詰めると、目印と後続が 1 回の read に
+            # まとめて入ったとき目印ごと捨てて見落とし、時間切れまで待つ（#3132）
+            seen += text
             if args.stop_after in seen:
                 stopped = True
                 break
+            # 次の read と跨ぐぶんだけ持つ（長い出力で際限なく伸ばさない）
+            seen = seen[-len(args.stop_after) :]
         pending += text
         while True:
             # 出てきた順に答える（複数の --expect のうち先に現れたものから）

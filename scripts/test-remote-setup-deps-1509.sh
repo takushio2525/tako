@@ -137,6 +137,7 @@ absent   "質問は出ない"       "しますか？ [y/N]:" "$SANDBOX/3.log"
 contains "省略の理由を言う"   "--yes のため確認を省略してインストールします" "$SANDBOX/3.log"
 contains "実際に導入される"   "導入しました: $BIN/tailscale" "$SANDBOX/3.log"
 if [ -x "$BIN/tailscale" ]; then ok "実体が置かれた"; else ng "実体が無い"; fi
+check "未ログインで止まるので終了コード 1" "$RC" "1"
 
 echo "== 4) 非 TTY（パイプ）は聞かずに案内へ落ちて止まらない =="
 mkstubs ok

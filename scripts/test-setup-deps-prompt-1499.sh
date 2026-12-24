@@ -73,7 +73,10 @@ EOF
 
 # 隔離環境で `tako` を走らせる 2 通り。`LEGACY=1` で #1499 前の A/B アーム、
 # `STOP_AFTER=<文字列>` で「観たいものが出たら打ち切る」（`--review` は依存の段より
-# 後ろでも聞くので、これが無いと PTY の時間切れに頼る形になる）
+# 後ろでも聞くので、これが無いと PTY の時間切れに頼る形になる）。
+# **PTY で走らせた節は終了コードも必ず確かめる**: `--timeout` は止まったときの保険で、
+# 時間切れは 124 で返る。出力の文字列だけを見ると、目印が効かずに毎回 60 秒待って
+# 打ち切られても通ってしまう（#3132。目印の文言が変わったときもここで落ちる）
 setup_pty(){   # setup_pty <出力先> <answers...> -- <tako の引数...>
   local out="$1"; shift
   # 答えを 1 つも渡さない呼び出しがあるので、**空配列の展開**を守る形で書く
@@ -173,12 +176,14 @@ RC=$(setup_pty "$SANDBOX/9.log" y y -- setup --check)
 absent "質問は出ない"   "しますか？ [y/N]:" "$SANDBOX/9.log"
 absent "導入は走らない" "==> Fetching tmux" "$SANDBOX/9.log"
 if [ -e "$BIN/tmux" ]; then ng "--check が tmux を入れた"; else ok "--check は何も入れない"; fi
+check "終了コード 0（時間切れの 124 でない）" "$RC" "0"
 
 echo "== 10) --review は従来どおり聞ける（#1057 の経路に回帰なし）=="
 mkstubs ok
 RC=$(STOP_AFTER="スリープ防止:" setup_pty "$SANDBOX/10.log" y N -- setup --review)
 contains "[y/N] が出る" "tmux をインストールしますか？ [y/N]:" "$SANDBOX/10.log"
 contains "y で導入される" "[OK] tmux: $BIN/tmux（インストール完了）" "$SANDBOX/10.log"
+check "依存の段の後の目印で打ち切れた（時間切れの 124 でない）" "$RC" "0"
 
 echo "== 11) A/B: TAKO_1499_LEGACY=1 は #1499 前（端末でも聞かない）へ戻る =="
 mkstubs ok
@@ -187,8 +192,10 @@ absent   "端末でも質問が出ない（= Issue の症状）" "しますか�
 contains "案内 1 行だけになる" "いま入れる: tako setup deps install" "$SANDBOX/11.log"
 contains "理由を言う"         "（TAKO_1499_LEGACY=1 のため確認を省きました）" "$SANDBOX/11.log"
 if [ -e "$BIN/tmux" ]; then ng "legacy なのに導入された"; else ok "legacy では導入されない"; fi
+check "終了コード 0（時間切れの 124 でない）" "$RC" "0"
 RC=$(LEGACY=1 STOP_AFTER="スリープ防止:" setup_pty "$SANDBOX/11b.log" y N -- setup --review)
 contains "legacy でも --review は聞く（#1057 の契約を壊さない）" "tmux をインストールしますか？ [y/N]:" "$SANDBOX/11b.log"
+check "legacy の --review も依存の段の後の目印で打ち切れた（時間切れの 124 でない）" "$RC" "0"
 
 echo "== 12) tako setup deps install も同じ導入関数を通る =="
 mkstubs ok

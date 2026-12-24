@@ -212,6 +212,7 @@ PY
     # 1 回目: すべて Enter（今のまま）。自分の問いより前に出る `選択 [` の数を数える
     iso "$D_REV" /usr/bin/python3 "$PTY" --expect '選択 [' --expect '[y/N]:' --timeout 180 \
       -- "$TAKO_BIN" setup --review > "$TMP/review1.log" 2>&1
+    check_eq "--review がすべて Enter で最後まで進む（時間切れの 124 でない）" "0" "$?"
     check_eq "Enter だけなら ui.json を作らない" "absent" "$(sha "$(ui_file "$D_REV")")"
     COUNT_PY='import sys
 text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
@@ -227,6 +228,7 @@ print(head.count("選択 [") + head.count("[y/N]:"))'
       ARGS+=(--answer 2 --answer "1,8")
       iso "$D_REV" /usr/bin/python3 "$PTY" --expect '選択 [' --expect '[y/N]:' \
         ${ARGS[@]+"${ARGS[@]}"} --timeout 180 -- "$TAKO_BIN" setup --review > "$TMP/review2.log" 2>&1
+      check_eq "選んだ答えでも最後まで進む（時間切れの 124 でない）" "0" "$?"
       check_eq "おすすめ + /compact と split right の 2 個" '["compact", "split-right"]' \
         "$(jget "$(ui_file "$D_REV")" '[b["id"] for b in d["buttons"]]' 2>/dev/null)"
     else
