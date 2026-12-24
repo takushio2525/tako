@@ -329,12 +329,8 @@ fn issue3191_注入_保存が札の口を通らないと名指す() {
         naked,
     );
     let sync = "tako_core::remote_fs::save_without_turn(&target.host, &target.path, &bytes, force)";
-    assert_named(
-        "crates/tako-app/src/main.rs",
-        "ticket.save(&bytes, force)",
-        sync,
-        sync,
-    );
+    // GUI の背景の書き戻しは、札を持つ押し出し（`RemotePreviewPush`）を `push.run()` で走らせる（#3205）
+    assert_named("crates/tako-app/src/main.rs", "push.run()", sync, sync);
 }
 
 #[test]

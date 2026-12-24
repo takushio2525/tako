@@ -267,7 +267,7 @@ close_previews() {
 # 相手とローカルを決まった中身へ戻し、プレビューを閉じる
 reset() {
   close_previews
-  rm -f "$FAKE_DIR/slow-put" "$FAKE_DIR/fail-put" "$FAKE_DIR/put.log"
+  rm -f "${FAKE_DIR:?}/slow-put" "${FAKE_DIR:?}/fail-put" "${FAKE_DIR:?}/put.log"
   : > "$FAKE_DIR/put.log"
   printf 'A1\nA2\nA3\n' > "$(remote_file h1 a.txt)"
   printf 'C\n' > "$(remote_file h1 c.txt)"
@@ -277,7 +277,8 @@ reset() {
 }
 open_remote() { t remote-folder open-file "$1" "$R/$2" --no-focus > "$D/open.json" && jq -r .pane < "$D/open.json"; }
 cached() { jq -r .cached_path < "$D/open.json"; }
-open_local() { t open "$@" > "$D/open-local.json" && jq -r .pane < "$D/open-local.json"; }
+open_local() { t open --pane "$ROOT" "$@" > "$D/open-local.json" && jq -r .pane < "$D/open-local.json"; }
+jump() { t jump "$1" --pane "$ROOT" --json > "$D/jump.json"; }
 # 全文を置き換えて保存する（応答を save.json へ）
 edit_save() {
   t edit apply "$2" --pane "$1" > /dev/null && t edit save --pane "$1" > "$D/save.json"
@@ -406,15 +407,14 @@ scenario() {
   copy="$(cached)"
   open_local "$b" --line 1 > /dev/null
   edit_save "$p" $'B before back\n'
-  printf 'A1\nA2\nA3\n' > "$a"
   t edit stop --pane "$p" > /dev/null
-  t jump back > "$D/jump.json"
+  jump back
   check_eq "戻る: 同じペインが A の写しを映す" "$p $copy" "$(jq -r '"\(.open.pane) \(.open.path)"' < "$D/jump.json")"
   check_eq "戻る: SSH 先が付いている" "h1:$R/a.txt" "$(origin_of "$p")"
   edit_save "$p" $'A after back\n'
   check_eq "戻った後の保存が A へ届く" 'A after back\n' "$(one_line "$a")"
   t edit stop --pane "$p" > /dev/null
-  t jump forward > /dev/null
+  jump forward
   check_arm "進む: B には SSH 先が付かない" "-" "h1:$R/a.txt" "$(origin_of "$p")"
   edit_save "$p" $'B after forward\n'
   check_eq "進んだ後の保存は B に書かれる" 'B after forward\n' "$(one_line "$b")"
@@ -426,7 +426,7 @@ scenario() {
   open_local "$copy" --line 2 > /dev/null
   open_local "$b" --line 1 > /dev/null
   t close --pane "$p" > /dev/null
-  t jump back > "$D/jump.json"
+  jump back
   q="$(jq -r .open.pane < "$D/jump.json")"
   check_arm "閉じた後の戻る: 新しいペインにも SSH 先が付く" "h1:$R/a.txt" "-" "$(origin_of "$q")"
 
@@ -454,7 +454,7 @@ scenario() {
   edit_save "$p" $'B while pending\n' || true
   check_arm "B を保存しても退避は A の中身のまま" 'A unsent\n' 'B while pending\n' \
     "$(one_line "$(find "$TAKO_DATA_DIR/remote-cache/pending" -name '*.body' | head -n 1)")"
-  rm -f "$FAKE_DIR/fail-put"
+  rm -f "${FAKE_DIR:?}/fail-put"
   t edit stop --pane "$p" > /dev/null
   if [ "$ARM" = fixed ]; then
     open_local "$copy" > /dev/null
@@ -463,7 +463,7 @@ scenario() {
     t remote-folder push h1 "$R/a.txt" > /dev/null
     check_eq "送り直すと A に届く" 'A unsent\n' "$(one_line "$a")"
   else
-    rm -f "$TAKO_DATA_DIR"/remote-cache/pending/*
+    rm -f "${TAKO_DATA_DIR:?}"/remote-cache/pending/*
   fi
 
   echo "== ⑤ 書き戻しの途中で差し替える"
@@ -516,7 +516,7 @@ scenario() {
   check_arm "途中で差し替えた後の失敗が B に付かない" "-" failed "$(state_of "$p")"
   check_eq "失敗した A の中身は退避に残る" 'A fails later\n' \
     "$(one_line "$(find "$TAKO_DATA_DIR/remote-cache/pending" -name '*.body' | head -n 1)")"
-  rm -f "$TAKO_DATA_DIR"/remote-cache/pending/*
+  rm -f "${TAKO_DATA_DIR:?}"/remote-cache/pending/*
 
   echo "== ⑥ 端の場合"
   reset
@@ -527,7 +527,7 @@ scenario() {
     check_arm "${copy##*/}: SSH 先が残らない" "-" "h1:$R/a.txt" "$(origin_of "$q")"
   done
   p="$(open_remote h1 a.txt)"
-  if t open "$W/none.txt" > /dev/null; then fail "無いファイルを開けてしまう"; else pass "無いファイルは開くのを断る"; fi
+  if open_local "$W/none.txt" > /dev/null; then fail "無いファイルを開けてしまう"; else pass "無いファイルは開くのを断る"; fi
   check_eq "断られた後も A のまま" "h1:$R/a.txt" "$(origin_of "$p")"
   t edit apply $'A dirty\n' --pane "$p" > /dev/null
   q="$(open_local "$b")"
@@ -543,6 +543,7 @@ run_arm() {
   ARM="$1" D="$TMP/$1" W="$TMP/$1/work"
   arm_env "$ARM"
   BASE="" LOCAL_ROOT="" SSH_ROOT=""
+  ROOT="$(t list | jq -r '.tabs[0].panes[0].id')"
   reset
   t tree add "$W" > /dev/null && t remote-folder open h1 "$R" --no-terminal > /dev/null \
     || { fail "フォルダと偽の SSH 先を開けない"; return; }
