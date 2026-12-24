@@ -3839,13 +3839,20 @@ impl TakoApp {
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            let _ = this.save_preview_local(pane_id, false);
-                                            cx.notify();
+                                            // ⌘S と同じ 1 実装へ、押したペインを渡す（#3189）
+                                            if !this.save_button_legacy_arm(pane_id, cx) {
+                                                this.save_preview_from_gui(pane_id, false, cx);
+                                            }
                                         }))
                                         .child(crate::ui_text::preview::save_with_key(
                                             tako_core::platform::keys::save_preview(
                                                 tako_core::platform::support::Platform::current(),
                                             ),
+                                        ))
+                                        // #3189: visual-test が実マウスで押す実矩形
+                                        .child(crate::tab_shape::probe_canvas(
+                                            self.panel_click_probe_bounds.clone(),
+                                            format!("preview-save-{}", pane_id.as_u64()),
                                         )),
                                 )
                             })
@@ -5763,7 +5770,7 @@ impl TakoApp {
 
     /// 外部変更の競合の帯（#1659）。タイトルバーの直下に出し、2 択と差分を置く。
     ///
-    /// ボタンは CLI / MCP と同じ口を呼ぶ（上書き = `save_preview_local(force)` =
+    /// ボタンは CLI / MCP と同じ口を呼ぶ（上書き = `save_preview_from_gui(force)` =
     /// `tako edit save --force`、読み直し = `revert_preview_local` = `tako edit reload`、
     /// 差分 = `TextBuffer::disk_diff` = `tako edit diff`）。印は絵文字を使わず GPUI の矩形で描く。
     ///
@@ -5894,12 +5901,9 @@ impl TakoApp {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    // ⌘S と同じく、リモート由来なら背景で押し出す（#966）。上書きなので
+                    // ⌘S と同じ 1 実装（#3189）で、リモート由来なら背景で押し出す（#966）。上書きなので
                     // リモートの競合も踏み越える（#1833。force 無しだと同じ競合で断られる）
-                    if this.save_preview_local(pane_id, true).is_ok() {
-                        this.push_preview_remote_async(pane_id, true, cx);
-                    }
-                    cx.notify();
+                    this.save_preview_from_gui(pane_id, true, cx);
                 })),
             )
             .when(!deleted && !remote, |d| {
