@@ -4549,7 +4549,8 @@ impl TakoApp {
         // （閉じても「押し出せていない保存」は残り、`push` で再試行できる）
         self.preview_remote_read_only.remove(&pane_id);
         self.preview_remote_push.remove(&pane_id);
-        self.remote_push_again.remove(&pane_id);
+        self.remote_push_again
+            .retain(|(pane, _), _| *pane != pane_id);
         self.preview_pdf_char_bounds.remove(&pane_id);
         self.preview_pdf_highlight_paint_count.remove(&pane_id);
         self.preview_pdf_page_image_bounds.remove(&pane_id);

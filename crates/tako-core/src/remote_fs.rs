@@ -1948,6 +1948,40 @@ pub fn local_cache_path(cache: &Path, host: &str, path: &str) -> PathBuf {
         .join(format!("{}-{}", short_hash(path), base_name(path)))
 }
 
+/// 手元の写しが指す SSH 先のファイル（[`RemoteCopies`]）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteCopy {
+    pub remote: RemoteRef,
+    /// 書けないと分かっている（[`RemoteStat::writable_hint`] が偽）
+    pub read_only: bool,
+}
+
+/// 開いた写し（手元のパス）から SSH 先を引く表（#3205）。
+///
+/// プレビューが映すのは手元の写しなので、「いま映しているファイルの保存を SSH 先へも送るか」は
+/// **映しているパス**から決まる。ペインの側に印だけを持つと、ペインの中身が別のファイルへ替わっても前の印が残り、
+/// 替えた後のファイルの中身を前の SSH 先へ書く。逆に、替えるときに印を消すだけだと、写しへ戻ったとき
+/// （ジャンプ履歴の戻る / 進む）に印が付かず、保存が手元の写しで終わる。
+///
+/// 写しのパスは（ホスト, パス）ごとに 1 つ（[`local_cache_path`]）なので、表は開いた SSH 先のファイルの数だけ持つ
+#[derive(Debug, Default)]
+pub struct RemoteCopies {
+    by_path: std::collections::HashMap<PathBuf, RemoteCopy>,
+}
+
+impl RemoteCopies {
+    /// `shown`（プレビューが映している写しのパス）が `remote` の写しだと覚える。開き直しは素性を新しい方へ替える
+    pub fn remember(&mut self, shown: &Path, remote: RemoteRef, read_only: bool) {
+        self.by_path
+            .insert(shown.to_path_buf(), RemoteCopy { remote, read_only });
+    }
+
+    /// `shown` が写しなら SSH 先のファイル（手元のファイルなら `None`）
+    pub fn find(&self, shown: &Path) -> Option<&RemoteCopy> {
+        self.by_path.get(shown)
+    }
+}
+
 /// リモートファイルをローカルのキャッシュへ落とし、パスと素性を返す。
 ///
 /// プレビューは**この実体（ローカル）**を開くので、構文色・md・画像・PDF・目次・リンクの
@@ -4588,6 +4622,38 @@ drwx******    1 -        -           49152 Aug 23 22:34 dev
         assert_ne!(local, local_cache_path(cache, "win", "/C:/Users/u/b/a.md"));
         // 別のホストも分かれる
         assert_ne!(local, local_cache_path(cache, "other", "/C:/Users/u/a.md"));
+    }
+
+    /// #3205: プレビューが映しているパスから SSH 先を引く（ペインの中身が替わったら、これで印を決め直す）
+    #[test]
+    fn 写しのパスからだけssh先を引ける() {
+        let cache = Path::new("/cache");
+        let a = RemoteRef::new("web", "/srv/app/a.txt");
+        let c = RemoteRef::new("db", "/srv/app/a.txt");
+        let copy_a = local_cache_path(cache, &a.host, &a.path);
+        let copy_c = local_cache_path(cache, &c.host, &c.path);
+        let mut copies = RemoteCopies::default();
+        assert_eq!(copies.find(&copy_a), None, "開いていない写し");
+        copies.remember(&copy_a, a.clone(), false);
+        copies.remember(&copy_c, c.clone(), true);
+
+        // 同じパスでもホストが違えば別の写し
+        assert_eq!(copies.find(&copy_a).map(|f| &f.remote), Some(&a));
+        assert_eq!(copies.find(&copy_c).map(|f| &f.remote), Some(&c));
+        // 手元のファイルは、名前が同じでも・SSH 先と同じパスでも写しではない
+        for local in ["/work/a.txt", "/srv/app/a.txt"] {
+            assert_eq!(copies.find(Path::new(local)), None, "{local}");
+        }
+        let same_name = Path::new("/work").join(copy_a.file_name().unwrap());
+        assert_eq!(
+            copies.find(&same_name),
+            None,
+            "写しと同じ名前のローカルのファイル"
+        );
+
+        // 開き直しは素性を新しい方へ替える（書けるようになった・書けなくなった）
+        copies.remember(&copy_c, c, false);
+        assert_eq!(copies.find(&copy_c).map(|f| f.read_only), Some(false));
     }
 
     #[test]

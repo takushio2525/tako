@@ -286,7 +286,7 @@ fn 帯の上書きはリモートにもforceで押し出す() {
         "GUI の保存がリモートへ force 無しで押し出す = 同じ競合で断られて抜けられない",
     );
     app.require("push_preview_remote_async").must_contain(
-        "ticket.save(&bytes, force)",
+        "preview_remote_push_place(pane_id, force)",
         "押し出しが force を書き戻しへ渡していない",
     );
 }

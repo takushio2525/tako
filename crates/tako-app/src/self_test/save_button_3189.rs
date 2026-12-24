@@ -389,7 +389,7 @@ async fn vt3189_settled(
         state_wait_budget(Duration::from_secs(20), machine_busy()),
         move |app| {
             app.preview_remote_push.get(&pane) != Some(&RemotePush::Uploading)
-                && !app.remote_push_again.contains(&pane)
+                && !app.remote_push_again.keys().any(|(p, _)| *p == pane)
         },
     )
     .await;

@@ -78,6 +78,16 @@ change-type tag. Entries without a platform tag apply to every platform.
   character and deleting it no longer enables Save. In files that start with a BOM, typing at the very start on the
   phone no longer pushes the BOM into the middle of the text, and saving a second time in a row is no longer
   refused. When format on save changes the file, the phone now shows the formatted text (#3192)
+- SSH 先のファイルを開いたプレビューで続けて手元のファイルを開いて保存すると、その中身が前に開いていた SSH 先の
+  ファイルにも書かれ、元の中身が失われていた問題を修正（ボタン・⌘S・自動保存・`tako edit save`・スマホのどれでも
+  起きていた）。保存は、いま開いているファイルにだけ書く。前のファイルの「読み取り専用」や「送れていません」も
+  次のファイルに残らない。SSH 先へ送っている途中で別のファイルを開いても、送っていた内容は元のファイルに届き、
+  届かなければ通知を出して手元に残す (#3205)
+  Fixed a data loss issue: after viewing a file on an SSH host in a preview pane, opening a local file in the same
+  pane and saving it also wrote its contents over the SSH file (with the Save button, ⌘S, autosave, `tako edit save`,
+  and saving from the phone). Saving now writes only to the file that is open. The previous file's "read-only" and
+  "not sent" states no longer carry over either. If you open another file while a save is still being sent, the
+  content still reaches the original file; if it cannot, tako notifies you and keeps it locally (#3205)
 
 ## [0.8.49] - 2026-12-24
 

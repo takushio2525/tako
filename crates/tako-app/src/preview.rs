@@ -571,6 +571,18 @@ pub fn save_button_legacy() -> bool {
         )
 }
 
+/// `TAKO_3205_LEGACY=1` で **#3205 前の挙動**へ戻す（同一バイナリで A/B を取る入口）:
+/// ペインの中身を差し替えても「SSH 先のどのファイルか」の印が残り、替えた後のファイルの保存が前の SSH 先へも
+/// 書かれる。送っている途中の 2 回目の保存は、送り終えたときにペインが持つ中身を送る。
+/// 検証プロセスの門の内側でだけ読む = 本番の GUI では効かない
+pub fn remote_origin_carryover_legacy() -> bool {
+    tako_core::paths::is_verification_process()
+        && matches!(
+            std::env::var("TAKO_3205_LEGACY").ok().as_deref(),
+            Some("1" | "true" | "on")
+        )
+}
+
 /// `TAKO_1661_LEGACY=1` で **#1661 前の挙動**へ戻す（同一バイナリで A/B を取る入口）:
 /// Markdown を編集して抜けてもコード表示のまま（目次も空のまま）・編集中の目次は出ない・
 /// レイアウトにも編集中の表示モード（`code`）を書く

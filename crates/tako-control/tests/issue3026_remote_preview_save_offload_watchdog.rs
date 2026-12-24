@@ -27,7 +27,8 @@
 //! 6. GUI の host（`impl PreviewHost for TakoApp`）の `save_preview_place` は同期の押し出し
 //!    （`push_preview_remote_sync` / `save_file(`）を呼ばず、写し（`preview_remote_push_place(`）を返す。写しは札を取る。
 //!    `land_preview_push` は同期の保存の後半と同じ `apply_remote_push_result(` で反映する
-//! 7. GUI の背景の押し出し（`push_preview_remote_async`）も札を取り、同じ口（`ticket.save(`）で書き戻す
+//! 7. GUI の背景の押し出し（`push_preview_remote_async`）も CLI / MCP と同じ写し（`preview_remote_push_place(` = 札を取る）を
+//!    作り、背景（`start_remote_push`）は同じ本体（`push.run()` = 札の番を待つ）で書き戻す
 //!    （重なった保存の順序）
 //! 8. GUI の再生ボタン（`run_preview_file`）の `Run` は IPC の受け口と同じ `dispatch_off_ui(` を通る
 //!    （同期の `tako_control::dispatch(` を直に呼ぶと、実行の前の保存が SSH 先のプレビューを UI スレッドで押し出す）
@@ -451,21 +452,22 @@ fn scan(s: &Sources) -> Vec<String> {
         "押し出しの写しが順番札を取っていない（札の順 = 本文を写した順）",
     );
 
-    // 7. GUI の背景の押し出しも札の順
-    match fn_span(&s.main, "push_preview_remote_async") {
-        None => out.push(format!(
-            "{MAIN}:1 `fn push_preview_remote_async(` が無い（走査の空振り）"
-        )),
-        Some((start, end)) => {
-            let body = &s.main[start..end];
-            let ticket = body.find("push_ticket(");
-            let save = body.find("ticket.save(");
-            if !matches!((ticket, save), (Some(t), Some(s)) if t < s) || skips_ticket(body) {
-                out.push(format!(
-                    "{MAIN}:{} `push_preview_remote_async` が札（`push_ticket(`）を取って札の口（`ticket.save(` = 番を待って\
-                     から書き戻す）を通していない = CLI / MCP の保存と重なると古い本文が後から被さる（#3026）",
-                    line_at(&s.main, start)
-                ));
+    // 7. GUI の背景の押し出しも札の順（写しは上の 1 実装・書き戻しは `RemotePreviewPush::run`）
+    for (name, needle) in [
+        ("push_preview_remote_async", "preview_remote_push_place("),
+        ("start_remote_push", "push.run()"),
+    ] {
+        match fn_span(&s.main, name) {
+            None => out.push(format!("{MAIN}:1 `fn {name}(` が無い（走査の空振り）")),
+            Some((start, end)) => {
+                let body = &s.main[start..end];
+                if !body.contains(needle) || skips_ticket(body) {
+                    out.push(format!(
+                        "{MAIN}:{} `{name}` が札の口（`{needle}` = 本文を写した時点で札を取り、番を待ってから書き戻す）を\
+                         通していない = CLI / MCP の保存と重なると古い本文が後から被さる（#3026）",
+                        line_at(&s.main, start)
+                    ));
+                }
             }
         }
     }
@@ -683,11 +685,11 @@ fn issue3026_注入_guiの背景の押し出しが札を待たないと名指す
     let s = sources();
     let main = inject(
         &s.main,
-        "ticket.save(&bytes, force)",
-        "tako_core::remote_fs::save_without_turn(&remote.host, &remote.path, &bytes, force)",
+        "push.run()",
+        "tako_core::remote_fs::save_without_turn(&push.remote.host, &push.remote.path, &push.bytes, push.force)",
         "GUI の背景の押し出しが札を待たない",
     );
-    let (start, _) = fn_span(&main, "push_preview_remote_async").unwrap();
+    let (start, _) = fn_span(&main, "start_remote_push").unwrap();
     let line = line_at(&main, start);
     let found = scan(&Sources { main, ..sources() });
     assert_named(

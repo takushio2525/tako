@@ -2804,12 +2804,18 @@ struct TakoApp {
     /// リモートへの書き戻しの進行状態（#966）。GUI の ⌘S は**背景で押し出す**ので、
     /// 「ローカルへは書けたがリモートはまだ」を画面と応答の両方に出すために持つ
     preview_remote_push: HashMap<PaneId, RemotePush>,
-    /// 押し出し中にもう一度保存されたペイン（#966）。終わってから 1 回だけ押し直す
-    /// （保存のたびに背景ジョブを積み上げると、遅い相手で順序が入れ替わる）
-    remote_push_again: std::collections::HashSet<PaneId>,
-    /// CLI / MCP の保存の押し出し（#3026 の背景の段）の着地で拾った「もう 1 回押し出す」ペイン。
-    /// 着地（dispatch）には Context が無いので、後処理（`after_dispatch`）が GUI の背景の押し出しで流す
-    remote_repush_pending: std::collections::HashSet<PaneId>,
+    /// 開いた写し（手元のパス）→ SSH 先（#3205）。ペインの中身が替わるたびに、上の 3 つを
+    /// **いま映しているファイル**から決め直す（[`Self::settle_remote_origin`]）
+    remote_copies: tako_core::remote_fs::RemoteCopies,
+    /// 押し出し中にもう一度保存された中身（#966）。終わってから 1 回だけ押し出す
+    /// （保存のたびに背景ジョブを積み上げると、遅い相手で順序が入れ替わる）。
+    /// **保存した時点の中身と宛先**を持つ（#3205。ペインの番号だけを覚えると、待つ間に別のファイルへ
+    /// 差し替わったとき、保存した中身が消えるか、替えた後の中身を送ってしまう）
+    remote_push_again:
+        HashMap<(PaneId, tako_core::remote_fs::RemoteRef), tako_control::RemotePreviewPush>,
+    /// 着地で拾った「もう 1 回押し出す」中身（#3026）。着地（dispatch）には Context が無いので、
+    /// 後処理（`drain_remote_repush`）が GUI の背景の押し出しで流す
+    remote_repush_pending: Vec<tako_control::RemotePreviewPush>,
     /// リモート操作の通知（#919）。サイドバー上部に出す。
     /// **失敗は自動で消さない**（静かな失敗を作らないため）
     remote_notice: Option<RemoteNotice>,
@@ -5463,8 +5469,9 @@ impl TakoApp {
             preview_remote_origins: HashMap::new(),
             preview_remote_read_only: std::collections::HashSet::new(),
             preview_remote_push: HashMap::new(),
-            remote_push_again: std::collections::HashSet::new(),
-            remote_repush_pending: std::collections::HashSet::new(),
+            remote_copies: Default::default(),
+            remote_push_again: HashMap::new(),
+            remote_repush_pending: Vec::new(),
             remote_notice: None,
             notice_scroll: gpui::ScrollHandle::new(),
             remote_file_loading: HashMap::new(),
@@ -8436,11 +8443,8 @@ impl TakoApp {
         self.drain_resources_pending(cx);
         // #1510: dispatch の内側（`tako welcome next|auto` / 確かめの着地）で頼まれた導線の続き
         self.drain_welcome_pending(cx);
-        // #3026: CLI / MCP の保存の押し出しの最中に GUI の保存（⌘S・自動保存）が来たペインを、着地の後に
-        // 最新の本文でもう 1 回押し出す（GUI の背景の押し出しの「終わってから 1 回だけ押し直す」と同じ）
-        for pane in std::mem::take(&mut self.remote_repush_pending) {
-            self.push_preview_remote_async(pane, false, cx);
-        }
+        // #3026: CLI / MCP の保存の押し出しの最中に来た GUI の保存（⌘S・自動保存）を、着地の後に押し出す
+        self.drain_remote_repush(cx);
         // セッション起動後の遅延書き込み（orchestrator spawn の claude 起動コマンド等）
         for (pane, data) in std::mem::take(&mut self.pending_writes) {
             if let Some(session) = self.terminals.get(&pane) {
@@ -17740,41 +17744,97 @@ impl TakoApp {
     /// 進行中にもう一度保存されたら、終わってから 1 回だけ押し直す（積み上げない）。
     /// `force` は競合を承知で上書きする（帯の「上書き保存」= `tako edit save --force`。#1833）
     fn push_preview_remote_async(&mut self, pane_id: PaneId, force: bool, cx: &mut Context<Self>) {
-        if Self::remote_edit_legacy() {
-            return;
-        }
-        let Some(remote) = self.preview_remote_ref(pane_id) else {
-            return;
-        };
-        let Some(bytes) = self.preview_remote_payload(pane_id) else {
+        let in_flight = self.preview_remote_push.get(&pane_id) == Some(&RemotePush::Uploading);
+        // 本文・宛先・札を写す口は CLI / MCP の保存と同じ（札は本文を写したのと同じ時点で取る = 同じファイルへの
+        // 書き戻しは本文を写した順に 1 本ずつ。#3026）
+        let Ok(Some(push)) = self.preview_remote_push_place(pane_id, force) else {
             return;
         };
-        if self.preview_remote_push.get(&pane_id) == Some(&RemotePush::Uploading) {
-            // 進行中。終わったところで最新の内容をもう一度押し出す
-            self.remote_push_again.insert(pane_id);
+        if in_flight {
+            // 進行中。終わったところで、いま写した中身を 1 回だけ押し出す（後の保存が置き換える）
+            let key = (pane_id, push.remote.clone());
+            let push = tako_control::RemotePreviewPush {
+                force: false,
+                ..push
+            };
+            self.remote_push_again.insert(key, push);
             return;
         }
-        self.preview_remote_push
-            .insert(pane_id, RemotePush::Uploading);
-        let target = remote.clone();
-        // #3026: 同じファイルへの書き戻しは札の順（= 本文を写した順）に 1 本ずつ。CLI / MCP の保存（背景の段）と
-        // 重なっても、古い本文が後から被さらない。札は本文を写したここ（UI スレッド）で取る
-        let ticket = tako_core::remote_fs::push_ticket(&remote.host, &remote.path);
+        self.start_remote_push(push, cx);
+    }
+
+    /// 写し終えた押し出しを背景で走らせる（GUI の保存と、待たせていた 2 回目の保存）
+    fn start_remote_push(&mut self, push: tako_control::RemotePreviewPush, cx: &mut Context<Self>) {
+        if self.pane_shows_remote(push.pane, &push.remote) {
+            self.preview_remote_push
+                .insert(push.pane, RemotePush::Uploading);
+        }
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { ticket.save(&bytes, force) })
-                .await;
+            let pushed = cx.background_spawn(async move { push.run() }).await;
             this.update(cx, |this, cx| {
-                let _ = this.apply_remote_push_result(pane_id, &target, result);
-                if this.remote_push_again.remove(&pane_id) {
-                    // 進行中に入った保存を 1 回だけ拾う
-                    this.push_preview_remote_async(pane_id, false, cx);
+                let landed = this.land_preview_push(&pushed);
+                if let (tako_control::PreviewPushLanding::Gone, Err(e)) = (landed, &pushed.result) {
+                    // 送れなかったことを出す見出しがもう無い（CLI / MCP の保存は応答が言う）
+                    this.set_remote_notice(
+                        crate::ui_text::remote_folder::push_failed_after_leaving(
+                            &pushed.remote.label(),
+                            &tako_control::RemotePreviewPushed::failure_message(e),
+                        ),
+                        true,
+                    );
                 }
+                this.drain_remote_repush(cx);
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// 着地で拾った 2 回目の保存を流す
+    fn drain_remote_repush(&mut self, cx: &mut Context<Self>) {
+        for push in std::mem::take(&mut self.remote_repush_pending) {
+            if preview::remote_origin_carryover_legacy() {
+                // 修正前: 写した中身を使わず、ペインがいま持つ中身を押し出す
+                let pane = push.pane;
+                drop(push);
+                self.push_preview_remote_async(pane, false, cx);
+                continue;
+            }
+            self.start_remote_push(push, cx);
+        }
+    }
+
+    /// `pane` がいま `remote` を映しているか（押し出しの結果をペインへ反映してよいか）
+    fn pane_shows_remote(&self, pane: PaneId, remote: &tako_core::remote_fs::RemoteRef) -> bool {
+        self.previews.contains_key(&pane) && self.preview_remote_origins.get(&pane) == Some(remote)
+    }
+
+    /// ペインの「SSH 先のどのファイルか」を、いま映すファイル（`shown`）から決め直す（#3205）。
+    ///
+    /// - 手元のファイルなら印を外す（残すと、このファイルの保存が前の SSH 先へも書かれる）
+    /// - 別の SSH 先の写しなら、その SSH 先の印にする（ジャンプ履歴で写しへ戻ったときもここで付き直す）
+    /// - 同じ SSH 先のままなら触らない（書き戻しの途中・送れていないの状態を保つ）
+    ///
+    /// 外すのは印だけで、送れていない保存の退避（`remote-cache/pending/`）と、待たせている 2 回目の保存は残す
+    fn settle_remote_origin(&mut self, pane: PaneId, shown: &std::path::Path) {
+        if preview::remote_origin_carryover_legacy() {
+            return;
+        }
+        let copy = self.remote_copies.find(shown).cloned();
+        if self.preview_remote_origins.get(&pane) == copy.as_ref().map(|c| &c.remote) {
+            return;
+        }
+        match copy {
+            Some(copy) => {
+                self.set_preview_remote_origin(pane, copy.remote, copy.read_only);
+            }
+            None => {
+                self.preview_remote_origins.remove(&pane);
+                self.preview_remote_read_only.remove(&pane);
+                self.preview_remote_push.remove(&pane);
+            }
+        }
     }
 
     /// リモート由来プレビューの書き戻し状態（応答・ヘッダ共通の 1 実装）
@@ -28811,6 +28871,10 @@ impl UiStateHost for TakoApp {
         remote: tako_core::remote_fs::RemoteRef,
         read_only: bool,
     ) {
+        if let Some(shown) = self.previews.get(&pane) {
+            self.remote_copies
+                .remember(&shown.path, remote.clone(), read_only);
+        }
         self.preview_remote_origins.insert(pane, remote);
         if read_only {
             self.preview_remote_read_only.insert(pane);
@@ -29633,6 +29697,8 @@ impl PreviewHost for TakoApp {
             self.preview_navigation_panel = None;
         }
         self.previews.insert(pane, state);
+        // #3205: 前のファイルの SSH 先を持ち越さない（残すと、このファイルの保存がそこへも書かれる）
+        self.settle_remote_origin(pane, path);
         // #1733: 一覧は dispatch `RunResolve` を background で取る（dispatch の内側 = Context が無いので
         // 積んでおき、`after_dispatch` の `drain_pending_preview_loads` が流す）
         self.queue_run_resolve(pane, path);
@@ -29804,16 +29870,20 @@ impl PreviewHost for TakoApp {
         pushed: &tako_control::RemotePreviewPushed,
     ) -> tako_control::PreviewPushLanding {
         let pane = pushed.pane;
-        let same_file = self.previews.contains_key(&pane)
-            && self.preview_remote_origins.get(&pane) == Some(&pushed.remote);
-        if !same_file {
+        // 押し出しの最中に来た GUI の保存（⌘S・自動保存）は、写しておいた中身をもう 1 回押し出す（後処理で流す）。
+        // ペインが別のファイルへ移っていても送る（保存した時点では「保存しました」と言っている。#3205）
+        let again = self
+            .remote_push_again
+            .remove(&(pane, pushed.remote.clone()));
+        self.remote_repush_pending.extend(again);
+        if !self.pane_shows_remote(pane, &pushed.remote) {
+            if pushed.result.is_ok() {
+                // 書けた = 前の退避も片付いた。同じファイルを映すほかのペインの「送れていない」を外す
+                self.drop_stale_remote_push(&pushed.remote);
+            }
             return tako_control::PreviewPushLanding::Gone;
         }
         let applied = self.apply_remote_push_result(pane, &pushed.remote, pushed.result.clone());
-        // 押し出しの最中に GUI の保存（⌘S・自動保存）が来ていれば、最新の本文でもう 1 回押し出す（後処理で流す）
-        if self.remote_push_again.remove(&pane) {
-            self.remote_repush_pending.insert(pane);
-        }
         tako_control::PreviewPushLanding::Applied(applied)
     }
 
@@ -95486,6 +95556,8 @@ mod self_test {
                         );
                         app.preview_remote_origins.remove(&pane);
                         app.preview_remote_read_only.remove(&pane);
+                        // 手元の固定ファイルを SSH 先に見立てた跡を、後の項目へ持ち越さない（#3205）
+                        app.remote_copies = Default::default();
                         app.remove_pane_with(pane, CloseReason::Explicit(CloseOrigin::Internal), cx);
                         cx.notify();
                         out
@@ -95603,6 +95675,7 @@ mod self_test {
                         )
                         .is_err()
                             && tako_core::remote_fs::has_pending(unreachable_host, remote_path);
+                        app.remote_copies = Default::default();
                         app.remove_pane_with(pane, CloseReason::Explicit(CloseOrigin::Internal), cx);
                         cx.notify();
                         (
