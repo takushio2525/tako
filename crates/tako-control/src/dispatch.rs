@@ -35170,7 +35170,7 @@ mod tests {
         fn read_preview_buffer(&self, pane: PaneId, f: &mut dyn FnMut(&str, u64)) -> bool {
             match self.preview_edits.get(&pane.as_u64()) {
                 Some((_, _, buffer)) => {
-                    f(buffer.text(), buffer.version());
+                    f(&buffer.file_text(), buffer.version());
                     true
                 }
                 None => false,
@@ -35410,7 +35410,7 @@ mod tests {
             let bytes = self
                 .preview_edits
                 .get(&pane.as_u64())
-                .map(|edit| edit.2.text().as_bytes().to_vec())
+                .map(|edit| edit.2.file_text().into_owned().into_bytes())
                 .unwrap_or_default();
             let ticket = tako_core::remote_fs::push_ticket(&remote.host, &remote.path);
             self.remote_push_states
@@ -67949,6 +67949,42 @@ tako | pane 2 [ compact ]       [-]
         assert_eq!(file_status(&back, "a.rs"), "restored");
         assert_eq!(buffer_text(&host, pane), A_RS_2045);
         assert_eq!(read_in(&dir, "b.txt"), "needle\r\nneedle\r\n");
+    }
+
+    /// #3190: BOM 付きのファイルを開いていても、検索の指紋（全バイト）と突き合い、1 行目の書き換えが
+    /// ずれず、取り消せる。保存したファイルの BOM は 1 つのまま
+    #[test]
+    fn issue3190_bom付きのファイルを開いていても1行目へ当てて戻せる() {
+        let dir = replace_tree("3190-buffer-bom");
+        let original = "\u{feff}needle = needle\r\n";
+        std::fs::write(dir.join("a.rs"), original).unwrap();
+        let mut host = MockHost::new();
+        host.preview_real_files = true;
+        let pane = host.root_pane();
+        let shown = dir.join("a.rs").display().to_string();
+        host.previews.insert(pane, (shown, PreviewModeWire::Code));
+        host.set_preview_editing(PaneId::from_raw(pane), true)
+            .unwrap();
+        show_needle(&mut host, &dir);
+        let out = replace_shown(&mut host, "pin", None, None, true).unwrap();
+        assert_eq!(out["status"], json!("replaced"), "{out}");
+        assert_eq!(buffer_text(&host, pane), "pin = pin\r\n");
+        let back = undo(&mut host, true);
+        assert_eq!(file_status(&back, "a.rs"), "restored", "{back}");
+        assert_eq!(buffer_text(&host, pane), "needle = needle\r\n");
+
+        show_needle(&mut host, &dir);
+        replace_shown(&mut host, "pin", None, None, true).unwrap();
+        dispatch(
+            &mut host,
+            Request::PreviewSave {
+                pane: Some(pane),
+                force: false,
+            },
+            PaneOrigin::Cli,
+        )
+        .unwrap();
+        assert_eq!(read_in(&dir, "a.rs"), "\u{feff}pin = pin\r\n");
     }
 
     /// CLI の 1 回で済む形（`tako search needle --replace pin --yes`）: 探してから全部に当て、

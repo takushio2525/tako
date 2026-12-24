@@ -897,6 +897,15 @@ fn to_lsp_version(version: u64) -> i32 {
     i32::try_from(version).unwrap_or(i32::MAX)
 }
 
+/// 開いていない文書の本文をディスクから読む（UTF-8 でない所は置き換える）。
+///
+/// 編集バッファ・プレビューの表示と同じ本文にする（先頭の BOM を外す = VS Code と同じ）。サーバへ
+/// 送る本文と、返ってきた位置を直す本文のどちらかだけに BOM が残ると、1 行目の桁がずれる（#3190）
+fn read_document(path: &Path) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(tako_core::text_edit::file_body(&String::from_utf8_lossy(&bytes)).to_string())
+}
+
 /// URI の照合用の正規化（`%XX` を解き、Windows のドライブ文字を小文字へ）。
 /// サーバが返す URI はこちらが送った綴りと符号化の流儀が違いうる（`%3A` / `C:`）
 fn uri_key(uri: &str) -> String {
@@ -1771,10 +1780,7 @@ impl Shared {
             }
             inner.docs.contains_key(&main_uri)
         };
-        let text = (!already)
-            .then(|| std::fs::read(&main).ok())
-            .flatten()
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+        let text = (!already).then(|| read_document(&main).ok()).flatten();
         Some(HiddenMain {
             uri: main_uri,
             language_id,
@@ -1879,10 +1885,9 @@ impl Shared {
         let Some(path) = tako_core::lsp::goto::path_of_uri(uri, cfg!(windows)) else {
             return;
         };
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(text) = read_document(&path) else {
             return;
         };
-        let text = String::from_utf8_lossy(&bytes);
         let mut guard = self.lock();
         let inner = &mut *guard;
         // 読んでいるあいだに利用者が開き直した・手放した本体には触らない
@@ -3486,11 +3491,9 @@ impl PlaceSource<'_> {
         let path = tako_core::lsp::goto::path_of_uri(uri, cfg!(windows))?;
         let shared = self.shared;
         let text = self.texts.entry(uri.to_string()).or_insert_with(|| {
-            shared.shadow_text(uri).or_else(|| {
-                std::fs::read(&path)
-                    .ok()
-                    .map(|b| String::from_utf8_lossy(&b).into_owned())
-            })
+            shared
+                .shadow_text(uri)
+                .or_else(|| read_document(&path).ok())
         });
         Some(super::xref::place_of(
             uri.to_string(),
@@ -3837,9 +3840,7 @@ impl Shared {
                 let shadow = self.shadow_text(&location.uri);
                 let disk = match &shadow {
                     Some(_) => None,
-                    None => std::fs::read(&path)
-                        .ok()
-                        .map(|b| String::from_utf8_lossy(&b).into_owned()),
+                    None => read_document(&path).ok(),
                 };
                 let source = shadow.as_deref().or(disk.as_deref());
                 Some(super::goto::locate(
@@ -4060,10 +4061,10 @@ impl Shared {
         let source = match document {
             Some(document) => std::borrow::Cow::Borrowed(document),
             None => {
-                let bytes = std::fs::read(path).map_err(|e| GotoError::Unreadable {
+                let text = read_document(path).map_err(|e| GotoError::Unreadable {
                     error: e.kind().to_string(),
                 })?;
-                std::borrow::Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
+                std::borrow::Cow::Owned(text)
             }
         };
         match self.open(path, &source, 0) {
@@ -4394,10 +4395,8 @@ impl Shared {
                 let text = if source {
                     Some(base.clone())
                 } else {
-                    self.shadow_text(&file.uri).or_else(|| {
-                        let bytes = std::fs::read(path.as_ref()?).ok()?;
-                        Some(String::from_utf8_lossy(&bytes).into_owned())
-                    })
+                    self.shadow_text(&file.uri)
+                        .or_else(|| read_document(path.as_ref()?).ok())
                 };
                 let take = file.edits.len().min(budget);
                 budget -= take;
