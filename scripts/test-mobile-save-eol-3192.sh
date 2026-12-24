@@ -68,9 +68,11 @@ tako_exit_trap cleanup "スマホからの保存と改行（#3192）の実経路
 isolated_gui_bins || exit 1
 
 # --- 偽の tailscale / ssh / sftp / ログインシェル ---------------------------------------
-mkdir -p "$TMP/home" "$TMP/stubs" "$TMP/work" "$FAKE_DIR/remote$REMOTE_DIR" "$DUMP_DIR"
-echo '{}' > "$TMP/stubs/serve.json"
-cat > "$TMP/stubs/tailscale" <<'SH'
+mkdir -p "$TMP/home" "$TMP/stubs" "$TMP/ts" "$TMP/work" "$FAKE_DIR/remote$REMOTE_DIR" "$DUMP_DIR"
+# 偽の tailscale は PATH の外に置く。隔離中の門（#2619）は PATH で引ける `tailscale` を本物とみなし、
+# `TAKO_TAILSCALE_BIN` が同じファイルを指していると serve を断る
+echo '{}' > "$TMP/ts/serve.json"
+cat > "$TMP/ts/tailscale" <<'SH'
 #!/bin/sh
 STATE="$(dirname "$0")"
 [ "${1:-}" = "--socket" ] && shift 2
@@ -189,7 +191,7 @@ case "\$*" in
 esac
 exec /bin/sh "\$@"
 SH
-fake_exec_warm "$TMP/stubs/tailscale" "$TMP/stubs/ssh" "$TMP/stubs/sftp" "$TMP/stubs/isosh" || exit 1
+fake_exec_warm "$TMP/ts/tailscale" "$TMP/stubs/ssh" "$TMP/stubs/sftp" "$TMP/stubs/isosh" || exit 1
 
 # --- 隔離した環境 -----------------------------------------------------------------------
 REAL_HOME="$HOME"
@@ -202,19 +204,21 @@ export TAKO_ISOLATED=1 TAKO_PERSIST=0 TAKO_AUTO_RENAME=0
 export TAKO_DATA_DIR="$TMP/data" TAKO_DISCOVERY_DIR="$TMP/disc" TAKO_REMOTE_STATE_DIR="$TMP/remote"
 export TAKO_ORCHESTRATOR_DIR="$TMP/orch" TAKO_SESSIONS_FILE="$TMP/sessions.yaml"
 export TAKO_PANE_LOG_DIR="$TMP/panelogs" TAKO_WORKERS_FILE="$TMP/workers.yaml"
-export TAKO_TMUX_SOCKET="tk3192-$$" TAKO_TAILSCALE_BIN="$TMP/stubs/tailscale"
+export TAKO_TMUX_SOCKET="tk3192-$$" TAKO_TAILSCALE_BIN="$TMP/ts/tailscale"
 # #841: ループバック TCP では接続元プロセスを検証する。serve の代わりに繋ぐのは curl と Playwright の中継（node）
 export TAKO_REMOTE_TRUSTED_PEER_NAMES="curl,node"
 # #1452: 承認は「呼び出し元が tako-app か」も見る。この隔離環境では curl を GUI 側として名乗る
 export TAKO_REMOTE_TRUSTED_ADMIN_NAMES="curl"
 mkdir -p "$TAKO_DATA_DIR" "$TAKO_DISCOVERY_DIR" "$TAKO_REMOTE_STATE_DIR" "$TAKO_ORCHESTRATOR_DIR"
-for name in ssh sftp tailscale; do
+for name in ssh sftp; do
   case "$(command -v "$name")" in
     "$TMP"/*) : ;;
     *) echo "砂場の PATH の $name が偽物でない"; exit 1 ;;
   esac
 done
-if command -v claude > /dev/null 2>&1; then echo "砂場の PATH に claude が居る"; exit 1; fi
+for name in tailscale claude; do
+  if command -v "$name" > /dev/null 2>&1; then echo "砂場の PATH に $name が居る"; exit 1; fi
+done
 
 echo "== 準備: 隔離した tako-app"
 rc=0
@@ -289,12 +293,27 @@ bom-drop.csv|${BOM}a\r\nb\r\n|1|${BOM}YXa\r\nb\r\n|${BOM}Xa\nb\n"
 
 big_lines() { perl -e 'binmode STDOUT; for my $i (0 .. 29999) { print "line $i", ($i % 3 == 1 ? "\n" : "\r\n") }'; }
 
+# 開いているプレビューを全部閉じる
+close_previews() {
+  local pane
+  for pane in $("$TAKO_BIN" list | jq -r '.tabs[].panes[] | select(.preview != null) | .id'); do
+    "$TAKO_BIN" close --pane "$pane" > /dev/null || fail "プレビューのペイン ${pane} を閉じられない"
+  done
+}
+
 #   phase <段> [daemon の env…]
+#
+# 保存先のプレビューは同じペインを使い回す。SSH 先のファイルを出したペインで続けてローカルのファイルを
+# 開いて保存すると SSH 先のほうへも書かれる（#3192 とは別の不具合）ので、段の頭でプレビューを閉じ、
+# ローカルを全部済ませてから SSH 先へ進む
 phase() {
   local phase="$1" site name file drop fixed legacy expect plan="" pw_rc=0 got want_saves
   shift
   echo "== ${phase}: daemon を起こし、PWA で開く → 直す → 保存する、を続けて 2 回"
+  close_previews
   start_daemon ${@+"$@"} || return
+  big_lines > "$TMP/work/big.txt"
+  plan="$(jq -cn --arg root "$LOCAL_ROOT" '{name:"local-big.txt",root:$root,file:"big.txt",dropFirst:false}')"
   for site in local ssh; do
     while IFS='|' read -r name file drop fixed legacy; do
       # shellcheck disable=SC2059
@@ -303,8 +322,6 @@ phase() {
         --arg file "$name" --argjson drop "$drop" '{name:$name,root:$root,file:$file,dropFirst:($drop==1)}')"
     done <<< "$CASES"
   done
-  big_lines > "$TMP/work/big.txt"
-  plan="$plan$(jq -cn --arg root "$LOCAL_ROOT" '{name:"local-big.txt",root:$root,file:"big.txt",dropFirst:false}')"
   plan="$(printf '%s' "$plan" | jq -cs .)"
   (
     cd "$REPO_ROOT/web/tako-remote" &&
