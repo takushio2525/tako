@@ -6798,16 +6798,18 @@ fn remote_status() -> Result<(), String> {
 /// 「上げられない」ことを CLI からそのまま観測できる
 fn remote_devices(command: RemoteDevicesCommand) -> Result<(), String> {
     local_data_gate()?;
+    use tako_control::remote::{with_origin, RequestOrigin};
     // 断り（`RemoteRefusal`）は表示言語で文にするので、呼ぶ前に設定から決める（#2365）
     init_local_lang();
+    // #3123: 変える 2 つは audit.log に「CLI から頼んだ」と残す
     let result = match command {
         RemoteDevicesCommand::List => tako_control::remote::devices_list(),
-        RemoteDevicesCommand::Role { device_id, role } => {
+        RemoteDevicesCommand::Role { device_id, role } => with_origin(RequestOrigin::Cli, || {
             tako_control::remote::devices_set_role(&device_id, &role)
-        }
-        RemoteDevicesCommand::Revoke { device_id } => {
+        }),
+        RemoteDevicesCommand::Revoke { device_id } => with_origin(RequestOrigin::Cli, || {
             tako_control::remote::devices_revoke(&device_id)
-        }
+        }),
     }
     .map_err(|e| e.to_string())?;
     println!("{}", pretty_json(&result));

@@ -1964,7 +1964,9 @@ fn read_text_source(path: &Path) -> Result<(String, Truncated, Vec<u8>), String>
     if bytes.contains(&0) {
         return Err(crate::ui_text::preview::binary_file().into());
     }
-    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    // 表示する本文は編集バッファと同じ（先頭の BOM を外す）。食い違うと、プレビューで選んだ位置や
+    // `tako open` の桁が、編集へ移ったときに 1 行目だけずれる（#3190）
+    let mut text = tako_core::text_edit::file_body(&String::from_utf8_lossy(&bytes)).to_string();
     let lines = text.lines().count();
     let truncated = tako_core::preview_limit::Truncation::judge(read, file_size, lines);
     if lines > MAX_LINES {
@@ -3988,6 +3990,41 @@ mod tests {
             assert_eq!(source, full, "{name}");
         }
         assert_eq!(read_reload_source(&dir.path().join("missing.rs")), None);
+    }
+
+    /// #3190: 表示の 1 行目と編集の 1 行目は同じ文字から始まる（プレビューで選んだ位置・
+    /// `tako open` の桁が、編集へ移ってもずれない）。突き合わせに渡す中身は全バイトのまま
+    #[test]
+    fn bom付きのファイルは表示と編集で1行目が揃う() {
+        let dir = tako_core::test_residue::ScratchDir::new("bom-columns-3190");
+        for (name, file, first) in [
+            ("a.py", "\u{feff}x = 1\n", "x = 1"),
+            ("a.json", "\u{feff}{\"a\": 1}\r\n", "{\"a\": 1}"),
+            ("only.txt", "\u{feff}", ""),
+            ("two.txt", "\u{feff}\u{feff}x\n", "\u{feff}x"),
+            ("none.txt", "x\n", "x"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, file).unwrap();
+            let state = load(&path, PreviewMode::Code);
+            let PreviewContent::Code(lines) = &state.content else {
+                panic!("{name}: コードとして開かない");
+            };
+            let shown: String = lines
+                .first()
+                .map(|line| line.iter().map(|span| span.text.as_str()).collect())
+                .unwrap_or_default();
+            assert_eq!(shown, first, "{name}: 表示");
+            let edit = EditState::open(&state).unwrap();
+            let edited = edit.buffer.text().lines().next().unwrap_or_default();
+            assert_eq!(edited, first, "{name}: 編集");
+            assert_eq!(edit.buffer.file_text(), file, "{name}");
+            assert_eq!(
+                read_reload_source(&path).as_deref(),
+                Some(file.as_bytes()),
+                "{name}"
+            );
+        }
     }
 
     /// #3187: 本文を持つのは編集中か未保存のセッションだけ。閲覧中の検索で開いただけの

@@ -21,6 +21,12 @@ change-type tag. Entries without a platform tag apply to every platform.
   during the freeze (at most 10 times a day). Frames that take 0.25 seconds or more to finish drawing also get a
   line showing which part of drawing was slow. Both are diagnostics only and contain just function names and
   timings, never file paths or pane contents (#2666)
+- リモートの監査ログ（`audit.log`）の端末の変更（承認・拒否・権限の変更・取り消し）の行に、誰がどこから頼んだかを
+  残すようにした。新しい項目 `requester` に、画面・CLI・MCP・スマホのどれから頼んだかと、スマホなら頼んだ端末の
+  ID・それ以外なら頼んだプロセスが入る。これまでの項目は変わらない (#3123)
+  Device changes in the remote audit log (`audit.log`: approvals, denials, role changes, revocations) now record who
+  asked for them. A new `requester` field says whether the request came from the app, the CLI, MCP, or a phone, plus
+  the ID of the requesting phone or, otherwise, the requesting process. Existing fields are unchanged (#3123)
 
 ### Fixed
 
@@ -33,6 +39,15 @@ change-type tag. Entries without a platform tag apply to every platform.
   the file. The reload that follows each autosave could overwrite your text with the contents from before the next
   autosave; larger files were affected more often. tako also no longer re-highlights the whole file after every
   autosave while you are editing (#3187)
+- BOM 付きの UTF-8 ファイルをプレビューで編集するとき、1 行目の先頭で文字を打つと見えない BOM が文の途中へ
+  ずれて保存され、Python や JSON が読めなくなる問題を修正。先頭の Delete で BOM だけが消えることも無くなった。
+  どう編集しても BOM は先頭に 1 つだけ残り、BOM の無いファイルには付かない。1 行目の桁（検索・
+  `tako edit cursor`・言語サーバ）も、見えている文字どおりに数える (#3190)
+  Fixed editing UTF-8 files that start with a BOM in the preview: typing at the very start of line 1 pushed the
+  invisible BOM into the middle of the text, and the saved Python or JSON file could no longer be read. Pressing
+  Delete there also silently removed only the BOM. The BOM now always stays as the first bytes of the file, exactly
+  once, and is never added to files that did not have one. Columns on line 1 (search, `tako edit cursor`, language
+  servers) now match the characters you see (#3190)
 - SSH 先のファイルの保存に一度失敗すると、後から保存した新しい内容が、次に接続が戻ったときに手元に残っていた
   古い内容で上書きされることがある問題を修正。保存できたら、それより前に送れなかった分は消す。接続が戻ったときの
   自動の送り直しは、編集を始めたときの内容から SSH 先が変わっていないファイルだけに行い、変わっていれば送らずに

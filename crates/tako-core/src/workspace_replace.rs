@@ -10,7 +10,9 @@
 //! - **当てるのは一覧に出た行だけ**（1 件 = 1 行。その行の一致をすべて置き換える）。上限で
 //!   打ち切った検索でも、一覧に出ていない行は書き換えない
 //! - 照合は検索と同じ照合器・同じ行の切り方（`\n` で割り、行末の `\r` を外し、先頭の BOM を外す。
-//!   幅 0 の一致は数えない）。書き換えるのは一致の範囲だけなので、改行コード・BOM はそのまま残る
+//!   幅 0 の一致は数えない）。書き換えるのは一致の範囲だけなので、改行コード・BOM はそのまま残る。
+//!   書き換えの位置は**編集バッファの本文と同じ数え方**（先頭の BOM を数えない。#3190）、
+//!   突き合わせる指紋と退避は BOM を含む全文
 //! - 置換後の文字列（[`Template`]）: 文字どおりの検索ではそのまま。正規表現の検索では `$1`〜`$99`・
 //!   `$0` / `$&`（一致全体）・`${名前}` / `${1}`・`$$`（`$` そのもの）を展開する。`$1a` は `$1` + `a`
 //!   （VS Code と同じ読み）。無いグループを指したら当てずに理由を返す。改行は入れられない
@@ -232,7 +234,8 @@ pub struct LineReplace {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FilePlan {
     pub lines: Vec<LineReplace>,
-    /// 全文（BOM を含む）のバイト範囲での書き換え（範囲の順・重ならない）
+    /// 本文のバイト範囲での書き換え（範囲の順・重ならない）。本文 = 先頭の BOM を外したもの
+    /// （[`crate::text_edit::file_body`]）なので、編集バッファへそのまま当てられる
     pub changes: Vec<TextChange>,
     pub occurrences: usize,
     /// 当てても中身が変わらない（置換後が元と同じ）
@@ -240,17 +243,20 @@ pub struct FilePlan {
 }
 
 impl FilePlan {
-    /// 計画を当てた全文
+    /// 計画を当てた全文。`text` も答えもファイルの全文（先頭の BOM はそのまま残る）
     pub fn apply(&self, text: &str) -> String {
+        let body = crate::text_edit::file_body(text);
         let mut out = String::with_capacity(text.len());
+        // 切り出し安全: file_body は text の後ろ側をそのまま返す
+        out.push_str(&text[..text.len() - body.len()]);
         let mut at = 0;
         for change in &self.changes {
             // 切り出し安全: 範囲は plan が str の正規表現の一致から作った文字境界（昇順・重ならない）
-            out.push_str(&text[at..change.range.start]);
+            out.push_str(&body[at..change.range.start]);
             out.push_str(&change.text);
             at = change.range.end;
         }
-        out.push_str(&text[at..]);
+        out.push_str(&body[at..]);
         out
     }
 }
@@ -262,8 +268,9 @@ pub fn plan(
     text: &str,
     lines: Option<&BTreeSet<usize>>,
 ) -> FilePlan {
-    let body = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-    let mut offset = text.len() - body.len();
+    let body = crate::text::strip_bom(text);
+    // 位置は編集バッファの本文の頭から数える（BOM の持ち方は text_edit が決める）
+    let mut offset = crate::text_edit::file_body(text).len() - body.len();
     let mut out = FilePlan {
         noop: true,
         ..FilePlan::default()
@@ -466,8 +473,9 @@ pub fn check_disk(
     Ok((real, bytes, plan))
 }
 
-/// 開いている編集バッファの中身で計画を組む（ファイルは読まない）。`dirty` は保存していない
-/// 編集があるか（中身が期待と違うときの理由を分ける）
+/// 開いている編集バッファの中身で計画を組む（ファイルは読まない）。`text` は保存したらファイルに
+/// なる全文（`TextBuffer::file_text`）。`dirty` は保存していない編集があるか（中身が期待と違うときの
+/// 理由を分ける）
 pub fn check_buffer(
     text: &str,
     dirty: bool,
@@ -992,6 +1000,36 @@ mod tests {
         // `$` は `\r` の手前（検索と同じ行の切り方）
         let out = replace_all("a foo\r\nb foo\r\n", &query("foo$", true), "X");
         assert_eq!(out, "a X\r\nb X\r\n");
+    }
+
+    /// #3190: 開いているバッファへ当てる位置は 1 行目でもずれない。検索の指紋（BOM 込みの全バイト）
+    /// とも合い、当てて保存したファイルはディスクへ直に当てた結果と一致する
+    #[test]
+    fn bom付きのファイルを開いているバッファへ当てる() {
+        let dir = ScratchDir::new("3190-replace");
+        let path = dir.join("a.txt");
+        let file = "\u{FEFF}foo と foo\r\n二行目 foo\r\n";
+        std::fs::write(&path, file).unwrap();
+        let q = query("foo", false);
+        let matcher = Matcher::new(&q).unwrap();
+        let t = Template::new("ばー", &q, &matcher).unwrap();
+        let expect = Stamp::of(file.as_bytes());
+        let wanted = lines(&[1, 2]);
+        let (_, bytes, on_disk) = check_disk(&path, expect, &matcher, &t, &wanted).unwrap();
+        let after = on_disk.apply(std::str::from_utf8(&bytes).unwrap());
+        assert_eq!(after, "\u{FEFF}ばー と ばー\r\n二行目 ばー\r\n");
+
+        let mut buffer = crate::text_edit::TextBuffer::open(&path).unwrap();
+        let plan = check_buffer(&buffer.file_text(), false, expect, &matcher, &t, &wanted).unwrap();
+        assert_eq!(plan, on_disk, "ディスクとバッファで同じ計画");
+        let version = buffer.version();
+        buffer.apply_changes(plan.changes, Some(version)).unwrap();
+        assert_eq!(buffer.file_text(), after);
+        buffer.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
+        // 取り消し（undo 1 回）で、検索したときの中身へバイト一致で戻る
+        assert!(buffer.undo());
+        assert_eq!(Stamp::of(buffer.file_text().as_bytes()), expect);
     }
 
     #[test]

@@ -7,6 +7,8 @@
 //! 腕は `TAKO_3110_LEGACY`（A/B の門 `http_transfer_encoding::issue3110_legacy`）で**要求ごと**に決まるので、
 //! 同じ daemon へ両方の腕を流せる。env を書き換えるので、各テストは `run_alone!` の子で走らせる。
 //!
+//! 足場の [`Daemon`] は #3123 のテスト（`device_change_audit_tests`）も使う。
+//!
 //! 時間は「待つ上限」にだけ使い、実時間を比べる assert は置かない（`tests/test_timing_watchdog.rs`）
 
 use super::*;
@@ -23,17 +25,17 @@ use tako_core::test_residue::ScratchDir;
 const STALL: Duration = Duration::from_secs(10);
 /// 応答を待つ上限（混み合った CI を見込む。相手が閉じれば待たない）
 const BUDGET: Duration = Duration::from_secs(20);
-const HOST: &str = "example.tail0000.ts.net";
-const ADMIN_TOKEN: &str = "test-admin-token";
+pub(super) const HOST: &str = "example.tail0000.ts.net";
+pub(super) const ADMIN_TOKEN: &str = "test-admin-token";
 /// 登録済みの端末（Admin）
-const ADMIN_IP: &str = "100.64.0.7";
-const ADMIN_ID: &str = "nTEST3110A";
+pub(super) const ADMIN_IP: &str = "100.64.0.7";
+pub(super) const ADMIN_ID: &str = "nTEST3110A";
 /// 登録済みの端末（Observe）
-const OBSERVER_IP: &str = "100.64.0.8";
-const OBSERVER_ID: &str = "nTEST3110B";
+pub(super) const OBSERVER_IP: &str = "100.64.0.8";
+pub(super) const OBSERVER_ID: &str = "nTEST3110B";
 /// tailnet のノードだが登録していない
-const STRANGER_IP: &str = "100.64.0.9";
-const STRANGER_ID: &str = "nTEST3110C";
+pub(super) const STRANGER_IP: &str = "100.64.0.9";
+pub(super) const STRANGER_ID: &str = "nTEST3110C";
 /// 添付を受けるペイン
 const PANE: u64 = 7;
 
@@ -47,8 +49,8 @@ fn node(id: &str, name: &str) -> crate::tailscale::WhoisInfo {
 }
 
 /// 本番と同じ組み立ての daemon（ワーカー 2 本）
-struct Daemon {
-    port: u16,
+pub(super) struct Daemon {
+    pub(super) port: u16,
     ctx: Arc<DaemonCtx>,
     cwd: std::path::PathBuf,
     panics: Arc<Mutex<Vec<String>>>,
@@ -59,7 +61,7 @@ struct Daemon {
 
 impl Daemon {
     /// state の置き場と信頼名を env で渡すので、`run_alone!` の子の中でだけ呼ぶ
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         tako_core::test_child::assert_alone("transfer_encoding_tests::Daemon::start");
         let scratch = ScratchDir::new("transfer-encoding-3110");
         std::env::set_var("TAKO_REMOTE_STATE_DIR", scratch.as_os_str());
@@ -87,7 +89,9 @@ impl Daemon {
             registry.cache_whois(ip, who.clone());
             if let Some(role) = role {
                 registry.request_pairing(&who, name, role, "");
-                registry.approve(id, Some(role)).expect("承認");
+                registry
+                    .approve(id, Some(role), &own_change_requester())
+                    .expect("承認");
             }
         }
         let recv = RecvConfig::for_arm(false, STALL);
@@ -182,7 +186,7 @@ impl Daemon {
     }
 
     /// 応答の頭が届くまで読み、最初の状態コードを返す（相手が閉じない形 = Windows でも使える）
-    fn first_status(&self, raw: &str) -> Option<u16> {
+    pub(super) fn first_status(&self, raw: &str) -> Option<u16> {
         let mut s = self.connect();
         s.write_all(raw.as_bytes()).expect("要求を送れる");
         let mut out = Vec::new();
@@ -197,23 +201,28 @@ impl Daemon {
     }
 
     /// 登録済みの端末の ID（並べて返す）
-    fn device_ids(&self) -> Vec<String> {
+    pub(super) fn device_ids(&self) -> Vec<String> {
         let reg = self.ctx.registry.lock().expect("レジストリ");
         let mut ids: Vec<String> = reg.devices().iter().map(|d| d.id.clone()).collect();
         ids.sort();
         ids
     }
 
-    /// audit.log の `event` の行数
-    fn audited(&self, event: &str) -> usize {
+    /// audit.log の全文
+    pub(super) fn audit_log(&self) -> String {
         std::fs::read_to_string(crate::remote_auth::audit_log_path(self.scratch.path()))
             .unwrap_or_default()
+    }
+
+    /// audit.log の `event` の行数
+    fn audited(&self, event: &str) -> usize {
+        self.audit_log()
             .lines()
             .filter(|l| l.contains(&format!("\"{event}\"")))
             .count()
     }
 
-    fn panics(&self) -> Vec<String> {
+    pub(super) fn panics(&self) -> Vec<String> {
         self.panics
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -255,7 +264,7 @@ fn statuses(text: &str) -> Vec<u16> {
 }
 
 /// serve と同じ形の転送ヘッダ（接続元の検証を通るかは `TAKO_REMOTE_TRUSTED_PEER_NAMES` で決まる）
-fn forwarded(ip: &str) -> String {
+pub(super) fn forwarded(ip: &str) -> String {
     format!("X-Forwarded-For: {ip}\r\nX-Forwarded-Host: {HOST}\r\n")
 }
 

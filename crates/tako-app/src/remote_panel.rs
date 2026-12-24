@@ -42,6 +42,15 @@ use crate::file_icons::ui_icon;
 // main.rs のラッパー hsla / rgba / rgba_alpha（tako_core::Rgb を受ける）と TakoApp を使う
 use super::{hsla, rgba, rgba_alpha, TakoApp};
 
+/// 画面のボタンから端末の変更を管理 API へ頼む（リモートカードと設定画面の 1 実装。#3123）。
+/// 経路を名乗るので、audit.log で MCP（`dispatch`）・CLI（`cli`）からの変更と見分けられる
+pub(crate) fn admin_post(path: &str, body: &Value) -> Result<Value, tako_control::RemoteRefusal> {
+    use tako_control::remote::{with_origin, RequestOrigin};
+    with_origin(RequestOrigin::Panel, || {
+        tako_control::remote::admin_request("POST", path, Some(body))
+    })
+}
+
 /// リモート GUI の UI スレッド状態（admin state の snapshot + ポップオーバー開閉）
 #[derive(Default)]
 pub struct RemoteUiState {
@@ -691,7 +700,8 @@ impl TakoApp {
         cx.notify();
     }
 
-    /// ペアリング / 昇格要求を承認する（GUI 限定経路。background で admin API を叩く）
+    /// ペアリング / 昇格要求を承認する（GUI 限定経路。background で admin API を叩く）。
+    /// 承認・拒否・失効とも [`admin_post`] で頼む（audit.log に「画面のボタンから」と残る。#3123）
     fn remote_approve(&mut self, device_id: String, cx: &mut Context<Self>) {
         let role = self.remote.selected_role.get(&device_id).cloned();
         cx.spawn(async move |this, cx| {
@@ -701,13 +711,7 @@ impl TakoApp {
             };
             let _ = cx
                 .background_executor()
-                .spawn(async move {
-                    tako_control::remote::admin_request(
-                        "POST",
-                        "/api/admin/pair/approve",
-                        Some(&body),
-                    )
-                })
+                .spawn(async move { admin_post("/api/admin/pair/approve", &body) })
                 .await;
             let _ = this.update(cx, |app, cx| app.refresh_remote_state(cx));
         })
@@ -720,9 +724,7 @@ impl TakoApp {
             let body = serde_json::json!({ "device_id": device_id });
             let _ = cx
                 .background_executor()
-                .spawn(async move {
-                    tako_control::remote::admin_request("POST", "/api/admin/pair/deny", Some(&body))
-                })
+                .spawn(async move { admin_post("/api/admin/pair/deny", &body) })
                 .await;
             let _ = this.update(cx, |app, cx| app.refresh_remote_state(cx));
         })
@@ -735,13 +737,7 @@ impl TakoApp {
             let body = serde_json::json!({ "device_id": device_id });
             let _ = cx
                 .background_executor()
-                .spawn(async move {
-                    tako_control::remote::admin_request(
-                        "POST",
-                        "/api/admin/devices/revoke",
-                        Some(&body),
-                    )
-                })
+                .spawn(async move { admin_post("/api/admin/devices/revoke", &body) })
                 .await;
             let _ = this.update(cx, |app, cx| app.refresh_remote_state(cx));
         })

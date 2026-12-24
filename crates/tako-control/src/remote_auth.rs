@@ -19,7 +19,8 @@
 //!
 //! 監査 metadata: 接続開始終了・ペアリング・入力 byte 数・revoke を
 //! `<state_dir>/audit.log`（JSONL）へ記録する。**ペイン内容・入力テキストは記録しない**
-//! （ログ規約 = AGENTS.md 絶対ルールの維持）。
+//! （ログ規約 = AGENTS.md 絶対ルールの維持）。端末の変更の行には、変えられた端末に加えて頼んだ相手
+//! （[`ChangeRequester`]）を載せる（#3123）。
 
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -97,6 +98,32 @@ pub struct Device {
     /// 最終アクセス時刻（unix epoch 秒。永続化はベストエフォート）
     #[serde(default)]
     pub last_seen: u64,
+}
+
+/// スマホの API（層②で端末を認可した口）から変えたときの経路の値（#3123）。
+/// 管理の口の名乗り（`remote::RequestOrigin`）には無い値なので、管理の口からは名乗れない
+const DEVICE_API_VIA: &str = "pwa";
+
+/// 端末の変更（承認・拒否・role の変更・失効）を頼んだ相手（#3123）。audit.log の変更の行へ
+/// `requester` として載る。形は daemon の停止の要求元（#2533 の `daemon_shutdown_requested`）と同じで、
+/// 経路は `via` に置く。
+///
+/// 変更系の口（[`DeviceRegistry::revoke_typed`] ほか）が**必須の引数**で受け取るので、渡し忘れた呼び手は
+/// コンパイルで落ちる。**載せるのは識別だけ**: ヘッダの値・トークン・接続元の IP は載せない（FR-6.8）
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChangeRequester(Value);
+
+impl ChangeRequester {
+    /// スマホの API。`device` は入口（層②）で認可した端末で、残すのはその ID だけ
+    /// （名前と login は、その端末自身の行から ID で引ける）
+    pub(crate) fn device(device: &Device) -> Self {
+        Self(json!({ "via": DEVICE_API_VIA, "device_id": device.id }))
+    }
+
+    /// 管理の口（GUI / CLI / MCP）。中身は `remote::requester_json` の 1 実装が組む
+    pub(crate) fn admin(requester: Value) -> Self {
+        Self(requester)
+    }
 }
 
 /// ペアリング / role 昇格の保留リクエスト（メモリ内のみ。daemon 再起動で消える =
@@ -334,8 +361,13 @@ impl DeviceRegistry {
 
     /// 保留リクエストを承認する（Mac GUI 専用経路から呼ばれる）。
     /// role は承認時にダイアログで選び直せる（省略時は要求 role）
-    pub fn approve(&mut self, device_id: &str, role: Option<DeviceRole>) -> Result<Device, String> {
-        self.approve_typed(device_id, role)
+    pub fn approve(
+        &mut self,
+        device_id: &str,
+        role: Option<DeviceRole>,
+        requester: &ChangeRequester,
+    ) -> Result<Device, String> {
+        self.approve_typed(device_id, role, requester)
             .map_err(RemoteRefusal::into_ja)
     }
 
@@ -344,6 +376,7 @@ impl DeviceRegistry {
         &mut self,
         device_id: &str,
         role: Option<DeviceRole>,
+        requester: &ChangeRequester,
     ) -> Result<Device, RemoteRefusal> {
         let req = self
             .pending
@@ -369,37 +402,44 @@ impl DeviceRegistry {
         };
         self.devices.insert(device_id.to_string(), device.clone());
         self.save_typed()?;
-        self.audit(
+        self.audit_change(
             match req.kind {
                 RequestKind::Pair => "pair_approved",
                 RequestKind::Upgrade => "upgrade_approved",
             },
             device_id,
             &device.name,
+            requester,
             json!({ "login": device.login, "role": role.as_str() }),
         );
         Ok(device)
     }
 
     /// 保留リクエストを拒否する（Mac GUI 専用経路から呼ばれる）
-    pub fn deny(&mut self, device_id: &str) -> Result<(), String> {
-        self.deny_typed(device_id).map_err(RemoteRefusal::into_ja)
+    pub fn deny(&mut self, device_id: &str, requester: &ChangeRequester) -> Result<(), String> {
+        self.deny_typed(device_id, requester)
+            .map_err(RemoteRefusal::into_ja)
     }
 
     /// [`Self::deny`] の型の口（daemon の admin API は daemon の表示言語で本文にする。#2365）
-    pub fn deny_typed(&mut self, device_id: &str) -> Result<(), RemoteRefusal> {
+    pub fn deny_typed(
+        &mut self,
+        device_id: &str,
+        requester: &ChangeRequester,
+    ) -> Result<(), RemoteRefusal> {
         let req = self
             .pending
             .remove(device_id)
             .ok_or_else(|| RemoteRefusal::PairingRequestNotPending(device_id.to_string()))?;
         self.denied.insert(device_id.to_string(), Instant::now());
-        self.audit(
+        self.audit_change(
             match req.kind {
                 RequestKind::Pair => "pair_denied",
                 RequestKind::Upgrade => "upgrade_denied",
             },
             device_id,
             &req.name,
+            requester,
             json!({ "login": req.login, "requested_role": req.requested_role.as_str() }),
         );
         Ok(())
@@ -407,12 +447,21 @@ impl DeviceRegistry {
 
     /// デバイスを失効させる。登録を削除し、interact session も破棄する。
     /// WS の即時切断は呼び出し側（daemon）が broadcaster 経由で行う
-    pub fn revoke(&mut self, device_id: &str) -> Result<Device, String> {
-        self.revoke_typed(device_id).map_err(RemoteRefusal::into_ja)
+    pub fn revoke(
+        &mut self,
+        device_id: &str,
+        requester: &ChangeRequester,
+    ) -> Result<Device, String> {
+        self.revoke_typed(device_id, requester)
+            .map_err(RemoteRefusal::into_ja)
     }
 
     /// [`Self::revoke`] の型の口（daemon の admin API は断りの `kind` を本文へ載せる。#2365）
-    pub fn revoke_typed(&mut self, device_id: &str) -> Result<Device, RemoteRefusal> {
+    pub fn revoke_typed(
+        &mut self,
+        device_id: &str,
+        requester: &ChangeRequester,
+    ) -> Result<Device, RemoteRefusal> {
         let device = self
             .devices
             .remove(device_id)
@@ -420,10 +469,11 @@ impl DeviceRegistry {
         self.pending.remove(device_id);
         self.interact_sessions.remove(device_id);
         self.save_typed()?;
-        self.audit(
+        self.audit_change(
             "device_revoked",
             device_id,
             &device.name,
+            requester,
             json!({ "login": device.login }),
         );
         Ok(device)
@@ -447,8 +497,9 @@ impl DeviceRegistry {
         &mut self,
         device_id: &str,
         role: DeviceRole,
+        requester: &ChangeRequester,
     ) -> Result<(Device, Option<PendingRequest>), String> {
-        self.set_role_typed(device_id, role)
+        self.set_role_typed(device_id, role, requester)
             .map_err(RemoteRefusal::into_ja)
     }
 
@@ -457,6 +508,7 @@ impl DeviceRegistry {
         &mut self,
         device_id: &str,
         role: DeviceRole,
+        requester: &ChangeRequester,
     ) -> Result<(Device, Option<PendingRequest>), RemoteRefusal> {
         let device = self
             .devices
@@ -469,10 +521,11 @@ impl DeviceRegistry {
         let resolved = self.pending.remove(device_id);
         self.denied.remove(device_id);
         self.save_typed()?;
-        self.audit(
+        self.audit_change(
             "role_changed",
             device_id,
             &device.name,
+            requester,
             json!({
                 "login": device.login,
                 "from": before.as_str(),
@@ -556,6 +609,22 @@ impl DeviceRegistry {
             self.audit("session_end", id, &name, json!({}));
         }
         expired
+    }
+
+    /// 端末の変更（と、断った変更）の行を追記する（#3123）。[`Self::audit`] の行に、頼んだ相手を
+    /// `requester` として足すだけで、`extra` のキーは変えない
+    pub(crate) fn audit_change(
+        &self,
+        event: &str,
+        device_id: &str,
+        device_name: &str,
+        requester: &ChangeRequester,
+        mut extra: Value,
+    ) {
+        if let Some(obj) = extra.as_object_mut() {
+            obj.insert("requester".into(), requester.0.clone());
+        }
+        self.audit(event, device_id, device_name, extra);
     }
 
     /// 監査 metadata を JSONL で追記する。**内容（テキスト・画面）は記録しない**。
@@ -725,6 +794,11 @@ mod tests {
         }
     }
 
+    /// 要求元を見ないテストで渡す値
+    fn by() -> ChangeRequester {
+        ChangeRequester(json!({ "via": "test" }))
+    }
+
     fn temp_registry(tag: &str) -> (TempDir, DeviceRegistry) {
         let dir = TempDir::new(tag);
         let reg = DeviceRegistry::open(dir.path()).expect("open");
@@ -740,7 +814,7 @@ mod tests {
         assert_eq!(reg.pending().len(), 1);
         assert!(reg.device("nDEV1").is_none(), "承認前は未登録のまま");
 
-        let device = reg.approve("nDEV1", None).expect("承認");
+        let device = reg.approve("nDEV1", None, &by()).expect("承認");
         assert_eq!(device.role, DeviceRole::Observe);
         assert_eq!(device.name, "My iPhone");
         assert!(reg.pending().is_empty());
@@ -752,7 +826,7 @@ mod tests {
         let (_dir, mut reg) = temp_registry("approve-role");
         reg.request_pairing(&who("nDEV1"), "pad", DeviceRole::Admin, "");
         let device = reg
-            .approve("nDEV1", Some(DeviceRole::Observe))
+            .approve("nDEV1", Some(DeviceRole::Observe), &by())
             .expect("承認");
         assert_eq!(
             device.role,
@@ -765,7 +839,7 @@ mod tests {
     fn 拒否は登録されずdenied記録が残る() {
         let (_dir, mut reg) = temp_registry("deny");
         reg.request_pairing(&who("nDEV1"), "x", DeviceRole::Observe, "");
-        reg.deny("nDEV1").expect("拒否");
+        reg.deny("nDEV1", &by()).expect("拒否");
         assert!(reg.device("nDEV1").is_none());
         assert!(reg.pending().is_empty());
         assert!(reg.recently_denied("nDEV1"));
@@ -775,7 +849,7 @@ mod tests {
     fn 昇格要求はupgrade種別になり承認でroleが変わる() {
         let (_dir, mut reg) = temp_registry("upgrade");
         reg.request_pairing(&who("nDEV1"), "x", DeviceRole::Observe, "");
-        reg.approve("nDEV1", None).expect("承認");
+        reg.approve("nDEV1", None, &by()).expect("承認");
 
         let resp = reg.request_pairing(&who("nDEV1"), "x", DeviceRole::Interact, "");
         assert_eq!(resp["status"], "pending");
@@ -783,7 +857,7 @@ mod tests {
         // 昇格の保留中も既存 role のまま
         assert_eq!(reg.device("nDEV1").unwrap().role, DeviceRole::Observe);
 
-        reg.approve("nDEV1", None).expect("昇格承認");
+        reg.approve("nDEV1", None, &by()).expect("昇格承認");
         assert_eq!(reg.device("nDEV1").unwrap().role, DeviceRole::Interact);
     }
 
@@ -791,7 +865,7 @@ mod tests {
     fn 同一roleの再要求はalready_registered() {
         let (_dir, mut reg) = temp_registry("same-role");
         reg.request_pairing(&who("nDEV1"), "x", DeviceRole::Observe, "");
-        reg.approve("nDEV1", None).expect("承認");
+        reg.approve("nDEV1", None, &by()).expect("承認");
         let resp = reg.request_pairing(&who("nDEV1"), "x", DeviceRole::Observe, "");
         assert_eq!(resp["status"], "already_registered");
         assert!(reg.pending().is_empty());
@@ -803,7 +877,7 @@ mod tests {
         // 降格の伺いがダイアログに出ると、1 端末 1 件の保留の枠を無駄に塞ぐ
         let (_dir, mut reg) = temp_registry("weaker-role");
         reg.request_pairing(&who("nDEV1"), "x", DeviceRole::Manage, "");
-        reg.approve("nDEV1", None).expect("承認");
+        reg.approve("nDEV1", None, &by()).expect("承認");
         let resp = reg.request_pairing(&who("nDEV1"), "x", DeviceRole::Observe, "");
         assert_eq!(resp["status"], "already_registered");
         assert_eq!(resp["role"], "manage", "今持っている role を返す");
@@ -814,7 +888,7 @@ mod tests {
     fn 理由は保留に載り整形される() {
         let (_dir, mut reg) = temp_registry("reason");
         reg.request_pairing(&who("nDEV1"), "x", DeviceRole::Observe, "");
-        reg.approve("nDEV1", None).expect("承認");
+        reg.approve("nDEV1", None, &by()).expect("承認");
         reg.request_pairing(
             &who("nDEV1"),
             "x",
@@ -833,9 +907,11 @@ mod tests {
     fn set_roleは保留を畳んで監査へ残す() {
         let (dir, mut reg) = temp_registry("set-role");
         reg.request_pairing(&who("nDEV1"), "x", DeviceRole::Observe, "");
-        reg.approve("nDEV1", None).expect("承認");
+        reg.approve("nDEV1", None, &by()).expect("承認");
         reg.request_pairing(&who("nDEV1"), "x", DeviceRole::Manage, "why");
-        let (device, resolved) = reg.set_role("nDEV1", DeviceRole::Interact).expect("変更");
+        let (device, resolved) = reg
+            .set_role("nDEV1", DeviceRole::Interact, &by())
+            .expect("変更");
         assert_eq!(device.role, DeviceRole::Interact);
         assert_eq!(
             resolved.map(|p| p.requested_role),
@@ -850,15 +926,15 @@ mod tests {
             "理由の本文は監査へ載せない（FR-6.8）"
         );
         // 未登録は失敗する
-        assert!(reg.set_role("nNOPE", DeviceRole::Observe).is_err());
+        assert!(reg.set_role("nNOPE", DeviceRole::Observe, &by()).is_err());
     }
 
     #[test]
     fn revokeで登録が消えて永続化される() {
         let (dir, mut reg) = temp_registry("revoke");
         reg.request_pairing(&who("nDEV1"), "x", DeviceRole::Manage, "");
-        reg.approve("nDEV1", None).expect("承認");
-        reg.revoke("nDEV1").expect("revoke");
+        reg.approve("nDEV1", None, &by()).expect("承認");
+        reg.revoke("nDEV1", &by()).expect("revoke");
         assert!(reg.device("nDEV1").is_none());
 
         // 再オープンしても消えたまま（devices.json 反映確認）
@@ -866,11 +942,107 @@ mod tests {
         assert!(reg2.device("nDEV1").is_none());
     }
 
+    /// 監査ログの最後の行
+    fn last_audit(dir: &TempDir) -> Value {
+        let text = std::fs::read_to_string(dir.path().join("audit.log")).expect("監査");
+        serde_json::from_str(text.lines().last().expect("1 行以上")).expect("JSONL")
+    }
+
+    /// 行のキー（並べて返す）
+    fn keys(row: &Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = row
+            .as_object()
+            .expect("オブジェクト")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// #3123: 端末の変更の行の形を固定する。#3123 より前からあるキー（全行共通の 4 つ・端末の 2 つ・
+    /// 種類ごとのもの）はすべて残り、増えるのは `requester` だけ。値は渡した要求元そのもの
+    #[test]
+    fn issue3123_端末の変更の行は既存のキーを残して要求元だけを足す() {
+        let (dir, mut reg) = temp_registry("change-shape");
+        let requester = ChangeRequester::admin(
+            json!({ "via": "panel", "pid": 1, "exe": null, "ancestry": [] }),
+        );
+        let mut seen = Vec::new();
+        let mut check = |event: &str, own: &[&str]| {
+            let row = last_audit(&dir);
+            assert_eq!(row["event"], event);
+            let mut want = vec![
+                "ts",
+                "event",
+                "pid",
+                "exe",
+                "device_id",
+                "device_name",
+                "requester",
+            ];
+            want.extend(own);
+            want.sort_unstable();
+            assert_eq!(keys(&row), want, "{event} の行のキー: {row}");
+            assert_eq!(row["device_id"], "nDEV1", "変えられた端末");
+            assert_eq!(row["device_name"], "x");
+            assert_eq!(row["requester"], requester.0, "{event}");
+            seen.push(event.to_string());
+        };
+
+        reg.request_pairing(&who("nDEV1"), "x", DeviceRole::Observe, "");
+        reg.deny("nDEV1", &requester).expect("拒否");
+        check("pair_denied", &["login", "requested_role"]);
+
+        reg.request_pairing(&who("nDEV1"), "x", DeviceRole::Observe, "");
+        reg.approve("nDEV1", None, &requester).expect("承認");
+        check("pair_approved", &["login", "role"]);
+
+        reg.request_pairing(&who("nDEV1"), "x", DeviceRole::Manage, "");
+        reg.deny("nDEV1", &requester).expect("昇格の拒否");
+        check("upgrade_denied", &["login", "requested_role"]);
+
+        reg.request_pairing(&who("nDEV1"), "x", DeviceRole::Manage, "");
+        reg.approve("nDEV1", None, &requester).expect("昇格の承認");
+        check("upgrade_approved", &["login", "role"]);
+
+        reg.set_role("nDEV1", DeviceRole::Observe, &requester)
+            .expect("降格");
+        check("role_changed", &["login", "from", "to"]);
+
+        reg.revoke("nDEV1", &requester).expect("取り消し");
+        check("device_revoked", &["login"]);
+        assert_eq!(seen.len(), 6);
+
+        // 相手がいない変更は断られ、行は増えない
+        let before = std::fs::read_to_string(dir.path().join("audit.log")).expect("監査");
+        assert!(reg.revoke("nDEV1", &requester).is_err());
+        assert!(reg
+            .set_role("nDEV1", DeviceRole::Observe, &requester)
+            .is_err());
+        assert!(reg.approve("nDEV1", None, &requester).is_err());
+        assert!(reg.deny("nDEV1", &requester).is_err());
+        let after = std::fs::read_to_string(dir.path().join("audit.log")).expect("監査");
+        assert_eq!(before, after, "断った変更で行が増えた");
+    }
+
+    /// #3123: スマホの API の要求元は経路と端末の ID だけ（名前・login・ノード名は載せない）
+    #[test]
+    fn issue3123_スマホの要求元は経路と端末のidだけ() {
+        let (_dir, mut reg) = temp_registry("change-device");
+        reg.request_pairing(&who("nDEV1"), "x", DeviceRole::Admin, "");
+        let device = reg.approve("nDEV1", None, &by()).expect("承認");
+        assert_eq!(
+            ChangeRequester::device(&device).0,
+            json!({ "via": "pwa", "device_id": "nDEV1" })
+        );
+    }
+
     #[test]
     fn 永続化と再読み込みでデバイスが保持される() {
         let (dir, mut reg) = temp_registry("persist");
         reg.request_pairing(&who("nDEV1"), "iPhone", DeviceRole::Interact, "");
-        reg.approve("nDEV1", None).expect("承認");
+        reg.approve("nDEV1", None, &by()).expect("承認");
 
         let reg2 = DeviceRegistry::open(dir.path()).expect("再オープン");
         let d = reg2.device("nDEV1").expect("永続化されている");

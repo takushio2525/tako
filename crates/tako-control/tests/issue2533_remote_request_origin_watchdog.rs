@@ -1,4 +1,4 @@
-//! remote daemon の停止・起動を**誰が頼んだか**が audit.log に残ることの番犬（#2533）
+//! remote daemon の停止・起動（#2533）と端末の変更（#3123）を**誰が頼んだか**が audit.log に残ることの番犬
 //!
 //! # なぜ要るか
 //!
@@ -18,6 +18,9 @@
 //!    （dispatch の `--force` の腕だけは `dispatch.rs` の中で直に呼ぶので名乗らない =
 //!    `unspecified` として残り、実行ファイルが tako-app であることで GUI と分かる）
 //! 5. 頼む側の記録にトークンを載せない
+//! 6. 端末の変更（承認・拒否・権限・失効）の要求も経路を名乗る（#3123）: 管理 API の要求の文
+//!    （`admin_request_text`）がヘッダを載せ、GUI・CLI・dispatch の呼び手がすべて `with_origin` の内側から頼む。
+//!    レジストリへ要求元を渡し忘れた形は型（`remote_auth::ChangeRequester` が必須の引数）で落ちる
 //!
 //! # 見逃す側へ倒れないための作り
 //!
@@ -34,6 +37,8 @@ const REMOTE: &str = "crates/tako-control/src/remote.rs";
 const CLI: &str = "crates/tako-cli/src/main.rs";
 const APP: &str = "crates/tako-app/src/main.rs";
 const PANEL: &str = "crates/tako-app/src/remote_panel.rs";
+const SETTINGS: &str = "crates/tako-app/src/settings_window.rs";
+const DISPATCH: &str = "crates/tako-control/src/dispatch.rs";
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -92,6 +97,8 @@ struct Sources {
     cli: String,
     app: String,
     panel: String,
+    settings: String,
+    dispatch: String,
 }
 
 fn sources(root: &Path) -> Sources {
@@ -100,6 +107,8 @@ fn sources(root: &Path) -> Sources {
         cli: read(root, CLI),
         app: read(root, APP),
         panel: read(root, PANEL),
+        settings: read(root, SETTINGS),
+        dispatch: read(root, DISPATCH),
     }
 }
 
@@ -197,6 +206,28 @@ fn scan_remote(src: &str) -> Vec<Offender> {
         }
     }
 
+    // 6. 端末の変更の要求（管理 API の要求の文）が経路を名乗る
+    match fn_window(src, "fn admin_request_text(") {
+        None => out.push(Offender {
+            file: REMOTE,
+            line: 0,
+            why: "`admin_request_text` が見つからない（走査の空振り）".into(),
+        }),
+        Some((at, window)) => {
+            if code_pos(&window, "X-Tako-Requester-Via:").is_none()
+                || code_pos(&window, "current_origin_str()").is_none()
+            {
+                out.push(Offender {
+                    file: REMOTE,
+                    line: at,
+                    why: "管理 API の要求が経路（`X-Tako-Requester-Via`）を名乗っていない。\
+                          端末の変更の行で GUI・CLI・MCP を分けられない（#3123）"
+                        .into(),
+                });
+            }
+        }
+    }
+
     // 3. daemon の受け口が接続元を OS から引いて残す
     let lines: Vec<&str> = src.lines().collect();
     match lines
@@ -217,7 +248,7 @@ fn scan_remote(src: &str) -> Vec<Offender> {
                 .unwrap_or(start);
             let arm = lines[start..=end].join("\n");
             let audit = code_pos(&arm, "\"daemon_shutdown_requested\"");
-            let requester = code_pos(&arm, "shutdown_requester(");
+            let requester = code_pos(&arm, "admin_requester(");
             match (audit, requester) {
                 (Some(a), Some(r)) if r < a && code_pos(&arm, "\"requester\"").is_some() => {}
                 (Some(a), _) => out.push(Offender {
@@ -235,11 +266,11 @@ fn scan_remote(src: &str) -> Vec<Offender> {
             }
         }
     }
-    match fn_window(src, "fn shutdown_requester(") {
+    match fn_window(src, "fn admin_requester(") {
         None => out.push(Offender {
             file: REMOTE,
             line: 0,
-            why: "`shutdown_requester` が見つからない（走査の空振り）".into(),
+            why: "`admin_requester` が見つからない（走査の空振り）".into(),
         }),
         Some((at, window)) => {
             if code_pos(&window, "admin_peer_pid(").is_none() {
@@ -318,11 +349,50 @@ fn scan_callers(src: &str, file: &'static str) -> Vec<Offender> {
     out
 }
 
+/// 端末を変える口の呼び出し（管理 API の読み取り `GET` は変えないので数えない）
+fn is_change_call(code: &str) -> bool {
+    !code.starts_with("//")
+        && ((code.contains("remote::admin_request(") && !code.contains("\"GET\""))
+            || code.contains("remote::devices_set_role(")
+            || code.contains("remote::devices_revoke("))
+}
+
+/// 端末の変更の呼び手が経路を名乗っているか（呼んだ行か、その直前 3 行に `with_origin(` がある）
+fn scan_change_callers(src: &str, file: &'static str) -> Vec<Offender> {
+    let lines: Vec<&str> = src.lines().collect();
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| is_change_call(line.trim_start()))
+        .filter(|(i, _)| {
+            !lines[i.saturating_sub(3)..=*i]
+                .iter()
+                .any(|l| l.contains("with_origin("))
+        })
+        .map(|(i, _)| Offender {
+            file,
+            line: i + 1,
+            why: "端末の変更を経路を名乗らずに頼んでいる（`with_origin` の外）。\
+                  audit.log の `requester` の `via` が `unspecified` になり、画面・CLI・MCP を分けられない（#3123）"
+                .into(),
+        })
+        .collect()
+}
+
 fn all(s: &Sources) -> Vec<String> {
     let mut found = scan_remote(&s.remote);
     found.extend(scan_callers(&s.cli, CLI));
     found.extend(scan_callers(&s.app, APP));
     found.extend(scan_callers(&s.panel, PANEL));
+    for (src, file) in [
+        (&s.cli, CLI),
+        (&s.app, APP),
+        (&s.panel, PANEL),
+        (&s.settings, SETTINGS),
+        (&s.dispatch, DISPATCH),
+    ] {
+        found.extend(scan_change_callers(src, file));
+    }
     found.iter().map(Offender::report).collect()
 }
 
@@ -346,8 +416,9 @@ fn 走査が空振りしていない() {
         (&s.remote, REMOTE, "fn stop_stale_generation("),
         (&s.remote, REMOTE, "pub fn spawn_daemon()"),
         (&s.remote, REMOTE, "fn post_admin_shutdown("),
-        (&s.remote, REMOTE, "fn shutdown_requester("),
+        (&s.remote, REMOTE, "fn admin_requester("),
         (&s.remote, REMOTE, "fn audit_daemon_request("),
+        (&s.remote, REMOTE, "fn admin_request_text("),
     ] {
         let (_, window) = fn_window(src, needle)
             .unwrap_or_else(|| panic!("{file} に `{needle}` が無い（番犬が空振りする）"));
@@ -373,6 +444,26 @@ fn 走査が空振りしていない() {
             "{file} の起動・停止の呼び出しが {n} 件しか見えない（期待 {at_least} 件以上 = 走査の空振り）"
         );
     }
+    // 端末の変更の呼び手（#3123）: CLI と dispatch は権限と失効の 2 つ・GUI は 1 実装（`admin_post`）
+    for (src, file, want) in [
+        (&s.cli, CLI, 2),
+        (&s.dispatch, DISPATCH, 2),
+        (&s.panel, PANEL, 1),
+    ] {
+        let n = src
+            .lines()
+            .filter(|l| is_change_call(l.trim_start()))
+            .count();
+        assert_eq!(
+            n, want,
+            "{file} の端末の変更の呼び出しの数が変わった（走査の空振りか、新しい呼び手）"
+        );
+    }
+    // 設定画面は GUI の 1 実装を通る（直に `admin_request` を呼べば上の走査が見る）
+    assert!(
+        s.settings.contains("remote_panel::admin_post("),
+        "{SETTINGS} の端末の変更が `admin_post` を通っていない"
+    );
 }
 
 /// 注入を当てる
@@ -477,13 +568,74 @@ fn 記録を外す形へ戻すと名指しする() {
         "    let pid: Option<u32> = via.and_then(|v| v.parse().ok());\n",
         "名乗りの pid を信じる受け口",
     );
-    let want = format!(
-        "{REMOTE}:{}",
-        first_line(&s.remote, "fn shutdown_requester(")
-    );
+    let want = format!("{REMOTE}:{}", first_line(&s.remote, "fn admin_requester("));
     let found = all(&s);
     assert!(
         found.iter().any(|o| o.starts_with(&want)),
         "名乗りの pid を信じる形を名指しできていない（期待 {want}）: {found:#?}"
     );
+}
+
+/// #3123: 端末の変更の要求元が欠ける形へ戻すと名指しする
+#[test]
+fn 端末の変更の名乗りを外すと名指しする() {
+    let root = workspace_root();
+    let base = sources(&root);
+    assert!(all(&base).is_empty(), "注入の前は緑であること");
+    let expect = |s: &Sources, want: String, what: &str| {
+        let found = all(s);
+        assert!(
+            found.iter().any(|o| o.starts_with(&want)),
+            "{what}を名指しできていない（期待 {want}）: {found:#?}"
+        );
+    };
+
+    // 注入 1: 管理 API の要求の文がヘッダを載せない（#3123 の前の形）
+    let mut s = sources(&root);
+    s.remote = inject(
+        &base.remote,
+        r"X-Tako-Requester-Via: {via}\r\nContent-Type:",
+        "Content-Type:",
+        "名乗らない管理 API の要求",
+    );
+    let want = format!(
+        "{REMOTE}:{}",
+        first_line(&s.remote, "fn admin_request_text(")
+    );
+    expect(&s, want, "名乗らない管理 API の要求");
+
+    // 注入 2〜4: GUI・CLI・dispatch の呼び手が `with_origin` を通らない
+    let mut s = sources(&root);
+    s.panel = inject(
+        &base.panel,
+        "    with_origin(RequestOrigin::Panel, || {\n        tako_control::remote::admin_request(",
+        "    std::convert::identity({\n        tako_control::remote::admin_request(",
+        "名乗らない画面のボタン",
+    );
+    let want = format!("{PANEL}:{}", first_line(&s.panel, "remote::admin_request("));
+    expect(&s, want, "名乗らない画面のボタン");
+
+    let mut s = sources(&root);
+    s.cli = inject(
+        &base.cli,
+        "with_origin(RequestOrigin::Cli, || {\n            tako_control::remote::devices_revoke(",
+        "std::convert::identity({\n            tako_control::remote::devices_revoke(",
+        "名乗らない CLI の失効",
+    );
+    let want = format!("{CLI}:{}", first_line(&s.cli, "remote::devices_revoke("));
+    // 直前 3 行に、隣の腕（権限の変更）の `with_origin(` が入らない行であること
+    expect(&s, want, "名乗らない CLI の失効");
+
+    let mut s = sources(&root);
+    s.dispatch = inject(
+        &base.dispatch,
+        "crate::remote::with_origin(crate::remote::RequestOrigin::Dispatch, || {\n                    crate::remote::devices_set_role(",
+        "std::convert::identity({\n                    crate::remote::devices_set_role(",
+        "名乗らない dispatch の権限の変更",
+    );
+    let want = format!(
+        "{DISPATCH}:{}",
+        first_line(&s.dispatch, "remote::devices_set_role(")
+    );
+    expect(&s, want, "名乗らない dispatch の権限の変更");
 }

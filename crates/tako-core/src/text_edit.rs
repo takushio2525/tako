@@ -12,7 +12,8 @@
 //! 同じ語として扱うと全置換がデータを壊す）。区別しない検索の小文字写しは検索したときだけ作り、
 //! 本文が変わるまで使い回す。
 //!
-//! 改行コード（#1650）: バッファは**ファイルのバイト列をそのまま**持つ。`\r\n` は
+//! 改行コード（#1650）: バッファは**ファイルのバイト列をそのまま**持つ（先頭の BOM だけは
+//! 本文から外して印で持ち、保存のときに付け直す = [`bom`]。#3190）。`\r\n` は
 //! 「1 つの行区切り」として扱い、カーソルは CR と LF のあいだに入らない。新しく足す
 //! 改行（Enter・挿入テキスト・置換テキスト）だけが [`LineEnding`] の多数派に揃うので、
 //! 既存行の改行は 1 バイトも書き換わらない（混在ファイルを開いて閉じてもバイト一致）。
@@ -73,6 +74,10 @@ mod line_split;
 // 背景で読んだ中身が今の基準より古いまま着地しないための控え（#3187）
 mod disk_read;
 pub use disk_read::{issue3187_legacy, DiskRead, ISSUE3187_LEGACY_ENV};
+
+// 先頭の BOM を本文から外して印で持つ（#3190）
+mod bom;
+pub use bom::{file_body, ISSUE3190_LEGACY_ENV};
 
 /// 改行コード（#1650）。
 ///
@@ -1220,7 +1225,11 @@ fn follow_changes(ordered: &[TextChange], offset: usize) -> usize {
 #[derive(Debug, Clone)]
 pub struct TextBuffer {
     path: PathBuf,
+    /// 本文。ファイルの先頭に BOM があれば外してある（[`Self::file_text`] が付け直す。#3190）
     text: String,
+    /// ファイルの先頭に BOM があるか（#3190）。ディスクの中身を取り込んだとき（開く・読み直し）
+    /// だけ変わり、編集と undo / redo では変わらない
+    bom: bool,
     /// 行頭のバイト位置（#1660）。`[0]` は常に 0、以後は `\n` の直後。
     ///
     /// 行・桁の換算（`line_byte_col` / `offset_for_line_byte_col` / `line_count`）を
@@ -1331,13 +1340,15 @@ impl std::fmt::Debug for FoldCache {
 impl TextBuffer {
     pub fn open(path: &Path) -> Result<Self, TextEditError> {
         let bytes = std::fs::read(path).map_err(TextEditError::Read)?;
-        let text = String::from_utf8(bytes.clone()).map_err(|_| TextEditError::InvalidUtf8)?;
+        let file = std::str::from_utf8(&bytes).map_err(|_| TextEditError::InvalidUtf8)?;
+        let (bom, text) = bom::split(file);
         Ok(Self {
-            line_ending: LineEnding::detect_or_default(&text),
-            indent: IndentUnit::detect(&text).unwrap_or_else(|| IndentUnit::for_path(path)),
+            line_ending: LineEnding::detect_or_default(text),
+            indent: IndentUnit::detect(text).unwrap_or_else(|| IndentUnit::for_path(path)),
             path: path.to_path_buf(),
-            line_starts: compute_line_starts(&text),
-            text,
+            line_starts: compute_line_starts(text),
+            text: text.to_string(),
+            bom,
             baseline: bytes,
             baseline_mark: disk_read::BaselineMark::next(),
             cursor: 0,
@@ -1357,15 +1368,17 @@ impl TextBuffer {
         })
     }
 
-    pub fn from_text(path: PathBuf, text: String) -> Self {
-        let baseline = text.as_bytes().to_vec();
+    /// 中身が `file` のファイルを開いたのと同じバッファを作る（ディスクは読まない）
+    pub fn from_text(path: PathBuf, file: String) -> Self {
+        let (bom, text) = bom::split(&file);
         Self {
-            line_ending: LineEnding::detect_or_default(&text),
-            indent: IndentUnit::detect(&text).unwrap_or_else(|| IndentUnit::for_path(&path)),
+            line_ending: LineEnding::detect_or_default(text),
+            indent: IndentUnit::detect(text).unwrap_or_else(|| IndentUnit::for_path(&path)),
             path,
-            line_starts: compute_line_starts(&text),
-            text,
-            baseline,
+            line_starts: compute_line_starts(text),
+            text: text.to_string(),
+            bom,
+            baseline: file.into_bytes(),
             baseline_mark: disk_read::BaselineMark::next(),
             cursor: 0,
             anchor: None,
@@ -1407,6 +1420,8 @@ impl TextBuffer {
         self.auto_pairs.clear();
     }
 
+    /// 本文。位置（カーソル・選択・行と桁）はすべてこれで数える。ファイルの先頭の BOM は
+    /// 含まない（ファイルの全文は [`Self::file_text`]。#3190）
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -1424,22 +1439,26 @@ impl TextBuffer {
     }
 
     pub fn dirty(&self) -> bool {
-        self.text.as_bytes() != self.baseline
+        !self.matches_file(&self.baseline)
     }
 
     /// 本文を丸ごと差し替える（外部変更の取り込み・dispatch からの適用）。
     ///
     /// 渡された本文の改行コードを取り直す（#1650）。呼び出し側は「保存されるべき
     /// 全文」を渡しているので、そこに書かれている流儀がこのファイルの流儀になる。
-    /// 改行を 1 つも含まない本文では直前の流儀を保つ
+    /// 改行を 1 つも含まない本文では直前の流儀を保つ。
+    ///
+    /// BOM は渡された本文ではなく**このファイルの印**に従う（#3190）。先頭に BOM が付いて
+    /// いれば外すので、付いていてもいなくても、保存したファイルの BOM は増えも減りもしない
     pub fn set_text(&mut self, text: String) {
-        let line_ending = LineEnding::detect(&text).unwrap_or(self.line_ending);
+        let text = bom::file_body(&text);
+        let line_ending = LineEnding::detect(text).unwrap_or(self.line_ending);
         // インデントも同じ考え方で取り直す（手掛かりが無ければ直前の単位のまま。#1654）
-        if let Some(indent) = IndentUnit::detect(&text) {
+        if let Some(indent) = IndentUnit::detect(text) {
             self.indent = indent;
         }
         self.apply_edit(Edit {
-            splices: &[Splice::new(0..self.text.len(), &text)],
+            splices: &[Splice::new(0..self.text.len(), text)],
             cursor: text.len(),
             anchor: None,
             kind: EditKind::Replace,
@@ -2859,7 +2878,7 @@ impl TextBuffer {
             Ok(_) => {
                 let current = std::fs::read(&self.path).map_err(TextEditError::Read)?;
                 if current != self.baseline {
-                    if current == self.text.as_bytes() {
+                    if self.matches_file(&current) {
                         // 外で書かれた中身が自分の本文と同じ。書き直す必要も競合も無い
                         self.set_baseline(current);
                         self.reloads_undone = 0;
@@ -2877,8 +2896,10 @@ impl TextBuffer {
             }
             Err(e) => return Err(TextEditError::Read(e)),
         }
-        write_file(&self.path, self.text.as_bytes()).map_err(TextEditError::Write)?;
-        self.set_baseline(self.text.as_bytes().to_vec());
+        // 先頭の BOM を付け直した全文を書く（#3190）
+        let bytes = self.file_text().into_owned().into_bytes();
+        write_file(&self.path, &bytes).map_err(TextEditError::Write)?;
+        self.set_baseline(bytes);
         // 書いた本文がディスクの中身 = 読み直しを戻した版でも、もう外部変更より前ではない（#1833）
         self.reloads_undone = 0;
         // 保存したところが undo の切れ目（#1651）。
@@ -2925,7 +2946,7 @@ impl TextBuffer {
         if current == self.baseline.as_slice() {
             return DiskState::Unchanged;
         }
-        if current == self.text.as_bytes() {
+        if self.matches_file(current) {
             self.set_baseline(current.to_vec());
             self.reloads_undone = 0;
             return DiskState::Unchanged;
@@ -2955,7 +2976,9 @@ impl TextBuffer {
     /// 消されていれば [`TextEditError::ExternalDeleted`]、上限を超えた・バイナリになった
     /// なら [`TextEditError::NotEditable`] で、**どちらも本文を 1 バイトも触らない**。
     ///
-    /// 読み直しを undo で戻すと本文は外部変更より前の版になる（[`Self::reload_undone`]。#1833）
+    /// 読み直しを undo で戻すと本文は外部変更より前の版になる（[`Self::reload_undone`]。#1833）。
+    /// BOM の有無は読み直した中身に合わせ、undo では戻らない。BOM だけが変わっていた回は
+    /// 本文が動かないので履歴にも積まない（#3190）
     pub fn reload_from_disk(&mut self) -> Result<(), TextEditError> {
         let bytes = self.read_disk()?.ok_or(TextEditError::ExternalDeleted)?;
         self.reload_from(bytes)
@@ -2964,7 +2987,8 @@ impl TextBuffer {
     /// 読み済みのディスクの中身で [`Self::reload_from_disk`] と同じ読み直しをする（#1659。
     /// ファイル監視が background で読んだバイト列を使う口）
     pub fn reload_from(&mut self, bytes: Vec<u8>) -> Result<(), TextEditError> {
-        let text = std::str::from_utf8(&bytes).map_err(|_| TextEditError::InvalidUtf8)?;
+        let file = std::str::from_utf8(&bytes).map_err(|_| TextEditError::InvalidUtf8)?;
+        let (bom, text) = bom::split(file);
         if let Some(limit) = crate::preview_limit::Truncation::judge(
             bytes.len(),
             Some(bytes.len() as u64),
@@ -2994,6 +3018,7 @@ impl TextBuffer {
             });
             self.seal_undo_group();
         }
+        self.bom = bom;
         self.set_baseline(bytes);
         // 本文 = ディスクの中身。前に戻した読み直しはもう効いていない（#1833）
         self.reloads_undone = 0;
@@ -3003,7 +3028,8 @@ impl TextBuffer {
     /// ディスク上のファイルと編集中の本文の差分（#1659。`tako edit diff`）。
     ///
     /// 向きは「ディスク → 編集中」。消されていれば空の本文からの差分
-    /// （全行が `+`）。ディスクが UTF-8 でなくなっていても落とさず、読める形に置き換えて比べる
+    /// （全行が `+`）。ディスクが UTF-8 でなくなっていても落とさず、読める形に置き換えて比べる。
+    /// 比べるのは BOM 込みの全文（外で BOM だけが変わった回も 1 行目の違いとして出る。#3190）
     pub fn disk_diff(&self) -> Result<DiskDiff, TextEditError> {
         let current = self.read_disk()?;
         let state = match &current {
@@ -3018,7 +3044,7 @@ impl TextBuffer {
             .unwrap_or_default();
         Ok(DiskDiff {
             state,
-            diff: crate::text_diff::diff_lines(&disk, &self.text),
+            diff: crate::text_diff::diff_lines(&disk, &self.file_text()),
         })
     }
 
