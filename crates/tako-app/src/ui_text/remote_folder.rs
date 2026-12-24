@@ -298,7 +298,9 @@ mod tests {
                 preview_unsent().into(),
                 preview_unsent_short().into(),
                 preview_unsent_hint().into(),
-                preview_resend_with_key("⌘S"),
+                preview_resend_with_key(tako_core::platform::keys::save_preview(
+                    tako_core::platform::support::Platform::current(),
+                )),
                 preview_edited_while_resending().into(),
                 preview_origin("host:/srv/app"),
                 // #1010: 進行状況の可視化
