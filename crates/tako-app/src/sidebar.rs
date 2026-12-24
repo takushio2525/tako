@@ -5051,11 +5051,28 @@ impl TakoApp {
         if !self.active_preview_reload_jobs.insert(job_key.clone()) {
             return;
         }
+        // #3187: 読み始める**前に** UI スレッドで基準を控える（保存も着地も UI スレッドなので、
+        // 着地のときに突き合わせれば「読んでいる間に保存が通ったか」が決まる）
+        let session = self.preview_edits.get(&pane);
+        let begun = tako_core::DiskRead::begin(session.map(|edit| &edit.buffer));
+        // 本文を編集セッションが持っている間に要るのは中身だけ。全文の色分けは作っても捨てる
+        // だけなので、自動保存のたびに作り直さない
+        let source_only = session.is_some_and(preview::EditState::holds_text)
+            && !tako_core::text_edit::issue3187_legacy();
         cx.spawn(async move |this, cx| {
             let reload_path = path.clone();
             let loaded = cx
                 .background_executor()
                 .spawn(async move {
+                    if source_only {
+                        // 下のスタンプは**表示を読み込んだ時点**のもので、編集中の基準ではない
+                        // （控えから mtime ごと戻された回を読み飛ばす）。中身で突き合わせる
+                        return Some(preview::ReloadRead {
+                            begun,
+                            state: None,
+                            source_bytes: preview::read_reload_source(&reload_path),
+                        });
+                    }
                     // mtime + size が変わっていなければ再ロードをスキップする。
                     // テキストは source_bytes 比較があるが PDF / 画像には無いため、
                     // ファイルスタンプで不要な再ラスタライズを防ぐ。(#257)
@@ -5064,34 +5081,44 @@ impl TakoApp {
                             return None;
                         }
                     }
-                    Some(preview::load_for_reload(&reload_path, mode, pdf_key))
+                    let loaded = preview::load_for_reload(&reload_path, mode, pdf_key);
+                    Some(preview::ReloadRead {
+                        begun,
+                        state: Some(loaded.state),
+                        source_bytes: loaded.source_bytes,
+                    })
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.active_preview_reload_jobs.remove(&job_key);
-                if let Some(loaded) = loaded {
-                    app.apply_preview_reload(pane, &path, mode, generation, loaded, cx);
-                }
+                let reread = loaded.is_some_and(|loaded| {
+                    app.apply_preview_reload(pane, &path, mode, generation, loaded, cx)
+                });
                 let Some(latest_generation) = app.preview_reload_generations.get(&path).copied()
                 else {
                     return;
                 };
-                if latest_generation == generation
-                    || !app.preview_reload.enabled()
-                    || !app
-                        .previews
-                        .get(&pane)
-                        .is_some_and(|state| state.path == path && state.mode == mode)
-                {
+                if (latest_generation == generation && !reread) || !app.preview_reload.enabled() {
                     return;
                 }
-                let Some((pdf_key, old_stamp)) = app.previews.get(&pane).map(|state| {
-                    let pdf_key = match &state.content {
-                        preview::PreviewContent::Pdf(data) => Some(data.raster_key),
-                        _ => None,
-                    };
-                    (pdf_key, state.file_stamp)
-                }) else {
+                // 読んでいる間に編集を始めた / 抜けたペインは表示の種類が変わっている（#3187）。
+                // 捨てたままにすると外の変更に気づかないので、今の種類で読み直す
+                let Some((mode, pdf_key, old_stamp)) = app
+                    .previews
+                    .get(&pane)
+                    .filter(|state| {
+                        state.path == path
+                            && preview::live_reload_supported(state.mode)
+                            && (state.mode == mode || !tako_core::text_edit::issue3187_legacy())
+                    })
+                    .map(|state| {
+                        let pdf_key = match &state.content {
+                            preview::PreviewContent::Pdf(data) => Some(data.raster_key),
+                            _ => None,
+                        };
+                        (state.mode, pdf_key, state.file_stamp)
+                    })
+                else {
                     return;
                 };
                 app.spawn_preview_reload(
@@ -5108,40 +5135,54 @@ impl TakoApp {
         .detach();
     }
 
+    /// background で読んだ中身を反映する。`true` を返したら**使わずに捨てた**ので、呼び手が
+    /// 読み直す（#3187）。
+    ///
+    /// 世代は変更通知が UI スレッドへ届くたびに進むので、自分の保存の**通知がまだ届いていない**
+    /// 間に着地した読み直しは世代では見分けられない。編集中は読み始めの控え
+    /// （[`tako_core::DiskRead`]）と今の基準を突き合わせる
     fn apply_preview_reload(
         &mut self,
         pane: PaneId,
         path: &std::path::Path,
         mode: preview::PreviewMode,
         generation: u64,
-        loaded: preview::ReloadedPreview,
+        loaded: preview::ReloadRead,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let _span = tako_control::diag::perf_span("preview_reload_apply");
         if !self.preview_reload.enabled()
             || self.preview_reload_generations.get(path) != Some(&generation)
-            || !self
-                .previews
-                .get(&pane)
-                .is_some_and(|state| state.path == path && state.mode == mode)
         {
-            return;
+            return false;
+        }
+        let Some(shown) = self.previews.get(&pane).filter(|state| state.path == path) else {
+            return false;
+        };
+        if shown.mode != mode {
+            return true;
+        }
+        // #3187: 読んでいる間に基準が動いた（保存した・読み直した・編集を始めた / 抜けた）。
+        // 読んだ中身は今の基準より古いかもしれず、使うと直前に打った文字ごと巻き戻る
+        let session = self.preview_edits.get(&pane);
+        if loaded.begun.is_stale(session.map(|edit| &edit.buffer)) {
+            return true;
         }
 
         if let Some(edit) = self
             .preview_edits
             .get_mut(&pane)
-            .filter(|edit| edit.editing || edit.dirty())
+            .filter(|edit| edit.holds_text())
         {
             if preview::external_change_legacy() {
                 // #1659 前の経路（A/B の口）: 中身が本文と違えば毎回競合として知らせ直す
                 if loaded.source_bytes.as_deref() == Some(edit.buffer.text().as_bytes()) {
-                    return;
+                    return false;
                 }
                 edit.note_conflict(tako_core::DiskState::Changed);
                 edit.message = Some(crate::ui_text::sidebar::note_external_change().into());
                 cx.notify();
-                return;
+                return false;
             }
             // #1659: 基準（開いた / 保存した / 読み直した時点の中身）と突き合わせる。
             // 自分自身の保存でも OS イベントは発生するが、そのときは基準と同じ = 競合ではない。
@@ -5184,9 +5225,14 @@ impl TakoApp {
                 self.refresh_preview_from_editor(pane);
             }
             cx.notify();
-            return;
+            return false;
         }
 
+        // 中身だけを読んだ回に、本文を持つ編集セッションが無くなっていた（未保存の変更を undo で
+        // 消した等）。差し替える表示が無いので読み直す
+        let Some(state) = loaded.state else {
+            return true;
+        };
         self.preview_edits.remove(&pane);
         self.preview_selections.remove(&pane);
         self.preview_line_bounds.remove(&pane);
@@ -5199,12 +5245,13 @@ impl TakoApp {
         // 構築開始まで表示に使い、差し替え時に #258 の LRU / GPUI eviction へ送る。
         // これにより暗転（空 div フォールバック）と旧資源残留を同時に防ぐ。(#257 / #258)
         self.pending_pdf_rasters.remove(&pane);
-        self.previews.insert(pane, loaded.state);
+        self.previews.insert(pane, state);
         // Code Runner: リロードで tako:run 宣言の追加・削除を反映する（#453。#1733 で background の
         // `RunResolve` へ。取得中は前回の一覧を出す）
         self.request_run_resolve(pane, path.to_path_buf(), false, cx);
         self.preview_reload_apply_count = self.preview_reload_apply_count.saturating_add(1);
         cx.notify();
+        false
     }
 }
 

@@ -22,6 +22,18 @@ change-type tag. Entries without a platform tag apply to every platform.
   line showing which part of drawing was slow. Both are diagnostics only and contain just function names and
   timings, never file paths or pane contents (#2666)
 
+### Fixed
+
+- プレビューの編集モードで打ち続けていると、直前に打った文字（最大で 0.5 秒ほどの分）が消えたり、ほかに誰も
+  触っていないファイルなのに「外で変更された」の帯が出て自動保存が止まったりすることがある問題を修正。
+  自動保存の後に走る読み直しが、次の自動保存より前の中身で本文を上書きしていた。行数の多いファイルほど
+  起きやすかった。編集中の自動保存のたびに全文の色分けを作り直していた無駄も無くした (#3187)
+  Fixed characters you had just typed in the preview editor (up to about half a second's worth) sometimes
+  disappearing, and the "changed outside" bar appearing and pausing autosave even though nothing else had touched
+  the file. The reload that follows each autosave could overwrite your text with the contents from before the next
+  autosave; larger files were affected more often. tako also no longer re-highlights the whole file after every
+  autosave while you are editing (#3187)
+
 ## [0.8.49] - 2026-12-24
 
 Nightly patch release (automated). Changes since v0.8.48:

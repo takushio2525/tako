@@ -413,6 +413,17 @@ pub struct ReloadedPreview {
     pub source_bytes: Option<Vec<u8>>,
 }
 
+/// ファイル監視の読み直しが background から持ち帰るもの（#3187）
+pub struct ReloadRead {
+    /// 読み始めた時点の控え。着地のときに基準が動いていたら、読んだ中身は今の基準（自分の
+    /// 次の保存など）より古いかもしれないので使わない
+    pub begun: tako_core::DiskRead,
+    /// 作り直した表示。**本文を編集セッションが持っているペインでは作らない**（`None`）:
+    /// 表示は本文から差分で塗る（[`apply_editor_text`]）ので、全文を塗っても捨てるだけ
+    pub state: Option<PreviewState>,
+    pub source_bytes: Option<Vec<u8>>,
+}
+
 /// ファイルの mtime + size ペア。ライブリロード時に内容変更の有無を判定する（#257）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileStamp {
@@ -796,6 +807,14 @@ impl EditState {
 
     pub fn dirty(&self) -> bool {
         self.buffer.dirty()
+    }
+
+    /// 本文を持っているのはこのセッションか（編集中か、未保存の変更が残っている）。
+    ///
+    /// ファイル監視はこの間、表示を差し替えずに基準と突き合わせる（#1659）。閲覧中の検索で
+    /// 開いただけのセッションは持っていない = 表示ごと差し替わる
+    pub fn holds_text(&self) -> bool {
+        self.editing || self.dirty()
     }
 
     /// 今のクエリと条件で数え直す（#1653）。**検索欄の全文検索はここだけ**を通す。
@@ -1891,6 +1910,15 @@ pub fn load_for_reload(
         state,
         source_bytes,
     }
+}
+
+/// 編集中のペインの読み直しで要る分（基準と突き合わせる中身）だけを読む（#3187）。
+///
+/// 編集できない中身（読めない・バイナリ・上限を超えた）は `None` = [`load_for_reload`] の
+/// `source_bytes` と同じ答え
+pub fn read_reload_source(path: &Path) -> Option<Vec<u8>> {
+    let (_, truncated, source) = read_text_source(path).ok()?;
+    truncated.is_none().then_some(source)
 }
 
 pub fn live_reload_supported(mode: PreviewMode) -> bool {
@@ -3935,6 +3963,46 @@ mod tests {
         let state = load(&dir.join("no-such.txt"), PreviewMode::Code);
         assert!(matches!(&state.content, PreviewContent::Error(_)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3187: 編集中の読み直しは全文の色分けを作らずに中身だけ読む。突き合わせる中身は
+    /// 表示ごと作り直す読み直し（`load_for_reload`）と同じ答えになる
+    #[test]
+    fn 編集中の読み直しの中身は表示ごとの読み直しと同じ() {
+        let dir = tako_core::test_residue::ScratchDir::new("reload-source-3187");
+        let over_lines = "x\n".repeat(MAX_LINES + 1);
+        for (name, bytes, editable) in [
+            ("text.rs", &b"fn main() {}\n"[..], true),
+            ("empty.rs", &b""[..], true),
+            ("crlf-bom.txt", &b"\xEF\xBB\xBFa\r\nb\r\n"[..], true),
+            // UTF-8 でない中身は渡す（読み直しが断って競合として知らせる = #1659）
+            ("sjis.txt", &b"\x82\xA0\n"[..], true),
+            ("binary.rs", &b"a\0b"[..], false),
+            ("over.txt", over_lines.as_bytes(), false),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let source = read_reload_source(&path);
+            assert_eq!(source.as_deref(), editable.then_some(bytes), "{name}");
+            let full = load_for_reload(&path, PreviewMode::Code, None).source_bytes;
+            assert_eq!(source, full, "{name}");
+        }
+        assert_eq!(read_reload_source(&dir.path().join("missing.rs")), None);
+    }
+
+    /// #3187: 本文を持つのは編集中か未保存のセッションだけ。閲覧中の検索で開いただけの
+    /// セッションは持たない = 外の変更で表示ごと差し替わる（中身だけの読み直しにしない）
+    #[test]
+    fn 本文を持つのは編集中か未保存のセッションだけ() {
+        let dir = tako_core::test_residue::ScratchDir::new("holds-text-3187");
+        let path = dir.path().join("a.rs");
+        std::fs::write(&path, "a\n").unwrap();
+        let mut edit = EditState::open(&load(&path, PreviewMode::Code)).unwrap();
+        assert!(edit.holds_text(), "編集中");
+        edit.editing = false;
+        assert!(!edit.holds_text(), "閲覧中の検索だけ");
+        edit.buffer.insert("x");
+        assert!(edit.holds_text(), "編集を抜けても未保存の変更が残っている");
     }
 
     #[test]

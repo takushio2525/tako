@@ -70,6 +70,10 @@ pub use enter::legacy_1759;
 // 全文を 1 つの書き換えで返す整形を行ごとの置き換えへ割る（#1899）
 mod line_split;
 
+// 背景で読んだ中身が今の基準より古いまま着地しないための控え（#3187）
+mod disk_read;
+pub use disk_read::{issue3187_legacy, DiskRead, ISSUE3187_LEGACY_ENV};
+
 /// 改行コード（#1650）。
 ///
 /// tako が行区切りとして扱うのは `\n` と `\r\n` の 2 つだけ。単独の `\r`
@@ -1225,7 +1229,11 @@ pub struct TextBuffer {
     /// 選択の往復・追従スクロール）。本文を書き換える 3 つの口（`apply_edit` /
     /// `undo` / `redo`）が [`Self::splice_line_starts`] で追従させる
     line_starts: Vec<usize>,
+    /// 基準 = 開いた / 保存した / 読み直した時点のファイルの中身（#1659）。
+    /// 書き換えるのは [`Self::set_baseline`] だけ（印を一緒に進める）
     baseline: Vec<u8>,
+    /// 基準の印（#3187）。背景の読み直しが、読んでいる間に基準が動いたかを見分ける
+    baseline_mark: disk_read::BaselineMark,
     cursor: usize,
     anchor: Option<usize>,
     /// 新しく足す改行に使うコード（#1650）。既存行の改行は書き換えない
@@ -1331,6 +1339,7 @@ impl TextBuffer {
             line_starts: compute_line_starts(&text),
             text,
             baseline: bytes,
+            baseline_mark: disk_read::BaselineMark::next(),
             cursor: 0,
             anchor: None,
             undo_stack: VecDeque::new(),
@@ -1357,6 +1366,7 @@ impl TextBuffer {
             line_starts: compute_line_starts(&text),
             text,
             baseline,
+            baseline_mark: disk_read::BaselineMark::next(),
             cursor: 0,
             anchor: None,
             undo_stack: VecDeque::new(),
@@ -2851,7 +2861,7 @@ impl TextBuffer {
                 if current != self.baseline {
                     if current == self.text.as_bytes() {
                         // 外で書かれた中身が自分の本文と同じ。書き直す必要も競合も無い
-                        self.baseline = current;
+                        self.set_baseline(current);
                         self.reloads_undone = 0;
                         self.seal_undo_group();
                         return Ok(());
@@ -2868,13 +2878,22 @@ impl TextBuffer {
             Err(e) => return Err(TextEditError::Read(e)),
         }
         write_file(&self.path, self.text.as_bytes()).map_err(TextEditError::Write)?;
-        self.baseline = self.text.as_bytes().to_vec();
+        self.set_baseline(self.text.as_bytes().to_vec());
         // 書いた本文がディスクの中身 = 読み直しを戻した版でも、もう外部変更より前ではない（#1833）
         self.reloads_undone = 0;
         // 保存したところが undo の切れ目（#1651）。
         // 「保存した姿」まで戻せる位置が履歴に残る
         self.seal_undo_group();
         Ok(())
+    }
+
+    /// 基準を決め直す（**ただ 1 つの書き手**。#3187）。
+    ///
+    /// 中身が同じでも印は進める: 書いた・取り込んだ時点が新しくなったので、それより前に
+    /// 読み始めた中身はもう「今のディスク」とは言えない
+    fn set_baseline(&mut self, bytes: Vec<u8>) {
+        self.baseline = bytes;
+        self.baseline_mark = disk_read::BaselineMark::next();
     }
 
     /// ディスクの中身（消されていれば `None`）
@@ -2897,7 +2916,8 @@ impl TextBuffer {
 
     /// 読み済みのディスクの中身（消されていれば `None`）で [`Self::refresh_disk_state`] と
     /// 同じ判定をする（#1659）。ファイル監視は background で読んだバイト列を持っているので、
-    /// UI スレッドで読み直さずに済む
+    /// UI スレッドで読み直さずに済む。背景で読んだ中身を渡す前に、読んでいる間に基準が
+    /// 動いていないか（[`DiskRead::is_stale`]）を見ること（#3187）
     pub fn observe_disk(&mut self, current: Option<&[u8]>) -> DiskState {
         let Some(current) = current else {
             return DiskState::Deleted;
@@ -2906,7 +2926,7 @@ impl TextBuffer {
             return DiskState::Unchanged;
         }
         if current == self.text.as_bytes() {
-            self.baseline = current.to_vec();
+            self.set_baseline(current.to_vec());
             self.reloads_undone = 0;
             return DiskState::Unchanged;
         }
@@ -2974,7 +2994,7 @@ impl TextBuffer {
             });
             self.seal_undo_group();
         }
-        self.baseline = bytes;
+        self.set_baseline(bytes);
         // 本文 = ディスクの中身。前に戻した読み直しはもう効いていない（#1833）
         self.reloads_undone = 0;
         Ok(())
