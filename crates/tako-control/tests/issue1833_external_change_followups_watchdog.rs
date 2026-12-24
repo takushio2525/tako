@@ -281,7 +281,7 @@ fn 帯の上書きはリモートにもforceで押し出す() {
     );
     let app = source(APP);
     app.require("push_preview_remote_async").must_contain(
-        "save_file(&host, &path, &body, force)",
+        "ticket.save(&bytes, force)",
         "押し出しが force を書き戻しへ渡していない",
     );
 }

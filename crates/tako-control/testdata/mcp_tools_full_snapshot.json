@@ -4889,7 +4889,7 @@
     "name": "tako_open_remote"
   },
   {
-    "description": "SSH 先のフォルダをワークスペース（ツリー）として開く・閉じる・覗く。ファイルはプレビューで**編集・保存できる**（リモートが変わっていたら上書きせず conflict、書けないものは read_only=true）。認証は ~/.ssh/config・鍵・ControlMaster のまま。手順と失敗の読み方は tako_orchestrator_guide の remote。action: open = ツリーの**先頭**へ開く（path 省略でホーム。接続失敗なら開かず理由を返す）+ SSH・cd 済みのペインを同じタブへ（同ホストの生きたペインがあれば作らない。結果は terminal.connected / reason / pane と origin / placement）/ close（path 省略でそのホストの全部、all=true で全ホスト）/ list = 開いているもの（読み込み状態・ツリーの並び順。origin = explicit / auto、placement = leading / trailing）/ ls = ツリーを開かずに一覧 / open-file = プレビューで開く（read_only / size / mode / mtime。保存は tako_preview_save）/ ssh-pane = そのフォルダで SSH ペイン / pending = 切断中で押し出せていない保存 / push = その再試行（失敗は failed[] の kind / error / next_step → next_step に従う）/ auto = ペインで `ssh <host>` に入るとホームをツリーへ自動で並べる機能の状態（enabled で切替。検知した接続の生死・見送った理由も返る）。",
+    "description": "SSH 先のフォルダをワークスペース（ツリー）として開く・閉じる・覗く。ファイルはプレビューで**編集・保存できる**（リモートが変わっていたら上書きせず conflict、書けないものは read_only=true）。認証は ~/.ssh/config・鍵・ControlMaster のまま。手順と失敗の読み方は tako_orchestrator_guide の remote。action: open = ツリーの**先頭**へ開く（path 省略でホーム。接続失敗なら開かず理由を返す）+ SSH・cd 済みのペインを同じタブへ（同ホストの生きたペインがあれば作らない。結果は terminal.connected / reason / pane と origin / placement）/ close（path 省略でそのホストの全部、all=true で全ホスト）/ list = 開いているもの（読み込み状態・ツリーの並び順。origin = explicit / auto、placement = leading / trailing）/ ls = ツリーを開かずに一覧 / open-file = プレビューで開く（read_only / size / mode / mtime。保存は tako_preview_save）/ ssh-pane = そのフォルダで SSH ペイン / pending = 押し出せていない保存（auto_resend=true は再接続で自動送信） / push = その再試行（失敗は failed[] の kind / error / next_step → next_step に従う）/ auto = ペインで `ssh <host>` に入るとホームをツリーへ自動で並べる機能の状態（enabled で切替。検知した接続の生死・見送った理由も返る）。",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {

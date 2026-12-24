@@ -61,7 +61,13 @@ PC の負荷（メモリ・メモリ圧・CPU とビルドの順番待ち）は�
 
 <Cmd>tako remote-folder open dev-server</Cmd>
 
-切断中に保存した内容は手元に残り、`tako remote-folder pending` で一覧、`tako remote-folder push` で送り直せます。
+切断中に保存した内容は手元に残ります。macOS では接続が戻ると自動で送られます。Windows では `tako remote-folder push` で送り直してください。
+
+切断している間に SSH 先のファイルが変わっていたときは、上書きせずに手元へ残します。残っている保存と送れなかった理由は `tako remote-folder pending` で見られます。SSH 先を自分の内容で上書きしてよければ、ファイルを指定して `--force` を付けます。
+
+<Cmd>tako remote-folder push dev-server /srv/app/config.toml --force</Cmd>
+
+同じファイルを後から保存できたときは、前に残った古い保存は消えます。
 
 ## Windows では
 
