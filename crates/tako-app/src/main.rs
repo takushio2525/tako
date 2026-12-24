@@ -17621,9 +17621,9 @@ impl TakoApp {
             self.preview_edits
                 .get(&pane_id)?
                 .buffer
-                .text()
-                .as_bytes()
-                .to_vec(),
+                .file_text()
+                .into_owned()
+                .into_bytes(),
         )
     }
 
@@ -29646,7 +29646,7 @@ impl PreviewHost for TakoApp {
     fn read_preview_buffer(&self, pane: PaneId, f: &mut dyn FnMut(&str, u64)) -> bool {
         match self.preview_edits.get(&pane) {
             Some(edit) => {
-                f(edit.buffer.text(), edit.buffer.version());
+                f(&edit.buffer.file_text(), edit.buffer.version());
                 true
             }
             None => false,

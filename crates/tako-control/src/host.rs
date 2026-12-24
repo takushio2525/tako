@@ -1231,8 +1231,9 @@ pub trait PreviewHost {
     fn preview_edit_state(&self, _pane: PaneId) -> Option<(bool, bool)> {
         None
     }
-    /// 編集バッファの本文と版を `f` へ貸す（#2045。横断置換が開いているバッファを写す・戻す前に
-    /// 中身を確かめる）。編集セッションが無ければ `f` を呼ばずに `false`
+    /// 編集バッファの全文と版を `f` へ貸す（#2045。横断置換が開いているバッファを写す・戻す前に
+    /// 中身を確かめる）。全文は保存したらファイルになる中身（`TextBuffer::file_text` = 先頭の BOM
+    /// 込み。#3190）。編集セッションが無ければ `f` を呼ばずに `false`
     fn read_preview_buffer(&self, _pane: PaneId, _f: &mut dyn FnMut(&str, u64)) -> bool {
         false
     }

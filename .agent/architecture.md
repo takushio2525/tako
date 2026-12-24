@@ -3388,6 +3388,8 @@ A/B は `TAKO_1935_LEGACY=1`（#1917 の状態 = TS / TSX だけ前置き付き�
   clangd の**診断**・pyright・TypeScript は仕様どおり = 1 つのサーバの中でも食い違う）ので、
   **送る本文の単独の `\r` を `\n` に替える**（`wire_text` / `wire_range`。1 バイト → 1 バイトで
   UTF-16 の幅も同じ = 位置は 1 対 1）。写しと `TextBuffer` は替えない（保存はバイト一致）。
+  先頭の BOM は送らない（#3190）: `TextBuffer::text` は BOM を含まず、開いていない文書をディスクから
+  読むのも `lsp::manager::read_document`（同じ本文 = `text_edit::file_body`）の 1 つ。
   `didChange` は `\r` の直後から始めない（次の 1 バイトで `\r` が単独か `\r\n` の片割れかが
   変わる）。定義ジャンプの位置は写しの全文で数える（画面の 1 行だけでは単独 CR の後ろの行が分からない）。
   `lsp_position_of` / `wire_range` は打鍵のたびに文書の先頭から通るので、`\n` は一括の数え上げ・

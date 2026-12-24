@@ -5176,7 +5176,7 @@ impl TakoApp {
         {
             if preview::external_change_legacy() {
                 // #1659 前の経路（A/B の口）: 中身が本文と違えば毎回競合として知らせ直す
-                if loaded.source_bytes.as_deref() == Some(edit.buffer.text().as_bytes()) {
+                if loaded.source_bytes.as_deref() == Some(edit.buffer.file_text().as_bytes()) {
                     return false;
                 }
                 edit.note_conflict(tako_core::DiskState::Changed);
