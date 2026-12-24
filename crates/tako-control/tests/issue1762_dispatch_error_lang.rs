@@ -15788,8 +15788,8 @@ fn daemonのhttpの番犬は本物のソースへ植えた日本語の断りを�
             REMOTE_PATH,
             REMOTE_SRC,
             "fn handle_admin_api(",
-            ".approve_typed(device_id, role);",
-            ".approve(device_id, role);",
+            ".approve_typed(device_id, role, &requester);",
+            ".approve(device_id, role, &requester);",
         ),
         (
             REMOTE_PATH,

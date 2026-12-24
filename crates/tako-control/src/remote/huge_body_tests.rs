@@ -61,7 +61,11 @@ impl Daemon {
         registry.cache_whois(PHONE_IP, who.clone());
         registry.request_pairing(&who, "phone", DeviceRole::Interact, "");
         registry
-            .approve(&who.stable_id, Some(DeviceRole::Interact))
+            .approve(
+                &who.stable_id,
+                Some(DeviceRole::Interact),
+                &own_change_requester(),
+            )
             .expect("承認");
         let recv = RecvConfig::for_arm(false, STALL);
         let (server, endpoint) = local_endpoint::bind_with_stalls(

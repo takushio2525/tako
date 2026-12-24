@@ -14607,7 +14607,8 @@ fn dispatch_inner(
         // **role を上げる経路はここに 1 本も無い**（AI フルコントロール不変条件の例外）。
         // 承認は Mac 画面の承認ダイアログ、昇格は設定 → リモートだけが持ち、どちらも
         // GUI が `admin_request` で直接叩く。ここから呼べるのは弱める側の
-        // `devices_set_role` だけで、強い role を渡すと同じ判断関数が断る
+        // `devices_set_role` だけで、強い role を渡すと同じ判断関数が断る。
+        // 変える 2 つは audit.log へ残る経路を名乗る（#3123）
         Request::RemoteDevices {
             action,
             device_id,
@@ -14622,7 +14623,10 @@ fn dispatch_inner(
                     }
                     .operation()
                 })?;
-                crate::remote::devices_revoke(&id).map_err(crate::RemoteRefusal::operation)
+                crate::remote::with_origin(crate::remote::RequestOrigin::Dispatch, || {
+                    crate::remote::devices_revoke(&id)
+                })
+                .map_err(crate::RemoteRefusal::operation)
             }
             "role" => {
                 let id = device_id.ok_or_else(|| {
@@ -14640,7 +14644,10 @@ fn dispatch_inner(
                     }
                     .operation()
                 })?;
-                crate::remote::devices_set_role(&id, &role).map_err(crate::RemoteRefusal::operation)
+                crate::remote::with_origin(crate::remote::RequestOrigin::Dispatch, || {
+                    crate::remote::devices_set_role(&id, &role)
+                })
+                .map_err(crate::RemoteRefusal::operation)
             }
             other => Err(Reason::UnknownActionPlain {
                 got: other.to_string(),

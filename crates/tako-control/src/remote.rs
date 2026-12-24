@@ -73,7 +73,7 @@ use rust_embed::Embed;
 use serde_json::{json, Value};
 
 use crate::platform::local_endpoint;
-use crate::remote_auth::{DeviceRegistry, DeviceRole, Identity};
+use crate::remote_auth::{ChangeRequester, DeviceRegistry, DeviceRole, Identity};
 use crate::remote_refusal::ServeRefusal;
 
 const MAX_BODY_BYTES: u64 = 1024 * 1024;
@@ -587,14 +587,14 @@ fn audit_serve(event: &str, extra: serde_json::Value) {
 // 頼んだ側が「誰が・どの経路で」を自分で 1 行残し、daemon 側は管理 API の接続元を OS から
 // 引いて残す。両方の行は頼んだ側の pid で突き合わせられる
 
-/// daemon の停止・起動を頼んだ経路（#2533）。呼び手が [`with_origin`] で名乗る
+/// daemon の停止・起動（#2533）と端末の変更（#3123）を頼んだ経路。呼び手が [`with_origin`] で名乗る
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestOrigin {
-    /// `tako remote start` / `stop`（CLI のプロセスが自分で呼ぶ）
+    /// `tako remote start` / `stop` / `devices`（CLI のプロセスが自分で呼ぶ）
     Cli,
-    /// GUI の dispatch（MCP `tako_remote_*`・CLI からの IPC・設定画面のボタン）
+    /// GUI の dispatch（MCP `tako_remote_*`・CLI からの IPC・設定画面の開始 / 停止ボタン）
     Dispatch,
-    /// GUI のリモートカードの起動 / 停止ボタン
+    /// GUI のボタン（リモートカードの起動 / 停止・端末の承認 / 拒否 / 失効、設定画面の端末の権限と削除）
     Panel,
     /// GUI 起動時の自動復帰（#1485。旧版の入れ替え #2518 もここから起きる）
     Autostart,
@@ -614,7 +614,7 @@ impl RequestOrigin {
 /// 経路を名乗らなかった呼び出しの記録値（#2533 以後の呼び手で、[`with_origin`] の外）
 const ORIGIN_UNSPECIFIED: &str = "unspecified";
 
-/// 停止の要求で daemon へ経路を名乗るヘッダ（#2533。旧い daemon は読まずに捨てる）
+/// 管理 API の要求で daemon へ経路を名乗るヘッダ（#2533 / #3123。旧い daemon は読まずに捨てる）
 const REQUESTER_VIA_HEADER: &str = "x-tako-requester-via";
 
 thread_local! {
@@ -622,7 +622,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// `f` の間、このスレッドからの停止・起動の要求に経路を名乗らせる（#2533）。
+/// `f` の間、このスレッドからの停止・起動・端末の変更の要求に経路を名乗らせる（#2533 / #3123）。
 ///
 /// `spawn_daemon` / `daemon_stop` のシグネチャを変えずに経路を渡すための口（番犬が
 /// シグネチャで縛っている = #1485 / #1599 / #2518）。名乗らない呼び出しは `unspecified` と
@@ -728,19 +728,45 @@ fn recorded_daemon_pid() -> Option<u32> {
     parse_pid_file().ok().map(|info| info.pid)
 }
 
-/// 管理 API で停止を頼んできた相手（#2533。daemon 側の記録）。
+/// 管理 API で停止（#2533）・端末の変更（#3123）を頼んできた相手（daemon 側の記録）。
 ///
 /// pid は**名乗りではなく OS から**引く（ループバック TCP の接続元 = #1452 と同じ 1 実装）。
 /// UDS・引けない OS では `null`。経路だけはヘッダの名乗りを既知の値に限って写す
-/// （#2533 より前の呼び手はヘッダを送らないので `null`）
-fn shutdown_requester(
+/// （名乗らない呼び手 = 旧い版・管理トークンを読んで直に叩くプロセスは `null`）
+fn admin_requester(
     endpoint: &local_endpoint::Endpoint,
     peer: Option<std::net::SocketAddr>,
     via: Option<&str>,
 ) -> Value {
     let pid = crate::remote_role::admin_peer_pid(endpoint, peer);
+    requester_json(via.and_then(origin_label), pid)
+}
+
+/// 端末の変更を管理 API で頼んできた相手（#3123）。接続元は応答を返す前（接続が生きている間）に引く
+fn admin_change_requester(
+    ctx: &DaemonCtx,
+    request: &tiny_http::Request,
+    peer: Option<std::net::SocketAddr>,
+) -> ChangeRequester {
+    ChangeRequester::admin(admin_requester(
+        &ctx.endpoint,
+        peer,
+        header_value(request, REQUESTER_VIA_HEADER).as_deref(),
+    ))
+}
+
+/// daemon の停止中に、頼まれたプロセスが自分でレジストリを変えるときの要求元（#3123。形は daemon 側と同じ）
+fn own_change_requester() -> ChangeRequester {
+    ChangeRequester::admin(requester_json(
+        Some(current_origin_str()),
+        Some(std::process::id()),
+    ))
+}
+
+/// 要求元の記録の形（#2533 / #3123 の 1 実装）: 経路・pid・実行ファイル・祖先の名前
+fn requester_json(via: Option<&'static str>, pid: Option<u32>) -> Value {
     json!({
-        "via": via.and_then(origin_label),
+        "via": via,
         "pid": pid,
         "exe": pid
             .and_then(tako_core::platform::procinfo::image_path)
@@ -5132,6 +5158,19 @@ fn kill_stale_daemon(
 // `.agent/requirements.md`）。devices list / revoke は CLI / MCP にも公開する。
 // 認証はローカル管理トークン（state_dir の token ファイル、0600 = 同一ユーザーのみ）。
 
+/// admin API の要求の文。経路を名乗る（#3123: daemon は接続元の pid と合わせて、端末の変更の行の
+/// `requester` へ残す）
+fn admin_request_text(method: &str, path: &str, token: &str, body: Option<&Value>) -> String {
+    let via = current_origin_str();
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nX-Tako-Admin: {token}\r\n\
+         X-Tako-Requester-Via: {via}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
 /// 稼働中 daemon の admin API を叩く最小 HTTP クライアント。
 /// 待ち受けの実体（既定 = ループバック TCP / `TAKO_REMOTE_ENDPOINT=unix` = UDS）は
 /// `platform::local_endpoint` が吸収するので、ここは HTTP/1.1 を自前で組むだけ
@@ -5155,13 +5194,7 @@ pub fn admin_request(
         .trim()
         .to_string();
 
-    let body_str = body.map(|b| b.to_string()).unwrap_or_default();
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nX-Tako-Admin: {token}\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
-        body_str.len()
-    );
-
+    let request = admin_request_text(method, path, &token, body);
     let response = local_endpoint::request_raw(
         &endpoint,
         &request,
@@ -5259,7 +5292,7 @@ pub fn devices_set_role(device_id: &str, role_str: &str) -> Result<Value, crate:
         );
     }
     let mut reg = DeviceRegistry::open_typed(&state_dir())?;
-    let (device, _) = reg.set_role_typed(device_id, next)?;
+    let (device, _) = reg.set_role_typed(device_id, next, &own_change_requester())?;
     Ok(json!({
         "changed": true,
         "change": change.as_str(),
@@ -5289,7 +5322,7 @@ pub fn devices_revoke(device_id: &str) -> Result<Value, crate::RemoteRefusal> {
         );
     }
     let mut reg = DeviceRegistry::open_typed(&state_dir())?;
-    let device = reg.revoke_typed(device_id)?;
+    let device = reg.revoke_typed(device_id, &own_change_requester())?;
     Ok(json!({ "revoked": true, "device": device_json(&device) }))
 }
 
@@ -6819,7 +6852,13 @@ fn handle_request_v2(
         let Some(target_id) = parsed["device_id"].as_str() else {
             return refuse(request, 400, crate::RemoteRefusal::DeviceIdRequired);
         };
-        let result = ctx.registry.lock().unwrap().revoke_typed(target_id);
+        // #3123: 頼んだのは入口（層②）で認可した端末。自分自身の取り消しでも同じ
+        let requester = ChangeRequester::device(&device);
+        let result = ctx
+            .registry
+            .lock()
+            .unwrap()
+            .revoke_typed(target_id, &requester);
         return match result {
             Ok(revoked) => {
                 disconnect_device_ws(broadcasters, target_id);
@@ -7026,6 +7065,7 @@ fn handle_admin_api(
                 return refuse(request, 400, crate::RemoteRefusal::DeviceIdRequired);
             };
             let role = parsed["role"].as_str().and_then(DeviceRole::parse);
+            let requester = admin_change_requester(ctx, &request, peer);
             // #1452: 承認は role を**上げうる**経路なので、上げる向きのときだけ
             // 接続元が tako-app かを確かめる（管理トークンだけでは GUI と CLI を
             // 区別できない）。据え置き・降格の承認は誰でも通る
@@ -7045,18 +7085,22 @@ fn handle_admin_api(
                 crate::remote_role::GrantDecision::Deny { code, message },
             )) = &decision
             {
-                audit_role_denied(ctx, device_id, "approve", change, *caller, code);
+                audit_role_denied(ctx, device_id, "approve", change, *caller, &requester, code);
                 return respond(
                     request,
                     403,
                     Some(json!({ "error": message, "kind": code }).to_string()),
                 );
             }
-            let result = ctx.registry.lock().unwrap().approve_typed(device_id, role);
+            let result = ctx
+                .registry
+                .lock()
+                .unwrap()
+                .approve_typed(device_id, role, &requester);
             match result {
                 Ok(device) => {
                     if let Some((change, caller, _)) = &decision {
-                        audit_role_allowed(ctx, &device, "approve", change, *caller);
+                        audit_role_allowed(ctx, &device, "approve", change, *caller, &requester);
                     }
                     // 決着した依頼のユーザータスクを閉じる（#1450 kind=permission）。
                     // **閉じても権限は動かない**（逆向きの経路はどこにも無い）
@@ -7088,7 +7132,12 @@ fn handle_admin_api(
             let Some(device_id) = parsed["device_id"].as_str() else {
                 return refuse(request, 400, crate::RemoteRefusal::DeviceIdRequired);
             };
-            let result = ctx.registry.lock().unwrap().deny_typed(device_id);
+            let requester = admin_change_requester(ctx, &request, peer);
+            let result = ctx
+                .registry
+                .lock()
+                .unwrap()
+                .deny_typed(device_id, &requester);
             match result {
                 Ok(()) => {
                     let _ = crate::remote_role::resolve_upgrade_task(app_conn, device_id, false);
@@ -7117,6 +7166,7 @@ fn handle_admin_api(
                     crate::RemoteRefusal::RoleInvalid(role_str.to_string()),
                 );
             };
+            let requester = admin_change_requester(ctx, &request, peer);
             let (change, caller, verdict) = {
                 let reg = ctx.registry.lock().unwrap();
                 let Some(current) = reg.device(device_id).map(|d| d.role) else {
@@ -7136,17 +7186,23 @@ fn handle_admin_api(
                 (change, caller, crate::remote_role::decide(change, caller))
             };
             if let crate::remote_role::GrantDecision::Deny { code, message } = &verdict {
-                audit_role_denied(ctx, device_id, "set_role", &change, caller, code);
+                audit_role_denied(
+                    ctx, device_id, "set_role", &change, caller, &requester, code,
+                );
                 return respond(
                     request,
                     403,
                     Some(json!({ "error": message, "kind": code }).to_string()),
                 );
             }
-            let result = ctx.registry.lock().unwrap().set_role_typed(device_id, next);
+            let result = ctx
+                .registry
+                .lock()
+                .unwrap()
+                .set_role_typed(device_id, next, &requester);
             match result {
                 Ok((device, resolved)) => {
-                    audit_role_allowed(ctx, &device, "set_role", &change, caller);
+                    audit_role_allowed(ctx, &device, "set_role", &change, caller, &requester);
                     // 弱めたなら、その role では通らなくなった WS を切る（#283 の revoke と
                     // 同じ扱い。**繋ぎっぱなしの端末に古い権限が残らない**）
                     if change == crate::remote_role::RoleChange::Downgrade {
@@ -7185,7 +7241,12 @@ fn handle_admin_api(
             let Some(device_id) = parsed["device_id"].as_str() else {
                 return refuse(request, 400, crate::RemoteRefusal::DeviceIdRequired);
             };
-            let result = ctx.registry.lock().unwrap().revoke_typed(device_id);
+            let requester = admin_change_requester(ctx, &request, peer);
+            let result = ctx
+                .registry
+                .lock()
+                .unwrap()
+                .revoke_typed(device_id, &requester);
             match result {
                 Ok(device) => {
                     disconnect_device_ws(broadcasters, device_id);
@@ -7208,7 +7269,7 @@ fn handle_admin_api(
             ctx.shutdown.store(true, Ordering::Relaxed);
             // #2533: 誰が頼んだかを残す。接続元は応答を返す前（接続が生きている間）に引く。
             // この行の pid / exe は畳む daemon 自身なので、頼んだ側は `requester` に分けて載せる
-            let requester = shutdown_requester(
+            let requester = admin_requester(
                 &ctx.endpoint,
                 peer,
                 header_value(&request, REQUESTER_VIA_HEADER).as_deref(),
@@ -7233,7 +7294,7 @@ fn handle_admin_api(
 
 /// role を動かす操作を断ったことを監査へ残す（#1452）。
 ///
-/// **残すのは種別だけ**（端末 id / 名前 / 方向 / 呼び出し元の分類 / 理由コード）。
+/// **残すのは種別だけ**（端末 id / 名前 / 方向 / 呼び出し元の分類 / 要求元 #3123 / 理由コード）。
 /// 理由の本文・トークン・ヘッダの中身は載せない（FR-6.8 の維持）
 fn audit_role_denied(
     ctx: &DaemonCtx,
@@ -7241,6 +7302,7 @@ fn audit_role_denied(
     op: &str,
     change: &crate::remote_role::RoleChange,
     caller: crate::remote_role::CallerCheck,
+    requester: &ChangeRequester,
     code: &str,
 ) {
     if let Ok(reg) = ctx.registry.lock() {
@@ -7248,10 +7310,11 @@ fn audit_role_denied(
             .device(device_id)
             .map(|d| d.name.clone())
             .unwrap_or_default();
-        reg.audit(
+        reg.audit_change(
             "role_change_denied",
             device_id,
             &name,
+            requester,
             json!({ "op": op, "change": change.as_str(), "caller_check": caller.code(), "reason": code }),
         );
     }
@@ -7270,12 +7333,14 @@ fn audit_role_allowed(
     op: &str,
     change: &crate::remote_role::RoleChange,
     caller: crate::remote_role::CallerCheck,
+    requester: &ChangeRequester,
 ) {
     if let Ok(reg) = ctx.registry.lock() {
-        reg.audit(
+        reg.audit_change(
             "role_change_allowed",
             &device.id,
             &device.name,
+            requester,
             json!({
                 "op": op,
                 "change": change.as_str(),
@@ -9806,7 +9871,11 @@ esac
         registry.cache_whois("100.64.0.9", who.clone());
         registry.request_pairing(&who, "phone", DeviceRole::Admin, "");
         registry
-            .approve(&who.stable_id, Some(DeviceRole::Admin))
+            .approve(
+                &who.stable_id,
+                Some(DeviceRole::Admin),
+                &own_change_requester(),
+            )
             .expect("承認");
 
         let (server, endpoint) =
@@ -10128,10 +10197,14 @@ esac
             registry.cache_whois(ip, w.clone());
             if let Some(role) = role {
                 registry.request_pairing(w, &w.hostname, role, "");
-                registry.approve(&w.stable_id, Some(role)).expect("承認");
+                registry
+                    .approve(&w.stable_id, Some(role), &own_change_requester())
+                    .expect("承認");
             }
         }
-        registry.revoke(&revoked.stable_id).expect("失効");
+        registry
+            .revoke(&revoked.stable_id, &own_change_requester())
+            .expect("失効");
 
         let (server, endpoint) =
             local_endpoint::bind(&local_endpoint::EndpointSpec::Loopback).expect("bind");
@@ -10219,7 +10292,11 @@ esac
         ctx.registry
             .lock()
             .unwrap()
-            .set_role(&interact.stable_id, DeviceRole::Observe)
+            .set_role(
+                &interact.stable_id,
+                DeviceRole::Observe,
+                &own_change_requester(),
+            )
             .expect("降格");
         let (status, body) = run("100.64.0.22");
         assert_eq!(status, 403, "降格した直後の端末が実行できてしまう: {body}");
@@ -10232,7 +10309,11 @@ esac
         ctx.registry
             .lock()
             .unwrap()
-            .set_role(&interact.stable_id, DeviceRole::Interact)
+            .set_role(
+                &interact.stable_id,
+                DeviceRole::Interact,
+                &own_change_requester(),
+            )
             .expect("戻す");
         let (status, body) = call(
             "POST",
@@ -10333,10 +10414,14 @@ esac
             registry.cache_whois(ip, w.clone());
             if let Some(role) = role {
                 registry.request_pairing(w, &w.hostname, role, "");
-                registry.approve(&w.stable_id, Some(role)).expect("承認");
+                registry
+                    .approve(&w.stable_id, Some(role), &own_change_requester())
+                    .expect("承認");
             }
         }
-        registry.revoke(&revoked.stable_id).expect("失効");
+        registry
+            .revoke(&revoked.stable_id, &own_change_requester())
+            .expect("失効");
 
         let (server, endpoint) =
             local_endpoint::bind(&local_endpoint::EndpointSpec::Loopback).expect("bind");
@@ -10480,14 +10565,22 @@ esac
         ctx.registry
             .lock()
             .unwrap()
-            .set_role(&manage.stable_id, DeviceRole::Interact)
+            .set_role(
+                &manage.stable_id,
+                DeviceRole::Interact,
+                &own_change_requester(),
+            )
             .expect("降格");
         let (status, body) = priority("100.64.0.33");
         assert_eq!(status, 403, "降格した直後の端末が変更できてしまう: {body}");
         ctx.registry
             .lock()
             .unwrap()
-            .set_role(&manage.stable_id, DeviceRole::Manage)
+            .set_role(
+                &manage.stable_id,
+                DeviceRole::Manage,
+                &own_change_requester(),
+            )
             .expect("戻す");
         // ⑤ 失効した端末 / ⑥ 未登録の端末
         let (status, body) = priority("100.64.0.34");
@@ -14965,6 +15058,11 @@ mod huge_body_tests;
 /// `handle_request_v2` で確かめる）
 #[cfg(test)]
 mod transfer_encoding_tests;
+
+/// #3123 の「端末の変更を誰が・どこから頼んだか」の記録のテスト（スマホの API と管理の口の本番の呼び手から
+/// 変えて、audit.log の行を読む）
+#[cfg(test)]
+mod device_change_audit_tests;
 
 /// #3060 の accept の誤りで daemon が降りないことのテスト（実の待ち受け + fd 表の注入）。
 /// fd の soft 上限と `/dev/null` で fd 表を埋める注入が unix の形なので、モジュールごと unix だけで組む
