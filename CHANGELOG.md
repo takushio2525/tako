@@ -21,6 +21,12 @@ change-type tag. Entries without a platform tag apply to every platform.
   during the freeze (at most 10 times a day). Frames that take 0.25 seconds or more to finish drawing also get a
   line showing which part of drawing was slow. Both are diagnostics only and contain just function names and
   timings, never file paths or pane contents (#2666)
+- リモートの監査ログ（`audit.log`）の端末の変更（承認・拒否・権限の変更・取り消し）の行に、誰がどこから頼んだかを
+  残すようにした。新しい項目 `requester` に、画面・CLI・MCP・スマホのどれから頼んだかと、スマホなら頼んだ端末の
+  ID・それ以外なら頼んだプロセスが入る。これまでの項目は変わらない (#3123)
+  Device changes in the remote audit log (`audit.log`: approvals, denials, role changes, revocations) now record who
+  asked for them. A new `requester` field says whether the request came from the app, the CLI, MCP, or a phone, plus
+  the ID of the requesting phone or, otherwise, the requesting process. Existing fields are unchanged (#3123)
 
 ## [0.8.49] - 2026-12-24
 

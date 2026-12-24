@@ -3666,7 +3666,7 @@ impl SettingsWindow {
         body: serde_json::Value,
         cx: &mut Context<Self>,
     ) {
-        match tako_control::remote::admin_request("POST", path, Some(&body)) {
+        match crate::remote_panel::admin_post(path, &body) {
             Ok(_) => {
                 self.message = None;
                 self.refresh_tab_status(cx);
