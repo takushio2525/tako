@@ -276,10 +276,15 @@ fn リモートの競合はローカルと同じ口で記録する() {
 fn 帯の上書きはリモートにもforceで押し出す() {
     let render = source(RENDER);
     render.require("render_conflict_bar").must_contain(
-        "push_preview_remote_async(pane_id, true",
-        "帯の「上書き保存」がリモートへ force 無しで押し出す = 同じ競合で断られて抜けられない",
+        "save_preview_from_gui(pane_id, true, cx)",
+        "帯の「上書き保存」が上書きの指定（force）を渡していない = 同じ競合で断られて抜けられない",
     );
     let app = source(APP);
+    // #3189: 帯・⌘S・見出しのボタンは 1 実装を通る。リモートへも受けた force のまま押し出す
+    app.require("save_preview_from_gui").must_contain(
+        "push_preview_remote_async(pane_id, force, cx)",
+        "GUI の保存がリモートへ force 無しで押し出す = 同じ競合で断られて抜けられない",
+    );
     app.require("push_preview_remote_async").must_contain(
         "ticket.save(&bytes, force)",
         "押し出しが force を書き戻しへ渡していない",

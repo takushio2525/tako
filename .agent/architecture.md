@@ -2380,6 +2380,14 @@ lid-guard.json が使う）:
   （置き換えた直後に切れた保存）。いちど競合になった退避は、復帰では送らず人の `push` を待つ（中身の比べだけだと、相手が元へ
   戻したときに「変わっていない」に見える）。番犬 `issue3191_pending_settle_watchdog`・実経路 `tests/issue3191_stale_pending.rs`（偽の
   ssh / sftp・プロセスをまたぐ）（FR-3.24.2 / FR-3.24.4）
+- **GUI の明示の保存は `save_preview_from_gui(<ペイン>, <上書きか>, cx)` の 1 実装**（#3189）: ⌘S（`save_focused_preview` =
+  フォーカスのあるペインを渡すだけ）・見出しの「保存」ボタン（**押したペイン**を渡す）・競合の帯の「上書き保存」
+  （`force`）が全部ここを通り、保存時整形（上書きでは挟まない）→ 手元の写しへの保存（`save_preview_local`）→ SSH 先への
+  書き戻し（`push_preview_remote_async`）の順に進む。`save_preview_local` は「保存しました」を出して未保存の印も消すので、
+  ハンドラから直接呼ぶと SSH 先へ何も送らずに保存できたように見える（修正前のボタン。退避にも載らない）。呼んでよいのは
+  この 1 実装・自動保存（`run_autosave`）・CLI / MCP の保存の 2 つの腕だけで、どれも同じ関数の中で書き戻しへ渡す。
+  番犬 `issue3189_gui_save_watchdog`・実経路 `scripts/test-remote-save-button-3189.sh`（隔離 GUI・偽の ssh / sftp・
+  実マウス）・A/B `TAKO_3189_LEGACY=1`（検証プロセスだけ）（FR-3.24.2 / FR-3.33）
 - **残骸の掃除・設定の移行・ペインログの一覧と読みも UI スレッドでディスクを走査・削除しない**（#3029）: MCP `tako_test_residue` / `tako_migrate` と `tako logs list` / `show`（MCP `tako_logs` の list / read）は `prepare_offload` の腕（A/B の門 `disk_scan_offload_legacy`）が `OffloadJob::TestResidue` / `Migrate` / `LogsScan` にし、background が同期の腕と同じ `test_residue_reply` / `migrate_reply` / `logs_scan_reply` で答える。UI スレッドで写すのはログの読みのライブのペインの現行ファイルの名前だけ（`logs_scan_prepare`）。並ぶ掃除・移行は錠 `TEST_RESIDUE_SERIAL` / `MIGRATE_SERIAL` で 1 本ずつ（UI スレッドの直列と同じ結果）。番犬 #2956 の 5 節（`DISK_TARGETS`）が UI スレッドで回る段からディスクの走査・削除へ届く行を名指す（FR-2.14.35）
 - **照会 1 回の中では `ps` / `tmux list-panes -a` を 1 回だけ起こす**（#1968）: 状態照会は
   `has_running_children` と claude / codex / agy の会話 ID 解決が**それぞれ** `ps` と
@@ -3387,7 +3395,8 @@ A/B は `TAKO_1935_LEGACY=1`（#1917 の状態 = TS / TSX だけ前置き付き�
   無ければ頼まない
 - **保存時整形**は dispatch の `PreviewSave` の準備で挟む（`lsp_format_on_save_prepare`。条件が欠けたら
   `None` = 従来の同期の保存）。当てたあと `preview_save`（`PreviewSave` の同期経路と同じ 1 実装）で
-  保存する。GUI の ⌘S は `save_with_format` から同じ準備を通し、挟まないときだけ従来の保存へ落ちる。
+  保存する。GUI の明示の保存（⌘S・見出しの「保存」ボタン = `save_preview_from_gui`。#3189）は `save_with_format` から
+  同じ準備を通し、挟まないときだけ従来の保存へ落ちる。
   **自動保存（`run_autosave`）はこの経路を通らない**（番犬 `issue1683_lsp_format_watchdog`）
 
 ### S1 の続き（#1769。2026-09-27）
