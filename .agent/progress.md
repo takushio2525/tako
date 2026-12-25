@@ -20,36 +20,6 @@
 
 ---
 
-## 2026-12-23（#3151・PR #3153: Claude Code 2.1.323 以降の帯で tako の行を他の mod の行の下へ戻し、mod のテストと validate --strict を通す）
-- 帯の並びは 2.1.294〜2.1.353 の実画面で確認。元の 2 本は注入で落ちる
-
-## 2026-12-23（#3144・PR #3150: 引き継ぎの閾値を自動圧縮の窓に対する割合を含む値で比べ、窓が約 40 万のセッションでも圧縮の前に知らせる）
-- A/B `TAKO_3144_LEGACY=1`・番犬 `issue1880_mod_primary_watchdog`・実経路 `ONLY=compact scripts/test-mod-primary-1880.sh`。窓 40 万の 347,304 トークンで修正前 35%（知らせなし）→ 修正後 87%（知らせあり）
-
-## 2026-12-23（#3100・PR #3138: テストのビルドの tako mod の置く先へ走らせた人の CLAUDE_CONFIG_DIR を足さず、ほかの検証プロセスは一時 dir の中だけにする）
-- A/B `TAKO_3100_LEGACY=1`・番犬 `issue3100_mod_runner_config_dir_watchdog`。走らせた人の一時 dir の外の設定 dir は、修正前は status が中まで読み、修正後は対象に出ない
-
-## 2026-12-23（#3149・PR #3157: 取得の上限（#3033）のテストを、遅いランナーでも受け手と配る側の遅れで落ちないようにする）
-- 原因は ureq が期限後に始めた読みを 1 秒待ち直すこと。0.3 秒の遅れ 1 回の注入で直す前は `4000` で落ち、直した後は通る
-
-## 2026-12-23（#3154・PR #3156: 夜間の tako mod の検査の不合格を tako todo の 1 件へ載せ、続く晩は同じ 1 件を書き換える）
-- 閉じた後は 7 晩目か新しい項目で載せ直す。落ちた項目の名前と通知の成否もログへ。載せる処理は `scripts/lib/nightly_todo.py`（footprint の見張りと共通）
-
-## 2026-12-23（#3134・PR #3160: CI の Windows の全数のテストを別ジョブ `windows-tests` へ分けて並走させ、遅いランナーでも上限の 75% に収める）
-- 番犬 `ci_windows_test_compile`。実測 `windows` 23.5〜34.3 分・`windows-tests` 54.0〜56.5 分。キャッシュは `windows` のものを読むだけ
-
-## 2026-12-23（#3147・PR #3163: 受け入れのスレッドが抜ける瞬間に見張りや fd の走査が待ち受けの fd へ重ならないようにし、macOS で張り直しが効かなくなる穴を塞ぐ）
-- 見張りはスレッドの印（写しの tiny_http の `AcceptThread`）・fd の走査は札 `hold_listeners_open` の内側だけ。A/B `TAKO_3147_LEGACY=1`・番犬 `issue3147_listener_fd_watchdog`
-
-## 2026-12-23（#3158・PR #3165: 更新の取得の上限（#3023）のテスト 2 本を、配る側と受け手の遅れで落ちないようにする）
-- 0.7 秒と 4.5 秒の遅れの注入で直す前は落ち、直した後は通る。上限なし（`TAKO_3023_LEGACY=1`）では落ちる
-
-## 2026-12-23（#3164・PR #3166: ctx% の画面の値をモデルの窓と圧縮の窓の近いほうと比べ、窓の違いを「ずれています」と言わない）
-- `ctx_usage::compare_screen`・A/B `TAKO_3164_LEGACY=1`・実経路 `ONLY=window scripts/test-mod-primary-1880.sh`。本番の実測で ±1 超えが 1,122 / 1,173 回 → 8 回
-
-## 2026-12-23（#3162・PR #3169: 引き当てた接続の複製を fd の走査が終わってから閉じ、macOS で使い回しの接続が切れる穴を塞ぐ）
-- 包み `local_endpoint::AdoptedSocket`・A/B `TAKO_3162_LEGACY=1`・テスト `remote::adopted_close_tests`
-
 ## 2026-12-23（#3167・PR #3170: 時間の番犬の絶対予算の検査が、別の名前へ束縛した実時間（`let waited = started.elapsed()`）も数えるようにする）
 - 当たった 9 か所のうち 8 か所を返り方・順序で判定する形へ、1 か所は宣言。返らない git は `tako_core::hung_git`
 
@@ -79,3 +49,33 @@
 
 ## 2026-12-24（#3132・PR #3182: PTY の応答役が打ち切りの目印を見落とし、setup の依存導入のテストが毎回 120 秒待つのを直す）
 - CI の段 128 → 9 秒。時間切れ（124）を PASS にしない。CI の間欠 #3183 を起票
+
+## 2026-12-24（#3183・PR #3186: #3162 の旧アームのテストが、切れた接続の読みの期限を入れ直して EINVAL で間欠に落ちないようにする）
+- 期限を戻すのは書く前の `cut_within`。RST を待つ注入で直す前は 5/5 で落ち、直した後は通る。同じ形 49 箇所にほかの直しは無し
+
+## 2026-12-24（#3181・PR #3185: CI 待ちのモックテストの注入 `classify` を狙った判定に当て、当たらなかった注入を PASS のまま終わらせない）
+- 原因は #2883 の「PR を引く口」の判定で注入が先に使い切られること。使われない・2 件が落ちないなら FAIL
+
+## 2026-12-24（#3187・PR #3194: 自動保存の後の読み直しが、次の保存より前の中身で本文を巻き戻さないようにする）
+- 控えた基準の印 `tako_core::DiskRead`・A/B `TAKO_3187_LEGACY=1`・番犬 `issue3187_stale_reload_watchdog`・実経路 `scripts/test-typing-reload-3187.sh`（4 分で 8 回 → 0 回）
+
+## 2026-12-24（#3191・PR #3196: SSH 先への保存に失敗した後の古い退避が、復帰の送り直しで新しい中身を上書きしないようにする）
+- 退避に `base` と `order`・後始末は `PushTicket::save` の 1 か所。A/B `TAKO_3191_LEGACY=1`・番犬 `issue3191_pending_settle_watchdog`
+
+## 2026-12-24（#3190・PR #3197: BOM 付きのファイルを編集しても、BOM が文の途中へずれたり消えたりしないようにする）
+- 先頭の BOM は `TextBuffer` の印で持つ（`text_edit::bom`）。A/B `TAKO_3190_LEGACY=1`・番犬 `issue3190_buffer_bom_watchdog`・実経路 `scripts/test-bom-edit-3190.sh`
+
+## 2026-12-24（#3123・PR #3199: audit.log の端末の変更の行に、頼んだ端末・経路・プロセスを残す）
+- `requester` の形は #2533 と同じ `remote::requester_json`・必須の引数 `remote_auth::ChangeRequester`・番犬 `issue2533_remote_request_origin_watchdog`
+
+## 2026-12-25（#3189・PR #3203: プレビューの「保存」ボタンでも SSH 先まで書き、⌘S と同じ保存にする）
+- 1 実装 `save_preview_from_gui`・A/B `TAKO_3189_LEGACY=1`・番犬 `issue3189_gui_save_watchdog`・実経路 `scripts/test-remote-save-button-3189.sh`。直す前は送らずに「保存しました」
+
+## 2026-12-25（#3192・PR #3202: スマホからの保存で、触っていない行の改行と先頭の BOM を変えない）
+- `text_edit::restore_file`・`etag` は書いた中身から。A/B `TAKO_3192_LEGACY=1`・PWA `files-eol-3192.spec.js`・実経路 `scripts/test-mobile-save-eol-3192.sh`
+
+## 2026-12-25（#3200 / #3191・PR #3207: SSH 先へ送れていない保存をプレビューの見出しに出し、そこから送り直せるようにする）
+- `remote_save_ui`・番犬 `issue3200_remote_save_header_watchdog`・実経路 `scripts/test-remote-stale-pending-3191.sh`（見出しの文字は `SHOT_DIR` を渡した回だけが見る）
+
+## 2026-12-25（#3205・PR #3206: SSH 先のファイルを出したプレビューを差し替えた後の保存が、前の SSH 先のファイルを上書きしないようにする）
+- 印は映しているパスから `settle_remote_origin` で決め直す。A/B `TAKO_3205_LEGACY=1`・番犬 `issue3205_remote_origin_carryover_watchdog`・実経路 `scripts/test-remote-origin-carryover-3205.sh`
