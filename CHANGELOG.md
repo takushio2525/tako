@@ -11,7 +11,6 @@ change-type tag. Entries without a platform tag apply to every platform.
 ## [Unreleased]
 
 ### Fixed
-
 - SSH 先のファイルを保存しても送れていないとき、プレビューの見出しにそう出るようにした。これまでは、切断中の
   保存の失敗が成功と同じ緑の文で途中まで出るだけで、前に送れなかった保存が残っているファイルを開いても何も
   出なかった。「リモートへ送れていません」と赤で出し、理由はその後ろとツールチップに出す。送っている途中・
@@ -23,6 +22,18 @@ change-type tag. Entries without a platform tag apply to every platform.
   with the reason after it and in the tooltip. Sending, read-only, and saved states appear in the same place. While a
   save is unsent, "Resend" in the header (or ⌘S) sends it again, and "Saved" no longer appears while a conflict with
   the remote file is unresolved (#3200)
+- SSH 先のファイルを開いたプレビューで続けて手元のファイルを開いて保存すると、その中身が前に開いていた SSH 先の
+  ファイルにも書かれ、元の中身が失われていた問題を修正（ボタン・⌘S・自動保存・`tako edit save`・スマホのどれでも
+  起きていた）。保存は、いま開いているファイルにだけ書く。前のファイルの「読み取り専用」や「送れていません」も
+  次のファイルに残らない。SSH 先へ送っている途中で別のファイルを開いてもペインを閉じても、保存した内容は元の
+  ファイルに届き、届かなければ通知を出して手元に残す（送っている途中にもう一度保存してから閉じると、2 回目の内容が
+  失われていた） (#3205)
+  Fixed a data loss issue: after viewing a file on an SSH host in a preview pane, opening a local file in the same
+  pane and saving it also wrote its contents over the SSH file (with the Save button, ⌘S, autosave, `tako edit save`,
+  and saving from the phone). Saving now writes only to the file that is open. The previous file's "read-only" and
+  "not sent" states no longer carry over either. If you open another file or close the pane while a save is
+  still being sent, the saved content still reaches the original file; if it cannot, tako notifies you and keeps it
+  locally (previously, saving again during the transfer and then closing the pane lost the second save) (#3205)
 
 ## [0.8.50] - 2026-12-25
 

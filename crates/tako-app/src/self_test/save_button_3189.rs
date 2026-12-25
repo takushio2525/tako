@@ -389,13 +389,181 @@ async fn vt3189_settled(
         state_wait_budget(Duration::from_secs(20), machine_busy()),
         move |app| {
             app.preview_remote_push.get(&pane) != Some(&RemotePush::Uploading)
-                && !app.remote_push_again.contains(&pane)
+                && !app.remote_push_again.keys().any(|(p, _)| *p == pane)
         },
     )
     .await;
     check(
         settled,
         &format!("visual-test {LABEL} {step}: 書き戻しが終わる"),
+    );
+}
+
+/// `ready` が成り立つまで待つ（偽の SSH 先・退避のファイルの側の状態）
+async fn vt3189_until(cx: &mut AsyncApp, what: &str, ready: impl Fn() -> bool) {
+    let deadline = state_wait_budget(Duration::from_secs(20), machine_busy());
+    let started = std::time::Instant::now();
+    while !ready() && started.elapsed() < deadline {
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+    check(ready(), &format!("visual-test {LABEL} {what}"));
+}
+
+/// ⑨ の場面（送り直しの途中でペインを別のファイルへ差し替える）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Vt3189Left {
+    /// 送り直しだけ（途中の保存は無い）→ 届く
+    Sent,
+    /// 途中でもう一度保存 → 送り直しは届く
+    SavedThenSent,
+    /// 途中でもう一度保存 → 送り直しも断られる
+    SavedThenRefused,
+}
+
+/// ⑨ の 1 回分（#3205）。差し替えた後の結末は見出しに出せないので、退避と通知欄で見る
+async fn vt3189_left(
+    any: AnyWindowHandle,
+    window: WindowHandle<TakoApp>,
+    cx: &mut AsyncApp,
+    fake: &Vt3189Fake,
+    from: PaneId,
+    plain: &std::path::Path,
+    left: Vt3189Left,
+) {
+    let name = format!("left-{left:?}.txt").to_lowercase();
+    let path = format!("{REMOTE_DIR}/{name}");
+    let step = format!("⑨ {left:?}");
+    let pending = || {
+        tako_core::remote_fs::pending_body(HOST, &path)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    };
+    fake.write(&name, "base\n");
+    let p = vt3189_open_remote(any, window, cx, from, &name).await;
+    fake.flag("fail-put", Some("1"));
+    vt3189_edit(window, cx, p, "unsent ");
+    vt3189_save(any, window, cx, p, Vt3189How::CmdS, &step);
+    vt3189_settled(any, window, cx, p, &step).await;
+    fake.flag("fail-put", None);
+    let p = vt3189_open_remote(any, window, cx, from, &name).await;
+    check(
+        vt3189_seen(window, cx, p).push == "pending",
+        &format!("visual-test {LABEL} {step}: 前の起動の退避がある形になる（素材の前提）"),
+    );
+    // 送り直しを始め、途中でもう一度保存し、同じペインで手元のファイルを開く
+    fake.flag("slow-put", Some("2"));
+    if left == Vt3189Left::SavedThenRefused {
+        fake.flag("fail-put", Some("1"));
+    }
+    vt3189_save(any, window, cx, p, Vt3189How::CmdS, &step);
+    vt3189_until(
+        cx,
+        &format!("{step}: 送り直しの途中になる（素材の前提）"),
+        || fake.putting(),
+    )
+    .await;
+    if left != Vt3189Left::Sent {
+        vt3189_edit(window, cx, p, "later ");
+        vt3189_save(any, window, cx, p, Vt3189How::CmdS, &step);
+    }
+    let swapped = window
+        .update(cx, |app, _, cx| {
+            let waiting = app.remote_push_again.keys().any(|(pane, _)| *pane == p);
+            app.remote_notice = None;
+            let r = tako_control::dispatch(
+                app,
+                Req::OpenFile {
+                    pane: Some(p.as_u64()),
+                    path: plain.display().to_string(),
+                    mode: None,
+                    direction: None,
+                    focus: Some(false),
+                    new_tab: false,
+                    line: None,
+                    column: None,
+                },
+                PaneOrigin::Cli,
+            );
+            app.drain_pending_highlights(cx);
+            cx.notify();
+            let pane = r.ok().and_then(|v| v["pane"].as_u64());
+            (waiting, pane, app.preview_remote_origins.contains_key(&p))
+        })
+        .unwrap_or_else(|_| fail(&format!("visual-test {LABEL} {step}: 窓が無い")));
+    check(
+        swapped == (left != Vt3189Left::Sent, Some(p.as_u64()), false) && fake.putting(),
+        &format!("visual-test {LABEL} {step}: 送り直しの途中で差し替わり、SSH 先の印が外れる（{swapped:?}）"),
+    );
+    // 結末: SSH 先・退避・通知欄
+    let (remote, kept) = match left {
+        Vt3189Left::Sent => ("unsent base\n", None),
+        Vt3189Left::SavedThenSent => ("unsent base\n", Some("later base\n")),
+        Vt3189Left::SavedThenRefused => ("base\n", Some("later base\n")),
+    };
+    vt3189_until(
+        cx,
+        &format!("{step}: SSH 先が {remote:?}・退避が {kept:?} で落ち着く"),
+        || !fake.putting() && fake.body(&name) == remote && pending().as_deref() == kept,
+    )
+    .await;
+    let noticed = wait_for_drawn_state(
+        window,
+        any,
+        cx,
+        &format!("visual-test {LABEL} {step}: 着地の終わり"),
+        state_wait_budget(Duration::from_secs(20), machine_busy()),
+        move |app| {
+            app.remote_push_again.is_empty() && app.remote_notice.is_some() == kept.is_some()
+        },
+    )
+    .await;
+    let notice = window
+        .update(cx, |app, _, _| {
+            app.remote_notice.take().map(|n| (n.text, n.is_error))
+        })
+        .ok()
+        .flatten();
+    let seen = vt3189_seen(window, cx, p);
+    println!(
+        "TAKO_VISUAL_PIXEL: {LABEL} {step} body={:?} pending={:?} notice={notice:?} seen={seen:?}",
+        fake.body(&name),
+        pending()
+    );
+    vt3189_dump(any, cx, &format!("save-button-3189-9-left-{left:?}.png"));
+    check(
+        noticed
+            && seen.push == "idle"
+            && notice
+                .as_ref()
+                .is_none_or(|(text, is_error)| *is_error && text.contains(&name)),
+        &format!(
+            "visual-test {LABEL} {step}: 送れていないことを通知欄だけに出し、替えた後のファイルには付けない（{notice:?} / {seen:?}）"
+        ),
+    );
+    fake.flag("slow-put", None);
+    fake.flag("fail-put", None);
+    if left == Vt3189Left::Sent {
+        // 写しも送った版になっている（古い写しへ戻って保存すると、いま送った版を消す）
+        let copy = tako_core::remote_fs::cache_dir()
+            .map(|d| tako_core::remote_fs::local_cache_path(&d, HOST, &path))
+            .and_then(|p| std::fs::read_to_string(p).ok());
+        check(
+            copy.as_deref() == Some("unsent base\n"),
+            &format!("visual-test {LABEL} {step}: 離れていても写しが送った版にそろう（{copy:?}）"),
+        );
+        return;
+    }
+    // 残った中身は、開き直して「送り直す」で届く
+    let p = vt3189_open_remote(any, window, cx, p, &name).await;
+    vt3189_save(any, window, cx, p, Vt3189How::CmdS, &step);
+    vt3189_settled(any, window, cx, p, &step).await;
+    check(
+        fake.body(&name) == "later base\n" && pending().is_none(),
+        &format!(
+            "visual-test {LABEL} {step}: 残った中身は送り直すと届く（SSH 先 = {:?}）",
+            fake.body(&name)
+        ),
     );
 }
 
@@ -632,17 +800,12 @@ pub(super) async fn save_button_3189_visual(
     fake.flag("slow-put", Some("2"));
     vt3189_edit(window, cx, b, "1");
     vt3189_save(any, window, cx, b, Vt3189How::Button, "③ 1 回目");
-    let deadline = state_wait_budget(Duration::from_secs(20), machine_busy());
-    let started = std::time::Instant::now();
-    while !fake.putting() && started.elapsed() < deadline {
-        cx.background_executor()
-            .timer(Duration::from_millis(20))
-            .await;
-    }
-    check(
-        fake.putting(),
-        &format!("visual-test {LABEL} ③: 1 回目を送っている途中になる（素材の前提）"),
-    );
+    vt3189_until(
+        cx,
+        "③: 1 回目を送っている途中になる（素材の前提）",
+        || fake.putting(),
+    )
+    .await;
     vt3189_edit(window, cx, b, "2");
     vt3189_save(any, window, cx, b, Vt3189How::Button, "③ 途中の 1 回");
     vt3189_edit(window, cx, b, "3");
@@ -794,6 +957,17 @@ pub(super) async fn save_button_3189_visual(
     // 編集せずにボタン / ⌘S を押すと、本文ではなく退避を送り、送った中身が画面に出る
     for how in [Vt3189How::Button, Vt3189How::CmdS] {
         vt3189_stale(any, window, cx, &fake, b, how).await;
+    }
+    // ⑨ 送り直しの途中でペインを別のファイルへ差し替える（#3205）: 途中で保存した中身は捨てず、送れていないことは
+    // 通知欄に出す
+    let swap = tmp.join("swap.txt");
+    std::fs::write(&swap, "swap\n").expect("差し替える相手");
+    for left in [
+        Vt3189Left::Sent,
+        Vt3189Left::SavedThenSent,
+        Vt3189Left::SavedThenRefused,
+    ] {
+        vt3189_left(any, window, cx, &fake, b, &swap, left).await;
     }
     // プレビューは 1 枚を使い回すので、⑥ の相手を開き直す
     let b = vt3189_open_remote(any, window, cx, b, "busy.txt").await;
@@ -966,7 +1140,7 @@ pub(super) async fn save_button_3189_visual(
     std::env::remove_var("TAKO_LSP_FAKE_FORMAT");
 
     println!(
-        "TAKO_VISUAL_3189: remote / fail / busy / double / conflict / focus / local / format OK"
+        "TAKO_VISUAL_3189: remote / fail / busy / double / conflict / stale / left / focus / local / format OK"
     );
     let _ = window.update(cx, |app, _, cx| {
         for pane in [a, f, b, local, code, refused] {

@@ -2388,6 +2388,22 @@ lid-guard.json が使う）:
   この 1 実装・自動保存（`run_autosave`）・CLI / MCP の保存の 2 つの腕だけで、どれも同じ関数の中で書き戻しへ渡す。
   番犬 `issue3189_gui_save_watchdog`・実経路 `scripts/test-remote-save-button-3189.sh`（隔離 GUI・偽の ssh / sftp・
   実マウス）・A/B `TAKO_3189_LEGACY=1`（検証プロセスだけ）（FR-3.24.2 / FR-3.33）
+- **「SSH 先のどのファイルか」の印は、ペインが映しているパスから決め直す**（#3205）: プレビューが映すのは手元の写しなので、
+  写しのパス → SSH 先の表 `remote_fs::RemoteCopies` を持ち（覚えるのは印を付ける口 `set_preview_remote_origin` だけ）、中身を
+  差し替える `set_preview` が最後に `settle_remote_origin` を呼ぶ。写しでなければ印・読み取り専用・書き戻しの状態を外し、
+  写しなら付ける（ジャンプ履歴の戻る / 進むは写しのパスを `OpenFile` で開くだけなので、消すだけの作りだと保存が手元の写しで
+  終わる）。同じ SSH 先のままなら書き戻しの状態に触らない。`previews` へ中身を入れるほかの口は同じパスの描き直し・読み直しと
+  起動時の復元だけ。書き戻しの途中の 2 回目の保存（`remote_push_again`）は、ペインの番号ではなく写し終えた押し出し
+  （`RemotePreviewPush` = 中身・宛先・札）を持つので、差し替わっても保存した中身が元の SSH 先へ届く。**ペインを閉じても
+  捨てない**（`drop_preview_pane_state` は触らない。1 回目の着地が拾って送り、送れなければ退避と通知欄に残る。捨てると
+  「保存しました」と言った中身がどこにも残らない）。前の起動の退避を送り直している
+  間に入った保存（#3200 の `land_stale_resend`）も同じで、送り直しが失敗したらそのまま送り、届いていたら（元が古いので送ると
+  いま送った版を消す）競合として退避に残す（`PushTicket::stash`。接続が戻っても自動では送らない）。触ってよいのは入れる・
+  着地で拾う・流す関数だけ。背景の書き戻し
+  （`start_remote_push`）の着地は CLI / MCP と同じ `land_preview_push` で、ペインが同じ SSH 先を映していなければ反映しない
+  （失敗は通知欄へ）。表はプロセスの中だけで、起動時の復元には付かない。番犬 `issue3205_remote_origin_carryover_watchdog`・
+  実経路 `scripts/test-remote-origin-carryover-3205.sh`（隔離 GUI 2 つ・偽の ssh / sftp）・A/B `TAKO_3205_LEGACY=1`
+  （検証プロセスだけ）（FR-3.24.2）
 - **残骸の掃除・設定の移行・ペインログの一覧と読みも UI スレッドでディスクを走査・削除しない**（#3029）: MCP `tako_test_residue` / `tako_migrate` と `tako logs list` / `show`（MCP `tako_logs` の list / read）は `prepare_offload` の腕（A/B の門 `disk_scan_offload_legacy`）が `OffloadJob::TestResidue` / `Migrate` / `LogsScan` にし、background が同期の腕と同じ `test_residue_reply` / `migrate_reply` / `logs_scan_reply` で答える。UI スレッドで写すのはログの読みのライブのペインの現行ファイルの名前だけ（`logs_scan_prepare`）。並ぶ掃除・移行は錠 `TEST_RESIDUE_SERIAL` / `MIGRATE_SERIAL` で 1 本ずつ（UI スレッドの直列と同じ結果）。番犬 #2956 の 5 節（`DISK_TARGETS`）が UI スレッドで回る段からディスクの走査・削除へ届く行を名指す（FR-2.14.35）
 - **照会 1 回の中では `ps` / `tmux list-panes -a` を 1 回だけ起こす**（#1968）: 状態照会は
   `has_running_children` と claude / codex / agy の会話 ID 解決が**それぞれ** `ps` と

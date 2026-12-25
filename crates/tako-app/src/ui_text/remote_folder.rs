@@ -225,6 +225,15 @@ pub fn preview_unsent_hint() -> &'static str {
     )
 }
 
+/// 送れなかったが、そのファイルを映すペインがもう無い（通知欄に出す。#3205）。
+/// ペインの見出しに出せないので、どのファイルかと手元に残っていることを添える
+pub fn push_failed_after_leaving(label: &str, reason: &str) -> String {
+    tr!(
+        format!("{label} へ送れていません（編集内容はローカルに残っています）: {reason}"),
+        format!("Not sent to {label} yet (your edit is kept locally): {reason}")
+    )
+}
+
 /// プレビューヘッダに出す「どこのファイルか」
 pub fn preview_origin(label: &str) -> String {
     tr!(format!("リモート: {label}"), format!("Remote: {label}"))

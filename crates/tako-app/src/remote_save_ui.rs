@@ -166,31 +166,47 @@ impl TakoApp {
         result: Result<SaveReport, RemoteError>,
         cx: &mut Context<Self>,
     ) {
-        // 送っている間に保存した（押し出しは終わるまで待たせてある）
-        let saved_meanwhile = self.remote_push_again.remove(&pane_id);
-        if self.preview_remote_origins.get(&pane_id) != Some(remote) {
-            // 送っている間に閉じられた・別のファイルへ差し替わった
-            return;
-        }
+        // 送っている間に保存した中身（終わるまで待たせてある）。ペインを閉じた・別のファイルへ移った後でも捨てない（#3205）
+        let saved_meanwhile = self.remote_push_again.remove(&(pane_id, remote.clone()));
+        let here = self.pane_shows_remote(pane_id, remote);
         let landed = match result {
             // 退避は残っている。本文は送ろうとした中身ではないので `Failed`（= 本文を保存し直す）にはしない
             Err(e) => {
-                let error = Some(tako_control::RemotePreviewPushed::failure_message(&e));
-                self.preview_remote_push
-                    .insert(pane_id, RemotePush::Stale { error });
-                if saved_meanwhile {
-                    self.push_preview_remote_async(pane_id, false, cx);
+                if here {
+                    let error = Some(tako_control::RemotePreviewPushed::failure_message(&e));
+                    self.preview_remote_push
+                        .insert(pane_id, RemotePush::Stale { error });
+                } else {
+                    self.note_unsent_after_leaving(remote, &e);
+                }
+                if let Some(push) = saved_meanwhile {
+                    self.start_remote_push(push, cx);
                 }
                 return;
             }
             // いま送った版を知らずに書いた編集を、その上へ黙って重ねない
-            Ok(_) if saved_meanwhile || self.preview_edited(pane_id) => Err(RemoteError::new(
-                RemoteErrorKind::Conflict,
-                remote.label(),
-                text::preview_edited_while_resending(),
-            )),
+            Ok(_) if saved_meanwhile.is_some() || (here && self.preview_edited(pane_id)) => {
+                let conflict = RemoteError::new(
+                    RemoteErrorKind::Conflict,
+                    remote.label(),
+                    text::preview_edited_while_resending(),
+                );
+                if let Some(push) = saved_meanwhile {
+                    let error = conflict.clone();
+                    cx.background_spawn(async move {
+                        if let Err(e) = push.ticket.stash(&push.bytes, &error) {
+                            tako_control::diag::persist_log(&format!(
+                                "送り直しの間に保存した中身を退避できない: {e}"
+                            ));
+                        }
+                    })
+                    .detach();
+                }
+                Err(conflict)
+            }
             Ok(report) => {
-                // 写しが変わるとファイルの監視がこのペインを読み直す（送った中身が画面に出る）
+                // 写しが変わるとファイルの監視がこのペインを読み直す（送った中身が画面に出る）。離れていても揃える
+                // （古い写しへジャンプ履歴で戻って保存すると、競合にならずに、いま送った版を消す）
                 if let Err(e) = remote_fs::refresh_copy_after_push(&remote.host, &remote.path) {
                     tako_control::diag::persist_log(&format!(
                         "送り直した中身を手元の写しへ書けない: {e}"
@@ -199,7 +215,13 @@ impl TakoApp {
                 Ok(report)
             }
         };
-        let _ = self.apply_remote_push_result(pane_id, remote, landed);
+        if here {
+            let _ = self.apply_remote_push_result(pane_id, remote, landed);
+        } else if let Err(e) = &landed {
+            self.note_unsent_after_leaving(remote, e);
+        } else {
+            self.drop_stale_remote_push(remote);
+        }
     }
 }
 
