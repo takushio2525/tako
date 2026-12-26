@@ -37,7 +37,8 @@ ARMS="${ONLY:-fixed legacy upgrade}"
 TMP="$(mktemp -d /tmp/tk3208-XXXXXX)"
 TMP="$(cd "$TMP" && pwd -P)"
 R=/home/testuser
-TMUX_BIN="$(command -v tmux || true)"
+# 砂場の PATH には tmux が無いので、後片付け（tmux_socket_kill）が使う本物を先に控える
+REAL_TMUX="$(command -v tmux || true)"
 
 arm_pid() { cat "$TMP/$1/gui.pid" 2>/dev/null || true; }
 cleanup() {
@@ -46,8 +47,8 @@ cleanup() {
     (arm_env "$arm"; [ -s "$TAKO_REMOTE_STATE_DIR/tako-remote.pid" ] && "$TAKO_BIN" remote stop) > /dev/null 2>&1
     pid="$(arm_pid "$arm")"
     [ -n "$pid" ] && stop_isolated_gui "$pid"
-    # 器（tmux）のサーバーは GUI を終えても残る。この腕のソケットだけを名指して落とす
-    [ -n "$TMUX_BIN" ] && "$TMUX_BIN" -L "tk3208-$$-$arm" kill-server 2> /dev/null
+    # 器（tmux）のサーバーは GUI を終えても残る。この腕の器だけを名指して落とす
+    tmux_socket_kill "tk3208-$$-$arm"
   done
   if [ -n "${KEEP:-}" ]; then echo "（KEEP: $TMP を残した）"; else rm -rf "${TMP:?}"; fi
 }
@@ -56,6 +57,8 @@ cleanup() {
 tako_exit_trap cleanup "再起動で復元した SSH 先のファイルの保存（#3208）の実経路テスト"
 # shellcheck source=lib/isolated-gui.sh
 . "$REPO_ROOT/scripts/lib/isolated-gui.sh"
+# shellcheck source=lib/tmux-socket.sh
+. "$REPO_ROOT/scripts/lib/tmux-socket.sh"
 # shellcheck source=lib/fake-exec.sh
 . "$REPO_ROOT/scripts/lib/fake-exec.sh"
 isolated_gui_bins || exit 1
