@@ -110,9 +110,9 @@ pub(crate) fn remote_save_badge(
 fn origin_unknown_badge() -> RemoteSaveBadge {
     RemoteSaveBadge {
         tone: Tone::Unknown,
-        full: text::preview_origin_unknown_short(),
+        full: text::preview_origin_unknown_badge(),
         short: text::preview_origin_unknown_short(),
-        detail: Some(text::preview_origin_unknown_hint().into()),
+        detail: None,
         tooltip: text::preview_origin_unknown().into(),
     }
 }
@@ -393,17 +393,19 @@ mod tests {
         assert_eq!(read_only.tooltip, text::preview_read_only());
     }
 
-    /// SSH 先が分からないことは注意の色で出し、抜け方（開き直す）を添える。「送り直す」は出さない（#3208）
+    /// SSH 先が分からないことは注意の色で出し、抜け方（開き直す）まで縮まない札に書く。「送り直す」は出さない（#3208）
     #[test]
     fn ssh先が分からない写しは開き直すよう出す() {
         let _guard = crate::ui_text::tests_support::lang_guard();
+        tako_core::i18n::set_lang(tako_core::i18n::Lang::Ja);
         let badge = origin_unknown_badge();
         assert_ne!(badge.tone, Tone::Unsent, "送り直しのボタンが出る");
         assert_eq!(badge.tooltip, text::preview_origin_unknown());
-        assert_eq!(
-            badge.detail.as_deref(),
-            Some(text::preview_origin_unknown_hint())
-        );
+        // 幅で縮む補足へは分けない（抜け方から先に切れる）。狭いペインの文にも抜け方が残る
+        assert_eq!(badge.detail, None);
+        for shown in [badge.full, badge.short] {
+            assert!(shown.contains("開き直してください"), "{shown}");
+        }
     }
 
     /// 送れた後に打って未保存になったら「保存しました」を残さない

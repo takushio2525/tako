@@ -184,14 +184,17 @@ pub fn preview_origin_unknown() -> &'static str {
     )
 }
 
-/// 上の、見出し用の短い文（全文はツールチップへ）
-pub fn preview_origin_unknown_short() -> &'static str {
-    tr!("リモートの場所が不明", "Remote location unknown")
+/// 上の、見出し用の文（全文はツールチップへ）。縮む補足へ分けると、狭い見出しで抜け方から先に切れる
+pub fn preview_origin_unknown_badge() -> &'static str {
+    tr!(
+        "リモートの場所が不明。開き直してください",
+        "Remote location unknown. Reopen it"
+    )
 }
 
-/// 上の後ろに続ける抜け方（幅が足りないと後ろから切れるので、全文ではなくこれだけを置く）
-pub fn preview_origin_unknown_hint() -> &'static str {
-    tr!("開き直すと保存できます", "Reopen it to save")
+/// 狭いペインの見出し用（抜け方だけを残す）
+pub fn preview_origin_unknown_short() -> &'static str {
+    tr!("開き直してください", "Reopen it")
 }
 
 // --- 書き戻し（#966） -------------------------------------------------------
@@ -321,7 +324,7 @@ mod tests {
                 preview_read_only_short().into(),
                 preview_origin_unknown().into(),
                 preview_origin_unknown_short().into(),
-                preview_origin_unknown_hint().into(),
+                preview_origin_unknown_badge().into(),
                 preview_pushing().into(),
                 preview_pushing_short().into(),
                 preview_pushed().into(),

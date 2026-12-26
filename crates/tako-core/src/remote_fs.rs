@@ -2096,6 +2096,7 @@ const COPY_HASH_LEN: usize = 16;
 /// `shown` が写しの置き場の形（`<cache>/<ホストのハッシュ>/<パスのハッシュ>-<名前>`）なら、`cache` から組み直した
 /// パスを返す。置き場までの書き方だけが違うパス（シンボリックリンク越し）も同じ写しとして扱う
 fn as_copy_path(cache: &Path, shown: &Path) -> Option<PathBuf> {
+    use crate::platform::path::canonicalize;
     let is_hash = |s: &str| s.len() == COPY_HASH_LEN && s.bytes().all(|b| b.is_ascii_hexdigit());
     let name = shown.file_name()?.to_str()?;
     let host_dir = shown.parent()?;
@@ -2108,7 +2109,7 @@ fn as_copy_path(cache: &Path, shown: &Path) -> Option<PathBuf> {
     }
     let root = host_dir.parent()?;
     let same_root = root == cache
-        || matches!((root.canonicalize(), cache.canonicalize()), (Ok(a), Ok(b)) if a == b);
+        || matches!((canonicalize(root), canonicalize(cache)), (Ok(a), Ok(b)) if a == b);
     same_root.then(|| cache.join(host).join(name))
 }
 
