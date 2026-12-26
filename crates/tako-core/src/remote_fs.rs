@@ -2084,7 +2084,9 @@ fn origin_of_copy_in(
             CopyOrigin::Unknown
         }
         Err(e) => {
-            tracing::warn!("写しの SSH 先の記録が壊れている: {e}");
+            // 素の文言は値（ホスト・パス）を引用しうるので、種類と位置だけにする（#2230）
+            let reason = crate::load_issue::json_error_reason(&e);
+            tracing::warn!("写しの SSH 先の記録が壊れている: {reason}");
             CopyOrigin::Unknown
         }
     }
