@@ -83,7 +83,10 @@ pub fn lock_exclusive_within(
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(Some(ConfigLock { _file: file })),
-            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                agent_config_testing::note_lock_wait(target);
+            }
             Err(std::fs::TryLockError::Error(e)) => {
                 return Err(LockError::Acquire {
                     path: lock_path.display().to_string(),
@@ -719,6 +722,10 @@ pub fn update_agent_config_with<E>(
     let target = follow_symlinks(path);
     let path = target.as_path();
     let lock = agent_config_lock(path);
+    #[cfg(test)]
+    if agent_config_testing::is_locked(&lock) {
+        agent_config_testing::note_lock_wait(path);
+    }
     let _held = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -934,9 +941,11 @@ fn agent_config_lock(path: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
 /// #3045 のテストの共有部品（claude / codex / agy の書き手のテストも使う）
 #[cfg(test)]
 pub(crate) mod agent_config_testing {
-    use std::path::Path;
-    use std::sync::{Condvar, Mutex};
-    use std::time::Duration;
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, TryLockError};
+    use std::time::{Duration, Instant};
 
     /// 書く前に、書き先が一時ディレクトリの中（砂場）にあることを確かめる。
     /// 本物の `~/.claude.json`・`~/.claude/`・`~/.codex/`・agy の設定へは絶対に書かない
@@ -959,31 +968,109 @@ pub(crate) mod agent_config_testing {
         assert!(left.is_empty(), "一時ファイルが残った: {left:?}");
     }
 
-    /// 2 本の書き手を窓（一時ファイルを書いた後・置き換える前）で出会わせる注入。
-    /// 相手が来るまで最長 `wait` 待つ（錠で直列化される修正後は、先の 1 本が待ちきってから進む）
+    /// 窓で相手の状態を待つ上限（#3213）。通る回は相手の状態が揃った時点で抜けるので、この長さは待たない。
+    /// 達したら「相手が来ない」として落とす（待ち切れなかった窓を通ったことにしない）
+    const PARTNER_LIMIT: Duration = Duration::from_secs(30);
+
+    /// `done` になるまで待つ。[`PARTNER_LIMIT`] に達したら `what` を出して落ちる
+    fn wait_for_partner(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + PARTNER_LIMIT;
+        while !done() {
+            if Instant::now() >= deadline {
+                panic!("{what}（{PARTNER_LIMIT:?} 待った）");
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// 書き手が錠で待たされたことのあるパス（#3213）。置き場は [`ScratchDir`](tako_core::test_residue::ScratchDir)
+    /// ごとに別なので消さない
+    static LOCK_WAITS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+    /// 書き手が `path` の錠で待たされた（錠を待つ側が呼ぶ印。テストのビルドだけ）
+    pub(crate) fn note_lock_wait(path: &Path) {
+        LOCK_WAITS.lock().unwrap().insert(path.to_path_buf());
+    }
+
+    /// 誰かが今 `lock` を持っているか（自分のスレッドが持っているときも真）
+    pub(crate) fn is_locked(lock: &Mutex<()>) -> bool {
+        matches!(lock.try_lock(), Err(TryLockError::WouldBlock))
+    }
+
+    /// 修正後の書き手が、読む前から置き換えるまで持つ錠
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum WriterLock {
+        /// 利用者のエージェントの設定ファイル（パスごとの `Mutex`）
+        AgentConfig,
+        /// tako 自身のデータファイル（`<path>.lock` の flock）
+        DataFile,
+    }
+
+    impl WriterLock {
+        /// 誰かが今 `path` の錠を持っているか
+        fn is_held(self, path: &Path) -> bool {
+            match self {
+                Self::AgentConfig => is_locked(&super::agent_config_lock(path)),
+                Self::DataFile => matches!(
+                    super::open_lock_file(path).unwrap().1.try_lock(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                ),
+            }
+        }
+
+        /// 錠を持って窓に入った書き手が、相手が同じ錠で待たされるまで待つ（#3213）。
+        ///
+        /// 待たされたのを見てから進むので、相手の読みは必ずこの書き手の置き換えより後になる
+        /// （錠の外で読む形へ戻ると、相手は古い中身を持って待つので片方の書き込みが消える）
+        fn wait_until_partner_blocks(self, path: &Path, held: bool) {
+            assert!(
+                held,
+                "{self:?}: 修正後の腕なのに錠を持たずに窓へ入った: {}",
+                path.display()
+            );
+            wait_for_partner("相手の書き手が錠を待ちに来ない", || {
+                LOCK_WAITS.lock().unwrap().contains(path)
+            });
+        }
+    }
+
+    /// 2 本の書き手を窓（一時ファイルを書いた後・置き換える前）で出会わせる注入。先に窓へ入った 1 本が、
+    /// 時間ではなく相手の状態を待つ（#3213）。修正前の腕（`legacy`。錠が無い）は相手も窓に着くまで、
+    /// 修正後の腕は相手が錠で待たされるまで
     pub(crate) struct Rendezvous {
+        path: PathBuf,
+        lock: WriterLock,
+        legacy: bool,
         arrived: Mutex<u32>,
-        cv: Condvar,
-        wait: Duration,
     }
 
     impl Rendezvous {
-        pub(crate) fn new(wait: Duration) -> Self {
+        pub(crate) fn new(path: &Path, lock: WriterLock, legacy: bool) -> Self {
             Self {
+                path: path.to_path_buf(),
+                lock,
+                legacy,
                 arrived: Mutex::new(0),
-                cv: Condvar::new(),
-                wait,
             }
         }
 
         pub(crate) fn meet(&self) {
-            let mut n = self.arrived.lock().unwrap();
-            *n += 1;
-            self.cv.notify_all();
-            let _ = self
-                .cv
-                .wait_timeout_while(n, self.wait, |n| *n < 2)
-                .unwrap();
+            let held = {
+                let mut n = self.arrived.lock().unwrap();
+                *n += 1;
+                if *n > 1 {
+                    return;
+                }
+                // 錠を見るのは 1 本目だけ（見るために一瞬取るので、2 本で見ると互いを「持っている」と読む）
+                !self.legacy && self.lock.is_held(&self.path)
+            };
+            if self.legacy {
+                wait_for_partner("相手の書き手が窓に来ない", || {
+                    *self.arrived.lock().unwrap() > 1
+                });
+            } else {
+                self.lock.wait_until_partner_blocks(&self.path, held);
+            }
         }
     }
 
@@ -997,37 +1084,13 @@ pub(crate) mod agent_config_testing {
 
     /// [`readonly_dir`] の戻し役
     #[cfg(unix)]
-    pub(crate) struct ReadonlyDir(std::path::PathBuf);
+    pub(crate) struct ReadonlyDir(PathBuf);
 
     #[cfg(unix)]
     impl Drop for ReadonlyDir {
         fn drop(&mut self) {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
-        }
-    }
-
-    /// 一度だけ立つ合図（#3061。立つまで最長 `wait` 待てる）
-    #[derive(Default)]
-    pub(crate) struct Signal {
-        set: Mutex<bool>,
-        cv: Condvar,
-    }
-
-    impl Signal {
-        pub(crate) fn set(&self) {
-            *self.set.lock().unwrap() = true;
-            self.cv.notify_all();
-        }
-
-        /// 立つまで最長 `wait` 待つ（立ったら `true`）
-        pub(crate) fn wait(&self, wait: Duration) -> bool {
-            let set = self.set.lock().unwrap();
-            *self
-                .cv
-                .wait_timeout_while(set, wait, |set| !*set)
-                .unwrap()
-                .0
         }
     }
 
@@ -1044,24 +1107,25 @@ pub(crate) mod agent_config_testing {
 
     /// #3061 の注入: `run_writer(hook)` が窓（読んだ後・書く前）に入ったところで、`other` の書き手が
     /// `other_edit` で鍵を足す。`run_writer` は窓で `hook` を呼ぶ書き手（MCP の登録の書き手）を走らせる。
+    /// `legacy` は `run_writer` が修正前の腕（錠なしの直書き）か。
     ///
-    /// `Thread` は別スレッドから修正後の共通の書き手で足す。書き手が窓に居る間は `other_wait` だけ相手の
-    /// 書き終わりを待つ（修正後は錠で相手が入れないので待ちきってから進み、相手は錠が空いてから読み直して足す。
-    /// 修正前は錠が無いので相手が先に書き終え、書き手がそれを古い中身で上書きする）。
+    /// `Thread` は別スレッドから修正後の共通の書き手で足す。書き手は相手の状態を見てから窓を出る（#3213。
+    /// 時間では待たない）。修正前の腕は相手が書き終えるまで待ち、それを古い中身で上書きする。修正後の腕は
+    /// 相手が錠で待たされるまで待ち、相手は錠が空いてから読み直して足す。
     /// `Process` は窓の中で 1 回だけ素の `std::fs::write` で足す
     pub(crate) fn race_in_window<R>(
         path: &Path,
         other: OtherWriter,
+        legacy: bool,
         other_edit: impl Fn(Option<&str>) -> Option<String> + Sync,
         run_writer: impl FnOnce(&(dyn Fn() + Sync)) -> R,
     ) -> R {
         assert_sandboxed(path);
-        let other_wait = Duration::from_millis(300);
+        let fired = AtomicBool::new(false);
         match other {
             OtherWriter::Process => {
-                let fired = std::sync::atomic::AtomicBool::new(false);
                 let hook = || {
-                    if fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    if fired.swap(true, Ordering::SeqCst) {
                         return;
                     }
                     let now = std::fs::read_to_string(path).ok();
@@ -1072,24 +1136,35 @@ pub(crate) mod agent_config_testing {
                 run_writer(&hook)
             }
             OtherWriter::Thread => {
-                let in_window = Signal::default();
-                let other_done = Signal::default();
+                let in_window = AtomicBool::new(false);
+                let other_done = AtomicBool::new(false);
                 std::thread::scope(|s| {
                     let other_thread = s.spawn(|| {
-                        assert!(
-                            in_window.wait(Duration::from_secs(10)),
-                            "書き手が窓に来ない"
-                        );
+                        wait_for_partner("書き手が窓に来ない", || {
+                            in_window.load(Ordering::SeqCst)
+                        });
                         let w = super::AgentConfigWrite::default();
                         let r = super::update_agent_config_with(path, &w, |text| {
                             Ok::<_, ()>(other_edit(text))
                         });
-                        other_done.set();
+                        other_done.store(true, Ordering::SeqCst);
                         r
                     });
                     let hook = || {
-                        in_window.set();
-                        other_done.wait(other_wait);
+                        if fired.swap(true, Ordering::SeqCst) {
+                            return;
+                        }
+                        // 相手を起こす前に見る（後だと、相手の持った錠を書き手のものと読む）
+                        let held = WriterLock::AgentConfig.is_held(path);
+                        in_window.store(true, Ordering::SeqCst);
+                        if legacy {
+                            wait_for_partner(
+                                "別スレッドの書き手が書き終えない",
+                                || other_done.load(Ordering::SeqCst),
+                            );
+                        } else {
+                            WriterLock::AgentConfig.wait_until_partner_blocks(path, held);
+                        }
                     };
                     let r = run_writer(&hook);
                     let other_result = other_thread.join().unwrap();
@@ -1219,7 +1294,7 @@ mod tests {
 
     // ------------------------------------------- #3045 利用者のエージェントの設定ファイル
 
-    use super::agent_config_testing::{assert_no_tmp, assert_sandboxed, Rendezvous};
+    use super::agent_config_testing::{assert_no_tmp, assert_sandboxed, Rendezvous, WriterLock};
     use std::time::Duration;
     use tako_core::test_residue::ScratchDir;
 
@@ -1238,7 +1313,7 @@ mod tests {
     /// `CONCURRENT_WRITERS` の 2 本を別スレッドから同時に書く。2 本とも読んで一時ファイルへ書いた後の窓で
     /// 出会わせる（修正前は 2 本とも元の中身から組み、同じ tmp を奪い合う形が必ず起きる）
     fn write_concurrently(path: &Path, legacy: bool) -> Vec<Result<bool, AgentConfigError<()>>> {
-        let meet = Rendezvous::new(Duration::from_millis(500));
+        let meet = Rendezvous::new(path, WriterLock::AgentConfig, legacy);
         let hook = || meet.meet();
         std::thread::scope(|s| {
             let handles: Vec<_> = CONCURRENT_WRITERS

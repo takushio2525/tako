@@ -5805,6 +5805,10 @@ fsync も mode の引き継ぎも無い）。
   本体の書き込みを消し、途中で失敗すると空か途中までの設定が残る）
 - 書き先が symlink なら共通の書き手が辿った先を置き換える（#3061。利用者の dotfiles の symlink を実体で置き換えない）。
   呼び手が自分で `canonicalize` しない
+- 2 本の書き手を窓で出会わせるテストは `config_io::agent_config_testing` の `race_in_window` / `Rendezvous` を通し、
+  相手を固定時間で待たない（#3213。300 ms だけ待つ形は、CI で相手がそれより遅れると窓が成り立たず、修正前の腕の
+  テストが落ちた）。修正前の腕は「相手が書き終えた / 窓に着いた」、修正後の腕は「相手が錠で待たされた」まで待ち、
+  上限に達したら落ちる。錠を持たずに窓へ入った修正後の腕もそこで落ちる
 - 失敗は捨てずに呼び手へ返す（`let _ =` で落とさない）。断りの型へは `from_config_write`（`TrustWriteError` /
   `SetupRefusal` / `AgentMcpError`）で写す
 - 番犬 `crates/tako-control/tests/issue3045_agent_config_write_watchdog.rs` が、6 つの書き手の素の書き込みと、
