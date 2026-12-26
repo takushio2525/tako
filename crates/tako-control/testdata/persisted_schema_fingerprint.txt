@@ -20,6 +20,7 @@ CompactedMonth: size, daily
 CompactedState: months, maintained_at
 ContentMark: size, sha256
 ControlInfo: version, pid, socket, token, mcp_url
+CopyOriginRecord: host, path, read_only
 CopyText: label, text
 CursorRow: file, dev, ino, offset, last, ids, at, codex
 Decision: Approve, Reject, NeedsChange, Answered

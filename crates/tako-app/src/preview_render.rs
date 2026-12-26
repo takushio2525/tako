@@ -4572,6 +4572,7 @@ impl TakoApp {
         // （`remote_push_again`）も捨てない: 保存した時点で「保存しました」と言っているので、1 回目の着地が拾って
         // 送り、送れなければ退避と通知欄に残る（#3205）
         self.preview_remote_read_only.remove(&pane_id);
+        self.preview_remote_unknown.remove(&pane_id);
         self.preview_remote_push.remove(&pane_id);
         self.preview_pdf_char_bounds.remove(&pane_id);
         self.preview_pdf_highlight_paint_count.remove(&pane_id);

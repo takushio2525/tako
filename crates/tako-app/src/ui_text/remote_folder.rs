@@ -175,6 +175,28 @@ pub fn preview_read_only_short() -> &'static str {
     tr!("読み取り専用", "Read-only")
 }
 
+/// SSH 先のファイルの写しだが、どのファイルかが分からない（前の版が開いた写し・記録が壊れた。#3208）。
+/// 開き直すと画面の本文は SSH 先の中身に替わるので、先にコピーできることも言う
+pub fn preview_origin_unknown() -> &'static str {
+    tr!(
+        "どのリモートファイルか分からないので保存できません。ファイルツリーから開き直してください（画面の本文はリモートの中身に替わります。残したい編集は先にコピーしてください）",
+        "Cannot save: tako does not know which remote file this is. Reopen it from the file tree (the text shown here is replaced by the remote content, so copy any edits you want to keep first)"
+    )
+}
+
+/// 上の、見出し用の文（全文はツールチップへ）。縮む補足へ分けると、狭い見出しで抜け方から先に切れる
+pub fn preview_origin_unknown_badge() -> &'static str {
+    tr!(
+        "リモートの場所が不明。開き直してください",
+        "Remote location unknown. Reopen it"
+    )
+}
+
+/// 狭いペインの見出し用（抜け方だけを残す）
+pub fn preview_origin_unknown_short() -> &'static str {
+    tr!("開き直してください", "Reopen it")
+}
+
 // --- 書き戻し（#966） -------------------------------------------------------
 
 /// リモートへ押し出し中（ローカルの写しへは書けている）
@@ -300,6 +322,9 @@ mod tests {
                 menu_close_remote_root().into(),
                 preview_read_only().into(),
                 preview_read_only_short().into(),
+                preview_origin_unknown().into(),
+                preview_origin_unknown_short().into(),
+                preview_origin_unknown_badge().into(),
                 preview_pushing().into(),
                 preview_pushing_short().into(),
                 preview_pushed().into(),

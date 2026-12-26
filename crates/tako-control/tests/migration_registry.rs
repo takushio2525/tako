@@ -198,7 +198,11 @@ fn fingerprint() -> BTreeMap<String, Vec<String>> {
             // `issue3191_前の版の退避の記録が読める`）。無い値は後から復元できないので埋めず、
             // 「元が分からない = 自動では送らない」として扱う
             "crates/tako-core/src/remote_fs.rs",
-            &["PendingWrite", "ContentMark"],
+            //
+            // #3208: `CopyOriginRecord` は写しの隣に置く SSH 先の記録（`<写し>.tako-origin`）。**新しいファイル**
+            // なので移行は要らない: 前の版の写しには無く、その場合は `origin_of_copy` が開いているフォルダから
+            // 推すか「分からない」と答える（remote_fs の単体テスト `issue3208_記録の無い写しは…`）
+            &["PendingWrite", "ContentMark", "CopyOriginRecord"],
         ),
         (
             // #2050: `Policy` は `Settings.paste_guard_policy` として settings.json へ直に serde される

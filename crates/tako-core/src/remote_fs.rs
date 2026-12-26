@@ -1982,6 +1982,139 @@ impl RemoteCopies {
     }
 }
 
+/// 写しの SSH 先の記録（`<写し>.tako-origin`。#3208）。
+///
+/// [`RemoteCopies`] はプロセスの中だけなので、tako を起動し直すと、復元したプレビューの写しがどの SSH 先の
+/// ファイルかを引けない（保存が手元の写しで終わるのに「保存済み」と答えていた）。写しの名前はパスのハッシュで
+/// 元へ戻せないため、基準（[`baseline_path`]）と同じく写しの隣に残す
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CopyOriginRecord {
+    pub host: String,
+    pub path: String,
+    /// 取得した時点で書けないと分かっていた（[`RemoteStat::writable_hint`] が偽）
+    pub read_only: bool,
+}
+
+/// プレビューが映しているパスの正体（[`origin_of_copy`]）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopyOrigin {
+    /// 手元のファイル
+    Local,
+    /// SSH 先のファイルの写し
+    Copy(RemoteCopy),
+    /// SSH 先のファイルの写しだが、どのファイルかが分からない。保存を通すと「手元の写しへ書けただけ」を
+    /// 保存できたと言うことになるので、編集も保存も断る
+    Unknown,
+}
+
+/// 写しの SSH 先の記録の置き場
+fn origin_record_path(copy: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.tako-origin", copy.display()))
+}
+
+/// 写しの SSH 先を記録する（[`fetch_file`] が写しを置いたときに呼ぶ）
+fn write_origin_record(copy: &Path, record: &CopyOriginRecord) -> std::io::Result<()> {
+    let json = serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?;
+    crate::platform::fs_meta::save_replacing(&origin_record_path(copy), &json)
+}
+
+/// #3208 の A/B の env（`1` = 修正前の形 = SSH 先の記録を書かず、読まない）
+pub const ISSUE3208_LEGACY_ENV: &str = "TAKO_3208_LEGACY";
+
+/// 検証プロセスの門の内側でだけ読む = 本番の GUI では効かない
+pub fn issue3208_legacy() -> bool {
+    crate::paths::is_verification_process()
+        && std::env::var(ISSUE3208_LEGACY_ENV).ok().as_deref() == Some("1")
+}
+
+/// `shown` が写しなら、どの SSH 先のファイルか（#3208。[`RemoteCopies`] に無いパスで呼ぶ）。
+///
+/// 記録は**そのまま信じない**: 記録の（ホスト, パス）から作った写しのパスが `shown` と一致したときだけ使う。
+/// 壊れている・読めない・合わない記録なら [`CopyOrigin::Unknown`]。記録が無い（#3208 より前の版が開いた）写しは、
+/// 開いている SSH 先のフォルダ（`folders`）の直下にあるファイルだと写しのパスで確かめられたときだけ決める。
+/// 読むのは小さなファイル 1 つで、SSH 先へは繋ぎに行かない
+pub fn origin_of_copy(shown: &Path, folders: impl FnOnce() -> Vec<RemoteRef>) -> CopyOrigin {
+    match cache_dir() {
+        Some(cache) if !issue3208_legacy() => origin_of_copy_in(&cache, shown, folders),
+        _ => CopyOrigin::Local,
+    }
+}
+
+fn origin_of_copy_in(
+    cache: &Path,
+    shown: &Path,
+    folders: impl FnOnce() -> Vec<RemoteRef>,
+) -> CopyOrigin {
+    let Some(copy) = as_copy_path(cache, shown) else {
+        return CopyOrigin::Local;
+    };
+    let is_this = |remote: &RemoteRef| local_cache_path(cache, &remote.host, &remote.path) == copy;
+    let record = match std::fs::read(origin_record_path(&copy)) {
+        Ok(json) => json,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let name = copy.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let base = name.get(COPY_HASH_LEN + 1..).unwrap_or("");
+            let found = folders()
+                .into_iter()
+                .map(|f| RemoteRef::new(f.host, join_remote(&f.path, base)))
+                .find(is_this);
+            return match found {
+                // 書けるかは分からない。書けないファイルは保存のときの素性で断る（`save_file_against`）
+                Some(remote) => CopyOrigin::Copy(RemoteCopy {
+                    remote,
+                    read_only: false,
+                }),
+                None => CopyOrigin::Unknown,
+            };
+        }
+        Err(e) => {
+            tracing::warn!("写しの SSH 先の記録を読めない: {e}");
+            return CopyOrigin::Unknown;
+        }
+    };
+    match serde_json::from_slice::<CopyOriginRecord>(&record) {
+        Ok(r) if is_this(&RemoteRef::new(r.host.clone(), r.path.clone())) => {
+            CopyOrigin::Copy(RemoteCopy {
+                remote: RemoteRef::new(r.host, r.path),
+                read_only: r.read_only,
+            })
+        }
+        Ok(_) => {
+            tracing::warn!("写しの SSH 先の記録が別のファイルを指している");
+            CopyOrigin::Unknown
+        }
+        Err(e) => {
+            // 素の文言は値（ホスト・パス）を引用しうるので、種類と位置だけにする（#2230）
+            let reason = crate::load_issue::json_error_reason(&e);
+            tracing::warn!("写しの SSH 先の記録が壊れている: {reason}");
+            CopyOrigin::Unknown
+        }
+    }
+}
+
+/// [`short_hash`] の桁数
+const COPY_HASH_LEN: usize = 16;
+
+/// `shown` が写しの置き場の形（`<cache>/<ホストのハッシュ>/<パスのハッシュ>-<名前>`）なら、`cache` から組み直した
+/// パスを返す。置き場までの書き方だけが違うパス（シンボリックリンク越し）も同じ写しとして扱う
+fn as_copy_path(cache: &Path, shown: &Path) -> Option<PathBuf> {
+    use crate::platform::path::canonicalize;
+    let is_hash = |s: &str| s.len() == COPY_HASH_LEN && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let name = shown.file_name()?.to_str()?;
+    let host_dir = shown.parent()?;
+    let host = host_dir.file_name()?.to_str()?;
+    if !is_hash(host)
+        || !name.get(..COPY_HASH_LEN).is_some_and(is_hash)
+        || name.as_bytes().get(COPY_HASH_LEN) != Some(&b'-')
+    {
+        return None;
+    }
+    let root = host_dir.parent()?;
+    let same_root = root == cache
+        || matches!((canonicalize(root), canonicalize(cache)), (Ok(a), Ok(b)) if a == b);
+    same_root.then(|| cache.join(host).join(name))
+}
+
 /// リモートファイルをローカルのキャッシュへ落とし、パスと素性を返す。
 ///
 /// プレビューは**この実体（ローカル）**を開くので、構文色・md・画像・PDF・目次・リンクの
@@ -2057,6 +2190,18 @@ pub fn fetch_file(
     if let Ok(bytes) = std::fs::read(&local) {
         if let Err(e) = write_baseline(host, path, &bytes) {
             tracing::warn!("開いた時点の記録を作れない {target}: {e}");
+        }
+    }
+    // 起動し直した後に、この写しがどの SSH 先のファイルかを引けるようにする（#3208）。書けなくても開くのは
+    // 止めない（起動し直した後は「分からない」に倒れて、保存を断る）
+    if !issue3208_legacy() {
+        let record = CopyOriginRecord {
+            host: host.to_string(),
+            path: path.to_string(),
+            read_only: stat.as_ref().and_then(RemoteStat::writable_hint) == Some(false),
+        };
+        if let Err(e) = write_origin_record(&local, &record) {
+            tracing::warn!("写しの SSH 先を記録できない {target}: {e}");
         }
     }
     Ok((local, stat))
@@ -2344,6 +2489,15 @@ fn save_file_against(
             RemoteErrorKind::NotDirectory,
             target,
             "ディレクトリへは書き戻せない",
+        ));
+    }
+    // 書けないファイルは編集の開始で断っているが、前の版が残した写しの復元では書けるかが分からない（#3208）。
+    // `rename` はディレクトリに書ければ通るので、ここで見ないと読み取り専用のファイルを置き換えてしまう
+    if !force && stat.writable_hint() == Some(false) && !issue3208_legacy() {
+        return Err(RemoteError::new(
+            RemoteErrorKind::PermissionDenied,
+            target,
+            format!("読み取り専用のファイル（{}）", stat.mode),
         ));
     }
 
@@ -4671,6 +4825,148 @@ drwx******    1 -        -           49152 Aug 23 22:34 dev
         // 開き直しは素性を新しい方へ替える（書けるようになった・書けなくなった）
         copies.remember(&copy_c, c, false);
         assert_eq!(copies.find(&copy_c).map(|f| f.read_only), Some(false));
+    }
+
+    /// #3208 の写しと記録を砂場へ置く
+    fn copy_with_record(cache: &Path, remote: &RemoteRef, record: Option<&[u8]>) -> PathBuf {
+        let copy = local_cache_path(cache, &remote.host, &remote.path);
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&copy, "x\n").unwrap();
+        if let Some(record) = record {
+            std::fs::write(origin_record_path(&copy), record).unwrap();
+        }
+        copy
+    }
+
+    fn no_folders() -> Vec<RemoteRef> {
+        Vec::new()
+    }
+
+    #[test]
+    fn issue3208_記録から写しのssh先を引ける() {
+        let dir = crate::test_residue::ScratchDir::new("origin-3208");
+        let cache = dir.path();
+        for read_only in [false, true] {
+            let remote = RemoteRef::new("web", "/srv/app/日本 語.txt");
+            let copy = copy_with_record(cache, &remote, None);
+            let record = CopyOriginRecord {
+                host: remote.host.clone(),
+                path: remote.path.clone(),
+                read_only,
+            };
+            write_origin_record(&copy, &record).unwrap();
+            let known = CopyOrigin::Copy(RemoteCopy { remote, read_only });
+            assert_eq!(origin_of_copy_in(cache, &copy, no_folders), known);
+            // 写しが消えていても、どのファイルだったかは分かる
+            std::fs::remove_file(&copy).unwrap();
+            assert_eq!(origin_of_copy_in(cache, &copy, no_folders), known);
+        }
+    }
+
+    #[test]
+    fn issue3208_信じられない記録は別のファイルを指さずに分からないと答える() {
+        let dir = crate::test_residue::ScratchDir::new("origin-3208");
+        let cache = dir.path();
+        let remote = RemoteRef::new("web", "/srv/app/a.txt");
+        // 記録が無ければ推せる場所にあっても、壊れた記録があるなら推さない
+        let folders = || vec![RemoteRef::new("web", "/srv/app")];
+        for bad in [
+            &b""[..],
+            b"{\"host\":\"web\",\"pa",
+            b"\xff\xfe",
+            // 別のファイル・別のホスト・欄が足りない
+            br#"{"host":"web","path":"/srv/app/b.txt","read_only":false}"#,
+            br#"{"host":"db","path":"/srv/app/a.txt","read_only":false}"#,
+            br#"{"host":"web","path":"/srv/app/a.txt"}"#,
+        ] {
+            let copy = copy_with_record(cache, &remote, Some(bad));
+            assert_eq!(
+                origin_of_copy_in(cache, &copy, folders),
+                CopyOrigin::Unknown,
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    /// 前の版が開いた写し（記録が無い）
+    #[test]
+    fn issue3208_記録の無い写しは開いているフォルダの直下だけ決める() {
+        let dir = crate::test_residue::ScratchDir::new("origin-3208");
+        let cache = dir.path();
+        let folders = || {
+            vec![
+                RemoteRef::new("db", "/srv/app"),
+                RemoteRef::new("web", "/srv/app"),
+                RemoteRef::new("web", "/"),
+            ]
+        };
+        for (path, known) in [
+            ("/srv/app/a.txt", true),
+            ("/top.txt", true),
+            ("/srv/app/sub/a.txt", false),
+            ("/etc/a.txt", false),
+        ] {
+            let remote = RemoteRef::new("web", path);
+            let copy = copy_with_record(cache, &remote, None);
+            let want = if known {
+                CopyOrigin::Copy(RemoteCopy {
+                    remote,
+                    read_only: false,
+                })
+            } else {
+                CopyOrigin::Unknown
+            };
+            assert_eq!(origin_of_copy_in(cache, &copy, folders), want, "{path}");
+            assert_eq!(
+                origin_of_copy_in(cache, &copy, no_folders),
+                CopyOrigin::Unknown
+            );
+        }
+    }
+
+    #[test]
+    fn issue3208_手元のファイルは写しと言わない() {
+        let dir = crate::test_residue::ScratchDir::new("origin-3208");
+        let cache = dir.path().join("remote-cache");
+        let copy = copy_with_record(&cache, &RemoteRef::new("web", "/a.txt"), None);
+        let elsewhere = dir.path().join("work").join(copy.file_name().unwrap());
+        for local in [
+            Path::new("/work/a.txt"),
+            Path::new("a.txt"),
+            Path::new("/"),
+            // 写しと同じ名前・同じ 2 段の形でも、置き場の外なら手元のファイル
+            &elsewhere,
+            &dir.path().join("x/0123456789abcdef/0123456789abcdef-a.txt"),
+            // 退避の本文は写しではない
+            &cache.join("pending/0123456789abcdef.body"),
+        ] {
+            assert_eq!(
+                origin_of_copy_in(&cache, local, no_folders),
+                CopyOrigin::Local,
+                "{}",
+                local.display()
+            );
+        }
+    }
+
+    /// 置き場までの書き方が違うパス（レイアウトが覚えた綴り）でも同じ写し
+    #[cfg(unix)]
+    #[test]
+    fn issue3208_シンボリックリンク越しの写しも引ける() {
+        let dir = crate::test_residue::ScratchDir::new("origin-3208");
+        let cache = dir.path().join("real");
+        let remote = RemoteRef::new("web", "/srv/a.txt");
+        let copy = copy_with_record(&cache, &remote, None);
+        std::os::unix::fs::symlink(&cache, dir.path().join("link")).unwrap();
+        let shown = dir
+            .path()
+            .join("link")
+            .join(copy.strip_prefix(&cache).unwrap());
+        assert!(matches!(
+            origin_of_copy_in(&cache, &shown, || vec![RemoteRef::new("web", "/srv")]),
+            CopyOrigin::Copy(RemoteCopy { remote: r, .. }) if r == remote
+        ));
     }
 
     #[test]
