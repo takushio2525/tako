@@ -618,13 +618,29 @@ mod windows_imp {
                         None => {
                             let created = tako_core::ipc_socket::create_with_retry(
                                 &mut record,
-                                || named_pipe::create_server_instance(&accept_name, false),
+                                || {
+                                    // 注入（#3214・使い捨て）: 5 回失敗した後もずっと作れない
+                                    if std::env::var_os("TMP3214_NO_RETURN").is_some()
+                                        && named_pipe::injected_failures_taken(&accept_name) >= 5
+                                    {
+                                        return Err(std::io::Error::from_raw_os_error(1450));
+                                    }
+                                    named_pipe::create_server_instance(&accept_name, false)
+                                },
                                 std::thread::sleep,
                                 || guard.stopping(),
                                 tako_core::ipc_socket::unix_now_ms,
                                 |rec, line| publish_pipe(&shared, &accept_name, &config, rec, line),
                             );
                             match created {
+                                // 注入（#3214・使い捨て）: 戻りの記録だけ残して待ち受けは捨てる
+                                Some(instance)
+                                    if std::env::var_os("TMP3214_RECORD_ONLY").is_some()
+                                        && record.last_recovery.is_some() =>
+                                {
+                                    drop(instance);
+                                    break;
+                                }
                                 Some(instance) => instance,
                                 None => break,
                             }
@@ -646,11 +662,22 @@ mod windows_imp {
                             let token = accept_token.clone();
                             let result = std::thread::Builder::new()
                                 .name("tako-ipc-conn".into())
-                                .spawn(move || match stream.try_clone() {
-                                    Ok(read_half) => {
-                                        conn::handle_connection(read_half, stream, &token, &tx)
+                                .spawn(move || {
+                                    // 注入（#3214・使い捨て）: 接続のハンドルを放すのを遅らせる
+                                    let hold = std::env::var("TMP3214_HOLD_MS")
+                                        .ok()
+                                        .and_then(|v| v.parse::<u64>().ok())
+                                        .map(|ms| (ms, stream.try_clone()));
+                                    match stream.try_clone() {
+                                        Ok(read_half) => {
+                                            conn::handle_connection(read_half, stream, &token, &tx)
+                                        }
+                                        Err(e) => tracing::warn!("IPC 接続の複製に失敗: {e}"),
                                     }
-                                    Err(e) => tracing::warn!("IPC 接続の複製に失敗: {e}"),
+                                    if let Some((ms, held)) = hold {
+                                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                                        drop(held);
+                                    }
                                 });
                             if let Err(e) = result {
                                 tracing::warn!("IPC 接続スレッドを起動できない: {e}");
