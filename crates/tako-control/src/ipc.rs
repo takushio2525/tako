@@ -2983,6 +2983,18 @@ mod windows_tests {
         })
     }
 
+    /// 作れない間を挟んだ後、待ち受けを作り直し終えるまで待つ（戻らないまま上限を過ぎたら false。
+    /// #3214）。
+    ///
+    /// `probe_alive` の真では待たない。使用中のインスタンスも生存と数えるので、接続のスレッドが
+    /// まだ閉じていない 1 本目を「戻った」と読み違え、作り直しの間に繋ぎにいって `NotFound` で
+    /// 落ちる。戻りの記録は次のインスタンスを作れた後に書かれるので、見えた時点で待ち受けがある
+    fn listener_recovered(server: &IpcServer) -> bool {
+        wait_until(std::time::Duration::from_secs(20), || {
+            server.pipe_snapshot().last_recovery.is_some()
+        })
+    }
+
     /// #2361: 待ち受けのインスタンスを作れない間を挟んでも、作れるようになれば受け口が戻る。
     /// 修正前は accept ループが最初の失敗で `break` し、注入が尽きても待ち受けが戻らなかった
     /// （GUI は生きているのに CLI / MCP が届かない）
@@ -3006,10 +3018,9 @@ mod windows_tests {
         );
         // 作れるようになったら待ち受けが戻り、2 本目が届く
         assert!(
-            wait_until(std::time::Duration::from_secs(10), || {
-                named_pipe::probe_alive(&name)
-            }),
-            "作れるようになっても待ち受けが戻らない"
+            listener_recovered(&server),
+            "作れるようになっても待ち受けが戻らない: {:?}",
+            server.pipe_snapshot()
         );
         let second = list_over(&name).expect("戻った受け口へ 2 本目が届く");
         assert!(!second.is_empty(), "2 本目の応答が空");
@@ -3040,10 +3051,7 @@ mod windows_tests {
         named_pipe::inject_create_failures(&name, INJECTED);
         list_over(&name).expect("1 本目は起動時のインスタンスが受ける");
         assert!(
-            wait_until(std::time::Duration::from_secs(20), || server
-                .pipe_snapshot()
-                .last_recovery
-                .is_some()),
+            listener_recovered(&server),
             "戻らない: {:?}",
             server.pipe_snapshot()
         );
