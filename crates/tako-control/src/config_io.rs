@@ -577,7 +577,8 @@ fn write_data_file_legacy(
 ///
 /// **錠の内側で同じファイルの錠を取り直さない**（同じスレッドでも別の open になるので、上限まで待ってしまう）
 pub fn lock_data_file(path: &Path, w: &DataFileWrite<'_>) -> Option<ConfigLock> {
-    if w.legacy {
+    tmp3213_enter(path);
+    if w.legacy || tmp3213_no_lock() {
         return None;
     }
     let file = path.file_name().unwrap_or_default().to_string_lossy();
@@ -712,6 +713,7 @@ pub fn update_agent_config_with<E>(
     w: &AgentConfigWrite<'_>,
     mut edit: impl FnMut(Option<&str>) -> Result<Option<String>, E>,
 ) -> Result<bool, AgentConfigError<E>> {
+    tmp3213_enter(path);
     if w.legacy {
         return update_agent_config_legacy(path, w, edit);
     }
@@ -719,9 +721,10 @@ pub fn update_agent_config_with<E>(
     let target = follow_symlinks(path);
     let path = target.as_path();
     let lock = agent_config_lock(path);
-    let _held = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _held = (!tmp3213_no_lock()).then(|| {
+        lock.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    });
     for _ in 0..AGENT_CONFIG_ATTEMPTS {
         let before = read_agent_config(path)?;
         let Some(content) = edit(before.as_deref()).map_err(AgentConfigError::Edit)? else {
@@ -754,6 +757,36 @@ pub fn update_agent_config_with<E>(
     Err(AgentConfigError::Contended {
         attempts: AGENT_CONFIG_ATTEMPTS,
     })
+}
+
+/// 注入（#3213・使い捨て）: 同じパスへ 2 本目に来た書き手を、入り口で `TMP3213_DELAY_MS` だけ遅らせる
+fn tmp3213_enter(path: &Path) {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashMap<PathBuf, u32>>> = Mutex::new(None);
+    let Some(ms) = std::env::var("TMP3213_DELAY_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    else {
+        return;
+    };
+    let second = {
+        let mut seen = SEEN.lock().unwrap();
+        let n = seen
+            .get_or_insert_with(HashMap::new)
+            .entry(path.to_path_buf())
+            .or_insert(0);
+        *n += 1;
+        *n == 2
+    };
+    if second {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+}
+
+/// 注入（#3213・使い捨て）: 錠を外す
+fn tmp3213_no_lock() -> bool {
+    std::env::var_os("TMP3213_NO_LOCK").is_some()
 }
 
 /// #3045 より前の書き方（A/B の旧アーム）。固定の tmp 名へ `std::fs::write` して rename するだけ
@@ -841,6 +874,7 @@ fn update_mcp_config_direct_legacy<E>(
     w: &AgentConfigWrite<'_>,
     mut edit: impl FnMut(Option<&str>) -> Result<Option<String>, E>,
 ) -> Result<bool, AgentConfigError<E>> {
+    tmp3213_enter(path);
     let before = read_agent_config(path)?;
     let Some(content) = edit(before.as_deref()).map_err(AgentConfigError::Edit)? else {
         return Ok(false);

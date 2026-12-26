@@ -728,8 +728,10 @@ pub fn try_mutate_at_with<R, E>(
     w: &crate::config_io::DataFileWrite<'_>,
     f: impl FnOnce(&mut Settings) -> Result<R, E>,
 ) -> io::Result<Result<R, E>> {
+    // 注入（#3213・使い捨て）: 錠を取る前に読む
+    let early = std::env::var_os("TMP3213_READ_FIRST").map(|_| load_from(path));
     let _lock = crate::config_io::lock_data_file(path, w);
-    let mut settings = load_from(path).unwrap_or_default();
+    let mut settings = early.unwrap_or_else(|| load_from(path)).unwrap_or_default();
     let result = f(&mut settings);
     if result.is_ok() {
         write_carried(path, &settings, w)?;
