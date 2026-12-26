@@ -2637,7 +2637,9 @@ mod tests {
 
     // --- #3045: `.claude.json` の書き込みは共通の書き手（config_io::update_agent_config）を通る ---
 
-    use crate::config_io::agent_config_testing::{assert_no_tmp, assert_sandboxed, Rendezvous};
+    use crate::config_io::agent_config_testing::{
+        assert_no_tmp, assert_sandboxed, Rendezvous, WriterLock,
+    };
     use tako_core::test_residue::ScratchDir;
 
     /// 受け入れ条件 1（claude）: master が worker を並べて spawn すると、2 本の記録の段が同じ `.claude.json` へ
@@ -2652,7 +2654,7 @@ mod tests {
         let long_key = format!("/work/{}", "long-".repeat(4000));
         let short_key = "/w".to_string();
         let env = AgentConfigWrite::from_env();
-        let meet = Rendezvous::new(Duration::from_millis(500));
+        let meet = Rendezvous::new(&path, WriterLock::AgentConfig, env.legacy);
         let hook = || meet.meet();
         let results: Vec<_> = std::thread::scope(|s| {
             let handles: Vec<_> = [&long_key, &short_key]

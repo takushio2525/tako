@@ -509,8 +509,7 @@ mod tests {
 
     // ------------------------------------------- #3046 共通の書き手と錠
 
-    use crate::config_io::agent_config_testing::{assert_sandboxed, Rendezvous};
-    use std::time::Duration;
+    use crate::config_io::agent_config_testing::{assert_sandboxed, Rendezvous, WriterLock};
     use tako_core::recent::RecentEntry;
     use tako_core::test_residue::ScratchDir;
 
@@ -530,7 +529,7 @@ mod tests {
 
     /// 2 本の読み変え書き（それぞれ 1 件ずつ足す）を窓で出会わせ、残った一覧の件数を返す
     fn concurrent_recent_pushes(path: &Path, legacy: bool) -> usize {
-        let meet = Rendezvous::new(Duration::from_millis(1000));
+        let meet = Rendezvous::new(path, WriterLock::DataFile, legacy);
         let hook = || meet.meet();
         std::thread::scope(|scope| {
             for host in ["a.example", "b.example"] {
@@ -580,7 +579,7 @@ mod tests {
         for f in &folders {
             std::fs::create_dir_all(f).unwrap();
         }
-        let meet = Rendezvous::new(Duration::from_millis(1000));
+        let meet = Rendezvous::new(&path, WriterLock::DataFile, legacy);
         let hook = || meet.meet();
         std::thread::scope(|scope| {
             for folder in &folders {

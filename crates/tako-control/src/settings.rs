@@ -1448,7 +1448,7 @@ mod tests {
 
     // ------------------------------------------- #3046 共通の書き手と錠
 
-    use crate::config_io::agent_config_testing::{assert_sandboxed, Rendezvous};
+    use crate::config_io::agent_config_testing::{assert_sandboxed, Rendezvous, WriterLock};
     use crate::config_io::DataFileWrite;
     use std::path::Path;
     use std::time::Duration;
@@ -1550,10 +1550,10 @@ mod tests {
     }
 
     /// 2 本の read-modify-write を窓（読んで一時ファイルを書いた後・置き換える前）で出会わせる。
-    /// A は表示言語を、B はサイドバーの幅を変える。修正後は錠で直列になるので、先の 1 本は相手を待ちきって
-    /// （`wait`）から置き換え、後の 1 本はその中身を読み直してから自分の欄を変える
+    /// A は表示言語を、B はサイドバーの幅を変える。修正後は錠で直列になるので、先の 1 本は相手が錠で
+    /// 待たされたのを見てから置き換え、後の 1 本はその中身を読み直してから自分の欄を変える
     fn concurrent_mutates(path: &Path, legacy: bool) -> Vec<io::Result<Result<(), ()>>> {
-        let meet = Rendezvous::new(Duration::from_millis(1000));
+        let meet = Rendezvous::new(path, WriterLock::DataFile, legacy);
         let hook = || meet.meet();
         type Edit = fn(&mut Settings);
         let edits: [Edit; 2] = [
