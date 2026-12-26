@@ -2401,8 +2401,22 @@ lid-guard.json が使う）:
   いま送った版を消す）競合として退避に残す（`PushTicket::stash`。接続が戻っても自動では送らない）。触ってよいのは入れる・
   着地で拾う・流す関数だけ。背景の書き戻し
   （`start_remote_push`）の着地は CLI / MCP と同じ `land_preview_push` で、ペインが同じ SSH 先を映していなければ反映しない
-  （失敗は通知欄へ）。表はプロセスの中だけで、起動時の復元には付かない。番犬 `issue3205_remote_origin_carryover_watchdog`・
+  （失敗は通知欄へ）。表はプロセスの中だけなので、起動し直した後は写しの隣の記録から引く（次の項）。番犬 `issue3205_remote_origin_carryover_watchdog`・
   実経路 `scripts/test-remote-origin-carryover-3205.sh`（隔離 GUI 2 つ・偽の ssh / sftp）・A/B `TAKO_3205_LEGACY=1`
+  （検証プロセスだけ）（FR-3.24.2）
+- **再起動をまたぐ「SSH 先のどのファイルか」は、写しの隣の記録 `<写し>.tako-origin` が持つ**（#3208）: 写しの名前はパスの
+  ハッシュなので、写しのパスだけからは SSH 先へ戻せない。`remote_fs::fetch_file` が基準（`.tako-base`）と並べて
+  ホスト・パス・読み取り専用かを書き、`settle_remote_origin` は表（`RemoteCopies`）に無いパスで `origin_of_copy` を引く。
+  レイアウトではなく写しの側に置くので、起動時の復元（たまり場・退避のタブを含む。`TakoApp::new` の復元のループの 1 か所）と、
+  ジャンプ履歴・最近開いたファイル・`tako open <写し>`（どれも `set_preview`）が同じ判定で直る。記録は**そのまま信じない**:
+  記録の（ホスト, パス）から組んだ写しのパスが映しているパスと一致したときだけ使い、壊れている・読めない・合わないなら
+  `CopyOrigin::Unknown`。記録の無い写し（#3208 より前の版が開いた）は、開いている SSH 先のフォルダの直下にあると写しの
+  パスで確かめられたときだけ決め、書けるかは保存のときの素性で見る（`save_file_against` は `force` でなければ、どこにも `w` の
+  無いファイルを `PermissionDenied` で断る。`rename` はディレクトリに書ければ通ってしまう）。`Unknown` のペインは
+  `preview_remote_unknown` に入り、編集の開始（`set_preview_editing_local`）と保存（`save_preview_local`）を断って、見出しと
+  `preview.remote.state = "unknown"` で「開き直す」と言う。復元で読むのは小さなファイル 1 つで、SSH 先へは繋ぎに行かない。
+  番犬 `issue3205_remote_origin_carryover_watchdog`（復元で印を付け忘れる・断りを外すと落ちる）・実経路
+  `scripts/test-restored-remote-origin-3208.sh`（隔離 GUI 3 つ・再起動をまたぐ・前の版の写し）・A/B `TAKO_3208_LEGACY=1`
   （検証プロセスだけ）（FR-3.24.2）
 - **残骸の掃除・設定の移行・ペインログの一覧と読みも UI スレッドでディスクを走査・削除しない**（#3029）: MCP `tako_test_residue` / `tako_migrate` と `tako logs list` / `show`（MCP `tako_logs` の list / read）は `prepare_offload` の腕（A/B の門 `disk_scan_offload_legacy`）が `OffloadJob::TestResidue` / `Migrate` / `LogsScan` にし、background が同期の腕と同じ `test_residue_reply` / `migrate_reply` / `logs_scan_reply` で答える。UI スレッドで写すのはログの読みのライブのペインの現行ファイルの名前だけ（`logs_scan_prepare`）。並ぶ掃除・移行は錠 `TEST_RESIDUE_SERIAL` / `MIGRATE_SERIAL` で 1 本ずつ（UI スレッドの直列と同じ結果）。番犬 #2956 の 5 節（`DISK_TARGETS`）が UI スレッドで回る段からディスクの走査・削除へ届く行を名指す（FR-2.14.35）
 - **照会 1 回の中では `ps` / `tmux list-panes -a` を 1 回だけ起こす**（#1968）: 状態照会は

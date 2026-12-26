@@ -10,6 +10,19 @@ change-type tag. Entries without a platform tag apply to every platform.
 
 ## [Unreleased]
 
+### Fixed
+- SSH 先のファイルをプレビューに出したまま tako を起動し直すと、その後の保存が手元の写しにしか書かれないのに「保存済み」と
+  返り、開き直すと編集が失われていた。起動し直した後の保存も SSH 先へ届くようにした。再起動の間に SSH 先が変わっていれば
+  上書きせず競合になり、切断中の保存は「送れていません」と出て残る。前の版で開いたままのファイルは、この版へ上げた直後に
+  場所を決められないことがある。そのときは保存を断り、ファイルツリーから開き直すよう見出しに出す (#3208)
+  After restarting tako with a file from an SSH host open in a preview, saving wrote only to the local copy yet
+  reported "saved", and reopening the file lost the edit. Saves after a restart now reach the SSH host. If the remote
+  file changed in the meantime you get a conflict instead of an overwrite, and a save made while disconnected is shown
+  as not sent and kept. For files left open by an earlier version, tako may not be able to tell where they came from
+  right after the update; it then refuses to save and the header asks you to reopen the file from the file tree. (#3208)
+- SSH 先のファイルが読み取り専用（書き込み権がどこにも無い）になっていたら、保存で置き換えずに断るようにした (#3208)
+  Saving now refuses to replace a file on an SSH host that has become read-only (no write permission for anyone). (#3208)
+
 ## [0.8.51] - 2026-12-26
 
 Nightly patch release (automated). Changes since v0.8.50:

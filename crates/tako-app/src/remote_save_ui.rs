@@ -1,6 +1,6 @@
 //! SSH 先のファイルを映すプレビューの見出しに、SSH 先への保存の状態を出す（#966 / #3200）
 //!
-//! 送れていない / 送っている途中 / 送れた / 読み取り専用。手元の写しへ書けただけでは「保存できた」ではないので、
+//! 送れていない / 送っている途中 / 送れた / 読み取り専用 / SSH 先が分からない。手元の写しへ書けただけでは「保存できた」ではないので、
 //! 結果はここだけが言う（`save_preview_local` の「保存しました」は SSH 先のファイルでは出さない）。
 //!
 //! #966 はこの表示をターミナルのペインの見出し（`render_pane_header`）へ足したが、プレビューのペインは
@@ -28,6 +28,8 @@ pub(crate) enum Tone {
     Saved,
     /// 送っている途中・読み取り専用（控えめ）
     Quiet,
+    /// SSH 先が分からない（注意。送り直せるものが無いので `Unsent` と分ける）
+    Unknown,
 }
 
 /// 見出しに出す状態 1 つ
@@ -104,6 +106,17 @@ pub(crate) fn remote_save_badge(
     }
 }
 
+/// 写しなのに、どの SSH 先のファイルかが分からない（#3208）。編集も保存も断るので、抜け方を出し続ける
+fn origin_unknown_badge() -> RemoteSaveBadge {
+    RemoteSaveBadge {
+        tone: Tone::Unknown,
+        full: text::preview_origin_unknown_short(),
+        short: text::preview_origin_unknown_short(),
+        detail: Some(text::preview_origin_unknown_hint().into()),
+        tooltip: text::preview_origin_unknown().into(),
+    }
+}
+
 impl TakoApp {
     /// このペインの見出しに出す状態（ローカルのファイルと、言うことの無いときは `None`）
     pub(crate) fn preview_remote_save_badge(
@@ -111,6 +124,9 @@ impl TakoApp {
         pane_id: PaneId,
         dirty: bool,
     ) -> Option<RemoteSaveBadge> {
+        if self.preview_remote_unknown.contains(&pane_id) {
+            return Some(origin_unknown_badge());
+        }
         let remote = self.preview_remote_origins.get(&pane_id)?;
         remote_save_badge(
             self.preview_remote_push.get(&pane_id),
@@ -233,7 +249,7 @@ pub(crate) fn render_remote_save_badge(
     theme: &Theme,
 ) -> Vec<AnyElement> {
     let color = hsla(match badge.tone {
-        Tone::Unsent => theme.red,
+        Tone::Unsent | Tone::Unknown => theme.red,
         Tone::Saved => theme.green,
         Tone::Quiet => theme.text_muted,
     });
@@ -251,7 +267,7 @@ pub(crate) fn render_remote_save_badge(
         .rounded(px(5.0))
         .bg(rgba(theme.chip_surface))
         .border_1()
-        .border_color(if badge.tone == Tone::Unsent {
+        .border_color(if matches!(badge.tone, Tone::Unsent | Tone::Unknown) {
             color
         } else {
             hsla(theme.border_subtle)
@@ -375,6 +391,19 @@ mod tests {
             (Tone::Quiet, text::preview_read_only_short())
         );
         assert_eq!(read_only.tooltip, text::preview_read_only());
+    }
+
+    /// SSH 先が分からないことは注意の色で出し、抜け方（開き直す）を添える。「送り直す」は出さない（#3208）
+    #[test]
+    fn ssh先が分からない写しは開き直すよう出す() {
+        let _guard = crate::ui_text::tests_support::lang_guard();
+        let badge = origin_unknown_badge();
+        assert_ne!(badge.tone, Tone::Unsent, "送り直しのボタンが出る");
+        assert_eq!(badge.tooltip, text::preview_origin_unknown());
+        assert_eq!(
+            badge.detail.as_deref(),
+            Some(text::preview_origin_unknown_hint())
+        );
     }
 
     /// 送れた後に打って未保存になったら「保存しました」を残さない

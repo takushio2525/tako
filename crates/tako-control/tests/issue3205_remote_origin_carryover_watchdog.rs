@@ -21,7 +21,11 @@
 //!    流す関数（[`WAITING_SAVE_TOUCHERS`]）だけ。前の起動の退避の送り直しの着地（#3200）は、拾った保存を送るか退避する。ペインを閉じる片付けで捨てると、「保存しました」と言った中身が
 //!    送られず、退避にも残らない
 //!
-//! 動きそのものは `scripts/test-remote-origin-carryover-3205.sh`（隔離 GUI・偽の ssh / sftp）が見る
+//! 6. 起動時の復元も、写しを映したら続けて印を決め直す（#3208。印はプロセスの中だけなので、忘れると再起動の後の
+//!    保存が手元の写しで終わるのに「保存済み」と答える）。どの SSH 先か分からない写しは、編集の開始も保存も断る
+//!
+//! 動きそのものは `scripts/test-remote-origin-carryover-3205.sh` と、再起動をまたぐ
+//! `scripts/test-restored-remote-origin-3208.sh`（隔離 GUI・偽の ssh / sftp）が見る
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -30,15 +34,11 @@ const MAIN: &str = "crates/tako-app/src/main.rs";
 const APP_DIR: &str = "crates/tako-app/src";
 const SAVE_UI: &str = "crates/tako-app/src/remote_save_ui.rs";
 
-/// ペインへ中身を入れてよい関数（ファイル・関数・別のファイルへ替わりうるか・替わらない理由）
+/// ペインへ中身を入れてよい関数（ファイル・関数・印を決め直すか・決め直さなくてよい理由）
 const INSERTS: &[(&str, &str, bool, &str)] = &[
     (MAIN, "set_preview", true, ""),
-    (
-        MAIN,
-        "new",
-        false,
-        "起動時の復元（ペインを作ったばかりで前の印が無い）",
-    ),
+    // 起動時の復元（#3208。前の印は無いが、写しなら付け直す）
+    (MAIN, "new", true, ""),
     (
         MAIN,
         "restore_rendered_preview",
@@ -104,6 +104,8 @@ mod production_range;
 #[path = "common/byte_window.rs"]
 mod byte_window;
 const BODY_WINDOW: usize = 20_000;
+/// 中身を入れてから印を決め直すまでの幅（間に置けるのは説明の数行だけ）
+const SETTLE_WINDOW: usize = 700;
 
 #[derive(Clone)]
 struct Source {
@@ -259,10 +261,21 @@ fn scan(sources: &[Source]) -> Vec<String> {
     for src in sources {
         for at in preview_inserts(&src.code) {
             let name = enclosing_fn(&src.code, at);
-            if !INSERTS
+            let known = INSERTS
                 .iter()
-                .any(|(rel, f, ..)| *rel == src.rel && *f == name)
+                .find(|(rel, f, ..)| *rel == src.rel && *f == name);
+            if known.is_some_and(|(_, _, settles, _)| *settles)
+                && !byte_window::after(&src.code, at, SETTLE_WINDOW)
+                    .contains("settle_remote_origin(pane, path)")
             {
+                out.push(format!(
+                    "{}:{} `{name}` がペインへ中身を入れた後に `settle_remote_origin(pane, path)` を呼んでいない。SSH 先の\
+                     写しなら、このペインの保存が手元の写しで終わるか、前の SSH 先へ書かれる（#3205 / #3208）",
+                    src.rel,
+                    line_at(&src.code, at)
+                ));
+            }
+            if known.is_none() {
                 out.push(format!(
                     "{}:{} `{name}` がペインへ中身を入れている。別のファイルへ替わるなら続けて `settle_remote_origin(` を呼び、\
                      番犬の表へ足す（呼ばないと、替えた後の保存が前の SSH 先へも書かれる。#3205）",
@@ -298,19 +311,31 @@ fn scan(sources: &[Source]) -> Vec<String> {
         out.push(format!("{MAIN}:1 が読めない（走査の空振り）"));
         return out;
     };
-    for (_, name, ..) in INSERTS
-        .iter()
-        .filter(|(rel, _, swaps, _)| *rel == MAIN && *swaps)
-    {
+    require_order(
+        &mut out,
+        main,
+        "set_preview",
+        &[
+            "previews.insert(pane, state)",
+            "settle_remote_origin(pane, path)",
+        ],
+        "差し替えの後に印を決め直していない = このファイルの保存が前の SSH 先へも書かれる",
+    );
+    // #3208: どの SSH 先か分からない写しは、書く前に断る
+    for (name, then) in [
+        ("save_preview_local", "edit.buffer.save()"),
+        ("set_preview_editing_local", "preview_edits.insert("),
+    ] {
         require_order(
             &mut out,
             main,
             name,
             &[
-                "previews.insert(pane, state)",
-                "settle_remote_origin(pane, path)",
+                "preview_remote_unknown.contains(&pane_id)",
+                "return Err(",
+                then,
             ],
-            "差し替えの後に印を決め直していない = このファイルの保存が前の SSH 先へも書かれる",
+            "どの SSH 先か分からない写しを断っていない = 手元の写しへ書けただけで「保存済み」と答える",
         );
     }
     require_order(
@@ -319,6 +344,7 @@ fn scan(sources: &[Source]) -> Vec<String> {
         "settle_remote_origin",
         &[
             "remote_copies.find(shown)",
+            "origin_of_copy(shown",
             "set_preview_remote_origin(pane, copy.remote, copy.read_only)",
             "preview_remote_origins.remove(&pane)",
             "preview_remote_read_only.remove(&pane)",
@@ -451,6 +477,43 @@ fn issue3205_注入_差し替えで印を決め直さない修正前の形を名
         found.iter().any(|f| f.starts_with(&want)),
         "注入を名指しできていない（期待 {want}）: {found:#?}"
     );
+}
+
+#[test]
+fn issue3208_注入_復元で印を付け忘れると名指す() {
+    let mut sources = app_sources().to_vec();
+    let main = sources.iter_mut().find(|s| s.rel == MAIN).unwrap();
+    let call = "app.settle_remote_origin(pane, path);";
+    assert!(main.code.contains(call), "注入の当て先が無い");
+    main.code = main.code.replacen(call, "", 1);
+    let insert = preview_inserts(&main.code)
+        .into_iter()
+        .find(|at| enclosing_fn(&main.code, *at) == "new")
+        .expect("復元が中身を入れている");
+    let want = format!("{MAIN}:{} ", line_at(&main.code, insert));
+    let found = scan(&sources);
+    assert!(
+        found.iter().any(|f| f.starts_with(&want)),
+        "注入を名指しできていない（期待 {want}）: {found:#?}"
+    );
+}
+
+#[test]
+fn issue3208_注入_ssh先が分からない写しを断らないと名指す() {
+    for name in ["save_preview_local", "set_preview_editing_local"] {
+        let mut sources = app_sources().to_vec();
+        let main = sources.iter_mut().find(|s| s.rel == MAIN).unwrap();
+        let (start, end) = body_of(main, name).unwrap();
+        let gate = "preview_remote_unknown.contains(&pane_id)";
+        let at = start + main.code[start..end].find(gate).expect("注入の当て先");
+        main.code.replace_range(at..at + gate.len(), "never()");
+        let want = format!("{MAIN}:{} ", line_at(&main.code, start));
+        let found = scan(&sources);
+        assert!(
+            found.iter().any(|f| f.starts_with(&want)),
+            "注入を名指しできていない（期待 {want}）: {found:#?}"
+        );
+    }
 }
 
 #[test]

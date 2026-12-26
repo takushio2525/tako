@@ -2802,6 +2802,9 @@ struct TakoApp {
     /// **確実に書けない**リモートファイルのペイン（#966）。mode のどこにも `w` が
     /// 無いと分かったときだけ入る（Windows は権限欄が `*` 埋めなので入らない）
     preview_remote_read_only: std::collections::HashSet<PaneId>,
+    /// SSH 先のファイルの写しを映しているが、**どのファイルかが分からない**ペイン（#3208）。編集も保存も断る
+    /// （通すと、手元の写しへ書けただけで「保存済み」と言う）
+    preview_remote_unknown: std::collections::HashSet<PaneId>,
     /// リモートへの書き戻しの進行状態（#966）。GUI の ⌘S は**背景で押し出す**ので、
     /// 「ローカルへは書けたがリモートはまだ」を画面と応答の両方に出すために持つ
     preview_remote_push: HashMap<PaneId, RemotePush>,
@@ -5470,6 +5473,7 @@ impl TakoApp {
             remote_context_menu: None,
             preview_remote_origins: HashMap::new(),
             preview_remote_read_only: std::collections::HashSet::new(),
+            preview_remote_unknown: std::collections::HashSet::new(),
             preview_remote_push: HashMap::new(),
             remote_copies: Default::default(),
             remote_push_again: HashMap::new(),
@@ -6229,6 +6233,9 @@ impl TakoApp {
                         state
                     };
                     app.previews.insert(pane, state);
+                    // #3208: SSH 先の写しなら、どのファイルかの印を付け直す（忘れると、保存が手元の写しで終わるのに
+                    // 「保存済み」と答える）。記録を読むだけで、SSH 先へは繋ぎに行かない
+                    app.settle_remote_origin(pane, path);
                     // Code Runner: 復元経路でも実行プロファイルを取る（#453）。取らないと再生ボタンが
                     // 淡色（クリック無効）のまま表示される。`RunResolve` は background（#1733）なので
                     // 積んでおき、下の `drain_pending_preview_loads` が流す
@@ -17406,6 +17413,9 @@ impl TakoApp {
         {
             return Err(crate::ui_text::remote_folder::preview_read_only().into());
         }
+        if enabled && self.preview_remote_unknown.contains(&pane_id) {
+            return Err(crate::ui_text::remote_folder::preview_origin_unknown().into());
+        }
         if enabled && !self.preview_edits.contains_key(&pane_id) {
             let state = self.previews.get(&pane_id).expect("上で確認済み");
             let mut edit = preview::EditState::open(state)?;
@@ -17540,6 +17550,10 @@ impl TakoApp {
     /// 外部変更で断られたら競合として記録する（知らせるのは新しく分かったときだけ）。
     /// 通れば競合は解ける
     fn save_preview_local(&mut self, pane_id: PaneId, force: bool) -> Result<(), String> {
+        if self.preview_remote_unknown.contains(&pane_id) {
+            // #3208: 送り先が分からない写しへ書いて「保存済み」と言わない
+            return Err(crate::ui_text::remote_folder::preview_origin_unknown().into());
+        }
         let edit = self
             .preview_edits
             .get_mut(&pane_id)
@@ -17825,21 +17839,35 @@ impl TakoApp {
     /// - 手元のファイルなら印を外す（残すと、このファイルの保存が前の SSH 先へも書かれる）
     /// - 別の SSH 先の写しなら、その SSH 先の印にする（ジャンプ履歴で写しへ戻ったときもここで付き直す）
     /// - 同じ SSH 先のままなら触らない（書き戻しの途中・送れていないの状態を保つ）
+    /// - 写しなのにどの SSH 先か分からなければ、そう覚えて編集と保存を断る（#3208）
     ///
+    /// 起動し直した直後の写しは表（`remote_copies`）に無いので、写しの隣の記録から引く（#3208）。
     /// 外すのは印だけで、送れていない保存の退避（`remote-cache/pending/`）と、待たせている 2 回目の保存は残す
     fn settle_remote_origin(&mut self, pane: PaneId, shown: &std::path::Path) {
         if preview::remote_origin_carryover_legacy() {
             return;
         }
-        let copy = self.remote_copies.find(shown).cloned();
-        if self.preview_remote_origins.get(&pane) == copy.as_ref().map(|c| &c.remote) {
-            return;
+        use tako_core::remote_fs::CopyOrigin;
+        let origin = match self.remote_copies.find(shown) {
+            Some(copy) => CopyOrigin::Copy(copy.clone()),
+            None => tako_core::remote_fs::origin_of_copy(shown, || {
+                let shelved = self.workspace.shelved_tabs().iter().map(|t| t.tab());
+                let tabs = self.workspace.tabs().iter().chain(shelved);
+                tabs.flat_map(|t| t.remote_refs()).collect()
+            }),
+        };
+        if origin == CopyOrigin::Unknown {
+            self.preview_remote_unknown.insert(pane);
+        } else {
+            self.preview_remote_unknown.remove(&pane);
         }
-        match copy {
-            Some(copy) => {
-                self.set_preview_remote_origin(pane, copy.remote, copy.read_only);
+        match origin {
+            CopyOrigin::Copy(copy) => {
+                if self.preview_remote_origins.get(&pane) != Some(&copy.remote) {
+                    self.set_preview_remote_origin(pane, copy.remote, copy.read_only);
+                }
             }
-            None => {
+            CopyOrigin::Local | CopyOrigin::Unknown => {
                 self.preview_remote_origins.remove(&pane);
                 self.preview_remote_read_only.remove(&pane);
                 self.preview_remote_push.remove(&pane);
@@ -17849,6 +17877,17 @@ impl TakoApp {
 
     /// リモート由来プレビューの書き戻し状態（応答・ヘッダ共通の 1 実装）
     fn preview_remote_state_json(&self, pane_id: PaneId) -> Option<serde_json::Value> {
+        if self.preview_remote_unknown.contains(&pane_id) {
+            return Some(serde_json::json!({
+                "host": null,
+                "path": null,
+                "label": null,
+                "read_only": true,
+                "state": "unknown",
+                "pending_write": false,
+                "error": crate::ui_text::remote_folder::preview_origin_unknown(),
+            }));
+        }
         let remote = self.preview_remote_origins.get(&pane_id)?;
         let push = self.preview_remote_push.get(&pane_id);
         let mut out = serde_json::json!({
@@ -28820,6 +28859,7 @@ impl UiStateHost for TakoApp {
                 .remember(&shown.path, remote.clone(), read_only);
         }
         self.preview_remote_origins.insert(pane, remote);
+        self.preview_remote_unknown.remove(&pane);
         if read_only {
             self.preview_remote_read_only.insert(pane);
         } else {
