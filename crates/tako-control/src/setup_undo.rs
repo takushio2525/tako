@@ -1261,7 +1261,7 @@ mod tests {
         let path = dir.join(case.file_name());
         std::fs::write(&path, case.before(1)).unwrap();
         let t = case.targets(&path);
-        let report = race_in_window(&path, other, other_edit, |hook| {
+        let report = race_in_window(&path, other, legacy, other_edit, |hook| {
             let uw = UndoWrite {
                 w: AgentConfigWrite {
                     hook: Some(hook),
@@ -1348,8 +1348,12 @@ mod tests {
             let expected = removed_by_other(Some(&case.before(1))).unwrap();
             let (outcome, now) = {
                 let t = case.targets(&path);
-                let report =
-                    race_in_window(&path, OtherWriter::Process, removed_by_other, |hook| {
+                let report = race_in_window(
+                    &path,
+                    OtherWriter::Process,
+                    false,
+                    removed_by_other,
+                    |hook| {
                         let uw = UndoWrite {
                             w: AgentConfigWrite {
                                 hook: Some(hook),
@@ -1358,7 +1362,8 @@ mod tests {
                             legacy: false,
                         };
                         run_with(&t, false, &uw)
-                    });
+                    },
+                );
                 (
                     only_outcome(&report),
                     std::fs::read_to_string(&path).unwrap(),

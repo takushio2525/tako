@@ -1966,7 +1966,7 @@ mod tests {
         let dir = tako_core::test_residue::ScratchDir::new(name);
         let path = dir.join("config.toml");
         std::fs::write(&path, ISSUE3061_REGISTERED).unwrap();
-        let r = race_in_window(&path, other, issue3061_add_trust, |hook| {
+        let r = race_in_window(&path, other, legacy, issue3061_add_trust, |hook| {
             let w = crate::config_io::AgentConfigWrite {
                 hook: Some(hook),
                 ..Default::default()

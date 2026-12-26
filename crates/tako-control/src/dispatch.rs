@@ -56748,7 +56748,7 @@ tako | pane 2 [ compact ]       [-]
         };
         std::fs::write(&path, before.to_string()).unwrap();
         let scope = McpScope::Project(dir.to_path_buf());
-        let r = race_in_window(&path, other, issue3061_add_other_key, |hook| {
+        let r = race_in_window(&path, other, legacy, issue3061_add_other_key, |hook| {
             let w = crate::config_io::AgentConfigWrite {
                 hook: Some(hook),
                 ..Default::default()
