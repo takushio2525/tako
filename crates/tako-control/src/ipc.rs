@@ -646,11 +646,22 @@ mod windows_imp {
                             let token = accept_token.clone();
                             let result = std::thread::Builder::new()
                                 .name("tako-ipc-conn".into())
-                                .spawn(move || match stream.try_clone() {
-                                    Ok(read_half) => {
-                                        conn::handle_connection(read_half, stream, &token, &tx)
+                                .spawn(move || {
+                                    // 注入（#3195・使い捨て）: 接続のハンドルを放すのを遅らせる
+                                    let hold = std::env::var("TMP3195_HOLD_MS")
+                                        .ok()
+                                        .and_then(|v| v.parse::<u64>().ok())
+                                        .map(|ms| (ms, stream.try_clone()));
+                                    match stream.try_clone() {
+                                        Ok(read_half) => {
+                                            conn::handle_connection(read_half, stream, &token, &tx)
+                                        }
+                                        Err(e) => tracing::warn!("IPC 接続の複製に失敗: {e}"),
                                     }
-                                    Err(e) => tracing::warn!("IPC 接続の複製に失敗: {e}"),
+                                    if let Some((ms, held)) = hold {
+                                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                                        drop(held);
+                                    }
                                 });
                             if let Err(e) = result {
                                 tracing::warn!("IPC 接続スレッドを起動できない: {e}");
@@ -661,6 +672,13 @@ mod windows_imp {
                 }
                 // 起こした 1 本（`waited`）はループの中で捨て終えている。待ち受けの
                 // インスタンスはもう無いので、ここで drop へ知らせる
+                // 注入（#3195・使い捨て）: 本物の待ち受けを 1 本残したまま終わる
+                if std::env::var_os("TMP3195_LEAK").is_some() {
+                    named_pipe::inject_create_failures(&accept_name, 0);
+                    let left = named_pipe::create_server_instance(&accept_name, false)
+                        .expect("注入の待ち受けを作れる");
+                    std::mem::forget(left);
+                }
                 drop(guard);
             })?;
 
