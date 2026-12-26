@@ -2971,6 +2971,18 @@ mod windows_tests {
         }
     }
 
+    /// `name` の待ち受けが消えるまで待つ（残ったまま上限を過ぎたら false。#3195）。
+    ///
+    /// `probe_alive` は使用中のインスタンスも生存と数える。1 本目を受けた接続のスレッド
+    /// （`tako-ipc-conn`）は相手の切断を読み終えてからインスタンスを閉じるので、accept スレッドの
+    /// 終わりだけを待って 1 回見ると、閉じる前のそれを「待ち受けが残っている」と読み違える。
+    /// 本当に残っている待ち受けは待っても消えないので、待っても見逃さない
+    fn listener_gone(name: &str) -> bool {
+        wait_until(std::time::Duration::from_secs(10), || {
+            !named_pipe::probe_alive(name)
+        })
+    }
+
     /// #2361: 待ち受けのインスタンスを作れない間を挟んでも、作れるようになれば受け口が戻る。
     /// 修正前は accept ループが最初の失敗で `break` し、注入が尽きても待ち受けが戻らなかった
     /// （GUI は生きているのに CLI / MCP が届かない）
@@ -3067,7 +3079,7 @@ mod windows_tests {
         );
         assert_eq!(named_pipe::injected_failures_taken(&name), 1);
         // 注入は尽きている（作れば作れる）のに、もう誰も作らない
-        assert!(!named_pipe::probe_alive(&name), "待ち受けが残っている");
+        assert!(listener_gone(&name), "待ち受けが残っている");
         assert!(
             named_pipe::connect_client(&name, 200).is_err(),
             "止まった受け口へ繋がった"
@@ -3102,9 +3114,6 @@ mod windows_tests {
             "作り直しの最中に止めても accept スレッドが終わらない"
         );
         named_pipe::inject_create_failures(&name, 0);
-        assert!(
-            !named_pipe::probe_alive(&name),
-            "止めた後に待ち受けを作った"
-        );
+        assert!(listener_gone(&name), "止めた後に待ち受けを作った");
     }
 }
