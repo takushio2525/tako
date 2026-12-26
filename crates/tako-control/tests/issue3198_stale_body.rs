@@ -19,7 +19,7 @@ use tako_control::RemotePreviewPush;
 use tako_core::remote_fs::{self, PendingWrite, RemoteRef};
 use tako_core::{PaneId, TextBuffer};
 
-const LEGACY_ENV: &str = "TAKO_3198_LEGACY";
+const LEGACY_ENV: &str = remote_fs::ISSUE3198_LEGACY_ENV;
 
 #[path = "common/remote_sandbox.rs"]
 mod remote_sandbox;
@@ -57,8 +57,9 @@ struct Body {
 
 impl Body {
     /// 手元の写しから本文を開く
-    fn open(copy: &std::path::Path) -> Self {
-        let buffer = TextBuffer::open(copy).unwrap();
+    fn open(host: &str, copy: &std::path::Path) -> Self {
+        let mut buffer = TextBuffer::open(copy).unwrap();
+        buffer.follow_remote(&RemoteRef::new(host, REMOTE_PATH));
         Self { buffer }
     }
 
@@ -68,12 +69,13 @@ impl Body {
 
     /// 押し出し（GUI の ⌘S・CLI / MCP・スマホの保存が通る 1 本）
     fn push(&self, host: &str, bytes: Vec<u8>, force: bool) -> RemotePreviewPush {
+        let ticket = remote_fs::push_ticket(self.buffer.remote_basis().unwrap(), &bytes);
         RemotePreviewPush {
             pane: PaneId::from_raw(1),
             remote: RemoteRef::new(host, REMOTE_PATH),
             bytes: std::sync::Arc::new(bytes),
             force,
-            ticket: remote_fs::push_ticket(host, REMOTE_PATH),
+            ticket,
         }
     }
 
@@ -157,7 +159,7 @@ fn driver() {
             "open" => {
                 match remote_fs::fetch_file(host, REMOTE_PATH, remote_fs::MAX_PREVIEW_BYTES) {
                     Ok((shown, _)) => {
-                        let body = Body::open(&shown);
+                        let body = Body::open(host, &shown);
                         let said = format!("{:?}", text_of(body.buffer.file_text().as_bytes()));
                         panes.insert(first.to_string(), body);
                         said
@@ -167,7 +169,7 @@ fn driver() {
             }
             // tako を起動し直した後の復元（取り直さずに手元の写しを出す）
             "restore" => {
-                let body = Body::open(&copy);
+                let body = Body::open(host, &copy);
                 let said = format!("{:?}", text_of(body.buffer.file_text().as_bytes()));
                 panes.insert(first.to_string(), body);
                 said

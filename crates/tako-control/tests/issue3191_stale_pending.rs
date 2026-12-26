@@ -37,6 +37,15 @@ fn said<T>(result: Result<T, remote_fs::RemoteError>) -> String {
     }
 }
 
+/// 手元の写しに載っている本文の続きとして `bytes` を写しへ書き、押し出しの札を取る（アプリの保存の UI の段）
+fn place(host: &str, bytes: &[u8]) -> remote_fs::PushTicket {
+    let copy = remote_fs::local_cache_path(&remote_fs::cache_dir().unwrap(), host, REMOTE_PATH);
+    let remote = remote_fs::RemoteRef::new(host, REMOTE_PATH);
+    let basis = remote_fs::BodyBasis::of_copy(&remote, &std::fs::read(&copy).unwrap());
+    std::fs::write(&copy, bytes).unwrap();
+    remote_fs::push_ticket(&basis, bytes)
+}
+
 /// CLI / MCP / スマホの保存の押し出し（background の段）
 fn save(host: &str, bytes: &[u8], force: bool) -> String {
     let push = RemotePreviewPush {
@@ -44,7 +53,7 @@ fn save(host: &str, bytes: &[u8], force: bool) -> String {
         remote: remote_fs::RemoteRef::new(host, REMOTE_PATH),
         bytes: std::sync::Arc::new(bytes.to_vec()),
         force,
-        ticket: remote_fs::push_ticket(host, REMOTE_PATH),
+        ticket: place(host, bytes),
     };
     said(push.run().result)
 }
@@ -88,8 +97,8 @@ fn forget_base() {
 /// 番を待つのを諦めた新しい保存（v2）の後で、前の札の古い保存（v1）が終わる順番を作る
 fn late_old_save(host: &str, old_save_reaches: bool) -> String {
     let fake = PathBuf::from(std::env::var_os("FAKE_DIR").unwrap());
-    let old = remote_fs::push_ticket(host, REMOTE_PATH);
-    let new = remote_fs::push_ticket(host, REMOTE_PATH);
+    let old = place(host, b"v1\n");
+    let new = place(host, b"v2\n");
     let new_said = said(new.save_within(b"v2\n", false, Duration::ZERO));
     if !old_save_reaches {
         std::fs::write(fake.join("net-down"), "").unwrap();
@@ -110,7 +119,7 @@ fn save_during_resend(host: &str) -> String {
             assert!(!resend.is_finished(), "送り直しが put まで来ずに終わった");
             std::thread::sleep(Duration::from_millis(5));
         }
-        let ticket = remote_fs::push_ticket(host, REMOTE_PATH);
+        let ticket = place(host, b"v2\n");
         if remote_fs::issue3191_legacy() {
             // 修正前: 送り直しは札を取らないので、保存は待たずに走り終える。そのあと古い中身が被さる
             let saved = said(ticket.save(b"v2\n", false));
@@ -367,7 +376,7 @@ fn 送り直しと保存が重なっても新しい中身が残る() {
     let steps = &["open", "down", "save v1", "up", "save-during-resend"];
     let lines = Sandbox::new("overlap").run(steps);
     assert_ends(&lines, "SSH 先=v2 退避=[]");
-    let lines = Sandbox::new("overlap-old").run_legacy(steps);
+    let lines = Sandbox::new("overlap-old").run_as(steps, true);
     assert_ends(&lines, "SSH 先=v1 退避=[]");
 }
 

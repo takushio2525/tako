@@ -784,10 +784,13 @@ impl TakoApp {
         cx.notify();
     }
 
-    /// 自動の送り直しの結果を、そのファイルを映しているペインの「送れていない」の表示へ反映する（#3191）
-    fn apply_resent_pending(&mut self, resent: &tako_core::remote_fs::ResendReport) {
+    /// 送り直し（接続が戻った自動・手の `push`）の結果を、そのファイルを映しているペインの「送れていない」の
+    /// 表示へ反映する（#3191 / #3198）
+    pub(crate) fn apply_resent_pending(&mut self, resent: &tako_core::remote_fs::ResendReport) {
         for (remote, saved) in &resent.sent {
-            for pane in self.panes_with_unsent(remote) {
+            // 退避が残っていれば、送れたのは別のペインの保存かもしれない（#3198）
+            let mine = saved.unsent_left.then_some(&saved.mark);
+            for pane in self.panes_with_unsent(remote, mine) {
                 let _ = self.apply_remote_push_result(pane, remote, Ok(saved.clone()));
             }
             self.drop_stale_remote_push(remote);
@@ -795,20 +798,30 @@ impl TakoApp {
         for kept in &resent.kept {
             // 理由が変わったら出し直す（切断で送れなかったものが競合だった = 競合の帯から上書きで抜けられる）
             let Some(error) = &kept.error else { continue };
-            for pane in self.panes_with_unsent(&kept.remote) {
+            for pane in self.panes_with_unsent(&kept.remote, kept.mark.as_ref()) {
                 let _ = self.apply_remote_push_result(pane, &kept.remote, Err(error.clone()));
             }
         }
     }
 
-    /// `remote` を映していて、自分の保存が送れていないペイン
+    /// `remote` を映していて、自分の保存が送れていないペイン。`mark` を渡せば、その中身を保存したペインだけ
     fn panes_with_unsent(
         &self,
         remote: &tako_core::remote_fs::RemoteRef,
+        mark: Option<&tako_core::remote_fs::ContentMark>,
     ) -> Vec<tako_core::PaneId> {
-        self.panes_of_remote(remote, |push| {
+        let mut panes = self.panes_of_remote(remote, |push| {
             matches!(push, crate::RemotePush::Failed { .. })
-        })
+        });
+        panes.retain(|pane| {
+            // 編集セッションを畳んだペインは、どの中身を保存したかが分からない（分かる範囲で反映する）
+            let basis = (self.preview_edits.get(pane)).and_then(|e| e.buffer.remote_basis());
+            match (mark, basis) {
+                (Some(mark), Some(basis)) => basis.follows(mark),
+                _ => true,
+            }
+        });
+        panes
     }
 
     fn panes_of_remote(
@@ -828,9 +841,7 @@ impl TakoApp {
     /// 退避がもう無いファイルを映しているペインから「前の保存が送れていない」の印を外す（#3191）。
     /// 外すのは印だけ（そのペインの本文は送った中身ではないので「保存しました」とは言わない）
     pub(crate) fn drop_stale_remote_push(&mut self, remote: &tako_core::remote_fs::RemoteRef) {
-        let stale = self.panes_of_remote(remote, |push| {
-            matches!(push, crate::RemotePush::Stale { .. })
-        });
+        let stale = self.panes_of_remote(remote, crate::RemotePush::leaves_earlier_save);
         if stale.is_empty() || tako_core::remote_fs::has_pending(&remote.host, &remote.path) {
             return;
         }

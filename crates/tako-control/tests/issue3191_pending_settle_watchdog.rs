@@ -9,163 +9,30 @@
 //!
 //! ## 何を確かめるか（逆戻りは file:line を名指して落とす）
 //!
-//! 1. 製品のコード（tako-control / tako-app / tako-cli）は `save_file(`（順番も退避も無い素の書き戻し）と
-//!    `record_pending(`（退避だけを作る口）を呼ばない。番を待たない `save_without_turn(` は同期の保存の腕
+//! 1. 製品のコード（tako-control / tako-app / tako-cli）は `save_file(`（順番も退避も無い素の書き戻し。#3198 で
+//!    無くした）と `record_pending(`（退避だけを作る口）を呼ばない。番を待たない `save_without_turn(` は同期の保存の腕
 //!    （`push_preview_remote_sync`）だけ
 //! 2. `remote_fs` の書き戻しの本体（`save_file_against`）が、書けた後に退避の後始末（`settle_pending_after_save(`）を
 //!    する。呼ぶのはここ 1 か所
 //! 3. 札の保存（`save_within`）は番を待ってから書き、書けなければ札を持ったまま退避する（`save_or_stash(`）
-//! 4. 退避の送り直し（`PushTicket::push_pending`）は番を待ってから退避を読む。口（`push_pending` / `resend_pending`）は
-//!    札を取る
+//! 4. 退避の送り直し（`send_pending`）は行列に並び、番を待ってから退避を読む。口（人 = `send_by_hand`・自動 =
+//!    `resend_pending`）はこれを通る
 //! 5. GUI の復帰（`probe_and_push`）は自動の口（`resend_pending(`）を通り、人の口（`push_pending(` = 元の分からない
 //!    退避も送る）を呼ばない
 //!
 //! 動きそのものは `crates/tako-control/tests/issue3191_stale_pending.rs`（偽の ssh / sftp）が見る
 
-use std::path::{Path, PathBuf};
-
 const REMOTE_FS: &str = "crates/tako-core/src/remote_fs.rs";
 const SSH_FOLDERS: &str = "crates/tako-app/src/ssh_folders.rs";
-const PRODUCT_DIRS: &[&str] = &[
-    "crates/tako-control/src",
-    "crates/tako-app/src",
-    "crates/tako-cli/src",
-];
-
 // 本番コードの範囲取りは 1 実装（#1420）。切らずにテスト領域だけを潰すので行番号はずれない
+#[path = "common/fn_scan.rs"]
+mod fn_scan;
 #[path = "common/production_range.rs"]
 mod production_range;
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .expect("リポジトリルート")
-}
-
-struct Source {
-    rel: String,
-    code: String,
-}
-
-fn source(rel: &str) -> Source {
-    let src = std::fs::read_to_string(repo_root().join(rel))
-        .unwrap_or_else(|e| panic!("{rel} を読めない: {e}"));
-    Source {
-        rel: rel.to_string(),
-        code: production_range::code_view::without_comments(&production_range::production(
-            &src, rel,
-        )),
-    }
-}
+use fn_scan::{body_of, calls, enclosing_fn, line_at, require_order, source, Source};
 
 fn product_sources() -> Vec<Source> {
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-        for entry in std::fs::read_dir(dir).unwrap().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                walk(&path, out);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                out.push(path);
-            }
-        }
-    }
-    let root = repo_root();
-    let mut files = Vec::new();
-    for dir in PRODUCT_DIRS {
-        walk(&root.join(dir), &mut files);
-    }
-    files
-        .iter()
-        // 触る名前がどれも無いファイルは、コメントを潰す前に外す（全ソースの走査を軽くする）
-        .filter(|p| {
-            let src = std::fs::read_to_string(p).unwrap();
-            ["save_file(", "record_pending(", "save_without_turn("]
-                .iter()
-                .any(|n| src.contains(n))
-        })
-        .map(|p| {
-            let rel = p.strip_prefix(&root).unwrap();
-            source(&rel.to_string_lossy().replace('\\', "/"))
-        })
-        .collect()
-}
-
-fn line_at(src: &str, at: usize) -> usize {
-    src[..at].matches('\n').count() + 1
-}
-
-/// `sig` で始まる関数の本体の範囲
-fn body_of(src: &Source, sig: &str) -> Result<(usize, usize), String> {
-    let missing = || {
-        format!(
-            "{}:1 `{sig}` が無い（走査の空振り。改名したら番犬も直す）",
-            src.rel
-        )
-    };
-    let at = src.code.find(sig).ok_or_else(missing)?;
-    let view = production_range::code_view_of(&src.code);
-    let open = view[at..].find('{').map(|i| at + i).ok_or_else(missing)?;
-    let mut depth = 0usize;
-    for (i, b) in view.bytes().enumerate().skip(open) {
-        match b {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Ok((open, i));
-                }
-            }
-            _ => {}
-        }
-    }
-    Err(missing())
-}
-
-/// 位置 `at` を囲む関数の名前
-fn enclosing_fn(src: &str, at: usize) -> String {
-    src[..at]
-        .lines()
-        .filter_map(tako_core::source_scan::fn_head_name)
-        .next_back()
-        .unwrap_or("(ファイル先頭)")
-        .to_string()
-}
-
-/// `name(` の呼び出し（`fn name(` の宣言と、`_name(` のような別の名前の尻尾は除く）
-fn calls(src: &str, name: &str) -> Vec<usize> {
-    src.match_indices(&format!("{name}("))
-        .map(|(i, _)| i)
-        .filter(|i| {
-            let before = &src[..*i];
-            !before.ends_with("fn ")
-                && !before
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
-        })
-        .collect()
-}
-
-/// 関数の中で `needles` がこの順に出る
-fn require_order(out: &mut Vec<String>, src: &Source, sig: &str, needles: &[&str], why: &str) {
-    let (start, end) = match body_of(src, sig) {
-        Ok(span) => span,
-        Err(e) => return out.push(e),
-    };
-    let mut from = start;
-    for needle in needles {
-        match src.code[from..end].find(needle) {
-            Some(i) => from += i + needle.len(),
-            None => {
-                return out.push(format!(
-                    "{}:{} `{sig}…` に `{needle}` が（この順で）無い。{why}（#3191）",
-                    src.rel,
-                    line_at(&src.code, start)
-                ))
-            }
-        }
-    }
+    fn_scan::product_sources(&["save_file(", "record_pending(", "save_without_turn("])
 }
 
 fn scan(products: &[Source], remote_fs: &Source, ssh_folders: &Source) -> Vec<String> {
@@ -233,22 +100,27 @@ fn scan(products: &[Source], remote_fs: &Source, ssh_folders: &Source) -> Vec<St
         &mut out,
         remote_fs,
         "fn save_or_stash(",
-        &["read_baseline(", "save_file_against(", "stash_pending("],
-        "書けなかった中身を、書く前に読んだ基準と一緒に退避していない",
+        &["basis.expected()", "save_file_against(", "stash_pending("],
+        "書けなかった中身を、書く前に写した本文の元と一緒に退避していない",
     );
     require_order(
         &mut out,
         remote_fs,
-        "fn push_pending(self,",
-        &["wait_turn()", "load_pending(", "save_file_against("],
+        "fn send_pending(",
+        &[
+            "LaneTurn::take(",
+            "wait_turn()",
+            "load_pending(",
+            "save_file_against(",
+        ],
         "番を待つ前に読んだ退避は、待っている間の保存で古くなる",
     );
-    for sig in ["pub fn push_pending(", "pub fn resend_pending("] {
+    for sig in ["fn send_by_hand(", "pub fn resend_pending("] {
         require_order(
             &mut out,
             remote_fs,
             sig,
-            &["push_ticket("],
+            &["send_pending("],
             "送り直しが札を取らず、同時に走る保存の後から古い中身を被せる",
         );
     }
@@ -328,7 +200,7 @@ fn issue3191_注入_保存が札の口を通らないと名指す() {
         naked,
         naked,
     );
-    let sync = "tako_core::remote_fs::save_without_turn(&target.host, &target.path, &bytes, force)";
+    let sync = "tako_core::remote_fs::save_without_turn(&basis, &push.bytes, push.force)";
     // GUI の背景の書き戻しは、札を持つ押し出し（`RemotePreviewPush`）を `push.run()` で走らせる（#3205）
     assert_named("crates/tako-app/src/main.rs", "push.run()", sync, sync);
 }
@@ -349,23 +221,23 @@ fn issue3191_注入_着地で退避すると名指す() {
 fn issue3191_注入_後始末と順番を外すと名指す() {
     for (from, to, sig) in [
         (
-            "    settle_pending_after_save(host, path, order);\n",
+            "    settle_pending_after_save(remote, &mark, &expected.own, order);\n",
             "",
             "fn save_file_against(",
         ),
         (
-            "let turn = self.wait_turn_within(stall);",
+            "let turn = self.turn.wait_turn_within(stall);",
             "let turn = Ok(());",
             "pub fn save_within(",
         ),
         (
-            "let turn = self.wait_turn();",
+            "let turn = lane.wait_turn();",
             "let turn = Ok(());",
-            "fn push_pending(self,",
+            "fn send_pending(",
         ),
         (
-            "push_ticket(&entry.host, &entry.path).push_pending(PushBy::Reconnect)",
-            "push_pending(&entry.host, &entry.path, false).map(Pushed::Sent)",
+            "send_pending(&remote, &entry.id, PushBy::Reconnect)",
+            "push_pending_before_3191(&entry.host, &entry.path, false)",
             "pub fn resend_pending(",
         ),
     ] {

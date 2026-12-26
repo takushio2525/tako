@@ -165,10 +165,7 @@ impl Sandbox {
     pub fn run(&self, steps: &[&str]) -> Vec<String> {
         self.run_as(steps, false)
     }
-    /// 修正前の形（[`LEGACY_ENV`]`=1`）で走らせる
-    pub fn run_legacy(&self, steps: &[&str]) -> Vec<String> {
-        self.run_as(steps, true)
-    }
+    /// `legacy` なら修正前の形（[`LEGACY_ENV`]`=1`）で走らせる
     pub fn run_as(&self, steps: &[&str], legacy: bool) -> Vec<String> {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args(["--exact", "driver", "--nocapture", "--test-threads=1"])

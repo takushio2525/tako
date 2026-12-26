@@ -15,6 +15,21 @@
 
 use tako_core::remote_fs::{self, RemoteErrorKind, RemoteKind};
 
+/// アプリの保存と同じ 2 段（手元の写しに載っている本文の続きを写しへ書く → その本文の元を渡して押し出す）
+fn save(
+    host: &str,
+    path: &str,
+    bytes: &[u8],
+    force: bool,
+) -> Result<remote_fs::SaveReport, remote_fs::RemoteError> {
+    let copy = remote_fs::local_cache_path(&remote_fs::cache_dir().unwrap(), host, path);
+    let remote = remote_fs::RemoteRef::new(host, path);
+    let basis = remote_fs::BodyBasis::of_copy(&remote, &std::fs::read(&copy).unwrap_or_default());
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::write(&copy, bytes).unwrap();
+    remote_fs::push_ticket(&basis, bytes).save(bytes, force)
+}
+
 fn host() -> Option<String> {
     std::env::var("TAKO_REMOTE_E2E_HOST")
         .ok()
@@ -292,7 +307,7 @@ fn 実ホストへ書き戻せて実体が変わる() {
 
     // 編集して保存
     let edited = "edited line 1\noriginal line 2\nadded line 3\n";
-    let report = remote_fs::save_file(&host, &path, edited.as_bytes(), false).unwrap_or_else(|e| {
+    let report = save(&host, &path, edited.as_bytes(), false).unwrap_or_else(|e| {
         panic!(
             "書き戻せない: {}\n{}\n{}",
             e.summary(),
@@ -331,7 +346,7 @@ fn 実ホストへ書き戻せて実体が変わる() {
         "基準が進んでいない = 次の保存が必ず競合になる"
     );
     let again = "edited twice\n";
-    remote_fs::save_file(&host, &path, again.as_bytes(), false).expect("続けて保存できる");
+    save(&host, &path, again.as_bytes(), false).expect("続けて保存できる");
     assert_eq!(String::from_utf8_lossy(&remote_read(&host, &path)), again);
 
     remote_rm(&host, &path);
@@ -354,8 +369,7 @@ fn 開いた後にリモートが変わっていたら上書きしない() {
     // 見逃す形。#966 が内容そのものを突き合わせている根拠になる）
     remote_seed(&host, &path, "BBBB\n");
 
-    let err = remote_fs::save_file(&host, &path, b"CCCC\n", false)
-        .expect_err("競合しているのに上書きしてしまった");
+    let err = save(&host, &path, b"CCCC\n", false).expect_err("競合しているのに上書きしてしまった");
     println!(
         "競合: {} / {} / {}",
         err.summary(),
@@ -376,7 +390,7 @@ fn 開いた後にリモートが変わっていたら上書きしない() {
     assert!(err.report().lines().count() >= 3, "理由と次の一手がある");
 
     // force なら上書きできる（ユーザーが選んだとき）
-    remote_fs::save_file(&host, &path, b"CCCC\n", true).expect("force なら書ける");
+    save(&host, &path, b"CCCC\n", true).expect("force なら書ける");
     assert_eq!(
         String::from_utf8_lossy(&remote_read(&host, &path)),
         "CCCC\n"
@@ -384,10 +398,10 @@ fn 開いた後にリモートが変わっていたら上書きしない() {
 
     // 消えている相手も競合として止まる（黙って作り直さない）
     remote_rm(&host, &path);
-    let err = remote_fs::save_file(&host, &path, b"DDDD\n", false)
-        .expect_err("消えているのに書いてしまった");
+    let err = save(&host, &path, b"DDDD\n", false).expect_err("消えているのに書いてしまった");
     println!("消失: {} / {}", err.summary(), err.detail);
     assert_eq!(err.kind, RemoteErrorKind::NotFound);
+    remote_fs::clear_pending(&host, &path);
 }
 
 #[test]
@@ -408,9 +422,7 @@ fn 押し出せなかった保存は退避され再接続後に完遂できる()
     // ホスト名へ向ける（実際の切断と同じ「押し出せない」状態）
     let unreachable = "tako966-down.invalid";
     let body = b"written while offline\n";
-    let err = remote_fs::save_file(unreachable, &path, body, false)
-        .expect_err("到達できないのに成功してしまった");
-    remote_fs::record_pending(unreachable, &path, body, &err).expect("退避できる");
+    save(unreachable, &path, body, false).expect_err("到達できないのに成功してしまった");
     let pending = remote_fs::list_pending();
     let entry = pending
         .iter()
@@ -446,7 +458,7 @@ fn 押し出せなかった保存は退避され再接続後に完遂できる()
     remote_fs::clear_pending(unreachable, &path);
     remote_fs::record_pending(&host, &path, body, &err).expect("退避できる");
     assert!(remote_fs::has_pending(&host, &path));
-    let report = remote_fs::push_pending(&host, &path, false)
+    let (report, _) = remote_fs::push_pending(&host, &path, false)
         .unwrap_or_else(|e| panic!("再接続後に押し出せない: {} / {}", e.summary(), e.detail));
     println!("再試行 2: OK {} バイト", report.bytes);
     assert_eq!(
@@ -483,7 +495,7 @@ fn 実行権のあるファイルは書き戻しても実行権が残る() {
         remote_rm(&host, &path);
         return;
     }
-    remote_fs::save_file(&host, &path, b"#!/bin/sh\necho after\n", false).expect("書き戻せる");
+    save(&host, &path, b"#!/bin/sh\necho after\n", false).expect("書き戻せる");
     let after = remote_fs::stat_file(&host, &path)
         .expect("素性が読める")
         .mode;

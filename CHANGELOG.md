@@ -20,6 +20,17 @@ change-type tag. Entries without a platform tag apply to every platform.
   file changed in the meantime you get a conflict instead of an overwrite, and a save made while disconnected is shown
   as not sent and kept. For files left open by an earlier version, tako may not be able to tell where they came from
   right after the update; it then refuses to save and the header asks you to reopen the file from the file tree. (#3208)
+- SSH 先へ送れなかった保存が残っているファイルを開き直して編集すると、送れなかった中身が知らせなしに失われることがあった。
+  保存は、編集中の本文が元にした版と SSH 先を比べて決めるようにした。SSH 先がその後に変わっていれば（送れなかった保存が
+  後から届いた・別のペインで先に保存した）上書きせず競合になる。本文が引き継いでいない前の保存は、新しい保存が書けても残り、
+  見出しに「前の保存を送れていません」と出る。手元の写しにだけ残っていた編集も、開き直すときに消さずに残す (#3198)
+  Reopening and editing a file on an SSH host that still had an unsent save could silently lose that unsent content.
+  Saving now compares the SSH host with the version your text was based on. If the host has changed since then (the
+  unsent save arrived later, or another pane saved first), you get a conflict instead of an overwrite. An earlier save
+  that your text does not include is kept even when the new save succeeds, and the header says "An earlier save was not
+  sent". Edits that were left only in the local copy are also kept when the file is reopened. (#3198)
+- `tako remote-folder push` で送れた後も、開いているプレビューに「送れていません」と出たままになるのを直した (#3198)
+  An open preview no longer keeps saying "not sent" after `tako remote-folder push` has sent the save. (#3198)
 - SSH 先のファイルが読み取り専用（書き込み権がどこにも無い）になっていたら、保存で置き換えずに断るようにした (#3208)
   Saving now refuses to replace a file on an SSH host that has become read-only (no write permission for anyone). (#3208)
 

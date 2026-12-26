@@ -629,6 +629,9 @@ pub trait UiStateHost {
     fn remote_folder_states(&self) -> Vec<(tako_core::remote_fs::RemoteRef, String, usize)> {
         Vec::new()
     }
+    /// 手の `push` が退避を送り終えた（#3198。UI スレッド）。開いているペインの「送れていない」の表示へ反映する
+    fn note_pending_pushed(&mut self, _report: &tako_core::remote_fs::ResendReport) {}
+
     /// リモートフォルダの内容を捨てて取り直す（#919 の「再読み込み」）
     fn invalidate_remote_dir(&mut self, _remote: &tako_core::remote_fs::RemoteRef) {}
 

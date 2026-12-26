@@ -223,6 +223,11 @@ pub fn preview_unsent() -> &'static str {
     tr!("リモートへ送れていません", "Not sent to the remote host")
 }
 
+/// いまの保存は送れたが、本文が引き継いでいない前の保存が残っている（#3198）
+pub fn preview_earlier_unsent() -> &'static str {
+    tr!("前の保存を送れていません", "An earlier save was not sent")
+}
+
 pub fn preview_unsent_short() -> &'static str {
     tr!("送れていません", "Not sent")
 }
@@ -331,6 +336,7 @@ mod tests {
                 preview_pushed_short().into(),
                 preview_unsent().into(),
                 preview_unsent_short().into(),
+                preview_earlier_unsent().into(),
                 preview_unsent_hint().into(),
                 preview_resend_with_key(tako_core::platform::keys::save_preview(
                     tako_core::platform::support::Platform::current(),

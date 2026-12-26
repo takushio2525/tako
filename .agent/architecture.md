@@ -2371,7 +2371,7 @@ lid-guard.json が使う）:
 - **MCP の登録とリモートフォルダの外部コマンドは上限つきで待つ**（#2967 / #2973）: #2961 で UI スレッドからは出したが、background の待ち自体に上限が無かった（返らない CLI で応答と setup の書き込みの錠が止まる）。エージェント CLI の書き込み（`claude mcp remove` / `add`・`codex mcp list` / `add`・`agy mcp add`）は門番 `agent_probe::command_with_timeout`（組み立て済みの `Command` = cwd を持てる・名札を呼び手が決める = 実体のパスを載せない。上限 `probe_timeout`・孫まで止める）、ssh / sftp は `remote_fs::spawn_capture` が `probe::wait_with_timeout` で待つ（上限は `remote_timeout` 30 秒・`ssh -O` 5 秒・転送は大きさから）。打ち切りは `SetupRefusal::ClaudeMcpTimedOut` / `AgentMcpError::TimedOut` / `RemoteErrorKind::NoResponse` で理由と次の一手を返す。番犬 `issue2967_unbounded_cli_wait_watchdog.rs` が入口から辿って上限なしの `.output()` / `.wait_with_output()` を名指す（FR-2.14.30）
 - **リモートフォルダの自動復帰の見張りも UI スレッドで ssh を待たない**（#2976）: 定期の tick の `drive_remote_recovery` は積み込みだけ（判定の最中の印の無いホストを選び、ホストごとの背景の仕事を切り離して投げる）。生死の判定 `remote_fs::liveness`（ログインシェルで ssh を引き `ssh -O check`）は背景の `judge_remote_host`、着地 `land_remote_liveness` が修正前と同じ判断の 1 実装 `advance_recovery` で進める。同じホストの判定は重ねない。tako-app の着地なので番犬 #2956 の `TAKO_APP_UI_LANDINGS` が本文で見る（FR-2.14.31）
 - **SSH 先へ送れなかった保存（退避）の後始末は、札を持っている間に `remote_fs` の 1 か所で済ませる**（#3191）: 保存は全部
-  `PushTicket::save`（番を待つ → `save_file_against` → 書けたら `settle_pending_after_save`・書けなければ `stash_pending`）を通る
+  `PushTicket::save`（番を待つ → `save_file_against` → 書けたら `settle_pending_after_save`・書けなければ `stash_pending`。どれも本文の元で決める = 次の項）を通る
   （GUI の ⌘S = `push_preview_remote_async`・CLI / MCP / スマホ = `RemotePreviewPush::run`。UI スレッドの同期の腕だけは番を待たない
   `save_without_turn`）。UI の着地は退避に触らない: 札を落とした後に退避すると、先に失敗した古い保存の着地が、後から成功した
   新しい保存の後に古い退避を作る。新旧は `order`（本文を写した順 = UNIX ナノ秒・プロセス内で単調）で比べる（札の `seq` は行列が
@@ -2380,6 +2380,20 @@ lid-guard.json が使う）:
   （置き換えた直後に切れた保存）。いちど競合になった退避は、復帰では送らず人の `push` を待つ（中身の比べだけだと、相手が元へ
   戻したときに「変わっていない」に見える）。番犬 `issue3191_pending_settle_watchdog`・実経路 `tests/issue3191_stale_pending.rs`（偽の
   ssh / sftp・プロセスをまたぐ）（FR-3.24.2 / FR-3.24.4）
+- **保存の判定は「編集中の本文が SSH 先のどの版の続きか」で決める**（`remote_fs::BodyBasis`。#3198）: 基準（`.tako-base`）は写しと
+  並ぶ 1 つなので、それと比べると、送り直しや別のペインの保存で基準が進んだ後の古い本文が「一致」に見え、SSH 先の新しい中身を
+  黙って消す。元は `TextBuffer` が持ち（`follow_remote` で SSH 先を追い始め、写しの中身を取り込む `take_in` のたびに写しの元を
+  写し取る）、札 `push_ticket(&BodyBasis, bytes)` は元を渡さないと取れない。中身は `base`（元にした版）と `since`（その後この本文が
+  保存した中身）で、SSH 先がどれかと同じなら書いてよい。`since` も見るのは、切れている間の保存が自動で送り直された後の続きの保存を
+  競合にしないため。書けたら `since` のそこまでを捨てる。元の分からない本文（基準が無い・外のアプリが写しを書き換えた）は競合の側へ
+  倒す。**片付けてよい退避は中身が `since` にあるものだけ**で、別の本文から出た退避は隣に並べる（1 件目 `<id>`・2 件目以降
+  `<id>-<順番>`。1 件ずつのファイルの形は変えていないので移行は無い）。`.tako-base` は「写しにいま載っている中身の元」
+  （起動し直した後に本文の元を組み直す材料）で、書けた中身が写しに載っている続きのときだけ進める。取得（`fetch_file`）は一時
+  ファイルへ落としてから、写しにだけ残る編集を退避（`PENDING_UNSENT`）→ 写し → 基準の順に置き換える（退避できなければ置き換えない）。
+  手の `push` の結果は着地 `remote_folder_pushed_land` が `ControlHost::note_pending_pushed` で開いているペインの表示へ反映する。
+  番犬 `issue3198_body_basis_watchdog`・実経路 `tests/issue3198_stale_body.rs`（偽の ssh / sftp・プロセスをまたぐ）と
+  `scripts/test-stale-body-save-3198.sh`（隔離 GUI 2 つ・再起動を挟む）・A/B `TAKO_3198_LEGACY=1`（検証プロセスだけ）
+  （FR-3.24.2 / FR-3.24.4）
 - **GUI の明示の保存は `save_preview_from_gui(<ペイン>, <上書きか>, cx)` の 1 実装**（#3189）: ⌘S（`save_focused_preview` =
   フォーカスのあるペインを渡すだけ）・見出しの「保存」ボタン（**押したペイン**を渡す）・競合の帯の「上書き保存」
   （`force`）が全部ここを通り、保存時整形（上書きでは挟まない）→ 手元の写しへの保存（`save_preview_local`）→ SSH 先への

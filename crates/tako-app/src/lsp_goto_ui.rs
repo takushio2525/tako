@@ -262,6 +262,7 @@ impl TakoApp {
                     // 定義ジャンプの問い合わせからは来ない（#2961 のリモートフォルダの着地）
                     OffloadContinuation::RemoteFolderOpened(_)
                     | OffloadContinuation::RemoteFileFetched(_)
+                    | OffloadContinuation::RemoteFolderPushed(_)
                     | OffloadContinuation::RemoteFolderClose(_) => None,
                     // 定義ジャンプの問い合わせからは来ない（#2961 のスリープ防止の着地）
                     OffloadContinuation::SleepGuardOs(_) => None,

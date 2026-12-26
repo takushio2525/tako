@@ -7568,9 +7568,9 @@ pub enum OffloadJob {
     /// ファイルの読みを UI スレッドで待たない。UI スレッドで写すのはライブのペインの現行ファイルの名前だけ
     LogsScan(Box<LogsScanJob>),
     /// リモートフォルダの操作（`tako_remote_folder`。#2961）。接続・一覧・取得・押し出し・接続の生死（ssh / sftp）を
-    /// UI スレッドで待たない。ツリーへ載せる・プレビューへ流す・フォルダを外すのは UI スレッドの着地
-    /// （[`OffloadContinuation::RemoteFolderOpened`] / [`OffloadContinuation::RemoteFileFetched`] /
-    /// [`OffloadContinuation::RemoteFolderClose`]）
+    /// UI スレッドで待たない。ツリーへ載せる・プレビューへ流す・送った結果を表示へ反映する・フォルダを外すのは
+    /// UI スレッドの着地（[`OffloadContinuation::RemoteFolderOpened`] / [`OffloadContinuation::RemoteFileFetched`] /
+    /// [`OffloadContinuation::RemoteFolderPushed`] / [`OffloadContinuation::RemoteFolderClose`]）
     RemoteFolder(Box<RemoteFolderJob>),
     /// `close` の続き（#2961。[`remote_folder_close_masters`]）。外したホストの ControlMaster を畳んでから応答する
     RemoteFolderCloseMasters(Box<RemoteFolderClosed>),
@@ -7900,6 +7900,8 @@ pub enum OffloadContinuation {
     RemoteFolderOpened(Box<RemoteFolderOpenLanding>),
     /// 取ったリモートファイルをプレビューへ流す着地（#2961。[`remote_file_fetched_land`]）
     RemoteFileFetched(Box<RemoteFileFetchedLanding>),
+    /// `push` の着地（#3198。送れた・残った結果を開いているペインの表示へ反映してから応答する）
+    RemoteFolderPushed(Box<RemoteFolderPushed>),
     /// リモートフォルダを外す着地（#2961。[`remote_folder_close_place`]）。続きの後始末は background
     /// （[`OffloadJob::RemoteFolderCloseMasters`]）
     RemoteFolderClose(Box<RemoteFolderArgs>),
@@ -8042,6 +8044,7 @@ pub fn finish_offload(
         OffloadContinuation::RemoteFileFetched(landing) => {
             remote_file_fetched_land(host, origin, *landing)
         }
+        OffloadContinuation::RemoteFolderPushed(pushed) => remote_folder_pushed_land(host, *pushed),
         // #2961: もう一巡を出せない直の呼び手は、外す（UI）から後始末（background の続き）までを同じスレッドで順に通す
         OffloadContinuation::RemoteFolderClose(args) => {
             remote_folder_close_place(host, &args).map(remote_folder_close_masters)
@@ -9639,6 +9642,9 @@ impl OffloadJob {
                 }
                 RemoteFolderStep::Fetched(landing) => {
                     OffloadOutcome::OnUi(OffloadContinuation::RemoteFileFetched(landing))
+                }
+                RemoteFolderStep::Pushed(pushed) => {
+                    OffloadOutcome::OnUi(OffloadContinuation::RemoteFolderPushed(pushed))
                 }
                 RemoteFolderStep::Close(args) => {
                     OffloadOutcome::OnUi(OffloadContinuation::RemoteFolderClose(args))
@@ -19889,6 +19895,7 @@ fn dispatch_remote_folder(
             RemoteFolderStep::Reply(reply) => reply,
             RemoteFolderStep::Opened(landing) => remote_folder_open_land(host, origin, *landing),
             RemoteFolderStep::Fetched(landing) => remote_file_fetched_land(host, origin, *landing),
+            RemoteFolderStep::Pushed(pushed) => remote_folder_pushed_land(host, *pushed),
             RemoteFolderStep::Close(args) => {
                 let closed = remote_folder_close_place(host, &args)?;
                 Ok(remote_folder_close_masters(closed))
@@ -20081,12 +20088,14 @@ pub struct RemoteFolderJob {
 
 /// background の仕事の結末（#2961）
 enum RemoteFolderStep {
-    /// そのまま応答する（`ls` / `push` / `list` と、接続・取得の失敗）
+    /// そのまま応答する（`ls` / `list` と、接続・取得の失敗）
     Reply(Result<Value, DispatchError>),
     /// ツリーへ載せる（`open` の着地）
     Opened(Box<RemoteFolderOpenLanding>),
     /// プレビューへ流す（`open-file` の着地）
     Fetched(Box<RemoteFileFetchedLanding>),
+    /// 送った結果をペインの表示へ反映する（`push` の着地。#3198）
+    Pushed(Box<RemoteFolderPushed>),
     /// フォルダを外す（`close` の着地。background では何も待たない）
     Close(Box<RemoteFolderArgs>),
 }
@@ -20168,7 +20177,11 @@ fn remote_folder_run(job: RemoteFolderJob) -> RemoteFolderStep {
                 Err(e) => RemoteFolderStep::Reply(Err(remote_folder_err(e))),
             }
         }
-        RemoteFolderWork::Push => RemoteFolderStep::Reply(remote_folder_push_reply(&args)),
+        RemoteFolderWork::Push => match remote_folder_push(&args) {
+            Some(pushed) => RemoteFolderStep::Pushed(Box::new(pushed)),
+            // 送る物が無ければ、表示も変わらない
+            None => RemoteFolderStep::Reply(Err(Reason::NoPendingPush.operation())),
+        },
         RemoteFolderWork::List(list) => {
             RemoteFolderStep::Reply(Ok(remote_folder_list_finish(*list)))
         }
@@ -20416,71 +20429,74 @@ fn remote_error_json(e: &tako_core::remote_fs::RemoteError) -> Value {
 /// 届いた順に 1 本ずつ走っていた。同じファイルへの押し出しが重ならないよう順序を保つ
 static REMOTE_PUSH_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// `push` の着地へ運ぶ結果（#3198）
+pub struct RemoteFolderPushed {
+    report: tako_core::remote_fs::ResendReport,
+}
+
 /// 押し出せていない保存を再試行する（#966 受け入れ条件 3）。host / path 省略で全件。
-/// `force` は競合を承知で上書きする（background。workspace に触らない）
-fn remote_folder_push_reply(args: &RemoteFolderArgs) -> Result<Value, DispatchError> {
-    use tako_core::remote_fs;
+/// `force` は競合を承知で上書きする（background。workspace に触らない）。`None` = 当てはまる退避が無い
+fn remote_folder_push(args: &RemoteFolderArgs) -> Option<RemoteFolderPushed> {
     let _serial = REMOTE_PUSH_SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let want_host = args
-        .ssh_host
-        .as_deref()
-        .map(str::trim)
-        .filter(|h| !h.is_empty());
-    let want_path = args
-        .path
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty());
-    let targets: Vec<(String, String)> = remote_fs::list_pending()
-        .iter()
-        .filter(|e| want_host.map(|h| e.host == h).unwrap_or(true))
-        .filter(|e| want_path.map(|p| e.path == p).unwrap_or(true))
-        .filter(|e| !e.host.is_empty())
-        .map(|e| (e.host.clone(), e.path.clone()))
+    let given = |v: &Option<String>| {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let report = tako_core::remote_fs::push_all_pending(
+        given(&args.ssh_host).as_deref(),
+        given(&args.path).as_deref(),
+        args.force,
+    );
+    let tried = !(report.sent.is_empty() && report.kept.is_empty());
+    tried.then_some(RemoteFolderPushed { report })
+}
+
+/// `push` の着地（#3198。UI スレッド）。修正前は応答だけを返していたので、送れた後も、そのファイルを開いている
+/// ペインの見出しが「送れていません」のままだった
+fn remote_folder_pushed_land(
+    host: &mut dyn ControlHost,
+    pushed: RemoteFolderPushed,
+) -> Result<Value, DispatchError> {
+    let report = pushed.report;
+    host.note_pending_pushed(&report);
+    let sent: Vec<Value> = (report.sent.iter())
+        .map(|(remote, saved)| {
+            json!({
+                "host": remote.host,
+                "path": remote.path,
+                "bytes": saved.bytes,
+                "atomic": saved.atomic,
+                "verified": saved.verified,
+                "mode_restored": saved.mode_restored,
+            })
+        })
         .collect();
-    if targets.is_empty() {
-        return Err(Reason::NoPendingPush.operation());
-    }
-    let mut pushed: Vec<Value> = Vec::new();
     let mut failed: Vec<Value> = Vec::new();
-    for (h, pth) in targets {
-        match remote_fs::push_pending(&h, &pth, args.force) {
-            Ok(report) => pushed.push(json!({
-                "host": h,
-                "path": pth,
-                "bytes": report.bytes,
-                "atomic": report.atomic,
-                "verified": report.verified,
-                "mode_restored": report.mode_restored,
-            })),
-            Err(e) => failed.push(json!({
-                "host": h,
-                "path": pth,
-                "kind": e.kind.as_str(),
-                "error": e.summary(),
-                "next_step": e.next_step(),
-                "detail": e.detail.replace('\n', " "),
-            })),
-        }
+    for kept in &report.kept {
+        let Some(error) = &kept.error else { continue };
+        let mut row = remote_error_json(error);
+        row["host"] = json!(kept.remote.host);
+        row["path"] = json!(kept.remote.path);
+        failed.push(row);
     }
     // **失敗を成功に混ぜて 200 で返さない**（無言で失われるのと同じになる）
-    if pushed.is_empty() {
-        let first = failed
-            .first()
-            .map(|f| {
-                format!(
-                    "{} / {} / {}",
-                    f["error"].as_str().unwrap_or_default(),
-                    f["next_step"].as_str().unwrap_or_default(),
-                    f["detail"].as_str().unwrap_or_default()
-                )
-            })
-            .unwrap_or_default();
-        return Err(DispatchError::Operation(first));
+    if sent.is_empty() {
+        let refused = report.kept.iter().find_map(|kept| kept.error.as_ref());
+        return Err(match refused {
+            Some(e) => DispatchError::Operation(format!(
+                "{} / {} / {}",
+                e.summary(),
+                e.next_step(),
+                e.detail.replace('\n', " ")
+            )),
+            None => Reason::NoPendingPush.operation(),
+        });
     }
-    Ok(json!({ "pushed": pushed, "failed": failed }))
+    Ok(json!({ "pushed": sent, "failed": failed }))
 }
 
 /// `close` の着地で外したフォルダと、どのタブからも参照されなくなったホスト（#2961）
@@ -34865,6 +34881,8 @@ mod tests {
                     mode_restored: None,
                     stat: None,
                     verified: true,
+                    mark: tako_core::remote_fs::ContentMark::of(b""),
+                    unsent_left: false,
                 }))
         }
         /// 押し出しの結果を反映する（#3026。GUI の `apply_remote_push_result` の代役 = 状態と失敗の文）
@@ -35419,7 +35437,8 @@ mod tests {
                 .get(&pane.as_u64())
                 .map(|edit| edit.2.file_text().into_owned().into_bytes())
                 .unwrap_or_default();
-            let ticket = tako_core::remote_fs::push_ticket(&remote.host, &remote.path);
+            let basis = tako_core::remote_fs::BodyBasis::unknown(&remote);
+            let ticket = tako_core::remote_fs::push_ticket(&basis, &bytes);
             self.remote_push_states
                 .insert(pane.as_u64(), json!({ "state": "uploading" }));
             Ok(Some(crate::host::RemotePreviewPush {
@@ -71592,6 +71611,8 @@ tako | pane 2 [ compact ]       [-]
             mode_restored: Some("644".into()),
             stat: None,
             verified: true,
+            mark: tako_core::remote_fs::ContentMark::of(b""),
+            unsent_left: false,
         })
     }
 

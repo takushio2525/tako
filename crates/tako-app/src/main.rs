@@ -4734,8 +4734,13 @@ enum RemotePush {
     /// （このセッションではまだ保存していない。開いたときに 1 回だけ確認する）。
     /// `error` = このセッションで送り直して断られた理由（#3200）
     Stale { error: Option<String> },
-    /// 押し出せた（`bytes` バイト。競合検知でリモートの内容を突き合わせたか）
-    Done { bytes: u64, verified: bool },
+    /// 押し出せた（`bytes` バイト。競合検知でリモートの内容を突き合わせたか）。
+    /// `unsent_left` = いま送った中身が引き継いでいない、送れていない保存がまだ残っている（#3198）
+    Done {
+        bytes: u64,
+        verified: bool,
+        unsent_left: bool,
+    },
     /// 押し出せなかった。**内容は退避されている**ので `push` で再試行できる
     Failed { kind: String, message: String },
 }
@@ -4748,6 +4753,18 @@ impl RemotePush {
             RemotePush::Done { .. } => "saved",
             RemotePush::Failed { .. } => "failed",
         }
+    }
+
+    /// このペインの本文が引き継いでいない保存（前の起動の退避）が、送れずに残っているか
+    fn leaves_earlier_save(&self) -> bool {
+        matches!(
+            self,
+            RemotePush::Stale { .. }
+                | RemotePush::Done {
+                    unsent_left: true,
+                    ..
+                }
+        )
     }
 }
 
@@ -17417,10 +17434,7 @@ impl TakoApp {
             return Err(crate::ui_text::remote_folder::preview_origin_unknown().into());
         }
         if enabled && !self.preview_edits.contains_key(&pane_id) {
-            let state = self.previews.get(&pane_id).expect("上で確認済み");
-            let mut edit = preview::EditState::open(state)?;
-            // #1759: 括弧の自動閉じの設定（設定の切替は `set_editor_auto_close` が開いている全部へ渡す）
-            edit.buffer.set_auto_close(self.editor_auto_close);
+            let mut edit = self.open_edit_session(pane_id)?;
             // #1649: 編集を始めた瞬間からキャレットは可視範囲に居なければならない。
             // `EditState::open` はオフセット 0 から始めるので、3,000 行目を見ている
             // 状態で編集を始めると追従が先頭へ引き戻す（打つ場所と見ている場所が
@@ -17649,6 +17663,36 @@ impl TakoApp {
         )
     }
 
+    /// 編集中の本文の元（SSH 先のどの版の続きか。#3198）。編集セッションがこのファイルを追っていなければ
+    /// 「分からない」= 保存は競合の側へ倒れる
+    fn preview_remote_basis(
+        &self,
+        pane_id: PaneId,
+        remote: &tako_core::remote_fs::RemoteRef,
+    ) -> tako_core::remote_fs::BodyBasis {
+        self.preview_edits
+            .get(&pane_id)
+            .and_then(|edit| edit.buffer.remote_basis())
+            .filter(|basis| basis.remote() == remote)
+            .cloned()
+            .unwrap_or_else(|| tako_core::remote_fs::BodyBasis::unknown(remote))
+    }
+
+    /// 編集セッションを作る（**ここだけ**）。SSH 先の写しなら、本文がその続きだと覚えさせる（#3198）
+    fn open_edit_session(&self, pane_id: PaneId) -> Result<preview::EditState, String> {
+        let state = self
+            .previews
+            .get(&pane_id)
+            .ok_or(HostRefusal::NotPreviewPane)?;
+        let mut edit = preview::EditState::open(state)?;
+        // #1759: 括弧の自動閉じの設定（設定の切替は `set_editor_auto_close` が開いている全部へ渡す）
+        edit.buffer.set_auto_close(self.editor_auto_close);
+        if let Some(remote) = self.preview_remote_origins.get(&pane_id) {
+            edit.buffer.follow_remote(remote);
+        }
+        Ok(edit)
+    }
+
     /// 押し出しの結果をペインへ反映する（成功 / 失敗の両方）。
     /// 書きたかった内容の退避と、要らなくなった退避の後始末は `PushTicket::save` が済ませている（#3191）
     fn apply_remote_push_result(
@@ -17664,6 +17708,7 @@ impl TakoApp {
                     RemotePush::Done {
                         bytes: report.bytes,
                         verified: report.verified,
+                        unsent_left: report.unsent_left,
                     },
                 );
                 if let Some(edit) = self.preview_edits.get_mut(&pane_id) {
@@ -17715,10 +17760,10 @@ impl TakoApp {
         let Some(bytes) = self.preview_remote_payload(pane_id) else {
             return Err(HostRefusal::EditNotStarted.into());
         };
+        let basis = self.preview_remote_basis(pane_id, &remote);
         self.preview_remote_push
             .insert(pane_id, RemotePush::Uploading);
-        let result =
-            tako_core::remote_fs::save_without_turn(&remote.host, &remote.path, &bytes, force);
+        let result = tako_core::remote_fs::save_without_turn(&basis, &bytes, force);
         self.apply_remote_push_result(pane_id, &remote, result)
     }
 
@@ -17740,7 +17785,8 @@ impl TakoApp {
             return Err(HostRefusal::EditNotStarted.into());
         };
         // 札は本文を写したのと同じ時点で取る（札の順 = 本文の新しさの順）
-        let ticket = tako_core::remote_fs::push_ticket(&remote.host, &remote.path);
+        let basis = self.preview_remote_basis(pane_id, &remote);
+        let ticket = tako_core::remote_fs::push_ticket(&basis, &bytes);
         self.preview_remote_push
             .insert(pane_id, RemotePush::Uploading);
         Ok(Some(tako_control::RemotePreviewPush {
@@ -17899,7 +17945,9 @@ impl TakoApp {
             "pending_write": tako_core::remote_fs::has_pending(&remote.host, &remote.path),
         });
         match push {
-            Some(RemotePush::Done { bytes, verified }) => {
+            Some(RemotePush::Done {
+                bytes, verified, ..
+            }) => {
                 out["bytes"] = serde_json::json!(bytes);
                 out["conflict_checked"] = serde_json::json!(verified);
             }
@@ -17928,8 +17976,8 @@ impl TakoApp {
     /// GUI のハンドラから [`Self::save_preview_local`] を直接呼ばない: 手元の写しへ書くだけの口なので、
     /// SSH 先のファイルは「保存しました」と出るのに書かれない（番犬 `issue3189_gui_save_watchdog`）
     fn save_preview_from_gui(&mut self, pane_id: PaneId, force: bool, cx: &mut Context<Self>) {
-        // #3200: 前の起動で送れなかった保存が残り、本文に編集が無い。本文は SSH 先の版なので、保存すると
-        // 送れなかった編集（退避）が消える。送るのは退避の側
+        // #3200: 前の起動で送れなかった保存が残り、本文に編集が無い。本文は SSH 先の版なので、保存しても
+        // 送れなかった編集は届かない。送るのは退避の側
         if !force && self.resend_stale_push(pane_id, cx) {
             return;
         }
@@ -18016,10 +18064,9 @@ impl TakoApp {
         ) {
             return Err(HostRefusal::SearchBarNeedsText.into());
         }
-        let mut edit = preview::EditState::open(state)?;
+        let mut edit = self.open_edit_session(pane_id)?;
         edit.editing = false;
         edit.search_visible = true;
-        edit.buffer.set_auto_close(self.editor_auto_close);
         self.preview_edits.insert(pane_id, edit);
         Ok(())
     }
@@ -18065,10 +18112,8 @@ impl TakoApp {
     ) -> Result<serde_json::Value, String> {
         // 閲覧中でも検索可能にするため、編集セッションが無ければバッファを開く
         if !self.preview_edits.contains_key(&pane_id) && self.previews.contains_key(&pane_id) {
-            let state = self.previews.get(&pane_id).unwrap();
-            if let Ok(mut new_edit) = preview::EditState::open(state) {
+            if let Ok(mut new_edit) = self.open_edit_session(pane_id) {
                 new_edit.editing = false;
-                new_edit.buffer.set_auto_close(self.editor_auto_close);
                 self.preview_edits.insert(pane_id, new_edit);
             }
         }
@@ -28875,6 +28920,17 @@ impl UiStateHost for TakoApp {
                     .insert(pane, RemotePush::Stale { error: None });
             }
         }
+        // 検索などでもう編集セッションがあれば、ここから SSH 先の写しとして扱う（#3198）
+        if let (Some(edit), Some(remote)) = (
+            self.preview_edits.get_mut(&pane),
+            self.preview_remote_origins.get(&pane),
+        ) {
+            edit.buffer.follow_remote(remote);
+        }
+    }
+
+    fn note_pending_pushed(&mut self, report: &tako_core::remote_fs::ResendReport) {
+        self.apply_resent_pending(report);
     }
 
     fn preview_remote_state(&self, pane: PaneId) -> Option<serde_json::Value> {

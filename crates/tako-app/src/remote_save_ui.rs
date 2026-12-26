@@ -72,6 +72,14 @@ pub(crate) fn remote_save_badge(
             Some(message),
             (kind != RemoteErrorKind::Conflict.as_str()).then(|| message.replace('\n', " ")),
         )),
+        // この保存は送れたが、本文が引き継いでいない前の保存が送れずに残っている（#3198）
+        Some(RemotePush::Done {
+            unsent_left: true, ..
+        }) => Some(RemoteSaveBadge {
+            full: text::preview_earlier_unsent(),
+            tooltip: [text::preview_earlier_unsent(), text::preview_unsent_hint()].join("\n"),
+            ..unsent(None, Some(text::preview_unsent_hint().into()))
+        }),
         Some(RemotePush::Stale { error }) => Some(unsent(
             error.as_deref(),
             Some(
@@ -140,10 +148,8 @@ impl TakoApp {
     ///
     /// 本文に編集があれば何もしない（新しい編集を保存するほうが勝つ = #3191。呼び手が普通に保存する）
     pub(crate) fn resend_stale_push(&mut self, pane_id: PaneId, cx: &mut Context<Self>) -> bool {
-        let stale = matches!(
-            self.preview_remote_push.get(&pane_id),
-            Some(RemotePush::Stale { .. })
-        );
+        let stale =
+            (self.preview_remote_push.get(&pane_id)).is_some_and(RemotePush::leaves_earlier_save);
         let Some(remote) = self.preview_remote_ref(pane_id) else {
             return false;
         };
@@ -179,7 +185,7 @@ impl TakoApp {
         &mut self,
         pane_id: PaneId,
         remote: &RemoteRef,
-        result: Result<SaveReport, RemoteError>,
+        result: Result<(SaveReport, Vec<u8>), RemoteError>,
         cx: &mut Context<Self>,
     ) {
         // 送っている間に保存した中身（終わるまで待たせてある）。ペインを閉じた・別のファイルへ移った後でも捨てない（#3205）
@@ -220,10 +226,10 @@ impl TakoApp {
                 }
                 Err(conflict)
             }
-            Ok(report) => {
+            Ok((report, sent)) => {
                 // 写しが変わるとファイルの監視がこのペインを読み直す（送った中身が画面に出る）。離れていても揃える
-                // （古い写しへジャンプ履歴で戻って保存すると、競合にならずに、いま送った版を消す）
-                if let Err(e) = remote_fs::refresh_copy_after_push(&remote.host, &remote.path) {
+                // （古い写しへジャンプ履歴で戻ると、送ったはずの編集が画面に無く、保存も競合になる）
+                if let Err(e) = remote_fs::refresh_copy_after_push(remote, &sent) {
                     tako_control::diag::persist_log(&format!(
                         "送り直した中身を手元の写しへ書けない: {e}"
                     ));
@@ -326,7 +332,28 @@ mod tests {
         RemotePush::Done {
             bytes: 3,
             verified: true,
+            unsent_left: false,
         }
+    }
+
+    /// この保存は送れても、前の保存が送れずに残っていれば「保存しました」で隠さない（#3198）
+    #[test]
+    fn 前の保存が残っていれば送れた後も注意の色で出す() {
+        let _guard = crate::ui_text::tests_support::lang_guard();
+        let left = RemotePush::Done {
+            bytes: 3,
+            verified: true,
+            unsent_left: true,
+        };
+        for dirty in [false, true] {
+            let badge = remote_save_badge(Some(&left), false, dirty, LABEL).unwrap();
+            assert_eq!(badge.tone, Tone::Unsent);
+            assert_eq!(badge.full, text::preview_earlier_unsent());
+            assert_ne!(badge.full, text::preview_unsent(), "いまの保存は送れている");
+            assert_eq!(badge.short, text::preview_unsent_short());
+            assert!(badge.tooltip.contains(text::preview_unsent_hint()));
+        }
+        assert!(left.leaves_earlier_save() && !done().leaves_earlier_save());
     }
 
     /// 送れていない 3 つの形（切断中の保存・競合・前の起動の残り）は、どれも注意の色で同じ文を出し、

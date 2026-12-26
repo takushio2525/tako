@@ -1247,6 +1247,9 @@ pub struct TextBuffer {
     baseline: Vec<u8>,
     /// 基準の印（#3187）。背景の読み直しが、読んでいる間に基準が動いたかを見分ける
     baseline_mark: disk_read::BaselineMark,
+    /// SSH 先のファイルの写しを編集しているときの、本文の元（#3198。[`Self::follow_remote`]）。
+    /// 写しの中身を取り込むたび（読み直し・同じ中身の取り込み）に、基準と一緒に決め直す
+    remote: Option<crate::remote_fs::BodyBasis>,
     cursor: usize,
     anchor: Option<usize>,
     /// 新しく足す改行に使うコード（#1650）。既存行の改行は書き換えない
@@ -1355,6 +1358,7 @@ impl TextBuffer {
             bom,
             baseline: bytes,
             baseline_mark: disk_read::BaselineMark::next(),
+            remote: None,
             cursor: 0,
             anchor: None,
             undo_stack: VecDeque::new(),
@@ -1384,6 +1388,7 @@ impl TextBuffer {
             bom,
             baseline: file.into_bytes(),
             baseline_mark: disk_read::BaselineMark::next(),
+            remote: None,
             cursor: 0,
             anchor: None,
             undo_stack: VecDeque::new(),
@@ -2884,7 +2889,7 @@ impl TextBuffer {
                 if current != self.baseline {
                     if self.matches_file(&current) {
                         // 外で書かれた中身が自分の本文と同じ。書き直す必要も競合も無い
-                        self.set_baseline(current);
+                        self.take_in(current);
                         self.reloads_undone = 0;
                         self.seal_undo_group();
                         return Ok(());
@@ -2921,6 +2926,28 @@ impl TextBuffer {
         self.baseline_mark = disk_read::BaselineMark::next();
     }
 
+    /// ディスクから読んだ中身を基準として取り込む（自分が書いた中身は [`Self::set_baseline`] だけ）。
+    /// SSH 先の写しなら、本文はここから先その中身の続きになる（#3198）
+    fn take_in(&mut self, bytes: Vec<u8>) {
+        if let Some(remote) = self.remote.as_ref().map(|basis| basis.remote().clone()) {
+            self.remote = Some(crate::remote_fs::BodyBasis::of_copy(&remote, &bytes));
+        }
+        self.set_baseline(bytes);
+    }
+
+    /// このバッファは SSH 先 `remote` の写しを編集する（#3198。編集セッションを作ったら呼ぶ）。
+    /// もう同じファイルを追っていれば何もしない（編集中の本文の元は、開き直しでは変わらない）
+    pub fn follow_remote(&mut self, remote: &crate::remote_fs::RemoteRef) {
+        if self.remote.as_ref().is_none_or(|b| b.remote() != remote) {
+            self.remote = Some(crate::remote_fs::BodyBasis::of_copy(remote, &self.baseline));
+        }
+    }
+
+    /// 本文の元（SSH 先の写しを編集していなければ `None`）。保存の札（`remote_fs::push_ticket`）へ渡す
+    pub fn remote_basis(&self) -> Option<&crate::remote_fs::BodyBasis> {
+        self.remote.as_ref()
+    }
+
     /// ディスクの中身（消されていれば `None`）
     fn read_disk(&self) -> Result<Option<Vec<u8>>, TextEditError> {
         match std::fs::read(&self.path) {
@@ -2951,7 +2978,7 @@ impl TextBuffer {
             return DiskState::Unchanged;
         }
         if self.matches_file(current) {
-            self.set_baseline(current.to_vec());
+            self.take_in(current.to_vec());
             self.reloads_undone = 0;
             return DiskState::Unchanged;
         }
@@ -3023,7 +3050,7 @@ impl TextBuffer {
             self.seal_undo_group();
         }
         self.bom = bom;
-        self.set_baseline(bytes);
+        self.take_in(bytes);
         // 本文 = ディスクの中身。前に戻した読み直しはもう効いていない（#1833）
         self.reloads_undone = 0;
         Ok(())
